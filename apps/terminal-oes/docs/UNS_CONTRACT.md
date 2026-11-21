@@ -165,8 +165,9 @@ file preserves active commands and recent CHE state across process restart.
 - **Repeated no-show reports (TCL-034e, D-059, `Contract/Version`
   `tcl-002.4`).** One CHE reports per `HandoffId` (on a same-tick tie, the
   giver). A CHE that keeps waiting re-reports `handoff_timed_out` every
-  timeout period (the same N, default 300 s) until its leg is cancelled, each
-  with a new `Command/Result/Id` on the same command id. OES raises the
+  timeout period (the same N, default 300 s) until the wait ends (OES
+  cancel or, once built, a D-056 skip), each with a new
+  `Command/Result/Id` on the same command id. OES raises the
   exception once, and a late or duplicate report on a hand-off already in
   `exception` or `cancelled` (same side, any time later, also after the order
   has completed by exception) is an INFORMATIONAL no-op: no second
