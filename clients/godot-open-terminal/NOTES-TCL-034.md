@@ -93,10 +93,19 @@ that break the margin are logged as warnings and are not rejected.
 
 ## Open points (for BE / TL)
 
-* BE: OES accepts `handoff_timed_out` from the TT (W2/W3) and the RTG (W4), and
-  handles `failed` + `SIMULATOR_FAILURE` from the stall clock (§6.3). Unconfirmed.
-* BE: OES will persist the five confirmed NBIRTH fields on SimulationSession
-  (Archer, 15 Nov 2026); the follow-up still has to land.
+* BE: OES accepts `handoff_timed_out` from either side (QC or TT at H1, TT
+  or RTG at H2; W1–W4). Landed in #42 (TCL-034 BE): the first report wins
+  and raises `SIMULATOR_FAILURE` with detail `no <QC|TT|RTG> within N s`
+  (N from the absent CHE type's session timeout); a late or duplicate
+  report on `exception` or `cancelled` is an INFORMATIONAL no-op; a report
+  after `transferred` is rejected and flagged, and does not undo the
+  transfer. Stall-clock `failed` + `SIMULATOR_FAILURE` (§6.3) is still
+  unconfirmed: it is #43 (TCL-034b), not yet merged.
+* BE: OES persists the five confirmed NBIRTH fields on SimulationSession
+  (`tt_no_show_timeout_s`, already present, plus `qc_no_show_timeout_s`,
+  `rtg_no_show_timeout_s`, `leg_stall_timeout_s` and `timing_profile`).
+  Landed in #42 (migration `0012_session_timing_timeout_params`; Archer
+  confirmed the names on 15 Nov 2026).
 * Same-tick giver-first rule (TCL-011 rev 2, S1): if the giver and receiver
   no-show clocks expire in the same tick, Godot publishes only the giver's
   `handoff_timed_out` and closes the hand-off locally. The receiver publishes
