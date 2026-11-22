@@ -99,8 +99,13 @@ that break the margin are logged as warnings and are not rejected.
   (N from the absent CHE type's session timeout); a late or duplicate
   report on `exception` or `cancelled` is an INFORMATIONAL no-op; a report
   after `transferred` is rejected and flagged, and does not undo the
-  transfer. Stall-clock `failed` + `SIMULATOR_FAILURE` (§6.3) is still
-  unconfirmed: it is #43 (TCL-034b), not yet merged.
+  transfer. Stall-clock `failed` + `SIMULATOR_FAILURE` (TCL-011 §8 d)
+  landed in #43 (TCL-034b): the result arrives on the live leg command
+  id (including while the TT holds an H2 `assign_handoff`); a pending
+  hand-off is closed as `handoff_exception`, otherwise OES emits
+  `leg_exception`; both complete the order by exception and cancel
+  remaining live legs. The stall detail is `no progress on <CHE>
+  within N s` (N from the session's `leg_stall_timeout_s`).
 * BE: OES persists the five confirmed NBIRTH fields on SimulationSession
   (`tt_no_show_timeout_s`, already present, plus `qc_no_show_timeout_s`,
   `rtg_no_show_timeout_s`, `leg_stall_timeout_s` and `timing_profile`).
