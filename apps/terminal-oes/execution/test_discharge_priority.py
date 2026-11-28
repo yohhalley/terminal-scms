@@ -13,6 +13,7 @@ from django.utils import timezone
 
 from .models import EnterpriseProjection, ExecutionOrder, SiteProjection
 from .scenarios import next_dispatchable_order
+from .services.ingestion import ingest_released_order
 
 
 class DischargePriorityOrderTests(TestCase):
@@ -46,3 +47,119 @@ class DischargePriorityOrderTests(TestCase):
     def test_finished_orders_are_skipped(self):
         ExecutionOrder.objects.filter(tos_order_id=3).update(status=ExecutionOrder.COMPLETE)
         self.assertEqual(next_dispatchable_order().tos_order_id, 2)
+
+
+class IngestedPriorityTests(TestCase):
+    """BL-66b S3: ExecutionOrder.priority comes from the release payload,
+    not the default 100 and not the TOS order id or release time."""
+
+    def setUp(self):
+        self.enterprise = EnterpriseProjection.objects.create(
+            source_id=uuid.uuid4(), code="enterprise-a", name="Enterprise A",
+        )
+        self.site = SiteProjection.objects.create(
+            source_id=uuid.uuid4(), enterprise=self.enterprise,
+            source_location_id=1, code="site-a", name="Site A",
+            lifecycle_status="published", projection_status=SiteProjection.READY,
+            source_revision=1, snapshot_checksum="a" * 64,
+        )
+        self.now = timezone.now()
+
+    def release(self, tos_order_id, priority, released_at, event_id=None):
+        return ingest_released_order(
+            f"scms/v2/enterprise-a/site-a/tos/orders/{tos_order_id}/released",
+            {
+                "schema": "scms.order.released.v1",
+                "event_id": str(event_id or uuid.uuid4()),
+                "occurred_at": released_at.isoformat(),
+                "enterprise": {
+                    "id": str(self.enterprise.source_id),
+                    "code": self.enterprise.code,
+                    "name": self.enterprise.name,
+                },
+                "site": {
+                    "id": str(self.site.source_id),
+                    "code": self.site.code,
+                    "name": self.site.name,
+                    "source_location_id": self.site.source_location_id,
+                },
+                "terminal": {"id": 1, "code": "site-a"},
+                "data": {
+                    "order": {
+                        "id": tos_order_id,
+                        "status": "released",
+                        "priority": priority,
+                        "container_number": 100 + tos_order_id,
+                        "from_position": 11,
+                        "to_position": 12,
+                        "released_at": released_at.isoformat(),
+                    },
+                    "legs": [{
+                        "id": tos_order_id * 100 + 1,
+                        "sequence": 1,
+                        "leg_kind": "move",
+                        "status": "planned",
+                        "equipment_type": 4,
+                        "movement_mode": "road",
+                        "start_position": 11,
+                        "end_position": 12,
+                    }],
+                },
+            },
+        )
+
+    def test_priority_is_taken_from_the_release_payload(self):
+        # Lower id and earlier release time on the higher (later) priority, so
+        # a regression to the default 100, or a sort by id / time, would pick
+        # the wrong order.
+        first = self.release(1, priority=12, released_at=self.now)
+        second = self.release(2, priority=10, released_at=self.now + timedelta(seconds=1))
+        self.assertEqual(first.priority, 12)
+        self.assertEqual(second.priority, 10)
+        self.assertEqual(
+            list(ExecutionOrder.objects.values_list("tos_order_id", "priority")),
+            [(2, 10), (1, 12)],
+        )
+        self.assertEqual(next_dispatchable_order().tos_order_id, 2)
+
+    def test_missing_priority_uses_the_default(self):
+        payload_time = self.now
+        ingest_released_order(
+            "scms/v2/enterprise-a/site-a/tos/orders/7/released",
+            {
+                "schema": "scms.order.released.v1",
+                "event_id": str(uuid.uuid4()),
+                "occurred_at": payload_time.isoformat(),
+                "enterprise": {
+                    "id": str(self.enterprise.source_id),
+                    "code": self.enterprise.code,
+                    "name": self.enterprise.name,
+                },
+                "site": {
+                    "id": str(self.site.source_id),
+                    "code": self.site.code,
+                    "name": self.site.name,
+                    "source_location_id": self.site.source_location_id,
+                },
+                "terminal": {"id": 1, "code": "site-a"},
+                "data": {
+                    "order": {
+                        "id": 7,
+                        "status": "released",
+                        "container_number": 107,
+                        "released_at": payload_time.isoformat(),
+                    },
+                    "legs": [{
+                        "id": 701,
+                        "sequence": 1,
+                        "leg_kind": "move",
+                        "status": "planned",
+                        "equipment_type": 4,
+                        "movement_mode": "road",
+                        "start_position": 11,
+                        "end_position": 12,
+                    }],
+                },
+            },
+        )
+        self.assertEqual(ExecutionOrder.objects.get(tos_order_id=7).priority, 100)
