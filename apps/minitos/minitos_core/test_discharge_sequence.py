@@ -119,6 +119,31 @@ class ThreeBoxDischargeTests(DischargeSequenceTestBase):
         released = [run_step('import_v1', 'release-discharge') for _ in range(3)]
         self.assertEqual([self.stow_of(order) for order in released], ['0330686', '0330684', '0330682'])
 
+    def test_replan_after_cancelling_the_top_box_keeps_it_first(self):
+        """BL-66b S1: a re-plan used to append the new order, so the boxes
+        under the cancelled top box would be released first."""
+        self.visit.status = CarrierVisit.IN_OPERATION
+        self.visit.save()
+        top, middle, bottom = self.planned_orders()
+        self.assertEqual([self.stow_of(order) for order in (top, middle, bottom)],
+                         ['0330686', '0330684', '0330682'])
+        original_priorities = (top.priority, middle.priority, bottom.priority)
+
+        top.status = Order.CANCELLED
+        top.save(update_fields=['status'])
+
+        planned = plan_visit_discharge(self.visit)
+        self.assertEqual([item.created for item in planned], [True, False, False])
+        orders = self.planned_orders()
+        live = [order for order in orders if order.status != Order.CANCELLED]
+        self.assertEqual([self.stow_of(order) for order in live], ['0330686', '0330684', '0330682'])
+        self.assertEqual(live[0].status, Order.PLANNED)
+        self.assertNotEqual(live[0].pk, top.pk)
+        self.assertEqual([order.priority for order in live], list(original_priorities))
+        self.assertEqual([self.stow_of(order) for order in Order.objects.filter(
+            container_number__ib_carrier=self.visit, order_type=Order.MOVE_IN, status=Order.PLANNED,
+        ).order_by('priority', 'pk')], ['0330686', '0330684', '0330682'])
+
 
 class MultiRowDischargeTests(DischargeSequenceTestBase):
     """Nine boxes over several rows, two deck tiers and two hold tiers, stowed

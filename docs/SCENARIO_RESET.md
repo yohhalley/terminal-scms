@@ -186,7 +186,10 @@ If `simulation_stop` times out, check `make logs-runner`; as a last resort run
   vessel is assumed to berth port side alongside (no berthing side in the
   model yet), so the highest even (port) row is nearest the quay, then the
   even rows inwards, row 00, then the odd (starboard) rows outwards
-  (`discharge_planning.row_distance_from_quay`).
+  (`discharge_planning.row_distance_from_quay`). A re-plan (for example after
+  a cancel) recomputes the priorities of still-PLANNED orders from that same
+  stowage key (BL-66b), so a cancelled top box that is planned again stays
+  first rather than being appended after the boxes under it.
 
 Demo order: `make scenario-reset` -> `make scenario-step STEP=visit-in-operation`
 -> `make scenario-step STEP=release-discharge` -> `dispatch-next`.

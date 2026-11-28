@@ -436,13 +436,52 @@ def _choose_slots(visit, grid, free, pending, rng):
         _no_free_slot(visit, grid, needed, available, detail=detail)
 
 
+# Live orders whose priority can still change on a re-plan. RELEASED and
+# IN_PROGRESS have already been sent to OES, so they keep the priority they
+# were released with.
+REPLANABLE_ORDER_STATUSES = (Order.DRAFT, Order.PLANNED)
+# Adopted / still-active orders of the visit, including ones already released.
+LIVE_ORDER_STATUSES = REPLANABLE_ORDER_STATUSES + (Order.RELEASED, Order.IN_PROGRESS)
+
+
+def _recompute_live_priorities(visit):
+    """Set PLANNED/DRAFT discharge-order priorities from the stowage sequence
+    (``vessel_slot_discharge_key``). BL-66b S1: a re-plan used to append, so
+    a cancelled top box went after the boxes under it.
+
+    RELEASED and IN_PROGRESS keep their priority (OES already has it) but
+    still take a place in the sequence, so a new order is numbered around
+    them. CANCELLED, FAILED and COMPLETE are ignored.
+    """
+    orders = list(
+        Order.objects.filter(
+            container_number__ib_carrier=visit, order_type=Order.MOVE_IN,
+            status__in=LIVE_ORDER_STATUSES,
+        ).select_related('from_position', 'container_number')
+    )
+    orders.sort(key=lambda order: (
+        vessel_slot_discharge_key(order.from_position),
+        order.container_number_id or 0,
+        order.pk,
+    ))
+    for index, order in enumerate(orders):
+        if order.status not in REPLANABLE_ORDER_STATUSES:
+            continue
+        priority = min(FIRST_PRIORITY + index, 999)
+        if order.priority != priority:
+            order.priority = priority
+            order.save(update_fields=['priority'])
+
+
 @transaction.atomic
 def plan_visit_discharge(visit, rng=None):
     """Create (or adopt) the discharge order of every container on ``visit``.
 
     Returns a list of PlannedDischarge, one per discharge container, in
-    discharge sequence (BL-34a: ``vessel_slot_discharge_key``); new orders
-    get rising priorities in that sequence. Raises DischargePlanningError (nothing is written)
+    discharge sequence (BL-34a: ``vessel_slot_discharge_key``). New and still-
+    PLANNED orders get priorities recomputed in that sequence (BL-66b S1), so
+    a cancelled top box that is planned again stays first, rather than being
+    appended after the boxes under it. Raises DischargePlanningError (nothing is written)
     if any container cannot be planned.
     """
     visit = CarrierVisit.objects.select_for_update().get(pk=visit.pk)
@@ -510,6 +549,15 @@ def plan_visit_discharge(visit, rng=None):
         order.status = Order.PLANNED
         order.save(update_fields=['status'])
         created[container_visit.pk] = order
+
+    # BL-66b S1: number every live PLANNED/DRAFT order by stowage, including
+    # the ones just created and any still-PLANNED neighbours. The first-pass
+    # next_priority + index above would append after cancelled rows.
+    _recompute_live_priorities(visit)
+    for order in created.values():
+        order.refresh_from_db(fields=['priority'])
+    for result in results:
+        result.order.refresh_from_db(fields=['priority'])
 
     by_container = {result.container_visit.pk: result for result in results}
     ordered = []
