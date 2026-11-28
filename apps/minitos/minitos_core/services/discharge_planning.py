@@ -130,13 +130,20 @@ def is_deck_tier(tier):
     return int(tier) >= DECK_FIRST_TIER
 
 
+def _slot_address(slot):
+    """``logical_address`` as a dict, or ``{}`` if it is missing or not a dict
+    (a list would otherwise raise on ``.get``)."""
+    address = getattr(slot, 'logical_address', None)
+    return address if isinstance(address, dict) else {}
+
+
 def _slot_bay_row_tier(slot):
     """(bay, row, tier) of a vessel slot, from its logical address (the
     ``bay``/``row``/``tier`` keys, or the BBBRRTT ``stow`` string); None for a
     placeholder slot with no stowage."""
     if slot is None:
         return None
-    address = slot.logical_address or {}
+    address = _slot_address(slot)
     try:
         if all(address.get(key) is not None for key in ('bay', 'row', 'tier')):
             return int(address['bay']), int(address['row']), int(address['tier'])
@@ -166,20 +173,36 @@ def vessel_slot_discharge_key(slot, side_alongside=DEFAULT_SIDE_ALONGSIDE):
     return (0, 0 if is_deck_tier(tier) else 1, -tier, row_distance_from_quay(row, side_alongside), bay)
 
 
-def _vessel_slots_by_container(visit, container_visits):
-    """Vessel slot (OperationalPosition) per container visit pk, from the
-    terminal's current layout (the slot ``_vessel_slot`` will use)."""
-    layout = visit.location.layout_versions.filter(is_current=True).first() if visit.location_id else None
-    if layout is None:
+def _preferred_vessel_slot(slots):
+    """One vessel slot from ``slots``, preferring a row with real stowage
+    (``_slot_bay_row_tier``); lowest pk wins a tie. Used by both the
+    discharge sort and the order origin (BL-66b S2)."""
+    slots = list(slots)
+    if not slots:
+        return None
+    with_stowage = [slot for slot in slots if _slot_bay_row_tier(slot) is not None]
+    return min(with_stowage or slots, key=lambda slot: slot.pk)
+
+
+def _vessel_slots_for_ids(layout, container_visit_ids):
+    """Preferred vessel slot per container-visit pk on ``layout``."""
+    if layout is None or not container_visit_ids:
         return {}
     slots = OperationalPosition.objects.filter(
         layout_version=layout, position_kind=OperationalPosition.VESSEL_SLOT,
-        logical_address__container_visit_id__in=[cv.pk for cv in container_visits],
-    ).order_by('pk')
-    by_container = {}
+        logical_address__container_visit_id__in=list(container_visit_ids),
+    )
+    grouped = {}
     for slot in slots:
-        by_container.setdefault((slot.logical_address or {}).get('container_visit_id'), slot)
-    return by_container
+        grouped.setdefault(_slot_address(slot).get('container_visit_id'), []).append(slot)
+    return {pk: _preferred_vessel_slot(group) for pk, group in grouped.items()}
+
+
+def _vessel_slots_by_container(visit, container_visits):
+    """Vessel slot (OperationalPosition) per container visit pk, from the
+    terminal's current layout (the same slot ``_vessel_slot`` will use)."""
+    layout = visit.location.layout_versions.filter(is_current=True).first() if visit.location_id else None
+    return _vessel_slots_for_ids(layout, [cv.pk for cv in container_visits])
 
 
 def discharge_container_visits(visit):
@@ -283,10 +306,7 @@ def _vessel_slot(visit, layout, qc_interface, qc_position, container_visit):
     import_v1 or a future stowage import. Only if none exists does it
     fall back to a placeholder at the QC lane with ``stow: None``.
     """
-    slot = OperationalPosition.objects.filter(
-        layout_version=layout, position_kind=OperationalPosition.VESSEL_SLOT,
-        logical_address__container_visit_id=container_visit.pk,
-    ).first()
+    slot = _vessel_slots_for_ids(layout, [container_visit.pk]).get(container_visit.pk)
     if slot is not None:
         return slot
     code = f'{visit.name}.CV{container_visit.pk}'

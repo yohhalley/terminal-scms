@@ -182,3 +182,53 @@ class MultiRowDischargeTests(DischargeSequenceTestBase):
         run_step('import_v1', 'visit-in-operation')
         released = [run_step('import_v1', 'release-discharge') for _ in self.EXPECTED]
         self.assertEqual([self.stow_of(order) for order in released], list(self.EXPECTED))
+
+
+class SharedVesselSlotLookupTests(DischargeSequenceTestBase):
+    """BL-66b S2: the sort and the order origin use the same slot, and prefer
+    a row with real stowage over a leftover placeholder."""
+
+    def _plant_placeholder_ahead_of_the_real_slot(self, container_visit):
+        """A leftover placeholder (lower pk, stow None, code V001.CV<id>) plus
+        a later real BBBRRTT slot. By pk the placeholder comes first; by code
+        the real slot does (``V001.0330686`` < ``V001.CV…``)."""
+        real = self.vessel_slot(container_visit)
+        stowage = dict(real.logical_address)
+        code, name = real.code, real.name
+        layout, asset, axis = real.layout_version, real.asset, real.axis
+        latitude, longitude = real.latitude, real.longitude
+        real.delete()
+        OperationalPosition.objects.create(
+            layout_version=layout, code=f'{self.visit.name}.CV{container_visit.pk}',
+            name=f'{self.visit.name} slot for {container_visit.container_number_id}',
+            position_kind=OperationalPosition.VESSEL_SLOT, asset=asset, axis=axis,
+            latitude=latitude, longitude=longitude,
+            logical_address={
+                'carrier_visit': self.visit.name, 'container_visit_id': container_visit.pk,
+                'stow': None,
+            },
+        )
+        real_slot = OperationalPosition.objects.create(
+            layout_version=layout, code=code, name=name,
+            position_kind=OperationalPosition.VESSEL_SLOT, asset=asset, axis=axis,
+            latitude=latitude, longitude=longitude, logical_address=stowage,
+        )
+        placeholder = OperationalPosition.objects.get(code=f'{self.visit.name}.CV{container_visit.pk}')
+        self.assertLess(placeholder.pk, real_slot.pk)
+        self.assertLess(real_slot.code, placeholder.code)
+        return placeholder, real_slot
+
+    def test_sort_and_order_origin_prefer_the_real_slot(self):
+        # The top box of the 3-box stack (tier 86) is the one that would sort
+        # last if the leftover placeholder were used.
+        top = ContainerVisit.objects.filter(ib_carrier=self.visit).order_by('pk').last()
+        _placeholder, real_slot = self._plant_placeholder_ahead_of_the_real_slot(top)
+
+        sequence = discharge_container_visits(self.visit)
+        self.assertEqual(sequence[0].pk, top.pk)
+
+        planned = plan_visit_discharge(self.visit)
+        top_plan = next(item for item in planned if item.container_visit.pk == top.pk)
+        self.assertEqual(top_plan.order.from_position_id, real_slot.pk)
+        self.assertEqual(top_plan.order.from_position.logical_address['stow'], '0330686')
+        self.assertEqual(planned[0].container_visit.pk, top.pk)
