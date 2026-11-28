@@ -70,6 +70,43 @@ class VesselSlotDischargeKeyTests(SimpleTestCase):
         self.assertGreater(vessel_slot_discharge_key(placeholder), vessel_slot_discharge_key(slot(1, 1, 2)))
         self.assertGreater(vessel_slot_discharge_key(None), vessel_slot_discharge_key(slot(1, 1, 2)))
 
+    def test_starboard_side_alongside_reverses_the_row_rank_in_the_key(self):
+        slots = [slot(33, 1, 4), slot(33, 2, 82), slot(33, 1, 84), slot(33, 4, 84), slot(33, 2, 6), slot(33, 6, 82)]
+        ordered = [
+            item.logical_address['stow']
+            for item in sorted(slots, key=lambda item: vessel_slot_discharge_key(item, SIDE_STARBOARD))
+        ]
+        self.assertEqual(ordered, ['0330184', '0330484', '0330282', '0330682', '0330206', '0330104'])
+
+    def test_six_digit_stow_matches_the_seven_digit_form(self):
+        six = OperationalPosition(logical_address={'stow': '330686'})
+        seven = OperationalPosition(logical_address={'stow': '0330686'})
+        self.assertEqual(vessel_slot_discharge_key(six), vessel_slot_discharge_key(seven))
+        self.assertEqual(vessel_slot_discharge_key(six), vessel_slot_discharge_key(slot(33, 6, 86)))
+
+    def test_malformed_stow_and_tier_sort_as_placeholders(self):
+        bad_stow = OperationalPosition(code='bad-stow', logical_address={'stow': '03306AB'})
+        bad_tier = OperationalPosition(code='bad-tier', logical_address={'bay': 33, 'row': 6, 'tier': '8x'})
+        placeholder = OperationalPosition(logical_address={'stow': None})
+        real = slot(33, 6, 86)
+        with self.assertLogs('minitos_core.services.discharge_planning', level='WARNING') as logs:
+            self.assertEqual(vessel_slot_discharge_key(bad_stow), vessel_slot_discharge_key(placeholder))
+            self.assertEqual(vessel_slot_discharge_key(bad_tier), vessel_slot_discharge_key(placeholder))
+            self.assertGreater(vessel_slot_discharge_key(bad_stow), vessel_slot_discharge_key(real))
+        self.assertEqual(len(logs.output), 3)
+        # A non-dict address is treated as a placeholder, not an error.
+        listed = OperationalPosition(logical_address=['0330686'])
+        self.assertEqual(vessel_slot_discharge_key(listed), vessel_slot_discharge_key(placeholder))
+
+    def test_equal_keys_for_the_same_stowage(self):
+        self.assertEqual(vessel_slot_discharge_key(slot(33, 6, 86)), vessel_slot_discharge_key(slot(33, 6, 86)))
+
+    def test_multi_bay_clears_a_tier_across_bays_before_the_tier_below(self):
+        # Current BL-34a key: bay is a tie-break only (not BL-66a, bay first).
+        slots = [slot(1, 6, 86), slot(3, 6, 86), slot(5, 6, 86), slot(1, 2, 84), slot(3, 2, 84)]
+        ordered = [item.logical_address['stow'] for item in sorted(slots, key=vessel_slot_discharge_key)]
+        self.assertEqual(ordered, ['0010686', '0030686', '0050686', '0010284', '0030284'])
+
 
 class DischargeSequenceTestBase(TestCase):
     containers = 3
@@ -207,6 +244,23 @@ class MultiRowDischargeTests(DischargeSequenceTestBase):
         run_step('import_v1', 'visit-in-operation')
         released = [run_step('import_v1', 'release-discharge') for _ in self.EXPECTED]
         self.assertEqual([self.stow_of(order) for order in released], list(self.EXPECTED))
+
+
+class EqualKeyTieBreakTests(DischargeSequenceTestBase):
+    containers = 2
+
+    def test_same_stowage_breaks_ties_by_container_visit_pk(self):
+        visits = list(ContainerVisit.objects.filter(ib_carrier=self.visit).order_by('pk'))
+        for container_visit in visits:
+            position = self.vessel_slot(container_visit)
+            position.logical_address = dict(
+                position.logical_address, bay=33, row=6, tier=86, stow='0330686',
+            )
+            position.save(update_fields=['logical_address'])
+        self.assertEqual([cv.pk for cv in discharge_container_visits(self.visit)], [cv.pk for cv in visits])
+        planned = plan_visit_discharge(self.visit)
+        self.assertEqual([item.container_visit.pk for item in planned], [cv.pk for cv in visits])
+        self.assertLess(planned[0].order.priority, planned[1].order.priority)
 
 
 class SharedVesselSlotLookupTests(DischargeSequenceTestBase):

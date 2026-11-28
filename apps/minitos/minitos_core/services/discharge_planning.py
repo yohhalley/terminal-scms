@@ -151,8 +151,18 @@ def _slot_bay_row_tier(slot):
         if len(stow) in (6, 7) and stow.isdigit():
             return int(stow[:-4]), int(stow[-4:-2]), int(stow[-2:])
     except (TypeError, ValueError):
+        _warn_unreadable_stowage(slot, address)
         return None
+    if address.get('stow') or any(address.get(key) is not None for key in ('bay', 'row', 'tier')):
+        _warn_unreadable_stowage(slot, address)
     return None
+
+
+def _warn_unreadable_stowage(slot, address):
+    logger.warning(
+        'Vessel slot %s has unreadable stowage %r; sorting it last (BL-34a).',
+        getattr(slot, 'code', None), address,
+    )
 
 
 def vessel_slot_discharge_key(slot, side_alongside=DEFAULT_SIDE_ALONGSIDE):
