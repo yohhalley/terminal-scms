@@ -125,6 +125,14 @@ class DischargeSequenceTestBase(TestCase):
     def stow_of(self, order):
         return order.from_position.logical_address['stow']
 
+    def _add_slot(self, template, code, **address):
+        position = OperationalPosition.objects.get(pk=template.pk)
+        position.pk = None
+        position.code = code
+        position.logical_address = dict(template.logical_address, **address)
+        position.save()
+        return position
+
     def planned_orders(self):
         return list(Order.objects.filter(
             container_number__ib_carrier=self.visit, order_type=Order.MOVE_IN,
@@ -321,14 +329,6 @@ class SlotPickByCodeTests(DischargeSequenceTestBase):
 
     containers = 1
 
-    def _add_slot(self, template, code, **address):
-        position = OperationalPosition.objects.get(pk=template.pk)
-        position.pk = None
-        position.code = code
-        position.logical_address = dict(template.logical_address, **address)
-        position.save()
-        return position
-
     def test_two_real_slots_pick_the_lowest_code_even_with_the_higher_pk(self):
         container_visit = ContainerVisit.objects.get(ib_carrier=self.visit)
         seeded = self.vessel_slot(container_visit)
@@ -361,3 +361,34 @@ class SlotPickByCodeTests(DischargeSequenceTestBase):
         self.assertEqual(slots[container_visit.pk].pk, expected.pk)
         planned = plan_visit_discharge(self.visit)
         self.assertEqual(planned[0].order.from_position_id, expected.pk)
+
+
+class SortSlotMatchesOrderOriginTests(DischargeSequenceTestBase):
+    """BL-66c item 2 (GD S2): for every container, the slot the discharge sort
+    used is the slot the order starts from, whatever extra vessel-slot rows the
+    layout has for it."""
+
+    containers = 3
+
+    def test_sort_slot_is_the_order_origin_for_every_container(self):
+        top, middle, bottom = sorted(
+            ContainerVisit.objects.filter(ib_carrier=self.visit),
+            key=lambda cv: -self.vessel_slot(cv).logical_address['tier'],
+        )
+        # top: an extra real row with a lower code; middle: a leftover
+        # placeholder with a lower code; bottom: one slot only.
+        self._add_slot(self.vessel_slot(top), f'{self.visit.name}.0000001', stow='0330686')
+        leftover = self._add_slot(self.vessel_slot(middle), f'{self.visit.name}.0000002')
+        leftover.logical_address = {
+            'carrier_visit': self.visit.name, 'container_visit_id': middle.pk, 'stow': None,
+        }
+        leftover.save(update_fields=['logical_address'])
+        visits = [top, middle, bottom]
+        sort_slots = _vessel_slots_by_container(self.visit, visits)
+
+        planned = plan_visit_discharge(self.visit)
+        self.assertEqual([item.container_visit.pk for item in planned], [cv.pk for cv in visits])
+        for item in planned:
+            self.assertEqual(item.order.from_position_id, sort_slots[item.container_visit.pk].pk)
+        # The placeholder row did not win for the middle box.
+        self.assertEqual(sort_slots[middle.pk].logical_address['stow'], '0330684')
