@@ -263,7 +263,10 @@ A database that is migrated instead of reset gets the TCL-010c lane codes
 since BL-53a, from 0051 in every published site snapshot, with the checksum
 recomputed. A not-yet-delivered `configuration.published` event gets the new
 checksum too. An OES projection that already synced that revision keeps the old
-codes until the next publish; `make scenario-reset` republishes.
+codes until the next publish; `make scenario-reset` republishes. A delivered
+event keeps the old checksum, so replaying it against the rewritten snapshot
+(for example onto a fresh OES with an empty inbox) fails OES checksum
+validation ("checksum does not match the event"); recover with a new publish.
 
 ## Event fixture for terminal-oes
 

@@ -15,12 +15,15 @@
 # OES still validates the snapshot when it fetches it. Delivered events are a
 # record of what was sent and are left alone; an OES projection that already
 # synced that revision keeps the old codes until the next publish (a
-# ``make scenario-reset`` republishes).
+# ``make scenario-reset`` republishes). Because a delivered event keeps the
+# old checksum, replaying it against the rewritten snapshot (e.g. onto a
+# fresh OES with an empty inbox) fails OES checksum validation ("checksum
+# does not match the event"); recovery is a new publish (BL-66b, #67 QA S1).
 #
 # Reversible: backwards swaps the pairs back, which restores the original
 # payload and therefore the original checksum. No-op without snapshots.
 #
-# Numbered 0051 because draft PR #54 claims 0050.
+# Numbered 0051 because PR #54 claims 0050.
 
 from django.db import migrations
 
