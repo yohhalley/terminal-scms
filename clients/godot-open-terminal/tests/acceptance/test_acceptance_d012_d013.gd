@@ -262,7 +262,7 @@ func _handoff(leg: int) -> String:
 func _qc(leg: int) -> Dictionary:
 	return _cmd(QC_ID, {
 		"Command/Type": "qc_discharge", "Command/OrderId": leg, "Command/LegId": leg,
-		"Command/ContainerVisitId": 101, "Command/ContainerNumber": "MSCU1234565",
+		"Command/ContainerVisitId": 101, "Command/ContainerNumber": "QZXU1234568",
 		"Command/HandoffId": _handoff(leg), "Command/CounterpartCheId": TT_ID,
 		"Command/DestinationInventoryPositionId": 112, "Command/MoveKind": "discharge",
 	})

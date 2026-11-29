@@ -361,7 +361,7 @@ func _send(simulator, che_id: int, metrics: Dictionary):
 func _qc_metrics() -> Dictionary:
 	return {
 		"Command/Type": "qc_discharge", "Command/OrderId": 41, "Command/LegId": 4101,
-		"Command/ContainerVisitId": 101, "Command/ContainerNumber": "MSCU1234565",
+		"Command/ContainerVisitId": 101, "Command/ContainerNumber": "QZXU1234568",
 		"Command/HandoffId": HANDOFF_ID, "Command/CounterpartCheId": TT_ID,
 		"Command/DestinationInventoryPositionId": 112, "Command/MoveKind": "discharge",
 	}
@@ -447,7 +447,7 @@ func _test_sim_qc_tt_late_end_to_end():
 	_assert(int(dropped["Command/Result/PositionId"]) == 112, "handoff_completed must carry the transfer PositionId")
 	_assert(int(dropped["Command/Result/ContainerVisitId"]) == 101, "Results must carry ContainerVisitId")
 	_assert(int(dropped["Command/Result/CounterpartCheId"]) == TT_ID, "QC deposit must name the TT")
-	_assert(str(dropped["Command/Result/ContainerNumber"]) == "MSCU1234565", "Results echo the container number")
+	_assert(str(dropped["Command/Result/ContainerNumber"]) == "QZXU1234568", "Results echo the container number")
 	_assert(str(dropped["Command/Result/MoveKind"]) == "discharge", "MoveKind is echoed back unchanged")
 	_assert(str(dropped["Session/Id"]) == SESSION_ID, "Session/Id must be on every result")
 	_assert(int(dropped["Event/TimeMs"]) == 1764583200000 + int(dropped["Sim/TimeMs"]), "Event/TimeMs = StartEpochMs + Sim/TimeMs")
@@ -533,10 +533,10 @@ func _test_command_type_routing():
 	bad_number["Command/ContainerNumber"] = "MSC-1234"
 	_send(simulator, QC_ID, _command(QC_ID, bad_number))
 	_assert(str(_last_result(simulator)["Command/Result/Reason"]) == "container_number_invalid", "Malformed container numbers are rejected")
-	_assert(HeadlessSimulator.is_container_number_format("MSCU1234565"), "A well-formed container number passes")
+	_assert(HeadlessSimulator.is_container_number_format("QZXU1234568"), "A well-formed container number passes")
 	for category in ["J", "Z"]:
-		_assert(HeadlessSimulator.is_container_number_format("MSC%s1234565" % category), "ISO 6346 category %s passes" % category)
-	_assert(not HeadlessSimulator.is_container_number_format("MSCR1234565"), "Category R is rejected (contract [UJZ])")
+		_assert(HeadlessSimulator.is_container_number_format("QZX%s1234568" % category), "ISO 6346 category %s passes" % category)
+	_assert(not HeadlessSimulator.is_container_number_format("QZXR1234568"), "Category R is rejected (contract [UJZ])")
 	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
 	_assert(simulator._active_commands.has(QC_ID), "A valid qc_discharge is accepted")
 	_free_simulator(simulator)
@@ -1153,7 +1153,7 @@ func _new_chain_simulator(run_seed: int, tt_lat: float) -> HeadlessSimulator:
 func _rtg_metrics(handoff_id := HANDOFF_ID_2) -> Dictionary:
 	return {
 		"Command/Type": "execute_order_leg", "Command/OrderId": 41, "Command/LegId": 4103,
-		"Command/ContainerVisitId": 101, "Command/ContainerNumber": "MSCU1234565",
+		"Command/ContainerVisitId": 101, "Command/ContainerNumber": "QZXU1234568",
 		"Command/HandoffId": handoff_id, "Command/HandoffRole": "receiver", "Command/CounterpartCheId": TT_ID,
 		"Command/TransferPositionCode": "BLOCK01-TL", "Command/SourcePositionId": 900,
 		"Command/DestinationLatitude": BLOCK_LAT, "Command/DestinationLongitude": QC_LON,
@@ -1167,7 +1167,7 @@ func _rtg_metrics(handoff_id := HANDOFF_ID_2) -> Dictionary:
 func _assign_metrics(handoff_id := HANDOFF_ID_2) -> Dictionary:
 	return {
 		"Command/Type": "assign_handoff", "Command/OrderId": 41, "Command/LegId": 4102,
-		"Command/ContainerVisitId": 101, "Command/ContainerNumber": "MSCU1234565",
+		"Command/ContainerVisitId": 101, "Command/ContainerNumber": "QZXU1234568",
 		"Command/HandoffId": handoff_id, "Command/HandoffRole": "giver",
 		"Command/CounterpartCheId": RTG_ID, "Command/TransferPositionId": 900,
 	}
@@ -1281,7 +1281,7 @@ func _test_chain_happy_path_d016():
 	_assert(int(rtg_drop["Sim/TimeMs"]) == int(rtg_take["Sim/TimeMs"]) + hold_s * 1000, "RTG drops at the seeded hold end (%s s)" % hold_s)
 	var slot = SimRandom.new(42).draw_wait_s("RTG01", "slot:leg:4103", 0, 1, 20)
 	_assert(str(rtg_drop.get("Command/Result/PositionCode", "")) == "BLOCK01-DUMMY-%02d" % slot, "D-009: dummy slot from the seed (%s)" % rtg_drop.get("Command/Result/PositionCode", ""))
-	_assert(int(rtg_drop["Carrying/ContainerVisitId"]) == 0 and str(rtg_drop["Command/Result/ContainerNumber"]) == "MSCU1234565", "RTG drop echoes the container and is empty after")
+	_assert(int(rtg_drop["Carrying/ContainerVisitId"]) == 0 and str(rtg_drop["Command/Result/ContainerNumber"]) == "QZXU1234568", "RTG drop echoes the container and is empty after")
 	_assert(not _events_of(results, "RTG01").has("waiting_for_handoff"), "TT already at the lane: RTG never waits")
 	for che_id in [QC_ID, TT_ID, RTG_ID]:
 		var che: Dictionary = simulator._ches[che_id]
