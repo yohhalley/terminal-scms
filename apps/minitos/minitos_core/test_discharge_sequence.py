@@ -12,6 +12,7 @@ from minitos_core.models import (
     CarrierVisit,
     ContainerUnit,
     ContainerVisit,
+    IntegrationOutbox,
     OperationalPosition,
     Order,
     Position,
@@ -166,6 +167,20 @@ class ThreeBoxDischargeTests(DischargeSequenceTestBase):
         run_step('import_v1', 'visit-in-operation')
         released = [run_step('import_v1', 'release-discharge') for _ in range(3)]
         self.assertEqual([self.stow_of(order) for order in released], ['0330686', '0330684', '0330682'])
+
+    def test_release_payload_carries_the_planned_priority(self):
+        """BL-66c item 3 (GD S3, MiniTOS hop): scms.order.released.v1 carries
+        data.order.priority, so OES gets the stowage sequence."""
+        run_step('import_v1', 'visit-in-operation')
+        released = [run_step('import_v1', 'release-discharge') for _ in range(3)]
+        payloads = {}
+        for event in IntegrationOutbox.objects.filter(schema='scms.order.released.v1'):
+            payloads[event.payload['data']['order']['id']] = event.payload['data']['order']
+        self.assertEqual(set(payloads), {order.pk for order in released})
+        sent = [payloads[order.pk]['priority'] for order in released]
+        self.assertEqual(sent, [order.priority for order in released])
+        self.assertEqual(sent, sorted(sent))
+        self.assertEqual(len(set(sent)), 3)
 
     def test_replan_after_cancelling_the_top_box_keeps_it_first(self):
         """BL-66b S1: a re-plan used to append the new order, so the boxes
