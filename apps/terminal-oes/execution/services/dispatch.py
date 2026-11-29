@@ -678,6 +678,20 @@ def _lock_active_session(site_id):
     ).first()
 
 
+def _lock_command_session(command_id):
+    """Lock the ``SimulationSession`` row of a command, before the command itself.
+
+    The session id is read without a lock; a command never changes session. A
+    command without a session has nothing to lock. An unknown command raises
+    ``EquipmentCommand.DoesNotExist``, as the locking read after it would.
+    """
+    session_id = EquipmentCommand.objects.values_list(
+        "simulation_session_id", flat=True,
+    ).get(pk=command_id)
+    if session_id is not None:
+        SimulationSession.objects.select_for_update().get(pk=session_id)
+
+
 @transaction.atomic
 def dispatch_next_operation(order_id, *, equipment_id=None):
     """Dispatch the next step of an order and return the first new assignment.
@@ -777,7 +791,16 @@ def apply_command_event(
     ``notify_che`` is set by the OES API: an operator ``cancelled`` must also
     tell the CHE (B10/TCL-028), so a cancel DCMD is queued. Results that come
     from the CHE itself never echo a DCMD back.
+
+    Lock hierarchy (see ``_lock_active_session``): the command's
+    ``SimulationSession`` row is locked first, then the command with its joined
+    assignment, operation, order and CHE rows. The Sparkplug ingest already holds
+    the session (re-locking it in the same transaction is a no-op); the operator
+    API path has no session lock of its own, and without this it deadlocked with
+    ``dispatch_next_operation`` (operation before order against order before
+    operation on the same order).
     """
+    _lock_command_session(command_id)
     command = EquipmentCommand.objects.select_for_update().select_related(
         "assignment__operation__order", "assignment__equipment",
     ).get(pk=command_id)
