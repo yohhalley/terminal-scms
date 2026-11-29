@@ -14,6 +14,7 @@ from minitos_core.models import (
     ContainerVisit,
     OperationalPosition,
     Order,
+    Position,
 )
 from minitos_core.scenarios import reset_scenario, run_step
 from minitos_core.scenarios.base import container_number
@@ -23,6 +24,7 @@ from minitos_core.services.discharge_planning import (
     SIDE_STARBOARD,
     _vessel_slots_by_container,
     discharge_container_visits,
+    free_yard_slots,
     is_deck_tier,
     plan_visit_discharge,
     row_distance_from_quay,
@@ -189,6 +191,86 @@ class ThreeBoxDischargeTests(DischargeSequenceTestBase):
         self.assertEqual([self.stow_of(order) for order in Order.objects.filter(
             container_number__ib_carrier=self.visit, order_type=Order.MOVE_IN, status=Order.PLANNED,
         ).order_by('priority', 'pk')], ['0330686', '0330684', '0330682'])
+
+
+class ReplanAfterCancelTests(DischargeSequenceTestBase):
+    """BL-66c item 1 (GD S1): re-planning after a cancelled discharge order
+    renumbers around released orders and never double-books a yard slot.
+
+    The cancel is a plain status change, as in the BL-66b test; the yard-slot
+    release on cancel (D-047) is PR #39, not merged yet, so
+    ``test_cancelled_slot_stays_held_until_released`` pins today's behaviour
+    and ``test_released_slot_can_be_planned_again`` the behaviour after #39.
+    """
+
+    def setUp(self):
+        super().setUp()
+        run_step('import_v1', 'visit-in-operation')
+
+    def live_orders(self):
+        return [order for order in self.planned_orders() if order.status != Order.CANCELLED]
+
+    def cancel(self, order):
+        order.status = Order.CANCELLED
+        order.save(update_fields=['status'])
+
+    def assert_no_double_booking(self):
+        targets = [order.to_position_id for order in self.live_orders()]
+        self.assertEqual(len(targets), len(set(targets)))
+
+    def test_cancel_middle_with_top_released_keeps_the_sequence(self):
+        top = run_step('import_v1', 'release-discharge')
+        self.assertEqual(self.stow_of(top), '0330686')
+        _top, middle, _bottom = self.planned_orders()
+        released_priority = top.priority
+        self.cancel(middle)
+
+        planned = plan_visit_discharge(self.visit)
+        self.assertEqual([item.created for item in planned], [False, True, False])
+        live = self.live_orders()
+        self.assertEqual([self.stow_of(order) for order in live], ['0330686', '0330684', '0330682'])
+        self.assertEqual([order.status for order in live], [Order.RELEASED, Order.PLANNED, Order.PLANNED])
+        top.refresh_from_db()
+        self.assertEqual(top.priority, released_priority)
+        self.assertEqual(len({order.priority for order in live}), 3)
+        # The release step goes on with the re-planned middle box, then the bottom.
+        released = [run_step('import_v1', 'release-discharge') for _ in range(2)]
+        self.assertEqual([self.stow_of(order) for order in released], ['0330684', '0330682'])
+        self.assertNotEqual(released[0].pk, middle.pk)
+        self.assert_no_double_booking()
+
+    def test_cancelled_slot_stays_held_until_released(self):
+        top, _middle, _bottom = self.planned_orders()
+        freed = top.to_position
+        self.cancel(top)
+
+        planned = plan_visit_discharge(self.visit)
+        new_top = planned[0].order
+        self.assertTrue(planned[0].created)
+        # Today nothing clears is_reserved on cancel (D-047 / PR #39), so the
+        # slot stays held and the new order gets another one.
+        reserved = Position.objects.get(operational_position=freed)
+        self.assertTrue(reserved.is_reserved)
+        self.assertNotEqual(new_top.to_position_id, freed.pk)
+        self.assert_no_double_booking()
+
+    def test_released_slot_can_be_planned_again(self):
+        top, _middle, _bottom = self.planned_orders()
+        freed = Position.objects.get(operational_position=top.to_position)
+        self.cancel(top)
+        # What D-047's release_reserved_slot (PR #39) does on cancel.
+        freed.is_reserved = False
+        freed.save(update_fields=['is_reserved'])
+        # A closed order's destination no longer holds the slot.
+        self.assertIn(freed.pk, set(free_yard_slots(freed.pile.storage_grid).values_list('pk', flat=True)))
+
+        planned = plan_visit_discharge(self.visit)
+        new_top = planned[0].order
+        self.assertEqual(self.stow_of(new_top), '0330686')
+        self.assertEqual(new_top.priority, top.priority)
+        new_slot = Position.objects.get(operational_position=new_top.to_position)
+        self.assertTrue(new_slot.is_reserved)
+        self.assert_no_double_booking()
 
 
 class MultiRowDischargeTests(DischargeSequenceTestBase):
