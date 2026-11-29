@@ -4,7 +4,7 @@ Used by the discharge list page (S2), the vessel visit panel and the Django
 admin changelists (S3). Yael answered the board-7 demo-screens card on
 22 Nov 2026 (D-077); each rule is still one constant or function here.
 
-- CONTAINER_NUMBER_FORMAT: 'plain', one string (``MSCU1234566``). D-077 Q5.
+- CONTAINER_NUMBER_FORMAT: 'plain', one string (``QZXU1234568``). D-077 Q5.
 - VESSEL_SLOT_FORMAT: 'compact' bay-row-tier, shown as 6 characters BBRRTT
   (``330682`` = Bay 33 · Row 06 · Tier 82) with a 2-digit bay; a bay above 99
   keeps 3 digits (D-077 Q5, TL 23 Nov). Display only: the stored slot code and
