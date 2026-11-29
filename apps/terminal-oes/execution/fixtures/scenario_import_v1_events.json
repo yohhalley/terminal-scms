@@ -65,11 +65,11 @@
      ],
      "order": {
       "container_number": 1,
-      "container_unit_number": "MSCU1234566",
+      "container_unit_number": "QZXU1234568",
       "from_position": 124,
       "id": 1,
       "priority": 10,
-      "released_at": "2026-11-23T08:48:05.659635+00:00",
+      "released_at": "2026-11-29T12:20:27.393582+00:00",
       "status": "released",
       "to_position": 79
      }
@@ -79,8 +79,8 @@
      "id": "17c0e9ed-55cb-5728-a164-6687bf17944c",
      "name": "Terminal Velocity"
     },
-    "event_id": "e5715ca4-9da2-45a8-afcd-8d0350058e42",
-    "occurred_at": "2026-11-23T08:48:05.659635+00:00",
+    "event_id": "678e1b27-d3ce-484d-99b2-3941bf8d5fe3",
+    "occurred_at": "2026-11-29T12:20:27.393582+00:00",
     "schema": "scms.order.released.v1",
     "site": {
      "code": "test-terminal",
@@ -104,7 +104,7 @@
      "layout_version_id": 1,
      "lifecycle_status": "published",
      "simulation_enabled": true,
-     "snapshot_checksum": "74af54dfed47e8ccf770403fce646b9820f088782bd2ff5cbd2709f5d7df0df3",
+     "snapshot_checksum": "390bd721b9a81482a7fc8723872d86211fd0e4b1bea36637e5b9d70f9df2c484",
      "snapshot_path": "/minitos_core/sites/2ae1455e-25a2-575c-88f3-d4b918b0def1/execution-snapshot/?revision=1",
      "snapshot_schema": "scms.site.execution-snapshot.v1"
     },
@@ -113,8 +113,8 @@
      "id": "17c0e9ed-55cb-5728-a164-6687bf17944c",
      "name": "Terminal Velocity"
     },
-    "event_id": "bb9eb57c-2641-4097-9309-ca77792b2fc4",
-    "occurred_at": "2026-11-23T08:48:05.624532+00:00",
+    "event_id": "d6ec6366-df02-4027-a922-7c1fe26a3fa0",
+    "occurred_at": "2026-11-29T12:20:27.357435+00:00",
     "schema": "scms.site.configuration.published.v1",
     "site": {
      "code": "test-terminal",
@@ -138,8 +138,8 @@
      "id": "17c0e9ed-55cb-5728-a164-6687bf17944c",
      "name": "Terminal Velocity"
     },
-    "event_id": "f4118e3e-5aa3-406e-ad4a-bccf3d934c8e",
-    "occurred_at": "2026-11-23T08:48:05.195508+00:00",
+    "event_id": "513c3efd-d27d-4e79-a333-ea8a5b7b235f",
+    "occurred_at": "2026-11-29T12:20:26.941296+00:00",
     "schema": "scms.site.created.v1",
     "site": {
      "code": "test-terminal",
@@ -153,7 +153,7 @@
   }
  },
  "snapshot_document": {
-  "checksum": "74af54dfed47e8ccf770403fce646b9820f088782bd2ff5cbd2709f5d7df0df3",
+  "checksum": "390bd721b9a81482a7fc8723872d86211fd0e4b1bea36637e5b9d70f9df2c484",
   "layout_version": 1,
   "payload": {
    "enterprise": {
@@ -179,7 +179,7 @@
       "name": "QC01",
       "powered_on": true,
       "rotation": 0.0,
-      "state_updated_at": "2026-11-23T08:48:05.391362+00:00",
+      "state_updated_at": "2026-11-29T12:20:27.137039+00:00",
       "working": false
      },
      {
@@ -197,7 +197,7 @@
       "name": "TT01",
       "powered_on": true,
       "rotation": 0.0,
-      "state_updated_at": "2026-11-23T08:48:05.442933+00:00",
+      "state_updated_at": "2026-11-29T12:20:27.188345+00:00",
       "working": false
      },
      {
@@ -215,7 +215,7 @@
       "name": "TT02",
       "powered_on": true,
       "rotation": 0.0,
-      "state_updated_at": "2026-11-23T08:48:05.484823+00:00",
+      "state_updated_at": "2026-11-29T12:20:27.227533+00:00",
       "working": false
      },
      {
@@ -233,7 +233,7 @@
       "name": "RTG01",
       "powered_on": true,
       "rotation": 0.0,
-      "state_updated_at": "2026-11-23T08:48:05.526652+00:00",
+      "state_updated_at": "2026-11-29T12:20:27.267498+00:00",
       "working": false
      }
     ],
@@ -1766,7 +1766,7 @@
      }
     ]
    },
-   "generated_at": "2026-11-23T08:48:05.598071+00:00",
+   "generated_at": "2026-11-29T12:20:27.334514+00:00",
    "layout": {
     "access_policies": [
      {
@@ -7949,16 +7949,16 @@
     ],
     "version": {
      "based_on_id": null,
-     "created_at": "2026-11-23T08:48:05.197506+00:00",
+     "created_at": "2026-11-29T12:20:26.943230+00:00",
      "created_by_id": null,
      "id": 1,
      "is_current": true,
      "location_id": 1,
      "name": "Working layout",
      "notes": "",
-     "published_at": "2026-11-23T08:48:05.594048+00:00",
+     "published_at": "2026-11-29T12:20:27.330913+00:00",
      "status": "published",
-     "updated_at": "2026-11-23T08:48:05.594104+00:00",
+     "updated_at": "2026-11-29T12:20:27.330969+00:00",
      "version": 1
     }
    },
@@ -7975,7 +7975,7 @@
     "map_units_per_meter": 1.0,
     "map_width_m": 400.0,
     "name": "Test Terminal",
-    "timezone": "America/Mexico_City"
+    "timezone": "UTC"
    },
    "schema": "scms.site.execution-snapshot.v1",
    "site": {

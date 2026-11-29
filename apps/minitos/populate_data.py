@@ -32,7 +32,7 @@ location, _ = Location.objects.get_or_create(
         'map_origin_longitude': -102.162543,
         'map_width_m': 900,
         'map_height_m': 650,
-        'timezone': 'America/Mexico_City',
+        'timezone': 'UTC',
     },
 )
 if location.map_origin_latitude is None or location.map_origin_longitude is None:

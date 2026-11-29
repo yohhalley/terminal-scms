@@ -39,7 +39,7 @@ Still needed:
 2. [ ] `make create-minitos-admin` and `make create-oes-admin` (interactive) ✔.
 3. [ ] `make ps`: every service is `running`/`healthy`. If not, run `make diagnose`.
 4. [ ] `make scenario-reset SCENARIO=import_v1` (**TCL-006, missing**). Expect the known state (spec §1, K1–K7):
-   - MiniTOS has 1 quay, `BLOCK01`, roads, `QC01`, `TT01`, `TT02`, `RTG01`, 1 vessel visit and 1 import container `MSCU1234566`, inbound, advised on the vessel.
+   - MiniTOS has 1 quay, `BLOCK01`, roads, `QC01`, `TT01`, `TT02`, `RTG01`, 1 vessel visit and 1 import container `QZXU1234568`, inbound, advised on the vessel.
    - In OES, the Site projection is `ready`.
 5. [ ] In a separate terminal: `mosquitto_sub -h localhost -p ${MQTT_PORT:-1883} -t 'scms/v2/#' -v` (business events). Optionally,
    in a second terminal: `mosquitto_sub -h localhost -p ${MQTT_PORT:-1883} -t 'spBv1.0/#' -v`. Sparkplug payloads are protobuf, so expect unreadable bytes.

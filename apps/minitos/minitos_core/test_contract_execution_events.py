@@ -82,7 +82,7 @@ class GoldenExecutionEventConsumerTests(LayoutTestCase):
             name='Contract Line', code='CTRL', is_shippingline=True,
         )
         container = ContainerUnit.objects.create(
-            container_number='MSCU1234567', iso_type=iso_type, owner=owner,
+            container_number='QZXU1234568', iso_type=iso_type, owner=owner,
             is_in_terminal=True,
         )
         self.visit = ContainerVisit.objects.create(

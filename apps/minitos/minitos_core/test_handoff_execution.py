@@ -40,7 +40,7 @@ class HandoffExecutionTests(LayoutTestCase):
         iso_type = ISOType.objects.create(iso_type='22G1')
         owner = ContainerOwner.objects.create(name='Line', code='LINE', is_shippingline=True)
         unit = ContainerUnit.objects.create(
-            container_number='MSCU1234565', iso_type=iso_type, owner=owner,
+            container_number='QZXU1234568', iso_type=iso_type, owner=owner,
         )
         # Import on the vessel: no yard position, no CHE.
         self.visit = ContainerVisit.objects.create(
@@ -206,7 +206,7 @@ class HandoffExecutionTests(LayoutTestCase):
                 self.assertIsNone(self.visit.current_che)
         # Matching identity (number case-insensitive) is accepted.
         self.event('container_picked_up', che=self.qc, source='VESSEL',
-                   container_visit_id=self.visit.pk, container_number='mscu1234565')
+                   container_visit_id=self.visit.pk, container_number='qzxu1234568')
         self.visit.refresh_from_db()
         self.assertEqual(self.visit.current_che, self.qc)
 
@@ -256,7 +256,7 @@ class HandoffExecutionTests(LayoutTestCase):
         payload = IntegrationOutbox.objects.filter(
             schema='scms.order.released.v1',
         ).filter(payload__data__order__id=self.order.pk).latest('pk').payload
-        self.assertEqual(payload['data']['order']['container_unit_number'], 'MSCU1234565')
+        self.assertEqual(payload['data']['order']['container_unit_number'], 'QZXU1234568')
         self.assertEqual(payload['data']['order']['container_number'], self.visit.pk)
 
     def test_custody_on_tt_then_leg_failed_with_an_unknown_code_is_accepted(self):

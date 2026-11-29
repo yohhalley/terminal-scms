@@ -58,8 +58,8 @@ MAX_CONTAINERS = 5
 LOCATION_NAME = 'Test Terminal'
 SITE_CODE = 'test-terminal'
 VISIT_NAME = 'V001'
-OWNER_CODE = 'MSCU'  # Check digits are real ISO 6346.
-# The first container is the demo fixture MSCU1234566 (docs/scenarios/import_v1.md
+OWNER_CODE = 'QZXU'  # Check digits are real ISO 6346.
+# The first container is the demo fixture QZXU1234568 (docs/scenarios/import_v1.md
 # K5, S1 demo checklist); extra containers get seeded RNG serials.
 FIRST_SERIAL = 123456
 WORK_QUEUE_NAME = 'QC01-WQ'
@@ -388,7 +388,7 @@ def seed(rng=None, containers=1):
         name=LOCATION_NAME, location_type=Location.TL,
         latitude=17.954711, longitude=-102.162543,
         map_origin_latitude=17.954711, map_origin_longitude=-102.162543,
-        map_width_m=400, map_height_m=300, timezone='America/Mexico_City',
+        map_width_m=400, map_height_m=300, timezone='UTC',
     )
     types = _seed_equipment_types()
     site = _seed_site(location)
