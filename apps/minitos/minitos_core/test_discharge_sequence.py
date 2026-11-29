@@ -21,6 +21,7 @@ from minitos_core.scenarios.import_v1 import OWNER_CODE
 from minitos_core.services.discharge_planning import (
     SIDE_PORT,
     SIDE_STARBOARD,
+    _vessel_slots_by_container,
     discharge_container_visits,
     is_deck_tier,
     plan_visit_discharge,
@@ -311,3 +312,52 @@ class SharedVesselSlotLookupTests(DischargeSequenceTestBase):
         self.assertEqual(top_plan.order.from_position_id, real_slot.pk)
         self.assertEqual(top_plan.order.from_position.logical_address['stow'], '0330686')
         self.assertEqual(planned[0].container_visit.pk, top.pk)
+
+
+class SlotPickByCodeTests(DischargeSequenceTestBase):
+    """BL-66c (GD S2 follow-up): when a container has several vessel-slot rows
+    of the same kind (all real, or all placeholders), the pick is the lowest
+    slot ``code``, not the lowest pk and not the unordered ``.first()``."""
+
+    containers = 1
+
+    def _add_slot(self, template, code, **address):
+        position = OperationalPosition.objects.get(pk=template.pk)
+        position.pk = None
+        position.code = code
+        position.logical_address = dict(template.logical_address, **address)
+        position.save()
+        return position
+
+    def test_two_real_slots_pick_the_lowest_code_even_with_the_higher_pk(self):
+        container_visit = ContainerVisit.objects.get(ib_carrier=self.visit)
+        seeded = self.vessel_slot(container_visit)
+        # A later row (higher pk) whose code sorts first.
+        earlier_code = self._add_slot(seeded, f'{self.visit.name}.0000001', stow='0330686')
+        self.assertGreater(earlier_code.pk, seeded.pk)
+        self.assertLess(earlier_code.code, seeded.code)
+
+        slots = _vessel_slots_by_container(self.visit, [container_visit])
+        self.assertEqual(slots[container_visit.pk].pk, earlier_code.pk)
+        planned = plan_visit_discharge(self.visit)
+        self.assertEqual(planned[0].order.from_position_id, earlier_code.pk)
+
+    def test_two_placeholders_pick_the_lowest_code(self):
+        container_visit = ContainerVisit.objects.get(ib_carrier=self.visit)
+        seeded = self.vessel_slot(container_visit)
+        placeholder_address = {
+            'carrier_visit': self.visit.name, 'container_visit_id': container_visit.pk, 'stow': None,
+        }
+        seeded.logical_address = placeholder_address
+        seeded.save(update_fields=['logical_address'])
+        later = self._add_slot(seeded, f'{self.visit.name}.0')
+        self.assertIsNone(later.logical_address['stow'])
+        # The later row (higher pk) has the lower code, so pk and code disagree.
+        self.assertGreater(later.pk, seeded.pk)
+        self.assertLess(later.code, seeded.code)
+        expected = later
+
+        slots = _vessel_slots_by_container(self.visit, [container_visit])
+        self.assertEqual(slots[container_visit.pk].pk, expected.pk)
+        planned = plan_visit_discharge(self.visit)
+        self.assertEqual(planned[0].order.from_position_id, expected.pk)
