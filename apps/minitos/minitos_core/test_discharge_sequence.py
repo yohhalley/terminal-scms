@@ -107,6 +107,8 @@ class VesselSlotDischargeKeyTests(SimpleTestCase):
 
     def test_multi_bay_clears_a_tier_across_bays_before_the_tier_below(self):
         # Current BL-34a key: bay is a tie-break only (not BL-66a, bay first).
+        # TODO(BL-66a): a bay-first key (Yael, GD Q1) would give
+        # ['0010686', '0010284', '0030686', '0030284', '0050686'].
         slots = [slot(1, 6, 86), slot(3, 6, 86), slot(5, 6, 86), slot(1, 2, 84), slot(3, 2, 84)]
         ordered = [item.logical_address['stow'] for item in sorted(slots, key=vessel_slot_discharge_key)]
         self.assertEqual(ordered, ['0010686', '0030686', '0050686', '0010284', '0030284'])
@@ -309,7 +311,7 @@ class MultiRowDischargeTests(DischargeSequenceTestBase):
         rows_tiers = list(self.STOWAGE)
         # Reuse the seeded box for the first stowage entry.
         self._restow(template, *rows_tiers.pop(0))
-        for index, (row, tier) in enumerate(rows_tiers, start=1):
+        for index, stowage in enumerate(rows_tiers, start=1):
             unit = ContainerUnit.objects.create(
                 container_number=container_number(OWNER_CODE, 700000 + index),
                 iso_type=seeded.container_number.iso_type, owner=seeded.container_number.owner,
@@ -325,7 +327,7 @@ class MultiRowDischargeTests(DischargeSequenceTestBase):
             position.code = f'{self.visit.name}.BL34A.{index}'
             position.logical_address = dict(template.logical_address, container_visit_id=container_visit.pk)
             position.save()
-            self._restow(position, row, tier)
+            self._restow(position, *stowage)
 
     def _restow(self, position, row, tier):
         stow = f'033{row:02d}{tier:02d}'
@@ -489,3 +491,43 @@ class SortSlotMatchesOrderOriginTests(DischargeSequenceTestBase):
             self.assertEqual(item.order.from_position_id, sort_slots[item.container_visit.pk].pk)
         # The placeholder row did not win for the middle box.
         self.assertEqual(sort_slots[middle.pk].logical_address['stow'], '0330684')
+
+
+class MultiBayDischargeTests(MultiRowDischargeTests):
+    """BL-66c item 6 (GD S4): boxes in three bays, planned through the DB.
+    Pins today's BL-34a order: a whole tier is cleared across every bay
+    before the tier below; bay ascending only breaks a tie (same deck/hold,
+    tier and row).
+
+    TODO(BL-66a): bay-first (one hatch at a time) is waiting on Yael (GD Q1).
+    If it is chosen, only EXPECTED changes: the BAY_FIRST order below.
+    """
+
+    # (bay, row, tier) per container visit, in creation (pk) order: shuffled.
+    STOWAGE = (
+        (5, 6, 84), (1, 2, 84), (3, 6, 86), (1, 6, 86), (5, 6, 86),
+        (3, 2, 84), (1, 1, 6), (3, 6, 84), (1, 6, 84),
+    )
+    EXPECTED = (
+        '0010686', '0030686', '0050686',             # deck tier 86, bays 1, 3, 5
+        '0010684', '0030684', '0050684',             # deck tier 84, row 06 nearest
+        '0010284', '0030284',                        # deck tier 84, row 02
+        '0010106',                                   # hold
+    )
+    # TODO(BL-66a): expected order under a bay-first key, kept for reference
+    # and not asserted while the D-079 / BL-34a key is in force.
+    BAY_FIRST = (
+        '0010686', '0010684', '0010284', '0010106',
+        '0030686', '0030684', '0030284',
+        '0050686', '0050684',
+    )
+
+    def _restow(self, position, bay, row, tier):
+        stow = f'{bay:03d}{row:02d}{tier:02d}'
+        position.logical_address = dict(position.logical_address, bay=bay, row=row, tier=tier, stow=stow)
+        position.save(update_fields=['logical_address'])
+
+    def test_bay_first_reference_is_a_permutation_of_today(self):
+        # Keeps BAY_FIRST honest without asserting it as the order.
+        self.assertEqual(sorted(self.BAY_FIRST), sorted(self.EXPECTED))
+        self.assertNotEqual(self.BAY_FIRST, self.EXPECTED)
