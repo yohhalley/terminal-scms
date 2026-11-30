@@ -169,7 +169,7 @@ class FreeSlotTests(TestCase):
     def dwell_container(self, serial):
         visit = ContainerVisit.objects.first()
         unit = ContainerUnit.objects.create(
-            container_number=container_number('MSCU', serial), iso_type=visit.container_number.iso_type,
+            container_number=container_number('QZXU', serial), iso_type=visit.container_number.iso_type,
             owner=ContainerOwner.objects.get(), is_in_terminal=True,
         )
         return ContainerVisit.objects.create(

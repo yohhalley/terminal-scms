@@ -51,7 +51,7 @@ class OrderExecutionTests(LayoutTestCase):
             name='Execution Line', code='EXEC', is_shippingline=True,
         )
         self.container = ContainerUnit.objects.create(
-            container_number='MSCU1234567',
+            container_number='QZXU1234568',
             iso_type=self.iso_type,
             owner=self.owner,
             is_in_terminal=True,
@@ -272,7 +272,7 @@ class OrderExecutionTests(LayoutTestCase):
     def test_drop_is_atomic_when_target_is_occupied(self):
         pickup_container(self.visit.pk, self.che.pk)
         second_container = ContainerUnit.objects.create(
-            container_number='MSCU7654321',
+            container_number='QZXU7654320',
             iso_type=self.iso_type,
             owner=self.owner,
             is_in_terminal=True,

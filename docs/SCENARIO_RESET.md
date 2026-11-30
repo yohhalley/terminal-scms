@@ -154,7 +154,8 @@ If `simulation_stop` times out, check `make logs-runner`; as a last resort run
 
 ## What `import_v1` seeds
 
-- Location "Test Terminal", Enterprise `terminal-velocity`, Site `test-terminal`.
+- Location "Test Terminal" (time zone `UTC`, D-089), Enterprise `terminal-velocity`,
+  Site `test-terminal`.
 - Layout v1 (published): TERMINAL, LAND, WATER; road `ROAD-01`; quay `QUAY-01`
   with `BERTH-01` and 13 bollards; yard block `BLOCK01` (10 bays x 4 rows x 3 tiers,
   the D-017 exception block); truck hand-off lanes `QC01-L1` (under the crane)
@@ -164,9 +165,9 @@ If `simulation_stop` times out, check `make logs-runner`; as a last resort run
   available and not dispatched (spec K3); work queue `QC01-WQ`. OES marks them
   available after each CHE's DBIRTH.
 - Vessel visit `V001` (Arrived), and 1 (up to 5) pre-advised import container(s)
-  owned by `MSCU` with a valid ISO 6346 check digit, all 20' (`22G1`), in vessel
+  owned by `QZXU` with a valid ISO 6346 check digit, all 20' (`22G1`), in vessel
   slot `0330682` (then `0330684`, ...; BBBRRTT, odd bay because 20' boxes stow in
-  odd bays). The first container is always `MSCU1234566`; any extra containers
+  odd bays). The first container is always `QZXU1234568`; any extra containers
   get seeded serials.
 - **No discharge orders and no yard reservations** (TCL-010b, D-048). Orders
   are created by TCL-010 discharge planning when V001 goes InOperation
@@ -182,7 +183,7 @@ If `simulation_stop` times out, check `make logs-runner`; as a last resort run
   first, and within a tier the row nearest the quay first, then the next row
   out, until the tier is cleared; then the tier below. `release-discharge` and
   OES dispatch take the lowest priority first, so with `CONTAINERS=3` the box
-  in `0330686` goes first and `MSCU1234566` (`0330682`, bottom) last. The
+  in `0330686` goes first and `QZXU1234568` (`0330682`, bottom) last. The
   vessel is assumed to berth port side alongside (no berthing side in the
   model yet), so the highest even (port) row is nearest the quay, then the
   even rows inwards, row 00, then the odd (starboard) rows outwards

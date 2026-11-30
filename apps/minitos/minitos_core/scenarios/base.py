@@ -74,7 +74,7 @@ def scenario_uuid(*parts):
 
 
 def iso6346_check_digit(owner_and_serial):
-    """ISO 6346 check digit for the first 10 characters (e.g. ``MSCU123456``)."""
+    """ISO 6346 check digit for the first 10 characters (e.g. ``QZXU123456``)."""
     value = owner_and_serial.upper()
     if len(value) != 10:
         raise ValueError('ISO 6346 needs 4 letters and 6 digits.')

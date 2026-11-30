@@ -50,7 +50,7 @@ class DemoScreenTestCase(TestCase):
     def setUp(self):
         self.location = make_location('Demo Screens Terminal')
         self.layout = LayoutVersion.objects.create(location=self.location, version=1)
-        self.owner = ContainerOwner.objects.create(name='Demo Line', code='MSCU', is_shippingline=True)
+        self.owner = ContainerOwner.objects.create(name='Demo Line', code='QZXU', is_shippingline=True)
         self.iso_type = ISOType.objects.create(iso_type='22G1', length=ISOType.L20, height=ISOType.HNC)
         self.visit = CarrierVisit.objects.create(
             name='DEMO-V1', location=self.location, status=CarrierVisit.ARRIVED,
@@ -78,22 +78,22 @@ class DemoScreenTestCase(TestCase):
 
 class VesselSlotHelperTests(DemoScreenTestCase):
     def test_real_slot_via_container_visit_id(self):
-        visit = self.make_container('MSCU1234566')
+        visit = self.make_container('QZXU1234568')
         self.make_slot(visit, '0330682')
         self.assertEqual(vessel_slot_for(visit), '0330682')
         self.assertEqual(vessel_slot_for(visit.pk), '0330682')
 
     def test_planning_placeholder_and_no_slot_are_none(self):
-        placeholder = self.make_container('MSCU1234571')
+        placeholder = self.make_container('QZXU1234573')
         self.make_slot(placeholder, None, code=f'DEMO-V1.CV{placeholder.pk}')
-        bare = self.make_container('MSCU1234587')
+        bare = self.make_container('QZXU1234589')
         self.assertIsNone(vessel_slot_for(placeholder))
         self.assertIsNone(vessel_slot_for(bare))
         self.assertIsNone(vessel_slot_for(None))
 
     def test_first_slot_by_code_as_planning_and_bulk_is_two_queries(self):
-        first = self.make_container('MSCU1234566')
-        second = self.make_container('MSCU1234571')
+        first = self.make_container('QZXU1234568')
+        second = self.make_container('QZXU1234573')
         self.make_slot(first, None, code=f'DEMO-V1.CV{first.pk}')
         self.make_slot(first, '0330682')
         self.make_slot(second, '0330684')
@@ -103,14 +103,14 @@ class VesselSlotHelperTests(DemoScreenTestCase):
         self.assertEqual(vessel_slots_for([]), {})
 
     def test_a_placeholder_that_sorts_first_shows_missing_like_planning_uses_it(self):
-        visit = self.make_container('MSCU1234566')
+        visit = self.make_container('QZXU1234568')
         self.make_slot(visit, None, code='A-PLACEHOLDER')
         self.make_slot(visit, '0330682')
         self.assertIsNone(vessel_slot_for(visit))
 
     def test_only_the_current_layout_of_the_visits_terminal_counts(self):
         # QA review of #54, S4: the same scope as discharge_planning._layout.
-        visit = self.make_container('MSCU1234566')
+        visit = self.make_container('QZXU1234568')
         old_layout = LayoutVersion.objects.create(location=self.location, version=0, is_current=False)
         self.make_slot(visit, '0330682', code='OLD.0330682', layout=old_layout)
         other_location = make_location('Other Slot Terminal')
@@ -121,13 +121,13 @@ class VesselSlotHelperTests(DemoScreenTestCase):
         self.assertEqual(vessel_slot_for(visit), '0330686')
 
     def test_terminal_without_a_current_layout_has_no_slot(self):
-        visit = self.make_container('MSCU1234566')
+        visit = self.make_container('QZXU1234568')
         self.make_slot(visit, '0330682')
         LayoutVersion.objects.filter(pk=self.layout.pk).update(is_current=False)
         self.assertIsNone(vessel_slot_for(visit))
 
     def test_other_position_kinds_and_malformed_stow_are_ignored(self):
-        visit = self.make_container('MSCU1234566')
+        visit = self.make_container('QZXU1234568')
         OperationalPosition.objects.create(
             layout_version=self.layout, code='Y1', name='yard', position_kind=OperationalPosition.YARD_SLOT,
             logical_address={'container_visit_id': visit.pk, 'stow': '0330682'},
@@ -138,37 +138,37 @@ class VesselSlotHelperTests(DemoScreenTestCase):
 
 class DischargeListPageTests(DemoScreenTestCase):
     def test_lists_inbound_containers_with_number_and_vessel_slot(self):
-        first = self.make_container('MSCU1234566')
-        second = self.make_container('MSCU1234571')
+        first = self.make_container('QZXU1234568')
+        second = self.make_container('QZXU1234573')
         self.make_slot(first, '0330682')
         self.make_slot(second, '0330684')
         other_visit = CarrierVisit.objects.create(name='DEMO-V2', location=self.location)
-        self.make_container('MSCU1234587', visit=other_visit)
+        self.make_container('QZXU1234589', visit=other_visit)
         response = self.client.get(list_url(self.location, self.visit))
         self.assertEqual(response.status_code, 200)
         html = response.content.decode()
         # D-077 stowage order: tier 84 above tier 82 comes first.
-        self.assertEqual(field_values(html, 'container-number'), ['MSCU1234571', 'MSCU1234566'])
+        self.assertEqual(field_values(html, 'container-number'), ['QZXU1234573', 'QZXU1234568'])
         self.assertEqual(field_values(html, 'vessel-slot'), ['330684', '330682'])
         self.assertEqual(field_values(html, 'iso-type'), ['22G1', '22G1'])
         self.assertEqual(field_values(html, 'container-count'), ['2'])
         self.assertIn('TV DEMO · 007I', html)
 
     def test_received_time_and_berthed_in_terminal_time_with_zone_named(self):
-        self.location.timezone = 'America/Mexico_City'
+        self.location.timezone = 'Etc/GMT+6'
         self.location.save()
         html = self.client.get(list_url(self.location, self.visit)).content.decode()
         self.assertEqual(field_values(html, 'discharge-list-received'), ['2026-11-01 00:00'])
-        self.assertEqual(field_values(html, 'timezone'), ['America/Mexico_City'] * 2)
+        self.assertEqual(field_values(html, 'timezone'), ['Etc/GMT+6'] * 2)
         self.assertEqual(field_values(html, 'ata'), ['2026-11-03 00:00'])
-        self.assertIn('times in America/Mexico_City', html)
+        self.assertIn('times in Etc/GMT+6', html)
         self.assertIn('Berthed', html)
 
     def test_missing_values_show_a_dash_and_the_page_renders(self):
         self.visit.discharge_list_received_at = None
         self.visit.ata = None
         self.visit.save()
-        placeholder = self.make_container('MSCU1234566')
+        placeholder = self.make_container('QZXU1234568')
         self.make_slot(placeholder, None, code=f'DEMO-V1.CV{placeholder.pk}')
         ContainerVisit.objects.create(ib_carrier=self.visit, location=self.location)
         response = self.client.get(list_url(self.location, self.visit))
@@ -182,7 +182,7 @@ class DischargeListPageTests(DemoScreenTestCase):
         self.assertEqual(field_values(html, 'order-status'), ['-', '-'])
 
     def test_discharge_order_and_yard_slot_are_shown(self):
-        container_visit = self.make_container('MSCU1234566')
+        container_visit = self.make_container('QZXU1234568')
         vessel_slot = self.make_slot(container_visit, '0330682')
         yard = OperationalPosition.objects.create(
             layout_version=self.layout, code='BLOCK01.01.01.1', name='yard',
@@ -212,11 +212,11 @@ class DischargeListPageTests(DemoScreenTestCase):
 
     def test_query_count_does_not_grow_with_containers(self):
         for serial in range(3):
-            number = f'MSCU{123456 + serial:06d}'
+            number = f'QZXU{123456 + serial:06d}'
             self.make_slot(self.make_container(number + str(iso6346_check_digit(number))), f'03306{82 + 2 * serial}')
         with CaptureQueriesContext(connection) as one:
             self.client.get(list_url(self.location, self.visit))
-        number = 'MSCU999999'
+        number = 'QZXU999999'
         self.make_slot(self.make_container(number + str(iso6346_check_digit(number))), '0330690')
         with self.assertNumQueries(len(one.captured_queries)):
             self.client.get(list_url(self.location, self.visit))
@@ -287,7 +287,7 @@ class DischargeListAccessTests(DemoScreenTestCase):
 
 class PanelDischargeListTests(DemoScreenTestCase):
     def test_panel_links_to_the_discharge_list_and_shows_the_received_time(self):
-        self.make_container('MSCU1234566')
+        self.make_container('QZXU1234568')
         html = self.client.get(reverse('vessel_visit_panel', args=[self.location.pk])).content.decode()
         self.assertIn(f'href="{list_url(self.location, self.visit)}">Discharge list (1)</a>', html)
         self.assertEqual(field_values(html, 'discharge-list-received'), ['2026-11-01 06:00'])
@@ -302,18 +302,18 @@ class PanelDischargeListTests(DemoScreenTestCase):
         self.assertEqual(field_values(html, 'discharge-list-received'), ['-'])
 
     def test_panel_received_time_in_a_non_utc_terminal(self):
-        self.location.timezone = 'America/Mexico_City'
+        self.location.timezone = 'Etc/GMT+6'
         self.location.save()
         html = self.client.get(reverse('vessel_visit_panel', args=[self.location.pk])).content.decode()
         self.assertEqual(field_values(html, 'discharge-list-received'), ['2026-11-01 00:00'])
-        self.assertIn('times in America/Mexico_City', html)
+        self.assertIn('times in Etc/GMT+6', html)
 
 
 class PlaceholderConstantTests(TestCase):
     """Each board-7 answer is a one-constant change in demo_display.py."""
 
     def test_defaults(self):
-        self.assertEqual(demo_display.format_container_number('MSCU1234566'), 'MSCU1234566')
+        self.assertEqual(demo_display.format_container_number('QZXU1234568'), 'QZXU1234568')
         self.assertEqual(demo_display.format_vessel_slot('0330682'), '330682')
         self.assertEqual(demo_display.format_vessel_slot(None), '-')
         self.assertEqual(demo_display.format_container_number(None), '-')
@@ -321,13 +321,13 @@ class PlaceholderConstantTests(TestCase):
 
     def test_alternatives(self):
         with mock.patch.object(demo_display, 'CONTAINER_NUMBER_FORMAT', 'spaced'):
-            self.assertEqual(demo_display.format_container_number('MSCU1234566'), 'MSCU 123456 6')
+            self.assertEqual(demo_display.format_container_number('QZXU1234568'), 'QZXU 123456 8')
         with mock.patch.object(demo_display, 'VESSEL_SLOT_FORMAT', 'spelled'):
             self.assertEqual(demo_display.format_vessel_slot('0330682'), 'Bay 33 · Row 06 · Tier 82')
-        location = Location(name='x', timezone='America/Mexico_City')
+        location = Location(name='x', timezone='Etc/GMT+6')
         value = datetime(2026, 10, 23, 0, 0, tzinfo=UTC)
         self.assertEqual(
-            demo_display.format_local_time(value, location, with_zone=True), '2026-10-22 18:00 America/Mexico_City',
+            demo_display.format_local_time(value, location, with_zone=True), '2026-10-22 18:00 Etc/GMT+6',
         )
         with mock.patch.object(demo_display, 'TIME_DISPLAY_ZONE', 'UTC'):
             self.assertEqual(demo_display.format_local_time(value, location, with_zone=True), '2026-10-23 00:00 UTC')
@@ -342,7 +342,7 @@ class PlaceholderSwitchRenderTests(DemoScreenTestCase):
         super().setUp()
         self.visit.eta = datetime(2026, 11, 3, 5, 0, tzinfo=UTC)
         self.visit.save()
-        self.make_container('MSCU1234566')
+        self.make_container('QZXU1234568')
 
     def panel_html(self):
         return self.client.get(reverse('vessel_visit_panel', args=[self.location.pk])).content.decode()
@@ -381,9 +381,9 @@ class AdminChangelistTests(DemoScreenTestCase):
         super().setUp()
         self.admin = User.objects.create_superuser(username='demo-admin', password='test-password')
         self.client.force_login(self.admin)
-        self.container_visit = self.make_container('MSCU1234566')
+        self.container_visit = self.make_container('QZXU1234568')
         self.slot = self.make_slot(self.container_visit, '0330682')
-        self.bare = self.make_container('MSCU1234571')
+        self.bare = self.make_container('QZXU1234573')
 
     def test_container_visit_changelist_shows_number_and_vessel_slot(self):
         response = self.client.get(reverse('admin:minitos_core_containervisit_changelist'))
@@ -393,7 +393,7 @@ class AdminChangelistTests(DemoScreenTestCase):
         self.assertIn('Vessel slot', html)
         self.assertIn('<td class="field-vessel_slot">330682</td>', html)
         self.assertIn('<td class="field-vessel_slot">-</td>', html)
-        self.assertIn('<td class="field-container_number_display">MSCU1234571</td>', html)
+        self.assertIn('<td class="field-container_number_display">QZXU1234573</td>', html)
         self.assertIn('<td class="field-status_display">advised, on inbound vessel</td>', html)
 
     def test_changelist_slot_queries_do_not_grow_with_rows(self):
@@ -411,7 +411,7 @@ class AdminChangelistTests(DemoScreenTestCase):
         with CaptureQueriesContext(connection) as order_one:
             self.assertEqual(self.client.get(order_url).status_code, 200)
         for serial in range(3):
-            number = f'MSCU{223456 + serial:06d}'
+            number = f'QZXU{223456 + serial:06d}'
             full = number + str(iso6346_check_digit(number))
             visit = self.make_container(full)
             stow = f'03506{82 + 2 * serial}'
@@ -426,17 +426,17 @@ class AdminChangelistTests(DemoScreenTestCase):
         Order.objects.create(order_type=Order.MOVE_IN, container_number=self.container_visit, from_position=self.slot)
         Order.objects.create(order_type=Order.HOUSEKEEPING)
         html = self.client.get(reverse('admin:minitos_core_order_changelist')).content.decode()
-        self.assertIn('<td class="field-container_number_display">MSCU1234566</td>', html)
+        self.assertIn('<td class="field-container_number_display">QZXU1234568</td>', html)
         self.assertIn('<td class="field-vessel_slot">330682</td>', html)
         self.assertIn('<td class="field-container_number_display">-</td>', html)
 
     def test_carrier_visit_changelist_shows_the_received_time_with_zone(self):
-        self.location.timezone = 'America/Mexico_City'
+        self.location.timezone = 'Etc/GMT+6'
         self.location.save()
         html = self.client.get(reverse('admin:minitos_core_carriervisit_changelist')).content.decode()
-        self.assertIn('<td class="field-discharge_list_received">2026-11-01 00:00 America/Mexico_City</td>', html)
+        self.assertIn('<td class="field-discharge_list_received">2026-11-01 00:00 Etc/GMT+6</td>', html)
         # QA review of #54, S2: ata in the same display zone and format.
-        self.assertIn('<td class="field-ata_display">2026-11-03 00:00 America/Mexico_City</td>', html)
+        self.assertIn('<td class="field-ata_display">2026-11-03 00:00 Etc/GMT+6</td>', html)
         self.assertIn('Berthed (ATA)', html)
         self.assertNotIn('field-ata"', html)
 
@@ -474,13 +474,13 @@ class SeededDischargeListTests(TestCase):
         url = list_url(self.location, self.visit)
         html = self.client.get(url).content.decode()
         numbers = field_values(html, 'container-number')
-        self.assertEqual(numbers, ['MSCU1234566'])
+        self.assertEqual(numbers, ['QZXU1234568'])
         for number in numbers:
             self.assertEqual(str(iso6346_check_digit(number[:10])), number[10])
         self.assertEqual(field_values(html, 'vessel-slot'), ['330682'])
-        # 2026-10-25 00:00 UTC - 48 h, in America/Mexico_City (UTC-6).
-        self.assertEqual(field_values(html, 'discharge-list-received'), ['2026-10-22 18:00'])
-        self.assertEqual(field_values(html, 'timezone'), ['America/Mexico_City'] * 2)
+        # 2026-10-25 00:00 UTC - 48 h, in the seed's terminal zone UTC (D-089).
+        self.assertEqual(field_values(html, 'discharge-list-received'), ['2026-10-23 00:00'])
+        self.assertEqual(field_values(html, 'timezone'), ['UTC'] * 2)
         self.assertEqual(field_values(html, 'order-status'), ['-'])
         self.assertEqual(field_values(html, 'planned-yard-slot'), ['-'])
         seeded_slot = OperationalPosition.objects.get(position_kind=OperationalPosition.VESSEL_SLOT)
@@ -492,7 +492,7 @@ class SeededDischargeListTests(TestCase):
         order = Order.objects.get()
         # QA review of #54, S5: exact values, one row.
         self.assertEqual(len(field_values(html, 'container-number')), 1)
-        self.assertEqual(field_values(html, 'container-number'), ['MSCU1234566'])
+        self.assertEqual(field_values(html, 'container-number'), ['QZXU1234568'])
         self.assertEqual(field_values(html, 'status'), ['advised, on inbound vessel'])
         self.assertEqual(field_values(html, 'order-status'), ['Planned'])
         self.assertEqual(field_values(html, 'planned-yard-slot'), [order.to_position.code])
@@ -506,7 +506,7 @@ class SeededDischargeListTests(TestCase):
 
     def test_seeded_admin_changelists(self):
         html = self.client.get(reverse('admin:minitos_core_containervisit_changelist')).content.decode()
-        self.assertIn('<td class="field-container_number_display">MSCU1234566</td>', html)
+        self.assertIn('<td class="field-container_number_display">QZXU1234568</td>', html)
         self.assertIn('<td class="field-vessel_slot">330682</td>', html)
         self.assertIn('<td class="field-status_display">advised, on inbound vessel</td>', html)
         self.visit.status = CarrierVisit.IN_OPERATION
@@ -534,25 +534,25 @@ class D077DecisionTests(DemoScreenTestCase):
         return self.client.get(list_url(self.location, self.visit)).content.decode()
 
     def test_times_are_terminal_local_and_every_time_is_labelled_with_the_zone(self):
-        self.location.timezone = 'America/Mexico_City'
+        self.location.timezone = 'Etc/GMT+6'
         self.location.save()
         self.visit.eta = datetime(2026, 11, 3, 5, 0, tzinfo=UTC)
         self.visit.etd = self.visit.atd = None
         self.visit.save()
         s2 = self.s2()
         self.assertEqual(field_values(s2, 'discharge-list-received'), ['2026-11-01 00:00'])
-        self.assertEqual(field_values(s2, 'timezone'), ['America/Mexico_City', 'America/Mexico_City'])
-        self.assertIn('times in America/Mexico_City (terminal local time)', s2)
+        self.assertEqual(field_values(s2, 'timezone'), ['Etc/GMT+6', 'Etc/GMT+6'])
+        self.assertIn('times in Etc/GMT+6 (terminal local time)', s2)
         panel = self.client.get(reverse('vessel_visit_panel', args=[self.location.pk])).content.decode()
         # ETA, ETD, Berthed, ATD and the received time each carry the zone.
-        self.assertEqual(field_values(panel, 'timezone'), ['America/Mexico_City'] * 5)
-        self.assertIn('<b>ETA</b> 2026-11-02 23:00 <span class="zone" data-field="timezone">America/Mexico_City</span>', panel)
-        self.assertIn('times in America/Mexico_City (terminal local time)', panel)
+        self.assertEqual(field_values(panel, 'timezone'), ['Etc/GMT+6'] * 5)
+        self.assertIn('<b>ETA</b> 2026-11-02 23:00 <span class="zone" data-field="timezone">Etc/GMT+6</span>', panel)
+        self.assertIn('times in Etc/GMT+6 (terminal local time)', panel)
 
     def test_container_number_is_one_string(self):
-        self.make_container('MSCU1234566')
+        self.make_container('QZXU1234568')
         self.assertEqual(demo_display.CONTAINER_NUMBER_FORMAT, 'plain')
-        self.assertEqual(field_values(self.s2(), 'container-number'), ['MSCU1234566'])
+        self.assertEqual(field_values(self.s2(), 'container-number'), ['QZXU1234568'])
 
     def test_vessel_slot_shows_6_characters_bay_above_99_keeps_3(self):
         fmt = demo_display.format_vessel_slot
@@ -561,14 +561,14 @@ class D077DecisionTests(DemoScreenTestCase):
         self.assertEqual(fmt('0990682'), '990682')
         self.assertEqual(fmt('1010682'), '1010682')
         self.assertEqual(fmt('33-06-82'), '33-06-82')
-        visit = self.make_container('MSCU1234566')
+        visit = self.make_container('QZXU1234568')
         position = self.make_slot(visit, '0330682')
         self.assertEqual(field_values(self.s2(), 'vessel-slot'), ['330682'])
         position.refresh_from_db()
         self.assertEqual(position.logical_address['stow'], '0330682')  # stored code unchanged
 
     def test_vessel_slot_is_compact_bay_row_tier(self):
-        self.make_slot(self.make_container('MSCU1234566'), '0330682')
+        self.make_slot(self.make_container('QZXU1234568'), '0330682')
         self.assertEqual(demo_display.VESSEL_SLOT_FORMAT, 'compact')
         self.assertEqual(field_values(self.s2(), 'vessel-slot'), ['330682'])
 
@@ -583,7 +583,7 @@ class D077DecisionTests(DemoScreenTestCase):
         self.assertNotIn('—', html)
 
     def test_weight_column_in_tonnes(self):
-        self.make_container('MSCU1234566', weight=18400)
+        self.make_container('QZXU1234568', weight=18400)
         self.assertEqual(field_values(self.s2(), 'weight'), ['18.4 t'])
         html = self.s2()
         # SME BL-54e: labelled as an estimate, with a tooltip; never VGM.
@@ -597,12 +597,12 @@ class D077DecisionTests(DemoScreenTestCase):
 
     def test_rows_in_stowage_order_deck_before_hold_top_tier_first(self):
         cases = [
-            ('MSCU1234566', '0350684'),  # bay 35 deck
-            ('MSCU1234571', '0330204'),  # bay 33 hold tier 04
-            ('MSCU1234587', '0330682'),  # bay 33 deck tier 82
-            ('MSCU1234592', '0330686'),  # bay 33 deck tier 86
-            ('MSCU1234608', '0330206'),  # bay 33 hold tier 06
-            ('MSCU1234613', None),       # no slot: last
+            ('QZXU1234568', '0350684'),  # bay 35 deck
+            ('QZXU1234573', '0330204'),  # bay 33 hold tier 04
+            ('QZXU1234589', '0330682'),  # bay 33 deck tier 82
+            ('QZXU1234594', '0330686'),  # bay 33 deck tier 86
+            ('QZXU1234608', '0330206'),  # bay 33 hold tier 06
+            ('QZXU1234613', None),       # no slot: last
         ]
         for number, stow in cases:
             visit = self.make_container(number)
@@ -625,8 +625,8 @@ class D077DecisionTests(DemoScreenTestCase):
     def test_rows_within_a_tier_nearest_the_quay_first(self):
         # D-079: top tier first, then nearest the quay, then the tier below.
         for number, stow in [
-            ('MSCU1234566', '0330182'), ('MSCU1234571', '0330082'), ('MSCU1234587', '0330282'),
-            ('MSCU1234592', '0330684'), ('MSCU1234608', '0330482'), ('MSCU1234613', '0330584'),
+            ('QZXU1234568', '0330182'), ('QZXU1234573', '0330082'), ('QZXU1234589', '0330282'),
+            ('QZXU1234594', '0330684'), ('QZXU1234608', '0330482'), ('QZXU1234613', '0330584'),
         ]:
             self.make_slot(self.make_container(number), stow)
         self.assertEqual(
@@ -646,32 +646,32 @@ class D077DecisionTests(DemoScreenTestCase):
         self.assertEqual(key('bad'), key(None))
 
     def test_wrong_check_digit_warns_on_s2_but_is_shown(self):
-        self.make_container('MSCU1234565')  # valid digit is 6
-        self.make_container('MSCU1234566')
+        self.make_container('QZXU1234565')  # valid digit is 8
+        self.make_container('QZXU1234568')
         response = self.client.get(list_url(self.location, self.visit))
         self.assertEqual(response.status_code, 200)
         html = response.content.decode()
-        self.assertEqual(field_values(html, 'container-number'), ['MSCU1234565', 'MSCU1234566'])
+        self.assertEqual(field_values(html, 'container-number'), ['QZXU1234565', 'QZXU1234568'])
         self.assertEqual(
-            field_values(html, 'check-digit-warning'), ['ISO 6346 check digit may be wrong (expected 6).'],
+            field_values(html, 'check-digit-warning'), ['ISO 6346 check digit may be wrong (expected 8).'],
         )
 
     def test_check_digit_warning_helper(self):
         warning = demo_display.check_digit_warning
-        self.assertIsNone(warning('MSCU1234566'))
+        self.assertIsNone(warning('QZXU1234568'))
         self.assertIsNone(warning(None))
-        self.assertIn('expected 6', warning('MSCU1234565'))
-        self.assertIn('not 4 letters and 7 digits', warning('MSCU12345'))
+        self.assertIn('expected 8', warning('QZXU1234565'))
+        self.assertIn('not 4 letters and 7 digits', warning('QZXU12345'))
 
     def test_admin_entry_with_a_wrong_check_digit_saves_with_a_warning(self):
         admin_user = User.objects.create_superuser(username='d077-admin', password='test-password')
         self.client.force_login(admin_user)
         response = self.client.post(reverse('admin:minitos_core_containerunit_add'), {
-            'container_number': 'MSCU7654320', 'owner': self.owner.pk, 'iso_type': self.iso_type.pk,
+            'container_number': 'QZXU7654321', 'owner': self.owner.pk, 'iso_type': self.iso_type.pk,
             'is_active': 'on',
         }, follow=True)
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(ContainerUnit.objects.filter(pk='MSCU7654320').exists())
+        self.assertTrue(ContainerUnit.objects.filter(pk='QZXU7654321').exists())
         messages = [str(message) for message in response.context['messages']]
         self.assertTrue(any('check digit may be wrong' in message for message in messages), messages)
         changelist = self.client.get(reverse('admin:minitos_core_containerunit_changelist')).content.decode()
@@ -681,7 +681,7 @@ class D077DecisionTests(DemoScreenTestCase):
         admin_user = User.objects.create_superuser(username='d077-admin2', password='test-password')
         self.client.force_login(admin_user)
         response = self.client.post(reverse('admin:minitos_core_containerunit_add'), {
-            'container_number': 'MSCU1234566', 'owner': self.owner.pk, 'iso_type': self.iso_type.pk,
+            'container_number': 'QZXU1234568', 'owner': self.owner.pk, 'iso_type': self.iso_type.pk,
             'is_active': 'on',
         }, follow=True)
         messages = [str(message) for message in response.context['messages']]
@@ -690,9 +690,9 @@ class D077DecisionTests(DemoScreenTestCase):
     def test_container_visit_changelist_warns_on_a_wrong_check_digit(self):
         admin_user = User.objects.create_superuser(username='d077-admin3', password='test-password')
         self.client.force_login(admin_user)
-        self.make_container('MSCU1234565')
+        self.make_container('QZXU1234565')
         html = self.client.get(reverse('admin:minitos_core_containervisit_changelist')).content.decode()
-        self.assertIn('<td class="field-check_digit">ISO 6346 check digit may be wrong (expected 6).</td>', html)
+        self.assertIn('<td class="field-check_digit">ISO 6346 check digit may be wrong (expected 8).</td>', html)
 
 
 class D077SeedWeightTests(TestCase):
