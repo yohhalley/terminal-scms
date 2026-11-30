@@ -411,14 +411,21 @@ func _build_yard_grid(data: Dictionary, elevation: float):
 	var relative_heading = deg_to_rad(float(config.get("heading_deg", 0.0)) + float(config.get("slot_heading_deg", 0.0)) - map_angle_deg)
 	var length_axis = Vector2(sin(relative_heading), -cos(relative_heading))
 	var width_axis = Vector2(cos(relative_heading), sin(relative_heading))
+	# GD-outline: a pile's length runs along the bay axis, as in the terminal
+	# editor (terminal_editor_map_tools.js yardGridGuides, forwardSize/rightSize).
+	# The bay axis is the heading only if `bay_use_heading_axis`, otherwise the
+	# heading's right ("East", the editor and model default). Outline only:
+	# pile centres come from the API and are not changed here.
+	var along_heading = pile_length if _bay_uses_heading_axis(config) else pile_width
+	var across_heading = pile_width if _bay_uses_heading_axis(config) else pile_length
 	var line_vertices := PackedVector3Array()
 	var centers: Array[Dictionary] = []
 	for pile in piles:
 		if not pile is Dictionary or pile.get("latitude") == null or pile.get("longitude") == null:
 			continue
 		var center = _geographic_to_world(float(pile.latitude), float(pile.longitude), elevation + 0.055)
-		var half_length = length_axis * (pile_length / 2.0)
-		var half_width = width_axis * (pile_width / 2.0)
+		var half_length = length_axis * (along_heading / 2.0)
+		var half_width = width_axis * (across_heading / 2.0)
 		var center_2d = Vector2(center.x, center.z)
 		var corners = [
 			center_2d - half_length - half_width,
@@ -451,6 +458,15 @@ func _build_yard_grid(data: Dictionary, elevation: float):
 		var pile: Dictionary = entry.pile
 		if show_all_labels or int(pile.get("bay", 0)) == 1 or int(pile.get("row", 0)) == 1:
 			_build_yard_grid_label(entry.position, pile, min(pile_length, pile_width))
+
+
+func _bay_uses_heading_axis(config: Dictionary) -> bool:
+	# Same test as the editor: true or "true"; anything else (missing, false)
+	# puts the bays on the heading's right.
+	var value = config.get("bay_use_heading_axis", false)
+	if value is bool:
+		return value
+	return str(value) == "true"
 
 
 func _build_yard_grid_label(position: Vector3, pile: Dictionary, _cell_width: float):

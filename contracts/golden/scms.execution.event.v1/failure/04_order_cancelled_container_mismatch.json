@@ -3,7 +3,7 @@
     "data": {
       "che_id": 17,
       "che_name": "SC01",
-      "detail": "container mismatch: reported TGHU0000000, expected MSCU1234567",
+      "detail": "container mismatch: reported TGHU0000000, expected QZXU1234568",
       "event": "order_cancelled",
       "leg_id": 4101,
       "occurred_at": "2026-10-27T13:37:22.728433+00:00",

@@ -154,7 +154,8 @@ If `simulation_stop` times out, check `make logs-runner`; as a last resort run
 
 ## What `import_v1` seeds
 
-- Location "Test Terminal", Enterprise `terminal-velocity`, Site `test-terminal`.
+- Location "Test Terminal" (time zone `UTC`, D-089), Enterprise `terminal-velocity`,
+  Site `test-terminal`.
 - Layout v1 (published): TERMINAL, LAND, WATER; road `ROAD-01`; quay `QUAY-01`
   with `BERTH-01` and 13 bollards; yard block `BLOCK01` (10 bays x 4 rows x 3 tiers,
   the D-017 exception block); truck hand-off lanes `QC01-L1` (under the crane)
@@ -164,9 +165,9 @@ If `simulation_stop` times out, check `make logs-runner`; as a last resort run
   available and not dispatched (spec K3); work queue `QC01-WQ`. OES marks them
   available after each CHE's DBIRTH.
 - Vessel visit `V001` (Arrived), and 1 (up to 5) pre-advised import container(s)
-  owned by `MSCU` with a valid ISO 6346 check digit, all 20' (`22G1`), in vessel
+  owned by `QZXU` with a valid ISO 6346 check digit, all 20' (`22G1`), in vessel
   slot `0330682` (then `0330684`, ...; BBBRRTT, odd bay because 20' boxes stow in
-  odd bays). The first container is always `MSCU1234566`; any extra containers
+  odd bays). The first container is always `QZXU1234568`; any extra containers
   get seeded serials.
 - **No discharge orders and no yard reservations** (TCL-010b, D-048). Orders
   are created by TCL-010 discharge planning when V001 goes InOperation
@@ -182,7 +183,7 @@ If `simulation_stop` times out, check `make logs-runner`; as a last resort run
   first, and within a tier the row nearest the quay first, then the next row
   out, until the tier is cleared; then the tier below. `release-discharge` and
   OES dispatch take the lowest priority first, so with `CONTAINERS=3` the box
-  in `0330686` goes first and `MSCU1234566` (`0330682`, bottom) last. The
+  in `0330686` goes first and `QZXU1234568` (`0330682`, bottom) last. The
   vessel is assumed to berth port side alongside (no berthing side in the
   model yet), so the highest even (port) row is nearest the quay, then the
   even rows inwards, row 00, then the odd (starboard) rows outwards
@@ -193,14 +194,18 @@ Demo order: `make scenario-reset` -> `make scenario-step STEP=visit-in-operation
 
 Determinism: auto ids restart at 1, Enterprise/Site ids are uuid5 under the
 fixed namespace `7c0e5b1a-6d1e-4c55-9a2b-0000000000c6`, and extra container
-serials and weights come from `random.Random(SEED)` (default `1`). Yard slots
+serials and weights come from `random.Random(SEED)` (default `1`). Weights
+follow D-077: the seeded full (FCL) imports draw 10–25 t in 100 kg steps; an
+empty box would get its tare (about 2 t for a 20', 4 t for a 40') without an RNG
+draw (`import_v1.default_weight_kg`). Yard slots
 are drawn at InOperation by discharge planning with its own seeded RNG, so the
 same visit gets the same slots on a rerun (D-016).
 
 Seed and clock (spec K7): `SEED` defaults to 1, the same as `SIMULATOR_SEED`, and
 `make scenario-reset SEED=n` sets both the MiniTOS scenario RNG and the simulator
 seed (OES forwards `SIMULATOR_SEED` to the runner). Seeded business times (visit
-ETA/ATA/ETD) are on the simulator clock: `SIMULATOR_START_EPOCH_MS`
+ETA/ATA/ETD, and the D-031 "discharge list received" time, 48 h before ETA per D-077 (counted from ETA, not ATA):
+`import_v1.DISCHARGE_LIST_LEAD_TIME`) are on the simulator clock: `SIMULATOR_START_EPOCH_MS`
 1792886400000, 2026-10-25 00:00 UTC, so the vessel's ATA is sim time 0. A plain
 `make up` recreates `terminal-oes` with `.env`'s `SIMULATOR_SEED` (default 1);
 run `make scenario-reset SEED=n` again afterwards to keep both seeds equal.
@@ -234,7 +239,7 @@ already drained the queue.
 What the canonical dump masks (QA M1): an explicit allow-list, `VOLATILE_FIELDS`
 and `VOLATILE_JSON_KEYS` in `minitos_core/scenarios/base.py` and
 `execution/scenarios.py`. Every other value is compared literally, including the
-seeded business times `CarrierVisit.eta`/`ata`/`etd` (before M1
+seeded business times `CarrierVisit.eta`/`ata`/`etd`/`discharge_list_received_at` (before M1
 every datetime and every ISO-looking string was blanked, so moving them by three
 days went unnoticed). A masked value still shows whether it is set: `null` stays
 `null`, anything else becomes `"<volatile>"`. Only the outbox delivery

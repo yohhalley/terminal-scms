@@ -84,6 +84,7 @@ func _initialize():
 	_test_che_finishes_when_step_crosses_arrival_radius()
 	_test_che_zero_profile_still_translates()
 	_test_layout_api_adapter()
+	_test_yard_pile_outlines_follow_bay_axis()
 	if _failed:
 		quit(1)
 	else:
@@ -395,6 +396,126 @@ func _test_layout_api_adapter():
 	_assert(roads.size() == 1, "Only world-visible travel axes should map to legacy road rendering")
 	_assert(roads[0].lane_count == 2, "Axis lane configuration must survive the adapter")
 	client.free()
+
+
+## GD-outline: pile outlines follow the bay axis, as the terminal editor draws
+## them (terminal_editor_map_tools.js yardGridGuides). Uses the import_v1 seed's
+## BLOCK01 (heading 0, bay_use_heading_axis=false: 10 bays east along the 90 m
+## side, 4 rows north) from the OES scenario fixture, the layout #51 targeted.
+const IMPORT_V1_FIXTURE := "../../apps/terminal-oes/execution/fixtures/scenario_import_v1_events.json"
+const OUTLINE_TOLERANCE_M := 0.05
+
+
+func _import_v1_block01() -> Dictionary:
+	var path = ProjectSettings.globalize_path("res://").path_join(IMPORT_V1_FIXTURE).simplify_path()
+	var text = FileAccess.get_file_as_string(path)
+	_assert(not text.is_empty(), "import_v1 fixture must be readable at %s" % path)
+	if text.is_empty():
+		return {}
+	var layout: Dictionary = JSON.parse_string(text)["snapshot_document"]["payload"]["layout"]
+	var asset: Dictionary = {}
+	for candidate in layout["assets"]:
+		if candidate["code"] == "BLOCK01":
+			asset = candidate
+	var grid: Dictionary = {}
+	for candidate in layout["storage_grids"]:
+		if int(candidate["layout_asset_id"]) == int(asset.get("id", -1)):
+			grid = candidate.duplicate(true)
+	var piles: Array = []
+	for pile in layout["piles"]:
+		if int(pile["storage_grid_id"]) == int(grid.get("id", -1)):
+			piles.append(pile)
+	grid["piles"] = piles
+	_assert(not asset.is_empty() and piles.size() == 40, "import_v1 fixture must hold BLOCK01 with its 40 piles")
+	return {"asset": asset, "grid": grid}
+
+
+## Builds the yard grid and returns each pile outline's corners in terminal
+## metres (x east, y north), in pile order.
+func _yard_outline_corners(world, grid: Dictionary) -> Array:
+	world._content = Node3D.new()
+	world._build_yard_grid({"block_config": grid}, 0.0)
+	var outlines: Array = []
+	var visual = world._content.get_node_or_null("YardGrid")
+	_assert(visual != null, "Yard grid outlines must be built")
+	if visual != null:
+		var vertices: PackedVector3Array = visual.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+		for start in range(0, vertices.size(), 8):
+			var corners: Array[Vector2] = []
+			for offset in range(0, 8, 2):
+				var vertex: Vector3 = vertices[start + offset]
+				corners.append(Vector2(vertex.x, -vertex.z) / world.map_units_per_meter)
+			outlines.append(corners)
+	world._content.free()
+	world._content = null
+	return outlines
+
+
+func _bounds(points: Array) -> Rect2:
+	var rect = Rect2(points[0], Vector2.ZERO)
+	for point in points:
+		rect = rect.expand(point)
+	return rect
+
+
+func _test_yard_pile_outlines_follow_bay_axis():
+	var block = _import_v1_block01()
+	if block.is_empty():
+		return
+	var grid: Dictionary = block.grid
+	_assert(float(grid.heading_deg) == 0.0 and grid.bay_use_heading_axis == false, "BLOCK01 must be the east-running block from #51")
+	var world = TerminalWorld3D.new()
+	var ring: Array = block.asset.geometry.coordinates[0]
+	world.map_origin_latitude = float(ring[0][1])
+	world.map_origin_longitude = float(ring[0][0])
+	world.map_units_per_meter = 1.5
+	var polygon_points: Array = []
+	for point in ring:
+		var world_point: Vector3 = world._geographic_to_world(float(point[1]), float(point[0]))
+		polygon_points.append(Vector2(world_point.x, -world_point.z) / world.map_units_per_meter)
+	var polygon = _bounds(polygon_points)
+	var anchor_world: Vector3 = world._geographic_to_world(float(grid.latitude), float(grid.longitude))
+	var anchor = Vector2(anchor_world.x, -anchor_world.z) / world.map_units_per_meter
+	var length = float(grid.pile_length_m)
+	var width = float(grid.pile_width_m)
+	# The editor's yardFootprint: anchor -> bays east -> rows north.
+	var bay_extent = int(grid.max_bays) * length + (int(grid.max_bays) - 1) * float(grid.bay_spacing_m)
+	var row_extent = int(grid.max_rows) * width + (int(grid.max_rows) - 1) * float(grid.row_spacing_m)
+	var footprint = Rect2(anchor, Vector2(bay_extent, row_extent))
+
+	var outlines = _yard_outline_corners(world, grid)
+	_assert(outlines.size() == 40, "One outline per BLOCK01 pile (got %d)" % outlines.size())
+	var all_corners: Array = []
+	var by_cell := {}
+	for index in range(outlines.size()):
+		var pile: Dictionary = grid.piles[index]
+		var cell = _bounds(outlines[index])
+		by_cell[Vector2i(int(pile.bay), int(pile.row))] = cell
+		all_corners.append_array(outlines[index])
+		_assert(abs(cell.size.x - length) <= OUTLINE_TOLERANCE_M and abs(cell.size.y - width) <= OUTLINE_TOLERANCE_M,
+			"Pile %s/%s outline must be %.3f m east x %.3f m north, got %.3f x %.3f" % [pile.bay, pile.row, length, width, cell.size.x, cell.size.y])
+		_assert(polygon.grow(OUTLINE_TOLERANCE_M).encloses(cell), "Pile %s/%s outline %s must lie inside the BLOCK01 polygon %s" % [pile.bay, pile.row, cell, polygon])
+	var union = _bounds(all_corners)
+	print("GD-outline BLOCK01: polygon %s, editor footprint %s, outlines %s" % [polygon, footprint, union])
+	_assert(union.position.distance_to(footprint.position) <= OUTLINE_TOLERANCE_M and union.end.distance_to(footprint.end) <= OUTLINE_TOLERANCE_M,
+		"BLOCK01 outlines %s must cover the editor footprint %s" % [union, footprint])
+	_assert(abs(union.position.x - polygon.position.x) <= OUTLINE_TOLERANCE_M and union.size.x <= polygon.size.x and union.size.y <= polygon.size.y,
+		"BLOCK01 bays must start at the polygon's west edge and fit its 90 x 30 m footprint")
+	# Neighbouring outlines are separated by the bay and row spacing, never overlap.
+	for bay in range(1, int(grid.max_bays)):
+		var gap = by_cell[Vector2i(bay + 1, 1)].position.x - by_cell[Vector2i(bay, 1)].end.x
+		_assert(abs(gap - float(grid.bay_spacing_m)) <= OUTLINE_TOLERANCE_M, "Bay %d/%d gap must be %.2f m, got %.3f" % [bay, bay + 1, grid.bay_spacing_m, gap])
+	for row in range(1, int(grid.max_rows)):
+		var gap = by_cell[Vector2i(1, row + 1)].position.y - by_cell[Vector2i(1, row)].end.y
+		_assert(abs(gap - float(grid.row_spacing_m)) <= OUTLINE_TOLERANCE_M, "Row %d/%d gap must be %.2f m, got %.3f" % [row, row + 1, grid.row_spacing_m, gap])
+
+	# Bays on the heading axis keep the length along the heading (north here).
+	var heading_grid: Dictionary = grid.duplicate(true)
+	heading_grid["bay_use_heading_axis"] = true
+	var heading_cell = _bounds(_yard_outline_corners(world, heading_grid)[0])
+	_assert(abs(heading_cell.size.x - width) <= OUTLINE_TOLERANCE_M and abs(heading_cell.size.y - length) <= OUTLINE_TOLERANCE_M,
+		"bay_use_heading_axis=true must draw the pile length along the heading, got %s" % heading_cell.size)
+	world.free()
 
 
 func _assert(condition: bool, message: String):

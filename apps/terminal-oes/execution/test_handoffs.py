@@ -34,7 +34,7 @@ from .sparkplug import decode_payload, encode_payload, metrics_by_name
 
 START_EPOCH_MS = 1_790_000_000_000
 SEED = 4242
-CONTAINER = "MSCU1234565"
+CONTAINER = "QZXU1234568"
 QC_TYPE, TT_TYPE, RTG_TYPE = 1, 2, 3
 RESULT_NS = uuid.UUID("2b3f8a40-0000-4000-8000-00000000c0de")
 

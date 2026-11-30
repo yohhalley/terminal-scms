@@ -128,7 +128,7 @@ GODOT_TEST_SUITES := \
 	tests/unit/test_terminal_integration.gd \
 	tests/unit/test_che_rails.gd \
 	tests/unit/test_cancel_regression.gd \
-	tests/requires-TCL-014a/test_acceptance_d012_d013.gd
+	tests/acceptance/test_acceptance_d012_d013.gd
 
 # Two recipes, not one shell if with a recursive make. A recipe line that
 # itself calls make is executed even under make -n.

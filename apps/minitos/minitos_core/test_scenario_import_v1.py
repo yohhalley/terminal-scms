@@ -291,7 +291,7 @@ class ImportV1SeedContentTests(TestCase):
         self.assertEqual(container.status, ContainerVisit.PREADVISED)
         self.assertEqual(container.ib_carrier, visit)
         number = container.container_number_id
-        self.assertEqual(number, 'MSCU1234566')
+        self.assertEqual(number, 'QZXU1234568')
         self.assertEqual(int(number[-1]), iso6346_check_digit(number[:10]))
         self.assertEqual(visit.status, CarrierVisit.ARRIVED)
         # The K6 / step 3 planned-order precondition is asserted after InOperation
@@ -408,7 +408,7 @@ class ImportV1PlanningAtInOperationTests(TestCase):
     def test_reset_command_reports_containers_not_orders(self):
         out = io.StringIO()
         call_command('scenario_reset', 'import_v1', '--noinput', stdout=out)
-        self.assertIn('visit V001 (Arrived) with 1 pre-advised import container(s): MSCU1234566', out.getvalue())
+        self.assertIn('visit V001 (Arrived) with 1 pre-advised import container(s): QZXU1234568', out.getvalue())
         self.assertIn('visit-in-operation', out.getvalue())
 
 
@@ -600,8 +600,9 @@ class ContainerNumberTests(TestCase):
         self.assertEqual(iso6346_check_digit('CSQU305438'), 3)
         self.assertEqual(container_number('CSQU', 305438), 'CSQU3054383')
         self.assertEqual(iso6346_check_digit('TVLU218988'), 3)
-        # Demo fixture: MSCU1234566 is valid, the old goldens' MSCU1234565 is not.
-        self.assertEqual(container_number('MSCU', 123456), 'MSCU1234566')
+        # Demo fixture (D-089, fictional owner code QZXU): check digit 8.
+        self.assertEqual(iso6346_check_digit('QZXU123456'), 8)
+        self.assertEqual(container_number('QZXU', 123456), 'QZXU1234568')
 
     def test_seeded_rng_is_reproducible(self):
         self.assertEqual(
