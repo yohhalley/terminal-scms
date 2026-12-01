@@ -1,0 +1,10 @@
+{% load demo_display_tags %}{# POL-4: the discharge list live response. The visit facts are field values only: live_refresh.js copies each data-field text into the page's [data-live-facts] section, so that section's markup stays in the page template. #}
+<div data-live-fields hidden>
+    <span data-field="vessel">{{ visit.vessel_name|default:missing }}{% if visit.voyage_number %} · {{ visit.voyage_number }}{% endif %}</span>
+    <span data-field="visit-status">{{ visit.get_status_display }}</span>
+    <span data-field="discharge-list-received">{{ visit.discharge_list_received_at|demo_time:location }}</span>
+    <span data-field="ata">{{ visit.ata|demo_time:location }}</span>
+    <span data-field="container-count">{{ rows|length }}</span>
+</div>
+{# The <table> lets the browser parse the <tbody> next to the fields <div> (a bare <tbody> after a <div> is dropped). #}
+<table>{% include "_discharge_list_rows.html" %}</table>
