@@ -24,6 +24,7 @@ from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import SimpleTestCase, TestCase
+from django.urls import reverse
 
 from minitos_core.models import (
     CarrierVisit, Che, ContainerVisit, Enterprise, EquipmentType, IntegrationOutbox,
@@ -294,6 +295,9 @@ class ImportV1SeedContentTests(TestCase):
         self.assertEqual(number, 'QZXU1234568')
         self.assertEqual(int(number[-1]), iso6346_check_digit(number[:10]))
         self.assertEqual(visit.status, CarrierVisit.ARRIVED)
+        self.assertEqual(visit.planned_berth.code, 'BERTH-01')
+        self.assertIsNotNone(visit.berth_start_bollard)
+        self.assertIsNotNone(visit.berth_end_bollard)
         # The K6 / step 3 planned-order precondition is asserted after InOperation
         # (test_k6_planned_discharge_order_exists_after_inoperation; D-048, TCL-010).
 
@@ -410,6 +414,86 @@ class ImportV1PlanningAtInOperationTests(TestCase):
         call_command('scenario_reset', 'import_v1', '--noinput', stdout=out)
         self.assertIn('visit V001 (Arrived) with 1 pre-advised import container(s): QZXU1234568', out.getvalue())
         self.assertIn('visit-in-operation', out.getvalue())
+
+
+
+class ImportV1BerthPlanSeedTests(TestCase):
+    """POL-5: V001 is seeded with berth bollards so the berth plan can draw it."""
+
+    def _visit_bollard_snapshot(self):
+        visit = CarrierVisit.objects.select_related(
+            'planned_berth', 'berth_start_bollard', 'berth_end_bollard',
+        ).get(name='V001')
+        return (
+            visit.pk,
+            visit.planned_berth_id,
+            visit.planned_berth.code,
+            visit.berth_start_bollard_id,
+            visit.berth_end_bollard_id,
+            visit.berth_start_bollard.sequence,
+            visit.berth_end_bollard.sequence,
+            visit.berth_start_bollard.chainage_m,
+            visit.berth_end_bollard.chainage_m,
+        )
+
+    def test_v001_has_bollards_on_its_planned_berth(self):
+        reset_scenario('import_v1')
+        visit = CarrierVisit.objects.select_related(
+            'planned_berth', 'berth_start_bollard', 'berth_end_bollard',
+        ).get(name='V001')
+        self.assertIsNotNone(visit.planned_berth)
+        self.assertEqual(visit.planned_berth.code, 'BERTH-01')
+        start, end = visit.berth_start_bollard, visit.berth_end_bollard
+        self.assertIsNotNone(start)
+        self.assertIsNotNone(end)
+        bollard_ids = set(visit.planned_berth.bollards.values_list('pk', flat=True))
+        self.assertIn(start.pk, bollard_ids)
+        self.assertIn(end.pk, bollard_ids)
+        self.assertLess(start.chainage_m, end.chainage_m)
+        self.assertEqual(start.sequence, import_v1.VESSEL_BERTH_START_BOLLARD_SEQUENCE)
+        self.assertEqual(end.sequence, import_v1.VESSEL_BERTH_END_BOLLARD_SEQUENCE)
+
+    def test_berth_plan_payload_includes_renderable_v001(self):
+        result = reset_scenario('import_v1')
+        visit = result['visit']
+        user = get_user_model().objects.create_user(username='pol5', password='test-password')
+        self.client.force_login(user)
+        response = self.client.get(reverse('berth_plan', args=[visit.location_id]))
+        self.assertEqual(response.status_code, 200)
+
+        payload = next(row for row in response.context['visits_data'] if row['name'] == 'V001')
+        self.assertTrue(payload['eta'])
+        self.assertTrue(payload['etd'])
+        self.assertEqual(payload['planned_berth'], visit.planned_berth_id)
+        self.assertEqual(payload['berth_start_bollard'], visit.berth_start_bollard_id)
+        self.assertEqual(payload['berth_end_bollard'], visit.berth_end_bollard_id)
+
+        berth = next(
+            row for row in response.context['berths_data']
+            if row['id'] == payload['planned_berth']
+        )
+        bollards = {row['id']: row for row in berth['bollards']}
+        self.assertIn(payload['berth_start_bollard'], bollards)
+        self.assertIn(payload['berth_end_bollard'], bollards)
+        start = bollards[payload['berth_start_bollard']]
+        end = bollards[payload['berth_end_bollard']]
+        # Same test berthPosition() uses: both markers resolve and span a width.
+        self.assertLess(start['distance_along_berth_m'], end['distance_along_berth_m'])
+        self.assertGreater(abs(end['distance_along_berth_m'] - start['distance_along_berth_m']), 0)
+
+        html = response.content.decode()
+        embedded = json.loads(
+            re.search(r'<script[^>]*id="visits-data"[^>]*>(.*?)</script>', html, re.S).group(1)
+        )
+        embedded_visit = next(row for row in embedded if row['name'] == 'V001')
+        self.assertEqual(embedded_visit['berth_start_bollard'], visit.berth_start_bollard_id)
+        self.assertEqual(embedded_visit['berth_end_bollard'], visit.berth_end_bollard_id)
+
+    def test_reset_is_idempotent_for_v001_bollards(self):
+        reset_scenario('import_v1')
+        first = self._visit_bollard_snapshot()
+        reset_scenario('import_v1')
+        self.assertEqual(first, self._visit_bollard_snapshot())
 
 
 class ImportV1ReleaseStepTests(TestCase):
