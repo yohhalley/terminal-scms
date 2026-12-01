@@ -3,7 +3,7 @@
 ``GET /equipment/live.json`` is a cheap poll for Flycatcher's POL-3 refresh.
 The payload mirrors the flags, telemetry and stale rule the console already
 renders, plus structured ``current_action`` fields that POL-2 / POL-3 can
-show. Human wording is preliminary; Rabbid refines it in POL-2.
+show. Operator wording follows Rabbid's POL-2 SME review (PR #79).
 """
 
 from __future__ import annotations
@@ -18,12 +18,17 @@ from django.db.models import Prefetch
 from django.utils import timezone
 
 from execution.models import (
+    CommandResultReceipt,
     DispatchAssignment,
     EquipmentCommand,
     EquipmentState,
     Handoff,
 )
-from execution.services.dispatch import COMMAND_CANCEL, transfer_position_code
+from execution.services.dispatch import (
+    COMMAND_CANCEL,
+    QC_EQUIPMENT_TYPE_CODES,
+    transfer_position_code,
+)
 
 ACTIVE_ASSIGNMENT_STATES = frozenset({
     DispatchAssignment.ASSIGNED,
@@ -35,14 +40,34 @@ FINISHED_ASSIGNMENT_STATES = frozenset({
     DispatchAssignment.FAILED,
     DispatchAssignment.CANCELLED,
 })
+WAIT_RECEIPT_EVENTS = frozenset({
+    "waiting_for_handoff",
+    "arrived_at_destination",
+})
+ACCEPTED_RECEIPT_STATES = frozenset({
+    CommandResultReceipt.APPLIED,
+    CommandResultReceipt.INFORMATIONAL,
+})
 
-# Preliminary tags (POL-2 will settle the operator wording).
 TAG_IDLE = "Idle"
 TAG_ASSIGNED = "Assigned"
-TAG_DISCHARGING = "Hoisting"
+TAG_DISCHARGING = "Discharging"
 TAG_LOADING = "Loading"
 TAG_DRIVING = "Driving"
+TAG_MOVING = "Moving"
+TAG_STACKING = "Stacking"
+TAG_WAITING = "Waiting"
 TAG_HANDOFF = "Hand-off"
+TAG_FAILED = "Failed"
+TAG_CANCELLED = "Cancelled"
+TAG_MAINTENANCE = "Maintenance"
+TAG_POWERED_OFF = "Powered off"
+TAG_UNAVAILABLE = "Unavailable"
+TAG_WORKING = "Working"
+
+KIND_QC = "QC"
+KIND_TT = "TT"
+KIND_RTG = "RTG"
 
 
 def iso_utc(value):
@@ -100,24 +125,43 @@ def build_live_equipment_payload(site_id=None, *, now=None):
 
 
 def _equipment_queryset(site_id=None):
+    receipts = CommandResultReceipt.objects.filter(
+        event__in=WAIT_RECEIPT_EVENTS,
+        status__in=ACCEPTED_RECEIPT_STATES,
+    )
     assignment_qs = DispatchAssignment.objects.select_related(
         "operation__order",
         "operation",
+        "equipment",
     ).prefetch_related(
         Prefetch(
             "commands",
             queryset=EquipmentCommand.objects.exclude(
                 command_type=COMMAND_CANCEL,
+            ).prefetch_related(
+                Prefetch("result_receipts", queryset=receipts),
             ).order_by("-created_at"),
         ),
         "operation__order__operations",
         Prefetch(
             "operation__outgoing_handoffs",
-            queryset=Handoff.objects.select_related("receiver_equipment"),
+            queryset=Handoff.objects.select_related(
+                "receiver_equipment",
+                "giver_equipment",
+                "order__site",
+                "giver_operation",
+                "receiver_operation",
+            ),
         ),
         Prefetch(
             "operation__incoming_handoffs",
-            queryset=Handoff.objects.select_related("giver_equipment"),
+            queryset=Handoff.objects.select_related(
+                "giver_equipment",
+                "receiver_equipment",
+                "order__site",
+                "giver_operation",
+                "receiver_operation",
+            ),
         ),
     ).order_by("-assigned_at")
     queryset = EquipmentState.objects.select_related(
@@ -125,7 +169,7 @@ def _equipment_queryset(site_id=None):
     ).prefetch_related(
         Prefetch("assignments", queryset=assignment_qs),
     ).order_by("site__enterprise__code", "site__code", "name")
-    if site_id:
+    if site_id is not None:
         queryset = queryset.filter(site_id=site_id)
     return queryset
 
@@ -180,15 +224,59 @@ def current_action_for(item):
         None,
     )
     if active is None:
-        return _idle_action(assignments)
+        return _inactive_action(item, assignments)
     return _active_action(item, active)
 
 
-def _idle_action(assignments):
+def _inactive_action(item, assignments):
+    """Out-of-service and last-job states, else Idle.
+
+    A stale or disconnected CHE keeps this last known line; POL-3 shows the
+    stale / connection-lost treatment separately.
+    """
+    if item.is_in_maintenance:
+        return _action_fields(
+            status="maintenance",
+            summary=TAG_MAINTENANCE,
+            tag=TAG_MAINTENANCE,
+        )
+    if not item.powered_on:
+        return _action_fields(
+            status="powered_off",
+            summary=TAG_POWERED_OFF,
+            tag=TAG_POWERED_OFF,
+        )
+    if not item.is_available:
+        return _action_fields(
+            status="unavailable",
+            summary=TAG_UNAVAILABLE,
+            tag=TAG_UNAVAILABLE,
+        )
+
+    latest = assignments[0] if assignments else None
+    if latest is not None and latest.status == DispatchAssignment.FAILED:
+        reason = (latest.failure_reason or "").strip()
+        summary = f"Job failed: {reason}" if reason else "Job failed"
+        return _action_fields(
+            status="failed",
+            summary=summary,
+            tag=TAG_FAILED,
+            order_id=latest.operation.order.tos_order_id,
+            container_number=latest.operation.order.container_number or None,
+        )
+    if latest is not None and latest.status == DispatchAssignment.CANCELLED:
+        return _action_fields(
+            status="cancelled",
+            summary="Job cancelled",
+            tag=TAG_CANCELLED,
+            order_id=latest.operation.order.tos_order_id,
+            container_number=latest.operation.order.container_number or None,
+        )
+
     finished = next(
         (
             row for row in assignments
-            if row.status in FINISHED_ASSIGNMENT_STATES and row.completed_at
+            if row.status == DispatchAssignment.COMPLETE and row.completed_at
         ),
         None,
     )
@@ -211,14 +299,26 @@ def _active_action(item, assignment):
     order = operation.order
     command = next(iter(assignment.commands.all()), None)
     handoff, role, partner = _handoff_context(item, operation)
-    place = _action_place(operation, handoff)
+    kind = _equipment_kind(item)
+    dest_slot = _destination_code(operation)
+    place = _action_place(operation, handoff, role=role, kind=kind)
     container = order.container_number or None
     command_type = command.command_type if command else None
+    started = (
+        assignment.status == DispatchAssignment.EXECUTING
+        or assignment.started_at is not None
+    )
+    waiting = _is_waiting(command, handoff)
+    stacking = _is_stacking(kind, role, handoff)
     summary, tag = _action_copy(
+        kind=kind,
         command_type=command_type,
-        assignment_status=assignment.status,
+        started=started,
+        waiting=waiting,
+        stacking=stacking,
         container=container,
         place=place,
+        dest_slot=dest_slot,
         partner=partner,
         role=role,
     )
@@ -239,6 +339,15 @@ def _active_action(item, assignment):
     )
 
 
+def _equipment_kind(item):
+    code = (item.equipment_type_code or "").upper()
+    if code in QC_EQUIPMENT_TYPE_CODES:
+        return KIND_QC
+    if code == "RTG":
+        return KIND_RTG
+    return KIND_TT
+
+
 def _handoff_context(item, operation):
     handoffs = list(operation.outgoing_handoffs.all()) + list(
         operation.incoming_handoffs.all(),
@@ -254,54 +363,144 @@ def _handoff_context(item, operation):
     return chosen, None, None
 
 
-def _action_place(operation, handoff):
-    payload = operation.source_payload or {}
-    code = (payload.get("destination_position_code") or "").strip()
-    if code:
-        return code
-    if handoff is not None:
-        return transfer_position_code(handoff) or None
-    return None
+def _destination_code(operation):
+    if operation is None:
+        return None
+    return ((operation.source_payload or {}).get("destination_position_code") or "").strip() or None
 
 
-def _action_copy(*, command_type, assignment_status, container, place, partner, role):
-    """Preliminary operator wording. POL-2 / Rabbid own the final phrases."""
-    container = container or "container"
+def _transfer_place(handoff):
+    """Incoming/outgoing transfer point: slot code if known, else lane code."""
+    if handoff is None:
+        return None
+    # The giver's destination is the transfer slot (QC01-L1.01, BLOCK01-TL.01).
+    # Do not use the receiver's destination: on the truck's quay trip that is
+    # the yard transfer point, the wrong end of the journey.
+    slot = _destination_code(getattr(handoff, "giver_operation", None))
+    if slot:
+        return slot
+    payload = getattr(getattr(handoff, "receiver_operation", None), "source_payload", None) or {}
+    source = (payload.get("source_position_code") or "").strip()
+    if source:
+        return source
+    return transfer_position_code(handoff) or None
+
+
+def _action_place(operation, handoff, *, role, kind):
+    if _is_stacking(kind, role, handoff):
+        return _destination_code(operation)
+    if role in {Handoff.RECEIVER, Handoff.GIVER}:
+        return _transfer_place(handoff) or (
+            _destination_code(operation) if role == Handoff.GIVER else None
+        )
+    return _destination_code(operation)
+
+
+def _is_waiting(command, handoff):
+    """True only when a wait receipt exists and the hand-off is still pending."""
+    if command is None or handoff is None or handoff.status != Handoff.PENDING:
+        return False
+    return any(
+        receipt.event in WAIT_RECEIPT_EVENTS
+        for receipt in command.result_receipts.all()
+    )
+
+
+def _is_stacking(kind, role, handoff):
+    return (
+        kind == KIND_RTG
+        and role == Handoff.RECEIVER
+        and handoff is not None
+        and handoff.status == Handoff.TRANSFERRED
+    )
+
+
+def _action_copy(
+    *,
+    kind,
+    command_type,
+    started,
+    waiting,
+    stacking,
+    container,
+    place,
+    dest_slot,
+    partner,
+    role,
+):
+    """Operator wording for tag and summary (POL-2 SME review)."""
+    box = container or "the container"
+    if waiting:
+        where = f" at {place}" if place else ""
+        if partner:
+            return f"Waiting for {partner}{where}", TAG_WAITING
+        return (f"Waiting{where}" if where else "Waiting"), TAG_WAITING
+
     if command_type == "qc_discharge":
-        return f"Hoisting {container} off the vessel", TAG_DISCHARGING
+        if not started:
+            return f"Assigned to discharge {box}", TAG_ASSIGNED
+        return f"Discharging {box} from the vessel", TAG_DISCHARGING
     if command_type == "qc_load":
-        return f"Lowering {container} onto the vessel", TAG_LOADING
+        if not started:
+            return f"Assigned to load {box}", TAG_ASSIGNED
+        return f"Loading {box} onto the vessel", TAG_LOADING
     if command_type == "assign_handoff":
         if role == Handoff.GIVER and partner:
             where = f" at {place}" if place else ""
-            return f"Handing {container} to {partner}{where}", TAG_HANDOFF
+            return f"Handing over {box} to {partner}{where}", TAG_HANDOFF
         if role == Handoff.RECEIVER and partner:
             where = f" at {place}" if place else ""
-            return f"Receiving {container} from {partner}{where}", TAG_HANDOFF
-        return f"Hand-off of {container}", TAG_HANDOFF
-    if command_type == "execute_order_leg" or command_type is None:
+            return f"Receiving {box} from {partner}{where}", TAG_HANDOFF
+        return f"Hand-off: {box}", TAG_HANDOFF
+
+    if kind == KIND_RTG:
+        if stacking:
+            slot = dest_slot or place
+            if slot:
+                return f"Stacking {box} in {slot}", TAG_STACKING
+            return f"Stacking {box}", TAG_STACKING
         if role == Handoff.RECEIVER and partner:
             destination = f" to {place}" if place else ""
             return (
-                f"Driving{destination} to receive {container} from {partner}",
-                TAG_DRIVING,
+                f"Moving{destination} to receive {box} from {partner}",
+                TAG_MOVING,
             )
-        if role == Handoff.GIVER and partner:
-            destination = f" to {place}" if place else ""
-            return (
-                f"Driving{destination} to hand {container} to {partner}",
-                TAG_DRIVING,
-            )
-        if place and container != "container":
-            return f"Driving to {place} with {container}", TAG_DRIVING
         if place:
-            return f"Driving to {place}", TAG_DRIVING
-        if assignment_status == DispatchAssignment.ASSIGNED:
-            return "Assigned", TAG_ASSIGNED
-        return "Working", TAG_DRIVING
+            return f"Moving to {place}", TAG_MOVING
+        if partner:
+            return f"Assigned to collect {box} from {partner}", TAG_ASSIGNED
+        if not started:
+            return f"Assigned to collect {box}", TAG_ASSIGNED
+        return _working_line(box, place)
+
+    if role == Handoff.RECEIVER and partner:
+        destination = f" to {place}" if place else ""
+        return (
+            f"Driving{destination} to receive {box} from {partner}",
+            TAG_DRIVING,
+        )
+    if role == Handoff.GIVER and partner:
+        destination = f" to {place}" if place else ""
+        return (
+            f"Driving{destination} to hand over {box} to {partner}",
+            TAG_DRIVING,
+        )
+    if place and container:
+        return f"Driving to {place} with {box}", TAG_DRIVING
     if place:
-        return f"{command_type} to {place}", command_type
-    return command_type or "Working", command_type or TAG_ASSIGNED
+        return f"Driving to {place}", TAG_DRIVING
+    if not started:
+        if partner:
+            return f"Assigned to collect {box} from {partner}", TAG_ASSIGNED
+        return f"Assigned to collect {box}", TAG_ASSIGNED
+    return _working_line(box, place)
+
+
+def _working_line(box, place):
+    """Last-resort wording. Never include raw command names."""
+    if place:
+        return f"Working on {box} to {place}", TAG_WORKING
+    return f"Working on {box}", TAG_WORKING
 
 
 def _action_fields(

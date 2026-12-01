@@ -7,6 +7,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import connection
 from django.http import HttpResponseNotModified, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.views.decorators.http import require_GET
 from django.utils import timezone
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
@@ -136,9 +137,18 @@ def equipment_console(request):
 
 
 @login_required
+@require_GET
 def equipment_live(request):
     """POL-1: JSON snapshot of the CHE fleet for the equipment console poll."""
     site_id = request.GET.get("site_id", "").strip()
+    if site_id:
+        try:
+            site_id = int(site_id)
+        except (TypeError, ValueError):
+            return JsonResponse(
+                {"error": "site_id must be a number."},
+                status=400,
+            )
     payload, etag = build_live_equipment_payload(site_id=site_id or None)
     if if_none_match(request, etag):
         response = HttpResponseNotModified()
