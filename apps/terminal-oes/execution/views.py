@@ -5,7 +5,7 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import connection
-from django.http import JsonResponse
+from django.http import HttpResponseNotModified, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from rest_framework import mixins, status, viewsets
@@ -44,6 +44,7 @@ from .services.dispatch import (
     live_leg_session_running,
     order_has_live_leg,
 )
+from .services.live_equipment import build_live_equipment_payload, if_none_match
 from .services.simulations import (
     bootstrap_document,
     claim_next_session,
@@ -132,6 +133,20 @@ def equipment_console(request):
         "site_id": site_id,
         "site_options": site_options,
     })
+
+
+@login_required
+def equipment_live(request):
+    """POL-1: JSON snapshot of the CHE fleet for the equipment console poll."""
+    site_id = request.GET.get("site_id", "").strip()
+    payload, etag = build_live_equipment_payload(site_id=site_id or None)
+    if if_none_match(request, etag):
+        response = HttpResponseNotModified()
+    else:
+        response = JsonResponse(payload)
+    response["ETag"] = etag
+    response["Cache-Control"] = "private, no-cache"
+    return response
 
 
 @login_required
