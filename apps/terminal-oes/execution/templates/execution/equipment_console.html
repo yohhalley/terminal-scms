@@ -1,4 +1,5 @@
 {% extends "execution/base.html" %}
+{% load terminal_time_tags %}
 {% block title %}Equipment | Terminal OES{% endblock %}
 {% block head %}
 <style>
@@ -76,6 +77,7 @@
   details { margin-top: 15px; border-top: 1px solid var(--line); padding-top: 12px; }
   summary { cursor: pointer; font-weight: 650; }
   pre { max-height: 220px; overflow: auto; padding: 9px; white-space: pre-wrap; word-break: break-word; background: #f1f4f2; font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .zone-note { margin: 0 0 4px; font-size: 12px; }
   .empty-state { padding: 40px 18px; color: var(--muted); text-align: center; }
   @media (max-width: 1180px) {
     .console-grid { grid-template-columns: 260px 1fr; }
@@ -157,9 +159,10 @@
           <div class="fact"><span>Source</span><strong>{{ selected.get_state_source_display }}</strong></div>
           <div class="fact"><span>Device link</span><strong>{% if selected.device_connected and selected.data_valid %}Connected{% else %}Disconnected{% endif %}</strong></div>
           <div class="fact"><span>Session</span><strong>{{ selected.simulation_session_id|default:"—" }}</strong></div>
-          <div class="fact"><span>Last seen</span><strong>{{ selected.last_seen_at|date:"Y-m-d H:i:s" }} UTC</strong></div>
+          <div class="fact"><span>Last seen</span><strong data-field="last-seen">{{ selected.last_seen_at|terminal_time:selected.site }}</strong></div>
         </div>
-        {% if selected.manual_override_at %}<p class="muted">Override {{ selected.manual_override_at|date:"Y-m-d H:i:s" }} UTC · {{ selected.manual_override_by }}</p>{% endif %}
+        {% if selected.manual_override_at %}<p class="muted">Override <span data-field="manual-override-at">{{ selected.manual_override_at|terminal_time:selected.site }}</span> · {{ selected.manual_override_by }}</p>{% endif %}
+        <p class="muted zone-note" data-field="zone-note">{{ selected.site|terminal_zone_note }}</p>
         <details><summary>Raw telemetry</summary><pre>{{ selected.raw_state }}</pre></details>
       </div>
 
