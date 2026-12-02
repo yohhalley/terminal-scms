@@ -204,8 +204,9 @@ Determinism: auto ids restart at 1, Enterprise/Site ids are uuid5 under the
 fixed namespace `7c0e5b1a-6d1e-4c55-9a2b-0000000000c6`, and extra container
 serials and weights come from `random.Random(SEED)` (default `1`). Weights
 follow D-077: the seeded full (FCL) imports draw 10–25 t in 100 kg steps; an
-empty box would get its tare (about 2 t for a 20', 4 t for a 40') without an RNG
-draw (`import_v1.default_weight_kg`). Yard slots
+empty box would get its tare (about 2 t for a 20', 4 t for a 40' and 4 t for a
+45': D-077 names no 45' tare, so it uses the 40' value) without an RNG draw
+(`import_v1.default_weight_kg`, `import_v1.EMPTY_WEIGHT_KG`). Yard slots
 are drawn at InOperation by discharge planning with its own seeded RNG, so the
 same visit gets the same slots on a rerun (D-016).
 

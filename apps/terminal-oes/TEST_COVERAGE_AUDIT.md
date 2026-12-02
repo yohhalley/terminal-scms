@@ -19,6 +19,13 @@ Covered contracts:
   NDEATH invalidation, dispatch blocking, and isolation between Sites that reuse
   local Location and CHE IDs.
 
+POL-8 (2026-12-01) adds `execution/test_pol8_terminal_time.py`: the equipment
+console's "Last seen" and override times in the terminal zone read from
+`SiteProjection.snapshot_payload["location"]["timezone"]` (Europe/Madrid across
+the autumn fall-back, with the UTC offset in the label), the labelled UTC
+fallback when the snapshot has no valid zone, and `—` with no zone for a
+missing time. No contract or model change.
+
 TCL-006 (2026-10-27) adds `execution/test_scenario_reset.py` (12 tests), which
 replays the real MiniTOS `import_v1` events from
 `execution/fixtures/scenario_import_v1_events.json` with the snapshot HTTP fetch
