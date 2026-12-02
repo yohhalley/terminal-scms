@@ -46,7 +46,7 @@
     // edge needs more room than it does around a drawn layout; viewPadding() adds more when the
     // view is so close that the icons are drawn at real size.
     const FALLBACK_PADDING_PX = 56;
-    const LABEL_CLEARANCE_PX = 20;
+    const LABEL_CLEARANCE_PX = 24;
     const EARTH_CIRCUMFERENCE_M = 40075016.686;
     const MERCATOR_MAX_LAT = 85.051129;
     const MAPLIBRE_TILE_SIZE = 512;
@@ -446,7 +446,7 @@
 
     // Padding of the view: PADDING_PX around a drawn layout. With no layout the CHEs are at the edge,
     // so leave room for the biggest icon's selection halo (0.62 x icon + 5) or name label
-    // (0.62 x icon + 12, text about 8 px tall), at least FALLBACK_PADDING_PX, at most a third of the canvas.
+    // (0.62 x icon + 12 to its centre, text about 12 px with a 3 px outline), at least FALLBACK_PADDING_PX, at most a third of the canvas.
     function viewPadding(layout, ches, bounds, width, height) {
         if (!isEmptyLayout(layout)) return PADDING_PX;
         const first = createProjection(bounds, width, height, FALLBACK_PADDING_PX);

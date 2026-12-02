@@ -249,10 +249,10 @@ test("the console falls back to the CHE view (data-layout none, fallback grid) f
 });
 
 // The tallest thing above a CHE centre: the selected halo (0.62 x icon + 5) or the selected name label
-// (0.62 x icon + 12 up to the label's centre, and about 7 px of text above that).
+// (0.62 x icon + 12 up to the label centre; the text is about 12 px tall with a 3 px outline, so 9 px above that).
 function clearanceAbove(point) {
     const size = layoutModule.iconSize(point.kind, point.scale);
-    return size * 0.62 + 12 + 7;
+    return size * 0.62 + 12 + 9;
 }
 
 function noLayoutScene(width, height, ches, selectedId, extra = {}) {
