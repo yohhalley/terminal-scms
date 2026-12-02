@@ -70,6 +70,43 @@ class VesselSlotDischargeKeyTests(SimpleTestCase):
         self.assertGreater(vessel_slot_discharge_key(placeholder), vessel_slot_discharge_key(slot(1, 1, 2)))
         self.assertGreater(vessel_slot_discharge_key(None), vessel_slot_discharge_key(slot(1, 1, 2)))
 
+    def test_starboard_side_alongside_reverses_the_row_rank_in_the_key(self):
+        slots = [slot(33, 1, 4), slot(33, 2, 82), slot(33, 1, 84), slot(33, 4, 84), slot(33, 2, 6), slot(33, 6, 82)]
+        ordered = [
+            item.logical_address['stow']
+            for item in sorted(slots, key=lambda item: vessel_slot_discharge_key(item, SIDE_STARBOARD))
+        ]
+        self.assertEqual(ordered, ['0330184', '0330484', '0330282', '0330682', '0330206', '0330104'])
+
+    def test_six_digit_stow_matches_the_seven_digit_form(self):
+        six = OperationalPosition(logical_address={'stow': '330686'})
+        seven = OperationalPosition(logical_address={'stow': '0330686'})
+        self.assertEqual(vessel_slot_discharge_key(six), vessel_slot_discharge_key(seven))
+        self.assertEqual(vessel_slot_discharge_key(six), vessel_slot_discharge_key(slot(33, 6, 86)))
+
+    def test_malformed_stow_and_tier_sort_as_placeholders(self):
+        bad_stow = OperationalPosition(code='bad-stow', logical_address={'stow': '03306AB'})
+        bad_tier = OperationalPosition(code='bad-tier', logical_address={'bay': 33, 'row': 6, 'tier': '8x'})
+        placeholder = OperationalPosition(logical_address={'stow': None})
+        real = slot(33, 6, 86)
+        with self.assertLogs('minitos_core.services.discharge_planning', level='WARNING') as logs:
+            self.assertEqual(vessel_slot_discharge_key(bad_stow), vessel_slot_discharge_key(placeholder))
+            self.assertEqual(vessel_slot_discharge_key(bad_tier), vessel_slot_discharge_key(placeholder))
+            self.assertGreater(vessel_slot_discharge_key(bad_stow), vessel_slot_discharge_key(real))
+        self.assertEqual(len(logs.output), 3)
+        # A non-dict address is treated as a placeholder, not an error.
+        listed = OperationalPosition(logical_address=['0330686'])
+        self.assertEqual(vessel_slot_discharge_key(listed), vessel_slot_discharge_key(placeholder))
+
+    def test_equal_keys_for_the_same_stowage(self):
+        self.assertEqual(vessel_slot_discharge_key(slot(33, 6, 86)), vessel_slot_discharge_key(slot(33, 6, 86)))
+
+    def test_multi_bay_clears_a_tier_across_bays_before_the_tier_below(self):
+        # Current BL-34a key: bay is a tie-break only (not BL-66a, bay first).
+        slots = [slot(1, 6, 86), slot(3, 6, 86), slot(5, 6, 86), slot(1, 2, 84), slot(3, 2, 84)]
+        ordered = [item.logical_address['stow'] for item in sorted(slots, key=vessel_slot_discharge_key)]
+        self.assertEqual(ordered, ['0010686', '0030686', '0050686', '0010284', '0030284'])
+
 
 class DischargeSequenceTestBase(TestCase):
     containers = 3
@@ -118,6 +155,31 @@ class ThreeBoxDischargeTests(DischargeSequenceTestBase):
         run_step('import_v1', 'visit-in-operation')
         released = [run_step('import_v1', 'release-discharge') for _ in range(3)]
         self.assertEqual([self.stow_of(order) for order in released], ['0330686', '0330684', '0330682'])
+
+    def test_replan_after_cancelling_the_top_box_keeps_it_first(self):
+        """BL-66b S1: a re-plan used to append the new order, so the boxes
+        under the cancelled top box would be released first."""
+        self.visit.status = CarrierVisit.IN_OPERATION
+        self.visit.save()
+        top, middle, bottom = self.planned_orders()
+        self.assertEqual([self.stow_of(order) for order in (top, middle, bottom)],
+                         ['0330686', '0330684', '0330682'])
+        original_priorities = (top.priority, middle.priority, bottom.priority)
+
+        top.status = Order.CANCELLED
+        top.save(update_fields=['status'])
+
+        planned = plan_visit_discharge(self.visit)
+        self.assertEqual([item.created for item in planned], [True, False, False])
+        orders = self.planned_orders()
+        live = [order for order in orders if order.status != Order.CANCELLED]
+        self.assertEqual([self.stow_of(order) for order in live], ['0330686', '0330684', '0330682'])
+        self.assertEqual(live[0].status, Order.PLANNED)
+        self.assertNotEqual(live[0].pk, top.pk)
+        self.assertEqual([order.priority for order in live], list(original_priorities))
+        self.assertEqual([self.stow_of(order) for order in Order.objects.filter(
+            container_number__ib_carrier=self.visit, order_type=Order.MOVE_IN, status=Order.PLANNED,
+        ).order_by('priority', 'pk')], ['0330686', '0330684', '0330682'])
 
 
 class MultiRowDischargeTests(DischargeSequenceTestBase):
@@ -182,3 +244,70 @@ class MultiRowDischargeTests(DischargeSequenceTestBase):
         run_step('import_v1', 'visit-in-operation')
         released = [run_step('import_v1', 'release-discharge') for _ in self.EXPECTED]
         self.assertEqual([self.stow_of(order) for order in released], list(self.EXPECTED))
+
+
+class EqualKeyTieBreakTests(DischargeSequenceTestBase):
+    containers = 2
+
+    def test_same_stowage_breaks_ties_by_container_visit_pk(self):
+        visits = list(ContainerVisit.objects.filter(ib_carrier=self.visit).order_by('pk'))
+        for container_visit in visits:
+            position = self.vessel_slot(container_visit)
+            position.logical_address = dict(
+                position.logical_address, bay=33, row=6, tier=86, stow='0330686',
+            )
+            position.save(update_fields=['logical_address'])
+        self.assertEqual([cv.pk for cv in discharge_container_visits(self.visit)], [cv.pk for cv in visits])
+        planned = plan_visit_discharge(self.visit)
+        self.assertEqual([item.container_visit.pk for item in planned], [cv.pk for cv in visits])
+        self.assertLess(planned[0].order.priority, planned[1].order.priority)
+
+
+class SharedVesselSlotLookupTests(DischargeSequenceTestBase):
+    """BL-66b S2: the sort and the order origin use the same slot, and prefer
+    a row with real stowage over a leftover placeholder."""
+
+    def _plant_placeholder_ahead_of_the_real_slot(self, container_visit):
+        """A leftover placeholder (lower pk, stow None, code V001.CV<id>) plus
+        a later real BBBRRTT slot. By pk the placeholder comes first; by code
+        the real slot does (``V001.0330686`` < ``V001.CV…``)."""
+        real = self.vessel_slot(container_visit)
+        stowage = dict(real.logical_address)
+        code, name = real.code, real.name
+        layout, asset, axis = real.layout_version, real.asset, real.axis
+        latitude, longitude = real.latitude, real.longitude
+        real.delete()
+        OperationalPosition.objects.create(
+            layout_version=layout, code=f'{self.visit.name}.CV{container_visit.pk}',
+            name=f'{self.visit.name} slot for {container_visit.container_number_id}',
+            position_kind=OperationalPosition.VESSEL_SLOT, asset=asset, axis=axis,
+            latitude=latitude, longitude=longitude,
+            logical_address={
+                'carrier_visit': self.visit.name, 'container_visit_id': container_visit.pk,
+                'stow': None,
+            },
+        )
+        real_slot = OperationalPosition.objects.create(
+            layout_version=layout, code=code, name=name,
+            position_kind=OperationalPosition.VESSEL_SLOT, asset=asset, axis=axis,
+            latitude=latitude, longitude=longitude, logical_address=stowage,
+        )
+        placeholder = OperationalPosition.objects.get(code=f'{self.visit.name}.CV{container_visit.pk}')
+        self.assertLess(placeholder.pk, real_slot.pk)
+        self.assertLess(real_slot.code, placeholder.code)
+        return placeholder, real_slot
+
+    def test_sort_and_order_origin_prefer_the_real_slot(self):
+        # The top box of the 3-box stack (tier 86) is the one that would sort
+        # last if the leftover placeholder were used.
+        top = ContainerVisit.objects.filter(ib_carrier=self.visit).order_by('pk').last()
+        _placeholder, real_slot = self._plant_placeholder_ahead_of_the_real_slot(top)
+
+        sequence = discharge_container_visits(self.visit)
+        self.assertEqual(sequence[0].pk, top.pk)
+
+        planned = plan_visit_discharge(self.visit)
+        top_plan = next(item for item in planned if item.container_visit.pk == top.pk)
+        self.assertEqual(top_plan.order.from_position_id, real_slot.pk)
+        self.assertEqual(top_plan.order.from_position.logical_address['stow'], '0330686')
+        self.assertEqual(planned[0].container_visit.pk, top.pk)

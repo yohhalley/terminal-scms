@@ -130,13 +130,20 @@ def is_deck_tier(tier):
     return int(tier) >= DECK_FIRST_TIER
 
 
+def _slot_address(slot):
+    """``logical_address`` as a dict, or ``{}`` if it is missing or not a dict
+    (a list would otherwise raise on ``.get``)."""
+    address = getattr(slot, 'logical_address', None)
+    return address if isinstance(address, dict) else {}
+
+
 def _slot_bay_row_tier(slot):
     """(bay, row, tier) of a vessel slot, from its logical address (the
     ``bay``/``row``/``tier`` keys, or the BBBRRTT ``stow`` string); None for a
     placeholder slot with no stowage."""
     if slot is None:
         return None
-    address = slot.logical_address or {}
+    address = _slot_address(slot)
     try:
         if all(address.get(key) is not None for key in ('bay', 'row', 'tier')):
             return int(address['bay']), int(address['row']), int(address['tier'])
@@ -144,8 +151,18 @@ def _slot_bay_row_tier(slot):
         if len(stow) in (6, 7) and stow.isdigit():
             return int(stow[:-4]), int(stow[-4:-2]), int(stow[-2:])
     except (TypeError, ValueError):
+        _warn_unreadable_stowage(slot, address)
         return None
+    if address.get('stow') or any(address.get(key) is not None for key in ('bay', 'row', 'tier')):
+        _warn_unreadable_stowage(slot, address)
     return None
+
+
+def _warn_unreadable_stowage(slot, address):
+    logger.warning(
+        'Vessel slot %s has unreadable stowage %r; sorting it last (BL-34a).',
+        getattr(slot, 'code', None), address,
+    )
 
 
 def vessel_slot_discharge_key(slot, side_alongside=DEFAULT_SIDE_ALONGSIDE):
@@ -166,20 +183,36 @@ def vessel_slot_discharge_key(slot, side_alongside=DEFAULT_SIDE_ALONGSIDE):
     return (0, 0 if is_deck_tier(tier) else 1, -tier, row_distance_from_quay(row, side_alongside), bay)
 
 
-def _vessel_slots_by_container(visit, container_visits):
-    """Vessel slot (OperationalPosition) per container visit pk, from the
-    terminal's current layout (the slot ``_vessel_slot`` will use)."""
-    layout = visit.location.layout_versions.filter(is_current=True).first() if visit.location_id else None
-    if layout is None:
+def _preferred_vessel_slot(slots):
+    """One vessel slot from ``slots``, preferring a row with real stowage
+    (``_slot_bay_row_tier``); lowest pk wins a tie. Used by both the
+    discharge sort and the order origin (BL-66b S2)."""
+    slots = list(slots)
+    if not slots:
+        return None
+    with_stowage = [slot for slot in slots if _slot_bay_row_tier(slot) is not None]
+    return min(with_stowage or slots, key=lambda slot: slot.pk)
+
+
+def _vessel_slots_for_ids(layout, container_visit_ids):
+    """Preferred vessel slot per container-visit pk on ``layout``."""
+    if layout is None or not container_visit_ids:
         return {}
     slots = OperationalPosition.objects.filter(
         layout_version=layout, position_kind=OperationalPosition.VESSEL_SLOT,
-        logical_address__container_visit_id__in=[cv.pk for cv in container_visits],
-    ).order_by('pk')
-    by_container = {}
+        logical_address__container_visit_id__in=list(container_visit_ids),
+    )
+    grouped = {}
     for slot in slots:
-        by_container.setdefault((slot.logical_address or {}).get('container_visit_id'), slot)
-    return by_container
+        grouped.setdefault(_slot_address(slot).get('container_visit_id'), []).append(slot)
+    return {pk: _preferred_vessel_slot(group) for pk, group in grouped.items()}
+
+
+def _vessel_slots_by_container(visit, container_visits):
+    """Vessel slot (OperationalPosition) per container visit pk, from the
+    terminal's current layout (the same slot ``_vessel_slot`` will use)."""
+    layout = visit.location.layout_versions.filter(is_current=True).first() if visit.location_id else None
+    return _vessel_slots_for_ids(layout, [cv.pk for cv in container_visits])
 
 
 def discharge_container_visits(visit):
@@ -283,10 +316,7 @@ def _vessel_slot(visit, layout, qc_interface, qc_position, container_visit):
     import_v1 or a future stowage import. Only if none exists does it
     fall back to a placeholder at the QC lane with ``stow: None``.
     """
-    slot = OperationalPosition.objects.filter(
-        layout_version=layout, position_kind=OperationalPosition.VESSEL_SLOT,
-        logical_address__container_visit_id=container_visit.pk,
-    ).first()
+    slot = _vessel_slots_for_ids(layout, [container_visit.pk]).get(container_visit.pk)
     if slot is not None:
         return slot
     code = f'{visit.name}.CV{container_visit.pk}'
@@ -416,13 +446,52 @@ def _choose_slots(visit, grid, free, pending, rng):
         _no_free_slot(visit, grid, needed, available, detail=detail)
 
 
+# Live orders whose priority can still change on a re-plan. RELEASED and
+# IN_PROGRESS have already been sent to OES, so they keep the priority they
+# were released with.
+REPLANABLE_ORDER_STATUSES = (Order.DRAFT, Order.PLANNED)
+# Adopted / still-active orders of the visit, including ones already released.
+LIVE_ORDER_STATUSES = REPLANABLE_ORDER_STATUSES + (Order.RELEASED, Order.IN_PROGRESS)
+
+
+def _recompute_live_priorities(visit):
+    """Set PLANNED/DRAFT discharge-order priorities from the stowage sequence
+    (``vessel_slot_discharge_key``). BL-66b S1: a re-plan used to append, so
+    a cancelled top box went after the boxes under it.
+
+    RELEASED and IN_PROGRESS keep their priority (OES already has it) but
+    still take a place in the sequence, so a new order is numbered around
+    them. CANCELLED, FAILED and COMPLETE are ignored.
+    """
+    orders = list(
+        Order.objects.filter(
+            container_number__ib_carrier=visit, order_type=Order.MOVE_IN,
+            status__in=LIVE_ORDER_STATUSES,
+        ).select_related('from_position', 'container_number')
+    )
+    orders.sort(key=lambda order: (
+        vessel_slot_discharge_key(order.from_position),
+        order.container_number_id or 0,
+        order.pk,
+    ))
+    for index, order in enumerate(orders):
+        if order.status not in REPLANABLE_ORDER_STATUSES:
+            continue
+        priority = min(FIRST_PRIORITY + index, 999)
+        if order.priority != priority:
+            order.priority = priority
+            order.save(update_fields=['priority'])
+
+
 @transaction.atomic
 def plan_visit_discharge(visit, rng=None):
     """Create (or adopt) the discharge order of every container on ``visit``.
 
     Returns a list of PlannedDischarge, one per discharge container, in
-    discharge sequence (BL-34a: ``vessel_slot_discharge_key``); new orders
-    get rising priorities in that sequence. Raises DischargePlanningError (nothing is written)
+    discharge sequence (BL-34a: ``vessel_slot_discharge_key``). New and still-
+    PLANNED orders get priorities recomputed in that sequence (BL-66b S1), so
+    a cancelled top box that is planned again stays first, rather than being
+    appended after the boxes under it. Raises DischargePlanningError (nothing is written)
     if any container cannot be planned.
     """
     visit = CarrierVisit.objects.select_for_update().get(pk=visit.pk)
@@ -490,6 +559,15 @@ def plan_visit_discharge(visit, rng=None):
         order.status = Order.PLANNED
         order.save(update_fields=['status'])
         created[container_visit.pk] = order
+
+    # BL-66b S1: number every live PLANNED/DRAFT order by stowage, including
+    # the ones just created and any still-PLANNED neighbours. The first-pass
+    # next_priority + index above would append after cancelled rows.
+    _recompute_live_priorities(visit)
+    for order in created.values():
+        order.refresh_from_db(fields=['priority'])
+    for result in results:
+        result.order.refresh_from_db(fields=['priority'])
 
     by_container = {result.container_visit.pk: result for result in results}
     ordered = []

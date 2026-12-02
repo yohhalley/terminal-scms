@@ -328,6 +328,8 @@ def snapshot_lane_code(site, position_id):
     else through ``interface_positions`` -> ``transfer_interfaces``."""
     if position_id is None:
         return None
+    # Linear scan per command: fine for import_v1 (a few hundred rows). Cache
+    # per Site revision if layouts grow (GD review of #68, N3).
     layout = (site.snapshot_payload or {}).get("layout") or {}
     position = next(
         (row for row in layout.get("operational_positions") or ()
