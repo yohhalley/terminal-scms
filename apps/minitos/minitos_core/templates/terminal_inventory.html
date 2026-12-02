@@ -1,0 +1,104 @@
+{% load static %}<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Inventory - {{ location.name }} - MiniTOS</title>
+    {# POL-7 UI (D-099, D-100). Rows and times match static/inventory_page.js, which keeps the page live. #}
+    <style>
+        * { box-sizing: border-box; }
+        [hidden] { display: none !important; }
+        :root { --ink: #17333a; --muted: #66777c; --line: #d9e1e3; --paper: #f4f7f7; --accent: #e85d2a; --teal: #0f766e; }
+        body { margin: 0; min-height: 100vh; color: var(--ink); background: var(--paper); font-family: Inter, "Segoe UI", sans-serif; }
+        .topbar { height: 60px; display: flex; align-items: center; gap: 12px; padding: 0 24px; background: #fff; border-bottom: 1px solid var(--line); }
+        .topbar strong { margin-right: auto; font-size: 18px; }
+        .topbar strong span { color: var(--muted); font-size: 13px; font-weight: 600; }
+        .button { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 8px 13px; border: 1px solid var(--line); border-radius: 5px; color: var(--ink); background: #fff; font: inherit; font-size: 13px; font-weight: 650; text-decoration: none; cursor: pointer; }
+        .button:hover { color: var(--accent); border-color: var(--accent); }
+        .button.disabled, .button[aria-disabled="true"] { color: #9aa8ab; border-color: var(--line); cursor: default; pointer-events: none; }
+        main { width: min(1280px, calc(100% - 40px)); margin: 30px auto; }
+        h1 { margin: 0; font-size: 24px; letter-spacing: 0; }
+        .heading { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 10px; }
+        .heading p { margin: 5px 0 0; color: var(--muted); font-size: 13px; }
+        .live-status { margin: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+        .connection-lost { margin: 14px 0 0; padding: 10px 14px; border: 1px solid #f3b4a7; border-radius: 6px; color: #b42318; background: #fef3f2; font-size: 13px; font-weight: 650; }
+        .toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin: 18px 0 12px; }
+        .tabs { display: flex; gap: 4px; padding: 4px; border: 1px solid var(--line); border-radius: 7px; background: #fff; }
+        .tab { display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: 5px; color: var(--ink); font-size: 13px; font-weight: 650; text-decoration: none; }
+        .tab:hover { color: var(--accent); background: #fdf1ec; }
+        .tab.active { color: var(--teal); background: #eff9f7; box-shadow: inset 0 -2px var(--teal); }
+        .tab .count { min-width: 22px; padding: 1px 7px; border-radius: 10px; color: var(--muted); background: #edf2f2; font-size: 11px; font-weight: 750; text-align: center; font-variant-numeric: tabular-nums; }
+        .tab.active .count { color: #fff; background: var(--teal); }
+        .tab .window { color: var(--muted); font-size: 11px; font-weight: 600; }
+        .search { display: flex; align-items: center; gap: 6px; }
+        .search input { width: 240px; min-height: 36px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 5px; color: var(--ink); background: #fff; font: inherit; font-size: 13px; }
+        .search input:focus { outline: 2px solid #99d5cf; border-color: var(--teal); }
+        table { width: 100%; border-collapse: collapse; border: 1px solid var(--line); border-radius: 6px; background: #fff; font-size: 13px; }
+        th { padding: 10px 12px; color: var(--muted); background: #edf2f2; font-size: 11px; font-weight: 750; text-align: left; text-transform: uppercase; white-space: nowrap; }
+        td { padding: 10px 12px; border-top: 1px solid var(--line); vertical-align: top; }
+        .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; }
+        .sub { display: block; margin-top: 2px; color: var(--muted); font-size: 11px; }
+        .zone { display: block; color: var(--muted); font-size: 11px; }
+        .time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+        .iso { border-bottom: 1px dotted var(--muted); cursor: help; }
+        .pill { display: inline-block; margin-left: 2px; padding: 1px 6px; border-radius: 9px; font-size: 10px; font-weight: 750; text-transform: uppercase; vertical-align: 1px; }
+        .pill-reefer { color: #1d4ed8; background: #e8effd; }
+        .pill-oog { color: #9a3412; background: #fdeee4; }
+        .status { display: inline-block; padding: 2px 9px; border-radius: 11px; color: var(--ink); background: #edf2f2; font-size: 12px; font-weight: 650; white-space: nowrap; }
+        .status-preadvised { color: #5b21b6; background: #f1ebfd; }
+        .status-arrived { color: #1d4ed8; background: #e8effd; }
+        .status-atqc, .status-onequipment { color: #9a3412; background: #fdeee4; }
+        .status-atyard { color: var(--teal); background: #e3f4f1; }
+        .status-departed, .status-completed { color: #475467; background: #eef0f3; }
+        .empty { padding: 50px 20px; color: var(--muted); text-align: center; }
+        .pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; color: var(--muted); font-size: 13px; }
+        .pager .buttons { display: flex; gap: 8px; }
+        @media (max-width: 900px) { main { width: calc(100% - 20px); } table { display: block; overflow-x: auto; } .search input { width: 100%; } }
+    </style>
+</head>
+<body>
+    {# POL-8 (#80) brings the shared _demo_nav.html header; this page joins it in a small follow-up once #80 and #89 are merged. #}
+    <header class="topbar">
+        <strong>MiniTOS <span>· {{ location.name }}</span></strong>
+        <a class="button" href="{% url 'terminal_browser' %}">Terminal browser</a>
+        <a class="button" href="{% url 'berth_plan' location.id %}">Berth plan</a>
+    </header>
+    <main data-inventory-page data-url="{% url 'terminal_inventory_json' location.id %}" data-zone="{{ zone_name }}" data-interval-ms="{{ poll_interval_ms }}">
+        <div class="heading">
+            <div>
+                <h1>Inventory</h1>
+                <p>{{ location.name }} · times in <span data-field="timezone">{{ zone_name }}</span> (terminal local time, UTC offset shown per time) · read-only</p>
+            </div>
+            <p class="live-status" data-inventory-updated aria-live="polite">{{ updated_stamp }}</p>
+        </div>
+        <p class="connection-lost" data-inventory-connection role="alert" hidden>Connection lost: the inventory could not be refreshed. Retrying every {{ poll_interval_s }} s.</p>
+        <div class="toolbar">
+            <nav class="tabs" aria-label="Inventory tabs">
+                {% for item in tabs %}<a class="tab{% if item.active %} active{% endif %}" data-inventory-tab="{{ item.key }}" href="{{ item.href }}"{% if item.active %} aria-current="page"{% endif %}>{{ item.label }}{% if item.key == 'departed' %} <span class="window" data-departed-window>{{ departed_window_text }}</span>{% endif %} <span class="count" data-count>{{ item.count }}</span></a>{% endfor %}
+            </nav>
+            <form class="search" data-inventory-search method="get" action="" role="search">
+                <input type="hidden" name="tab" value="{{ tab }}">
+                <input type="search" name="q" value="{{ search }}" placeholder="Container number" aria-label="Search container number" autocomplete="off" spellcheck="false">
+                <button class="button" type="submit">Search</button>
+                <a class="button" data-inventory-clear href="{{ clear_href }}"{% if not search %} hidden{% endif %}>Clear</a>
+            </form>
+        </div>
+        <table aria-label="Container inventory" data-inventory-table data-tab="{{ tab }}">
+            <thead>
+                <tr><th scope="col">Container</th><th scope="col">ISO type</th><th scope="col">Category</th><th scope="col">Status</th><th scope="col">Location / CHE</th><th scope="col">Inbound visit</th><th scope="col">Outbound visit</th>{% if is_departed_tab %}<th scope="col">Departed</th>{% endif %}<th scope="col">Last change</th></tr>
+            </thead>
+            <tbody>
+            {% for row in rows %}<tr data-row-key="{{ row.container_visit_id }}"><td class="mono" data-field="container-number">{{ row.container_number|default:missing }}</td><td data-field="iso-type">{% if row.iso_type %}<span class="iso" title="{{ row.iso_type.description }}">{{ row.iso_type.code }}</span>{% if row.iso_type.is_reefer %} <span class="pill pill-reefer" data-flag="reefer">Reefer</span>{% endif %}{% if row.iso_type.is_oog %} <span class="pill pill-oog" data-flag="oog">OOG</span>{% endif %}{% else %}{{ missing }}{% endif %}</td><td data-field="category">{{ row.category.label|default:missing }}</td><td data-field="status"><span class="status {{ row.status_class }}" data-status="{{ row.status }}">{{ row.status_label }}</span></td><td data-field="location">{% if row.yard_slot %}<span class="mono" data-kind="yard">{{ row.yard_slot }}</span>{% elif row.carrying_che %}<span data-kind="che">CHE: {{ row.carrying_che.name }}</span>{% else %}{{ missing }}{% endif %}</td><td data-field="inbound-visit">{% include "_inventory_visit_cell.html" with visit=row.inbound_visit %}</td><td data-field="outbound-visit">{% include "_inventory_visit_cell.html" with visit=row.outbound_visit %}</td>{% if is_departed_tab %}<td class="time" data-field="departed"><span class="time-text">{{ row.departed_display.text }}</span>{% if row.departed_display.zone %} <span class="zone">{{ row.departed_display.zone }}</span>{% endif %}</td>{% endif %}<td class="time" data-field="last-updated"><span class="time-text">{{ row.last_updated_display.text }}</span>{% if row.last_updated_display.zone %} <span class="zone">{{ row.last_updated_display.zone }}</span>{% endif %}</td></tr>{% empty %}<tr class="empty-row"><td colspan="{% if is_departed_tab %}9{% else %}8{% endif %}" class="empty" data-field="empty">{{ empty_text }}</td></tr>{% endfor %}
+            </tbody>
+        </table>
+        <div class="pager">
+            <span data-inventory-summary>{{ summary }}</span>
+            <span class="buttons">
+                <a class="button{% if not prev_href %} disabled{% endif %}" data-page-link="prev"{% if prev_href %} href="{{ prev_href }}"{% else %} aria-disabled="true"{% endif %}>&larr; Previous</a>
+                <a class="button{% if not next_href %} disabled{% endif %}" data-page-link="next"{% if next_href %} href="{{ next_href }}"{% else %} aria-disabled="true"{% endif %}>Next &rarr;</a>
+            </span>
+        </div>
+    </main>
+    <script src="{% static 'inventory_page.js' %}"></script>
+</body>
+</html>
