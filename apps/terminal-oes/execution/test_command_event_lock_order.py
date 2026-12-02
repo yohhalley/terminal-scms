@@ -112,9 +112,11 @@ class OperatorEventVersusDispatchRaceTests(TransactionTestCase):
         def operator_event():
             try:
                 dispatch_holds_the_order.wait(10)
+                # D-049 / D-056 BE-3: after transfer_h1 the box is on the TT, so
+                # a cancel is refused (409). failed is still accepted.
                 responses["event"] = APIClient().post(
                     reverse("equipment-command-event", args=[tt_cmd.pk]),
-                    {"event": "cancelled"}, format="json", HTTP_X_OES_TOKEN=TOKEN,
+                    {"event": "failed", "reason": "operator_abort"}, format="json", HTTP_X_OES_TOKEN=TOKEN,
                 )
             except Exception as exc:  # noqa: BLE001
                 errors["operator_event"] = exc
@@ -131,7 +133,7 @@ class OperatorEventVersusDispatchRaceTests(TransactionTestCase):
         self.assertEqual(errors, {}, errors)
         self.assertEqual(responses["event"].status_code, 200, responses["event"].content)
         self.assertEqual(
-            EquipmentCommand.objects.get(pk=tt_cmd.pk).status, EquipmentCommand.CANCELLED,
+            EquipmentCommand.objects.get(pk=tt_cmd.pk).status, EquipmentCommand.FAILED,
         )
         # The dispatch went first and was not disturbed: the RTG leg is commanded.
         self.assertTrue(

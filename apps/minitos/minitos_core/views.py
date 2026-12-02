@@ -3,6 +3,7 @@ import django_filters
 from django.db import models, transaction
 from django.template import loader
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.views.decorators.http import require_POST, require_safe
 from django.views.decorators.csrf import csrf_exempt
 from django.contrib import messages as django_messages
@@ -58,7 +59,7 @@ from .serializers import (
 )
 from .services.discharge_planning import DischargePlanningError
 from .services.vessel_slots import vessel_slots_for
-from . import demo_display
+from . import demo_display, demo_nav
 from .permissions import IsMESService, IsOESServiceOrAuthenticated
 from . import berth_plan_window
 from .services import (
@@ -88,7 +89,13 @@ def terminal_browser_view(request):
         {'location': location, **terminal_capabilities(request.user, location)}
         for location in accessible_terminals(request.user)
     ]
-    return render(request, 'terminal_browser.html', {'terminals': terminals})
+    return render(request, 'terminal_browser.html', {
+        'terminals': terminals,
+        'demo_nav': demo_nav.demo_nav(
+            request, None, demo_nav.TERMINAL_BROWSER,
+            actions=[('Home', '/', False), ('New Terminal', reverse('terminal_editor_new'), True)],
+        ),
+    })
 
 
 # Backward-compatible view name used by older imports.
@@ -172,9 +179,14 @@ def berth_plan_view(request, location_id):
     for item, equipment_type in zip(equipment_type_data, equipment_types):
         item['fleet_count'] = equipment_type.fleet_count
         item['available_count'] = equipment_type.available_count
+    nav_actions = []
+    if capabilities['can_edit_terminal']:
+        nav_actions.append(('Edit Layout', reverse('terminal_editor', args=[location.pk]), False))
     return render(request, 'berth_plan.html', {
         'location': location,
         **capabilities,
+        'demo_nav': demo_nav.demo_nav(request, location, demo_nav.BERTH_PLAN, actions=nav_actions),
+        'timezone_label': demo_display.current_zone_label(location),
         'berths_data': BerthSegmentSerializer(berths, many=True).data,
         'services_data': CarrierServiceSerializer(services, many=True).data,
         'visits_data': CarrierVisitSerializer(visits, many=True).data,
@@ -247,6 +259,7 @@ def _vessel_visit_rows(location):
 def _render_vessel_visit_panel(request, location, *, error=None, status_code=200):
     return render(request, 'vessel_visit_panel.html', {
         'location': location,
+        'demo_nav': demo_nav.demo_nav(request, location, demo_nav.VESSEL_VISITS),
         'timezone_name': demo_display.display_timezone_name(location),
         'missing': demo_display.MISSING_VALUE,
         'rows': _vessel_visit_rows(location),
@@ -337,6 +350,7 @@ def vessel_visit_discharge_list_view(request, location_id, visit_id):
     )
     return render(request, 'vessel_visit_discharge_list.html', {
         'location': location,
+        'demo_nav': demo_nav.demo_nav(request, location, demo_nav.VESSEL_VISITS),
         'visit': visit,
         'timezone_name': demo_display.display_timezone_name(location),
         'missing': demo_display.MISSING_VALUE,

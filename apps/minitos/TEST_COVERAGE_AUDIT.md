@@ -274,6 +274,15 @@ the UTC fallback), the "Go to visit" list (berth, time, Departed mark), and
 the client helpers that pick that week and grow a 3-minute visit block to a
 readable height while leaving multi-hour visits to scale and keeping the real
 ETA/ETD in the tooltip.
+POL-8 (`test_pol8_nav_time_labels.py`) covers the one demo header on the
+terminal browser, vessel visit panel, discharge list and berth plan (item
+order, the active page, the muted Inventory placeholder until POL-7, muted
+terminal items without a terminal or `can_manage_berth_plan`, the Equipment
+(OES) link from `OES_CONSOLE_URL`/`OES_CONSOLE_PORT`, no broken local nav
+link), and the zone labels with the UTC offset (#54 QA N3: Europe/Madrid across
+the autumn fall-back on the panel, S2 and the admin; negative and half-hour
+offsets; unknown zone falls back to a labelled UTC) with no zone label after a
+missing time (the "- UTC" fix).
 
 Not yet directly covered:
 

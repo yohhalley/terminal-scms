@@ -107,6 +107,8 @@ func _initialize():
 	_test_chain_wrong_handoff_id()
 	_test_no_show_switch_default_on()
 	_test_rtg_rules_and_config()
+	_test_assign_handoff_echoes_h2_lane()
+	_test_bootstrap_block_code_drives_rtg_check()
 	# TCL-034: timing profiles, W2/W3 no-shows, leg stall clock, margins.
 	_test_hold_derived_from_cycle()
 	_test_import_spec_cycle_matches_constants()
@@ -1161,15 +1163,18 @@ func _rtg_metrics(handoff_id := HANDOFF_ID_2) -> Dictionary:
 	}
 
 
-## BE TCL-003a `queue_assign_handoff_dcmd` shape: base envelope (same
+## BE TCL-003a `queue_assign_handoff_dcmd` shape, plus BL-53c / #68
+## Command/TransferPositionCode (the H2 lane). Base envelope (same
 ## AssignmentId as the TT leg) + LegId of the giver leg, visit, number,
-## HandoffId, HandoffRole=giver, CounterpartCheId and TransferPositionId.
+## HandoffId, HandoffRole=giver, CounterpartCheId, TransferPositionId and
+## TransferPositionCode.
 func _assign_metrics(handoff_id := HANDOFF_ID_2) -> Dictionary:
 	return {
 		"Command/Type": "assign_handoff", "Command/OrderId": 41, "Command/LegId": 4102,
 		"Command/ContainerVisitId": 101, "Command/ContainerNumber": "QZXU1234568",
 		"Command/HandoffId": handoff_id, "Command/HandoffRole": "giver",
 		"Command/CounterpartCheId": RTG_ID, "Command/TransferPositionId": 900,
+		"Command/TransferPositionCode": "BLOCK01-TL",
 	}
 
 
@@ -1463,6 +1468,113 @@ func _test_rtg_rules_and_config():
 	var results = _results(simulator)
 	var gap = int(_find(results, "RTG01", "container_dropped")["Sim/TimeMs"]) - int(_find(results, "RTG01", "handoff_completed")["Sim/TimeMs"])
 	_assert(gap == 7000, "Configured RTG hold of 7 s is used (%s ms)" % gap)
+	_free_simulator(simulator)
+
+
+## S1: after assign_handoff, the TT's H2 results echo the H2 lane, not the
+## H1 lane that the TT leg originally carried.
+func _test_assign_handoff_echoes_h2_lane():
+	var simulator = _new_chain_simulator(42, QC_LAT)
+	var qc = _qc_metrics()
+	qc["Command/TransferPositionCode"] = "QC01-L1"
+	var tt = _tt_metrics()
+	tt["Command/TransferPositionCode"] = "QC01-L1"
+	_send(simulator, QC_ID, _command(QC_ID, qc))
+	_send(simulator, TT_ID, _command(TT_ID, tt))
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 3000), "S1 setup: H1 completes")
+	_assert(str(_find(_results(simulator), "TT01", "handoff_completed").get("Work/TransferPositionCode", "")) == "QC01-L1", "Before assign_handoff the TT still echoes the H1 lane")
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_destination_waiting", 3000), "S1 setup: TT waits at the block")
+	_assert(str(_find(_results(simulator), "TT01", "arrived_at_destination").get("Work/TransferPositionCode", "")) == "QC01-L1", "arrived_at_destination still echoes the H1 lane until assign_handoff")
+	_send(simulator, TT_ID, _command(TT_ID, _assign_metrics()))
+	_assert(str(simulator._active_commands[TT_ID].get("transfer_position_code", "")) == "BLOCK01-TL", "assign_handoff stores the H2 lane on the TT leg")
+	_send(simulator, RTG_ID, _command(RTG_ID, _rtg_metrics()))
+	_assert(_run_until(simulator, func(): return simulator._active_commands.is_empty(), 3000), "S1: the chain finishes")
+	var tt_h2: Dictionary = {}
+	var tt_done: Dictionary = {}
+	for item in _results(simulator):
+		if item.device != "TT01":
+			continue
+		if str(item.m["Command/Result/Event"]) == "handoff_completed":
+			tt_h2 = item.m
+		elif str(item.m["Command/Result/Event"]) == "completed":
+			tt_done = item.m
+	_assert(str(tt_h2.get("Command/Result/HandoffId", "")) == HANDOFF_ID_2, "S1 looks at the TT H2 handoff_completed")
+	_assert(str(tt_h2.get("Work/TransferPositionCode", "")) == "BLOCK01-TL", "TT H2 handoff_completed echoes the H2 lane, not QC01-L1")
+	_assert(str(tt_done.get("Work/TransferPositionCode", "")) == "BLOCK01-TL", "TT completed after H2 echoes the H2 lane")
+	_free_simulator(simulator)
+	# An assign that omits the code must not keep echoing the H1 lane.
+	simulator = _new_chain_simulator(42, QC_LAT)
+	qc = _qc_metrics()
+	qc["Command/TransferPositionCode"] = "QC01-L1"
+	tt = _tt_metrics()
+	tt["Command/TransferPositionCode"] = "QC01-L1"
+	_send(simulator, QC_ID, _command(QC_ID, qc))
+	_send(simulator, TT_ID, _command(TT_ID, tt))
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_destination_waiting", 3000), "S1 omit: TT waits at the block")
+	var bare = _assign_metrics()
+	bare.erase("Command/TransferPositionCode")
+	_send(simulator, TT_ID, _command(TT_ID, bare))
+	_assert(not simulator._active_commands[TT_ID].has("transfer_position_code"), "An assign without a lane code clears the H1 code")
+	_send(simulator, RTG_ID, _command(RTG_ID, _rtg_metrics()))
+	_assert(_run_until(simulator, func(): return simulator._active_commands.is_empty(), 3000), "S1 omit: the chain finishes")
+	tt_h2 = {}
+	for item in _results(simulator):
+		if item.device == "TT01" and str(item.m["Command/Result/Event"]) == "handoff_completed":
+			tt_h2 = item.m
+	_assert(str(tt_h2.get("Command/Result/HandoffId", "")) == HANDOFF_ID_2 and not tt_h2.has("Work/TransferPositionCode"), "H2 results omit Work/TransferPositionCode when the assign sent no lane")
+	_free_simulator(simulator)
+
+
+## S2: OES bootstrap-shaped document (simulations.py che_block_codes :45-67,
+## _equipment_snapshot / _frozen_projection :29-86, start_simulation :119,
+## bootstrap_document :239). Only a CHE whose MiniTOS current_asset is a yard
+## block gets equipment_state[].block_code (import_v1: RTG01 -> BLOCK01).
+func _oes_bootstrap_equipment_document() -> Dictionary:
+	return {
+		"schema": "scms.oes.simulation-bootstrap.v1",
+		"projection": {
+			"equipment": {
+				"types": [
+					{"id": 1, "equipment_type": "STS"},
+					{"id": 2, "equipment_type": "TT"},
+					{"id": 3, "equipment_type": "RTG"},
+				],
+				"ches": [
+					{"id": QC_ID, "name": "QC01", "equipment_type_id": 1, "latitude": QC_LAT, "longitude": QC_LON, "powered_on": true, "working": false, "is_available": true, "is_dispatched": false, "is_in_maintenance": false},
+					{"id": TT_ID, "name": "TT01", "equipment_type_id": 2, "latitude": QC_LAT, "longitude": QC_LON, "powered_on": true, "working": false, "is_available": true, "is_dispatched": false, "is_in_maintenance": false},
+					{"id": RTG_ID, "name": "RTG01", "equipment_type_id": 3, "latitude": BLOCK_LAT, "longitude": QC_LON, "powered_on": true, "working": false, "is_available": true, "is_dispatched": false, "is_in_maintenance": false},
+				],
+			},
+		},
+		"equipment_state": [
+			{"tos_che_id": QC_ID, "name": "QC01", "equipment_type_id": 1, "equipment_type_code": "STS", "powered_on": true, "working": false, "is_available": true, "is_dispatched": false, "is_in_maintenance": false, "latitude": QC_LAT, "longitude": QC_LON, "rotation": 0.0, "fuel_level": null, "energy_level": null, "speed_mps": 0.0},
+			{"tos_che_id": TT_ID, "name": "TT01", "equipment_type_id": 2, "equipment_type_code": "TT", "powered_on": true, "working": false, "is_available": true, "is_dispatched": false, "is_in_maintenance": false, "latitude": QC_LAT, "longitude": QC_LON, "rotation": 0.0, "fuel_level": null, "energy_level": null, "speed_mps": 0.0},
+			{"tos_che_id": RTG_ID, "name": "RTG01", "equipment_type_id": 3, "equipment_type_code": "RTG", "powered_on": true, "working": false, "is_available": true, "is_dispatched": false, "is_in_maintenance": false, "latitude": BLOCK_LAT, "longitude": QC_LON, "rotation": 0.0, "fuel_level": null, "energy_level": null, "speed_mps": 0.0, "block_code": "BLOCK01"},
+		],
+	}
+
+
+func _test_bootstrap_block_code_drives_rtg_check():
+	var simulator = _new_simulator(42, QC_LAT)
+	simulator._load_equipment(_oes_bootstrap_equipment_document())
+	_assert(simulator._ches.has(QC_ID) and simulator._ches.has(TT_ID) and simulator._ches.has(RTG_ID), "Bootstrap document loads QC, TT and RTG")
+	_assert(str(simulator._ches[RTG_ID].get("block_code", "")) == "BLOCK01" and str(simulator._ches[RTG_ID].get("equipment_type_code", "")) == "RTG", "RTG merges equipment_state.block_code BLOCK01")
+	_assert(not simulator._ches[QC_ID].has("block_code") and not simulator._ches[TT_ID].has("block_code"), "QC and TT have no block_code")
+	var wrong = _rtg_metrics()
+	wrong["Command/TransferPositionCode"] = "BLOCK02-TL"
+	_send(simulator, RTG_ID, _command(RTG_ID, wrong))
+	_assert(str(_last_result(simulator)["Command/Result/Reason"]) == "rtg_block_mismatch" and str(_last_result(simulator)["Command/Result/Detail"]) == "RTG does not serve block BLOCK02", "Bootstrap BLOCK01 rejects another block's lane")
+	_assert(not simulator._active_commands.has(RTG_ID), "A rejected RTG leg is not kept")
+	_send(simulator, RTG_ID, _command(RTG_ID, _rtg_metrics()))
+	_assert(simulator._active_commands.has(RTG_ID) and str(_last_result(simulator)["Command/Result/Event"]) != "failed", "Bootstrap BLOCK01 accepts BLOCK01-TL")
+	var qc = _qc_metrics()
+	qc["Command/TransferPositionCode"] = "BLOCK02-TL"
+	_send(simulator, QC_ID, _command(QC_ID, qc))
+	_assert(simulator._active_commands.has(QC_ID) and str(_last_result(simulator).get("Command/Result/Reason", "")) != "rtg_block_mismatch", "A QC is unaffected by the RTG block check")
+	var tt = _tt_metrics()
+	tt["Command/TransferPositionCode"] = "BLOCK02-TL"
+	_send(simulator, TT_ID, _command(TT_ID, tt))
+	_assert(simulator._active_commands.has(TT_ID) and str(_last_result(simulator).get("Command/Result/Reason", "")) != "rtg_block_mismatch", "A TT is unaffected by the RTG block check")
 	_free_simulator(simulator)
 
 

@@ -1,0 +1,104 @@
+{
+  "contract_version": "tcl-002.5",
+  "meaning": "Godot applies D-056 skips",
+  "supported_until_be4": [
+    "tcl-002.4"
+  ],
+  "design": "D-056 skip-step design note v0.3, task CT-1",
+  "nbirth_metrics": [
+    {
+      "name": "Contract/Version",
+      "type": "String",
+      "skip_capable_value": "tcl-002.5",
+      "notes": "A minor bump: every new skip metric is optional. Godot publishes tcl-002.4 until GD-1. The OES session gate is BE-0 (not this PR)."
+    },
+    {
+      "name": "Sim/FaultInject",
+      "type": "String",
+      "unset": "",
+      "canonical": "Entries sorted by CHE name; '@seconds' is always written. Example: 'freeze:QC01@0,freeze:TT01@120'. Empty string when unset.",
+      "syntax": "freeze:<CHE name>[@<sim seconds>], comma-separated",
+      "test_only": true,
+      "required_profile": "fast",
+      "notes": "GD-3. The input may omit @0 and list CHEs in any order; the NBIRTH value is the canonical sorted form, or \"\" when unset."
+    }
+  ],
+  "skip_only_result_metrics": [
+    {
+      "name": "Command/Result/Synthetic",
+      "type": "Boolean",
+      "notes": "true on a skip; present on every result of the skip (C3)."
+    },
+    {
+      "name": "Command/Result/SkipReason",
+      "type": "String",
+      "value": "SIMULATOR_FAILURE"
+    },
+    {
+      "name": "Command/Result/SkipDetail",
+      "type": "String",
+      "notes": "E8. Switch on, wait skip: 'no <ABSENT_TYPE> within <N> s' (N = that type's no-show timeout). Switch off, wait skip: the same shape with N = LegStallTimeoutS (the clock that fired). Motion or work stall, and the switch-off fallback: 'no progress on <CHE> within <LegStallTimeoutS> s'."
+    },
+    {
+      "name": "Command/Result/SkipWait",
+      "type": "String",
+      "closed": [
+        "W1",
+        "W2",
+        "W3",
+        "W4",
+        "STALL"
+      ],
+      "notes": "Informational only; not part of SkipId (E6)."
+    },
+    {
+      "name": "Command/Result/SkippedStep",
+      "type": "String",
+      "closed": [
+        "tt_drive_to_source",
+        "qc_cycle",
+        "rtg_positioning",
+        "tt_drive_to_destination",
+        "rtg_drop"
+      ],
+      "notes": "qc_cycle is 'QC discharge cycle'. Never qc_hold / 'QC hold'. rtg_drop covers the post-pick cycle and the set-down."
+    },
+    {
+      "name": "Command/Result/SkipId",
+      "type": "String",
+      "format": "uuid",
+      "formula": "uuid5(Session/Id, HandoffId + ':' + SkippedStep)",
+      "notes": "Same id on every result of one skip, including both handoff_completed sides, and across a Godot restart. SkipWait is not part of the id (E6)."
+    },
+    {
+      "name": "Command/Result/SkippedCommandId",
+      "type": "String",
+      "format": "uuid",
+      "notes": "The stuck CHE's live leg command id, never the TT assign_handoff id. Required on every skip result so OES can validate skipped_command_mismatch."
+    },
+    {
+      "name": "Command/Result/StuckSinceMs",
+      "type": "Int64",
+      "notes": "Sim ms; interval start from D-056 §2.6. OES copies it to step_skipped.stuck_since_ms."
+    }
+  ],
+  "command_id_per_result": {
+    "notes": "As D-056 §2.1. At H2 the TT giver handoff_completed goes on the assign_handoff id, the TT completed on the leg id, and any TT stall result on the live leg id. W1 synthetic arrived_at_source and W4 arrived_at_destination use the TT leg id."
+  },
+  "synthetic_arrival": {
+    "must_not_emit": "waiting_for_handoff",
+    "notes": "E7. A synthetic arrived_at_source or arrived_at_destination must not be followed by waiting_for_handoff. A normal arrival still emits it."
+  },
+  "golden_skip_ids": {
+    "session_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "w1_handoff_id": "ff1be656-c6ee-5cb2-890e-f421e99a7e8d",
+    "w1_skipped_step": "tt_drive_to_source",
+    "w1_skip_id": "c2f45251-7a79-5117-8636-80d8f81652f5",
+    "stall_handoff_id": "ff1be656-c6ee-5cb2-890e-f421e99a7e8d",
+    "stall_skipped_step": "qc_cycle",
+    "stall_skip_id": "fa62e469-c3ef-5cca-94b4-eaf211759916",
+    "drop_handoff_id": "bb0b0b0b-0000-4000-8000-0000000000b2",
+    "drop_skipped_step": "rtg_drop",
+    "drop_skip_id": "f0a77b46-6cb0-5196-96d2-009a65380131"
+  }
+}
