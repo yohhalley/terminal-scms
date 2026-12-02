@@ -551,7 +551,8 @@
             });
         });
 
-        layout.routeEdges.forEach((edge) => {
+        // Route edges only stand in for roads when the layout has none drawn.
+        (layout.roads.length ? [] : layout.routeEdges).forEach((edge) => {
             tracePath(ctx, [edge.from, edge.to], project, false);
             ctx.strokeStyle = "rgba(111,122,119,0.35)";
             ctx.lineWidth = 1;
@@ -651,7 +652,16 @@
         });
         layout.berths.forEach((berth) => {
             const start = project(berth.points[0]);
-            label(ctx, berth.code || berth.name, start.x + 4, start.y - 10, { align: "left", font: "700 11px system-ui, sans-serif", colour: COLOURS.berth });
+            const end = project(berth.points[berth.points.length - 1]);
+            // Under the berth line on the quay side, clear of the bollard numbers above it.
+            const side = berth.waterSide === "right" ? -1 : 1;
+            const dx = end.x - start.x;
+            const dy = end.y - start.y;
+            const length = Math.hypot(dx, dy) || 1;
+            const nx = (-dy / length) * side;
+            const ny = (dx / length) * side;
+            label(ctx, berth.code || berth.name, start.x + dx / length * 6 + nx * 11, start.y + dy / length * 6 + ny * 11,
+                { align: "left", font: "700 11px system-ui, sans-serif", colour: COLOURS.berth });
         });
         layout.bollards.forEach((bollard) => {
             const { x, y } = project(bollard.at);
