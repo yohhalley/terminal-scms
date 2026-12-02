@@ -35,9 +35,7 @@ def discharge_orders(*, visit=None, work_queue_name=None, work_queue_id=None):
         orders = orders.filter(work_queue__name=work_queue_name)
     if work_queue_id is not None:
         orders = orders.filter(work_queue_id=work_queue_id)
-    return orders.select_related(
-        'work_queue', 'container_number__container_number',
-    )
+    return orders
 
 
 def container_number_for(order):
@@ -52,6 +50,19 @@ def container_number_for(order):
 
 def _planned_count(orders):
     return orders.filter(status=Order.PLANNED).count()
+
+
+def _lock_orders(orders):
+    # of=('self',) so PostgreSQL does not refuse FOR UPDATE on the nullable
+    # side of an outer join (work_queue / container_number). SQLite ignores
+    # select_for_update, so this stays a no-op in settings_test.
+    return orders.select_for_update(of=('self',))
+
+
+def _reload(order):
+    return Order.objects.select_related(
+        'work_queue', 'container_number__container_number',
+    ).get(pk=order.pk)
 
 
 @transaction.atomic
@@ -70,7 +81,7 @@ def release_next_planned_discharge(
         visit=visit, work_queue_name=work_queue_name, work_queue_id=work_queue_id,
     )
     if order_id is not None:
-        order = orders.select_for_update().filter(pk=order_id).first()
+        order = _lock_orders(orders).filter(pk=order_id).first()
         if order is None:
             return ReleaseNextResult(
                 released=False,
@@ -78,7 +89,7 @@ def release_next_planned_discharge(
                 remaining_planned=_planned_count(orders),
                 detail=f'Order {order_id} is not a discharge order of this visit.',
             )
-        released = release_order(order.pk)
+        released = _reload(release_order(order.pk))
         return ReleaseNextResult(
             released=True,
             order=released,
@@ -86,8 +97,8 @@ def release_next_planned_discharge(
         )
 
     order = (
-        orders.filter(status=Order.PLANNED)
-        .select_for_update()
+        _lock_orders(orders)
+        .filter(status=Order.PLANNED)
         .order_by('priority', 'pk')
         .first()
     )
@@ -98,7 +109,7 @@ def release_next_planned_discharge(
             remaining_planned=0,
             detail='No planned discharge order is left to release on this visit.',
         )
-    released = release_order(order.pk)
+    released = _reload(release_order(order.pk))
     return ReleaseNextResult(
         released=True,
         order=released,
