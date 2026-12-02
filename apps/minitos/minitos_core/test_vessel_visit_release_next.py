@@ -198,6 +198,19 @@ class VesselVisitReleaseNextTests(TestCase):
         self.assertEqual(response.json()['error'], 'invalid_request')
         self.assertFalse(Order.objects.filter(status=Order.RELEASED).exists())
 
+    def test_non_finite_json_ids_are_400(self):
+        # QA S-1: json.loads accepts Infinity / 1e400 as inf; int(inf) is OverflowError.
+        for body in (
+            '{"order_id": Infinity}',
+            '{"order_id": -Infinity}',
+            '{"order_id": 1e400}',
+            '{"work_queue_id": Infinity}',
+        ):
+            response = self.client.post(self.url, body, content_type='application/json')
+            self.assertEqual(response.status_code, 400, body)
+            self.assertEqual(response.json()['error'], 'invalid_request', body)
+        self.assertFalse(Order.objects.filter(status=Order.RELEASED).exists())
+
     def test_post_without_csrf_token_is_refused(self):
         client = Client(enforce_csrf_checks=True)
         client.force_login(self.user)

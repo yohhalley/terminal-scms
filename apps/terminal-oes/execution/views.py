@@ -224,7 +224,7 @@ def _optional_int(value, field):
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise DjangoValidationError({field: "Must be an integer."})
 
 
