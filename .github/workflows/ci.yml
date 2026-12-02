@@ -11,7 +11,11 @@ permissions:
 jobs:
   minitos:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # 10 was tight: the pre-merge suite already took ~8 min on a
+    # typical runner, and a slower one hit the job cap mid-test
+    # (~10m15s) with Postgres still progressing (no hung test).
+    # origin/main added more MiniTOS tests (#80/#81/#78).
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:17
