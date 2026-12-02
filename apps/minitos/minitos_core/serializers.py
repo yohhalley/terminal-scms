@@ -639,9 +639,9 @@ class ContainerVisitSerializer(serializers.ModelSerializer):
             'location', 'location_name', 'position', 'eta', 'etd', 'weight',
             'pod', 'pod_name', 'pod2', 'pod2_name', 'requires_power', 'is_imdg',
             'latitude', 'longitude', 'z_position', 'bill_of_lading', 'booking',
-            'status', 'current_che', 'current_che_name', 'last_updated',
+            'status', 'current_che', 'current_che_name', 'last_updated', 'departed_at',
         ]
-        read_only_fields = ['current_che', 'last_updated']
+        read_only_fields = ['current_che', 'last_updated', 'departed_at']
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
