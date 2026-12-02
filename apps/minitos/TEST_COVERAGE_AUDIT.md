@@ -265,6 +265,15 @@ with the zone on every displayed time, the single-string container number, the
 top tier first, then the row nearest the quay per D-079 with the `QUAY_SIDE`
 default), the 48 h lead counted from ETA, the ISO 6346 check-digit warning on S2 and in the
 admin (entry saves with a warning, never rejects), and the seeded FCL weights.
+POL-5 (`test_pol5_berth_plan.py`, `static/berth_plan_helpers.test.js`) covers the
+berth plan opening on the week of the earliest visit not yet Departed (the
+seeded-like V001 on 25 Oct 2026 00:00 UTC with a 3-minute ETD and bollards 3–8
+on BERTH-01, Complete still counts, Departed and empty plans fall back to
+today, `?start=` / `?visit=` override the default week, the terminal zone and
+the UTC fallback), the "Go to visit" list (berth, time, Departed mark), and
+the client helpers that pick that week and grow a 3-minute visit block to a
+readable height while leaving multi-hour visits to scale and keeping the real
+ETA/ETD in the tooltip.
 
 Not yet directly covered:
 

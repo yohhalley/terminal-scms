@@ -60,6 +60,7 @@ from .services.discharge_planning import DischargePlanningError
 from .services.vessel_slots import vessel_slots_for
 from . import demo_display
 from .permissions import IsMESService, IsOESServiceOrAuthenticated
+from . import berth_plan_window
 from .services import (
     EXECUTION_EVENTS, accessible_terminals, apply_execution_event, create_site,
     current_layout, ensure_site_for_location,
@@ -181,7 +182,23 @@ def berth_plan_view(request, location_id):
         'pods_data': list(POD.objects.order_by('name').values('id', 'name', 'uncode')),
         'iso_types_data': list(ISOType.objects.order_by('iso_type').values('id', 'iso_type', 'length', 'height')),
         'equipment_types_data': equipment_type_data,
+        **_berth_plan_window_context(request, location, visits),
     })
+
+
+# POL-5: the berth plan opens on the week of the earliest visit not yet
+# Departed (or ?start= / ?visit=), and lists every visit in "Go to visit".
+def _berth_plan_window_context(request, location, visits):
+    visits = list(visits)
+    window = berth_plan_window.initial_plan_window(location, visits, request.GET)
+    return {
+        'plan_window': {
+            'start': window['start'].isoformat(),
+            'source': window['source'],
+            'focus_visit_id': window['focus_visit_id'],
+        },
+        'goto_visits': berth_plan_window.goto_visit_options(location, visits),
+    }
 
 
 # TCL-009 (#4): vessel-visit admin panel.
