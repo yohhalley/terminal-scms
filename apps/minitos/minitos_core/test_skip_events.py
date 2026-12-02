@@ -488,7 +488,8 @@ class SyntheticTransferTests(SkipFixture):
         self.assertEqual(sequence[-2:], ['OnEquipment', 'Discharged'])
         self.assertEqual(self.visit_events()[-2]['data']['from_status'], 'OnVessel')
         # The late real vessel pickup is history, not an error.
-        self.pickup(SIM_EPOCH_MS + 100_000)
+        with self.assertLogs('minitos_core.services.order_execution', 'WARNING'):
+            self.pickup(SIM_EPOCH_MS + 100_000)
         self.visit.refresh_from_db()
         self.assertEqual(self.visit.current_che, self.tt)
         self.assertEqual(len(self.discharged_events()), 1)
@@ -518,9 +519,10 @@ class SyntheticTransferTests(SkipFixture):
 
     def test_non_qc_giver_never_auto_places_even_when_box_is_on_another_che(self):
         self.pickup(SIM_EPOCH_MS)
-        with self.assertRaisesMessage(ValidationError, 'giving CHE'):
-            self.transfer(self.tt, self.rtg, ms=SIM_EPOCH_MS + 1, handoff_id=self.h2,
-                          skip_id=uuid.uuid4())
+        with self.assertLogs('minitos_core.services.order_execution', 'ERROR'):
+            with self.assertRaisesMessage(ValidationError, 'giving CHE'):
+                self.transfer(self.tt, self.rtg, ms=SIM_EPOCH_MS + 1, handoff_id=self.h2,
+                              skip_id=uuid.uuid4())
         self.visit.refresh_from_db()
         self.assertEqual(self.visit.current_che, self.qc)
 
