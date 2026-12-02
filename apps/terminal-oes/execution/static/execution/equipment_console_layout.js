@@ -41,9 +41,12 @@
     const M_PER_DEG_LAT = 110574;
     const M_PER_DEG_LON = 111320;
     const PADDING_PX = 36;
-    // No layout: the CHEs alone fix the view, and the top CHE's halo and name sit above its
-    // centre (about 40 px for a gantry), so the edge needs more room than the drawn layout does.
+    // No layout: the CHEs alone fix the view, so a CHE can sit right at the edge, and its halo and
+    // name stick out above and beside its icon (about 40 px for a gantry at the smallest size). The
+    // edge needs more room than it does around a drawn layout; viewPadding() adds more when the
+    // view is so close that the icons are drawn at real size.
     const FALLBACK_PADDING_PX = 56;
+    const LABEL_CLEARANCE_PX = 20;
     const EARTH_CIRCUMFERENCE_M = 40075016.686;
     const MERCATOR_MAX_LAT = 85.051129;
     const MAPLIBRE_TILE_SIZE = 512;
@@ -439,6 +442,21 @@
                 return [bounds.minLon + mx / (M_PER_DEG_LON * cosine), bounds.maxLat - my / M_PER_DEG_LAT];
             },
         };
+    }
+
+    // Padding of the view: PADDING_PX around a drawn layout. With no layout the CHEs are at the edge,
+    // so leave room for the biggest icon's selection halo (0.62 x icon + 5) or name label
+    // (0.62 x icon + 12, text about 8 px tall), at least FALLBACK_PADDING_PX, at most a third of the canvas.
+    function viewPadding(layout, ches, bounds, width, height) {
+        if (!isEmptyLayout(layout)) return PADDING_PX;
+        const first = createProjection(bounds, width, height, FALLBACK_PADDING_PX);
+        let needed = FALLBACK_PADDING_PX;
+        (ches || []).forEach((item) => {
+            if (!chePoint(item)) return;
+            const size = iconSize(classifyChe(item.type, item.name), first.scale);
+            needed = Math.max(needed, size * 0.62 + LABEL_CLEARANCE_PX);
+        });
+        return Math.min(needed, Math.max(FALLBACK_PADDING_PX, Math.min(width, height) * 0.35));
     }
 
     /* ---------- Web Mercator view (Map on) ---------- */
@@ -898,8 +916,8 @@
         const layout = scene.layout || emptyLayout();
         const ches = scene.ches || [];
         const empty = isEmptyLayout(layout);
-        const padding = empty ? FALLBACK_PADDING_PX : PADDING_PX;
         const bounds = computeBounds(layout, ches, scene.origin);
+        const padding = viewPadding(layout, ches, bounds, width, height);
         const overlay = Boolean(scene.basemap);
         const projection = overlay ? mercatorProjection(bounds, width, height, padding) : createProjection(bounds, width, height, padding);
         ctx.clearRect(0, 0, width, height);
@@ -1009,7 +1027,7 @@
             if (basemap) {
                 // The base map follows the view the canvas uses, also while it is still loading.
                 const bounds = computeBounds(layoutData, ches, origin);
-                const padding = isEmptyLayout(layoutData) ? FALLBACK_PADDING_PX : PADDING_PX;
+                const padding = viewPadding(layoutData, ches, bounds, width, height);
                 basemap.sync(mercatorProjection(bounds, width, height, padding).camera, width, height);
             }
         }
@@ -1113,6 +1131,7 @@
         layoutPoints,
         mercatorProjection,
         pileCells,
+        viewPadding,
         slicePolyline,
         // The console started on this page (a hook for browser checks).
         get current() { return current; },

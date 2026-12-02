@@ -248,31 +248,67 @@ test("the console falls back to the CHE view (data-layout none, fallback grid) f
     assert.ok(!texts.includes("BLOCK01") && texts.includes("QC01"));
 });
 
+// The tallest thing above a CHE centre: the selected halo (0.62 x icon + 5) or the selected name label
+// (0.62 x icon + 12 up to the label's centre, and about 7 px of text above that).
+function clearanceAbove(point) {
+    const size = layoutModule.iconSize(point.kind, point.scale);
+    return size * 0.62 + 12 + 7;
+}
+
+function noLayoutScene(width, height, ches, selectedId, extra = {}) {
+    const ctx = new FakeContext();
+    const scene = layoutModule.drawScene(ctx, { width, height, layout: layoutModule.extractLayout(null), ches, selectedId, ...extra });
+    const points = scene.points.map((point) => ({ ...point, scale: scene.projection.scale }));
+    return { ctx, points, scene };
+}
+
 test("the no-layout view pads more than 36 px so the top CHE halo and name never clip", () => {
     assert.ok(layoutModule.FALLBACK_PADDING_PX > layoutModule.PADDING_PX);
     assert.equal(layoutModule.PADDING_PX, 36, "the drawn-layout padding is unchanged");
-    // The tallest thing above a CHE centre: selected halo (0.62 * icon + 5) or the selected name label (0.62 * icon + 12 + half the text).
-    const size = layoutModule.iconSize("qc", 0);
-    const above = size * 0.62 + 12 + 7;
-    assert.ok(layoutModule.FALLBACK_PADDING_PX >= above, `${layoutModule.FALLBACK_PADDING_PX} px covers ${above.toFixed(1)} px`);
-    const ctx = new FakeContext();
-    const { points } = layoutModule.drawScene(ctx, { width: 600, height: 400, layout: layoutModule.extractLayout(null), ches: CHES, selectedId: CHES[0].id });
+    const { points } = noLayoutScene(600, 400, CHES, CHES[0].id);
     const top = Math.min(...points.map((point) => point.y));
-    const left = Math.min(...points.map((point) => point.x));
-    const bottom = Math.max(...points.map((point) => point.y));
-    const right = Math.max(...points.map((point) => point.x));
-    assert.ok(top >= layoutModule.FALLBACK_PADDING_PX - 1e-6 && left >= layoutModule.FALLBACK_PADDING_PX - 1e-6);
-    assert.ok(bottom <= 400 - layoutModule.FALLBACK_PADDING_PX + 1e-6 && right <= 600 - layoutModule.FALLBACK_PADDING_PX + 1e-6);
-    assert.ok(top - above >= 0, "label and halo stay inside the canvas");
-    const selected = points.find((point) => point.id === CHES[0].id);
-    assert.ok(selected.y - above >= 0 || points.some((point) => point.y <= selected.y));
+    assert.ok(top >= layoutModule.FALLBACK_PADDING_PX - 1e-6, `top CHE ${top.toFixed(1)} px down`);
+    for (const point of points) {
+        assert.ok(point.y - clearanceAbove(point) >= 0, `CHE ${point.id}: halo and label above the centre fit (${point.y.toFixed(1)} px down)`);
+        assert.ok(point.x - clearanceAbove(point) >= 0 && point.x + clearanceAbove(point) <= 600);
+        assert.ok(point.y + clearanceAbove(point) <= 400);
+    }
 });
 
-test("the fallback grid uses the same padding", () => {
-    const ctx = new FakeContext();
-    layoutModule.drawScene(ctx, { width: 600, height: 400, layout: layoutModule.extractLayout(null), ches: CHES });
+test("when the CHEs are so close that icons are drawn at real size, the padding grows with them (no clipping at any zoom)", () => {
+    // A tight cluster: 12 m apart, so the view is zoomed in and the gantry icon is at its biggest.
+    const near = [
+        { id: 1, name: "QC01", type: "STS", latitude: 17.9680731, longitude: -102.1677284, rotation: 0 },
+        { id: 2, name: "RTG01", type: "RTG", latitude: 17.9681731, longitude: -102.1677284, rotation: 90 },
+        { id: 3, name: "TT01", type: "TT", latitude: 17.9680731, longitude: -102.1676284, rotation: 90 },
+    ];
+    for (const [width, height] of [[810, 628], [600, 400], [420, 700], [1300, 520]]) {
+        for (const selectedId of [1, 2, 3]) {
+            for (const basemapOn of [false, true]) {
+                const { points } = noLayoutScene(width, height, near, selectedId, { basemap: basemapOn });
+                for (const point of points) {
+                    const label = `${width}x${height} sel ${selectedId} map ${basemapOn} CHE ${point.id}`;
+                    assert.ok(point.y - clearanceAbove(point) >= -1e-6, `${label}: top clips by ${(clearanceAbove(point) - point.y).toFixed(1)} px`);
+                    assert.ok(point.x - clearanceAbove(point) >= -1e-6, `${label}: left`);
+                    assert.ok(point.x + clearanceAbove(point) <= width + 1e-6, `${label}: right`);
+                    assert.ok(point.y + clearanceAbove(point) <= height + 1e-6, `${label}: bottom`);
+                }
+            }
+        }
+    }
+    const bounds = layoutModule.computeBounds(layoutModule.extractLayout(null), near, null);
+    assert.ok(layoutModule.viewPadding(layoutModule.extractLayout(null), near, bounds, 810, 628) > layoutModule.FALLBACK_PADDING_PX, "grew for the big icons");
+    // A drawn layout keeps its 36 px; tiny canvases are capped.
+    assert.equal(layoutModule.viewPadding(layoutModule.extractLayout(SNAPSHOT), near, bounds, 810, 628), layoutModule.PADDING_PX);
+    assert.ok(layoutModule.viewPadding(layoutModule.extractLayout(null), near, bounds, 120, 120) <= layoutModule.FALLBACK_PADDING_PX + 1e-9);
+});
+
+test("the fallback grid is inset by the same padding as the CHE view", () => {
+    const { ctx } = noLayoutScene(600, 400, CHES, null);
     const first = ctx.calls.find((call) => call[0] === "moveTo");
-    assert.equal(first[1][0], layoutModule.FALLBACK_PADDING_PX);
+    const bounds = layoutModule.computeBounds(layoutModule.extractLayout(null), CHES, null);
+    assert.equal(first[1][0], layoutModule.viewPadding(layoutModule.extractLayout(null), CHES, bounds, 600, 400));
+    assert.ok(first[1][0] >= layoutModule.FALLBACK_PADDING_PX);
 });
 
 /* ---------- the page: createMap with the Map toggle ---------- */
