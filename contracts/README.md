@@ -9,6 +9,16 @@ The OES -> MiniTOS execution event envelope as decided in the TCL-002 backend
 review (section 2.7) and vault decision T-006. `terminal.id` is required because
 MiniTOS `apply_execution_message` reads it.
 
+D-056 CT-1 (still v1): `step_skipped` is added to the `event` enum, with required
+`reason`, `detail`, `wait`, `skipped_step`, `skip_id`, `stuck_since_ms`,
+`affected_che_ids`, `container_visit_id` and `container_number` (optional
+`handoff_id` and from/to CHE). Optional `synthetic` and `skip_id` are allowed
+on `container_transferred`, `container_dropped` and `leg_completed`.
+`SkippedStep` is the closed list `tt_drive_to_source`, `qc_cycle`,
+`rtg_positioning`, `tt_drive_to_destination`, `rtg_drop` (`qc_cycle` is the QC
+discharge cycle; never `qc_hold`). `wait` is the closed list `W1`, `W2`, `W3`,
+`W4`, `STALL` and is not part of `SkipId`.
+
 QA M2 added the optional top-level `reset_epoch` string (additive, still v1).
 OES sends it only after `make scenario-reset` stored a reset epoch; MiniTOS then
 ignores an event whose `reset_epoch` is not its own stored epoch (see
@@ -71,6 +81,14 @@ Producer `minitos_core/services/status_events.py`; contract test
 and topic and the per-aggregate revisions (skips without this folder, fails
 under `SCMS_CONTRACT_STRICT=1`) and checks the status/source enums against the
 models.
+
+D-056 CT-1 / BL-37b (still v1): optional `data.milestone`, `data.synthetic`,
+`data.skip_id` and `data.discharged_at_ms` carry the Discharged milestone at a
+QC→TT landing **without a new visit status** (the visit stays `OnEquipment`).
+A Discharged event requires `milestone` `Discharged`, `from_status` and
+`to_status` `OnEquipment`, `discharged_at_ms` (sim ms) and `container_visit`.
+`synthetic` and `skip_id` are set when the landing was a simulator skip. The
+existing OnEquipment→AtYard status event covers "In yard" at the drop.
 
 ## `golden/scms.execution.event.v1/*.json`
 One full leg (`leg_dispatched` ... `leg_completed`) exactly as the real OES outbox
@@ -176,3 +194,52 @@ wait ends (OES cancel of the waiting leg, or, once built, a D-056 skip)
 (D-059). One CHE reports per `HandoffId` (the giver on a same-tick tie);
 its repeats use the same command id as its first report (for the TT at
 H2, the `assign_handoff` id).
+
+## `golden/scms.execution.event.v1/skip/*.json` and `golden/scms.visit.status_changed.v1/`
+
+D-056 CT-1 goldens, **added** next to the existing ones (the 002.4
+`handoff/03_handoff_exception_simulator_failure` and
+`failure/05_leg_exception_simulator_failure` goldens stay until BE-4):
+
+- `skip/01_step_skipped_wait_w1` — a W1 wait skip (`skipped_step` `tt_drive_to_source`,
+  `detail` "no TT within 300 s", F2 `stuck_since_ms` / `affected_che_ids` for QC and TT)
+- `skip/02_step_skipped_stall_qc_cycle` — a stall skip (`skipped_step` `qc_cycle`,
+  `wait` `STALL`, `detail` "no progress on QC01 within 600 s")
+- `skip/03_container_transferred_synthetic` — QC→TT transfer with `synthetic` and `skip_id`
+- `skip/04_container_dropped_synthetic` — yard drop with `synthetic` and `skip_id`
+- `scms.visit.status_changed.v1/01_discharged_synthetic` — Discharged milestone,
+  status stays OnEquipment, `synthetic` and `skip_id` set
+
+These fixtures are hand-written against the schemas (OES and MiniTOS do not yet
+produce them; that is BE-1 / BE-2 / BL-37b). Schema-only tests
+`execution/test_contract_skip_events.py` and
+`minitos_core/test_contract_skip_events.py` validate every new golden and reject
+`qc_hold`, a missing F2 field, and a Discharged event that changes status.
+They must not be fed to today's MiniTOS consumer: an unknown event fails the
+inbox row with no retry.
+
+`SkipId` values in the skip goldens are `uuid5(Session/Id, HandoffId + ":" +
+SkippedStep)` for the documented session id in
+`contracts/sparkplug/tcl-002.5-skip.json`.
+
+## Versioning rule (D-056 CT-1)
+
+Enum widening and optional fields are allowed in v1 because the producer and
+the consumer ship together. Both `scms.execution.event.v1` and
+`scms.visit.status_changed.v1` stay v1 for this change.
+
+**Deploy order:** MiniTOS, then OES, then Godot. An unknown execution event
+makes MiniTOS fail the inbox row with no retry, so MiniTOS must understand
+`step_skipped` before OES emits it, and OES must be ready before Godot
+publishes tcl-002.5 skip results.
+
+## Sparkplug: `tcl-002.5` skip metrics and `Sim/FaultInject`
+
+Machine-readable pin: `contracts/sparkplug/tcl-002.5-skip.json`. Types and the
+closed `SkippedStep` / `SkipWait` lists are copied there so GD-1 can build
+against them. `SkipWait` is not part of `SkipId`.
+
+NBIRTH `Sim/FaultInject` (String, test-only, GD-3) is the canonical sorted
+fault spec (`freeze:<CHE>[@<sim seconds>]`, entries sorted by CHE name,
+`@seconds` always written) or `""` when unset. It is refused unless
+`SIMULATOR_TIMING_PROFILE=fast`. It does not by itself bump `Contract/Version`.

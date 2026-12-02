@@ -870,7 +870,8 @@ func _is_rtg_che(che: Dictionary) -> bool:
 
 
 ## Block an RTG serves, when the bootstrap names it (D-011: one RTG per block).
-## The OES bootstrap does not send this today; MiniTOS has it as current_asset.
+## OES bootstrap sends equipment_state[].block_code when MiniTOS current_asset
+## is a yard block (BL-53c / #68); MiniTOS also has current_asset_name.
 func _rtg_block_code(che: Dictionary) -> String:
 	for key in ["block_code", "current_asset_name"]:
 		var code = str(che.get(key, "")).strip_edges()
@@ -953,6 +954,13 @@ func _handle_assign_handoff(che_id: int, assign_id: String, metrics: Dictionary)
 	command["counterpart_che_id"] = int(metrics["Command/CounterpartCheId"])
 	command["assign_command_id"] = assign_id
 	command["giver_transfer_position_id"] = int(metrics.get("Command/TransferPositionId", 0))
+	# H2 results must echo the H2 lane (e.g. BLOCK01-TL), not the H1 lane
+	# left on the TT leg (QC01-L1). Erase it when the assign omits the code.
+	var transfer_code = str(metrics.get("Command/TransferPositionCode", "")).strip_edges()
+	if transfer_code.is_empty():
+		command.erase("transfer_position_code")
+	else:
+		command["transfer_position_code"] = transfer_code
 	if str(command.get("tt_phase", "")) == TT_AT_DESTINATION_WAITING:
 		# W3 starts now: the manual-dispatch gap before the assign is not a wait.
 		_start_tt_wait_period(command)
