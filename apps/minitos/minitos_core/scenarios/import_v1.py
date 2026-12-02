@@ -10,7 +10,9 @@ demo steps 1-9):
   truck lane);
 * CHEs QC01 (STS), TT01, TT02 (TT) and RTG01 (RTG);
 * vessel visit V001 (Arrived) with ``containers`` (default 1, max 5)
-  pre-advised 20' import containers, each with its vessel slot.
+  pre-advised 20' import containers, each with its vessel slot, planned on
+  BERTH-01 between bollards 3 and 8 (50 m-175 m) so the berth plan can draw
+  it (POL-5).
 
 TCL-010b (D-048, TCL-011 design sec. 8 (a)): the seed creates **no** discharge
 orders. Step ``visit-in-operation`` moves V001 to InOperation, and TCL-010
@@ -78,6 +80,13 @@ SCENARIO_EPOCH = datetime.fromtimestamp(SIMULATOR_START_EPOCH_MS / 1000, tz=dt_t
 # BBBRRTT). The seeded boxes are 20' (22G1), and 20' boxes stow in odd bays;
 # even bays denote 40' slots (SME review of #26, BL-26b).
 VESSEL_BAY, VESSEL_ROW, VESSEL_FIRST_TIER = 33, 6, 82
+# POL-5: berth_plan.html draws a visit only when berth_start_bollard and
+# berth_end_bollard are set (berthPosition()). BERTH-01 is seeded with 13
+# bollards at 25 m spacing (0..300 m). QC01 sits near 100 m along the quay
+# face, so V001 is moored on bollards 3-8 (50-175 m): a 125 m span that
+# covers the crane, with start chainage < end as the plan's axis expects.
+VESSEL_BERTH_START_BOLLARD_SEQUENCE = 3
+VESSEL_BERTH_END_BOLLARD_SEQUENCE = 8
 # D-031 demo screens: the seeded "discharge list received" time is this lead
 # before the vessel's ETA, one time per vessel call. 48 h: board-7 card Q2/Q3,
 # answered "OK" by Yael (D-077). Counted from ETA, not ATA (TL, 23 Nov 2026):
@@ -339,6 +348,31 @@ def _route_edges(layout, start, end):
     return list(edges)
 
 
+def _visit_bollards(berth):
+    """Return the start and end bollards for the seeded V001 visit (POL-5).
+
+    Both markers must belong to ``berth``. The seed uses fixed sequences on
+    BERTH-01 (see VESSEL_BERTH_*_BOLLARD_SEQUENCE) so a reset is deterministic
+    and the berth plan can resolve berthPosition() without a manual edit.
+    """
+    by_sequence = {marker.sequence: marker for marker in berth.bollards}
+    try:
+        start = by_sequence[VESSEL_BERTH_START_BOLLARD_SEQUENCE]
+        end = by_sequence[VESSEL_BERTH_END_BOLLARD_SEQUENCE]
+    except KeyError as exc:
+        raise ValidationError(
+            'import_v1: BERTH-01 is missing the bollards V001 needs '
+            f'(sequences {VESSEL_BERTH_START_BOLLARD_SEQUENCE} and '
+            f'{VESSEL_BERTH_END_BOLLARD_SEQUENCE}).'
+        ) from exc
+    if start.chainage_m >= end.chainage_m:
+        raise ValidationError(
+            'import_v1: V001 start bollard must sit before the end bollard '
+            f'on {berth.code} (chainage {start.chainage_m} >= {end.chainage_m}).'
+        )
+    return start, end
+
+
 def _seed_discharge(location, types, site_layout, rng, containers):
     """Seed the vessel visit (Arrived) and its pre-advised import containers.
 
@@ -351,10 +385,12 @@ def _seed_discharge(location, types, site_layout, rng, containers):
     layout = site_layout['layout']
     iso_type = ISOType.objects.create(iso_type='22G1', length=ISOType.L20, height=ISOType.HNC)
     owner = ContainerOwner.objects.create(name='Terminal Velocity Line', code=OWNER_CODE, is_shippingline=True)
+    start_bollard, end_bollard = _visit_bollards(site_layout['berth'])
     visit = CarrierVisit.objects.create(
         name=VISIT_NAME, visit_type=CarrierVisit.VESSEL, status=CarrierVisit.ARRIVED,
         location=location, vessel_name='TV PIONEER', voyage_number='001I',
         carrier='Terminal Velocity Line', berth='BERTH-01', planned_berth=site_layout['berth'],
+        berth_start_bollard=start_bollard, berth_end_bollard=end_bollard,
         eta=VESSEL_ETA, ata=SCENARIO_EPOCH, etd=SCENARIO_EPOCH + timedelta(hours=12),
         discharge_list_received_at=VESSEL_ETA - DISCHARGE_LIST_LEAD_TIME,
         moves_in=containers, moves_import=containers, total_moves=containers,
