@@ -118,6 +118,11 @@ def _apply_device_metrics(equipment, session, metrics, sequence, *, birth=False)
         "Energy/LevelPercent": ("energy_level", float),
         "Motion/DrivingSpeedMps": ("speed_mps", float),
     }
+    from execution.services.auto_dispatch import (
+        equipment_is_ready, schedule_if_equipment_became_ready,
+    )
+
+    was_ready = equipment_is_ready(equipment)
     changed = []
     for metric_name, (field_name, caster) in field_metrics.items():
         if metric_name not in metrics:
@@ -149,6 +154,8 @@ def _apply_device_metrics(equipment, session, metrics, sequence, *, birth=False)
             equipment.idle_since_event_ms = session.start_epoch_ms
             changed.append("idle_since_event_ms")
     equipment.save(update_fields=list(dict.fromkeys(changed)))
+    # POL-13 / F2: first valid data, or back from stale / fault / maintenance.
+    schedule_if_equipment_became_ready(equipment, was_ready)
     return equipment
 
 
@@ -361,6 +368,11 @@ def _handle_nbirth(session, document, metrics):
     # TCL-034e / D-053: the no-show timeout switch (NULL = not reported = on).
     session.no_show_timeout_enabled = _optional_bool(metrics, "Sim/Timing/NoShowTimeoutEnabled")
     session.save()
+    # POL-13 / F2: the session is RUNNING; with auto mode on, dispatch what the
+    # machines allow (machines born later start their own sweep).
+    from execution.services.auto_dispatch import schedule_auto_dispatch
+
+    schedule_auto_dispatch(session.site_id)
     # TL review B-2: hand-offs left pending by an abandoned earlier session of
     # this site are closed, so they never lock a CHE out of this run.
     close_session_handoffs(
