@@ -195,6 +195,9 @@ class SimulationSession(models.Model):
     # read as on (the default). The *_no_show_timeout_s values above are stored
     # as reported either way; they are not marked inactive when this is False.
     no_show_timeout_enabled = models.BooleanField(blank=True, null=True)
+    # D-056 BE-0: raw NBIRTH Contract/Version, parsed on read (services/contract_version.py).
+    # NULL = not reported (and every row from before this field): counts as tcl-002.4.
+    contract_version = models.CharField(max_length=32, blank=True, null=True)
     stale_message_count = models.PositiveIntegerField(default=0)
     last_node_birth_at = models.DateTimeField(blank=True, null=True)
     last_node_death_at = models.DateTimeField(blank=True, null=True)

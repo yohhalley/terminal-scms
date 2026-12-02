@@ -1,4 +1,5 @@
 {% extends "execution/base.html" %}
+{% load terminal_time_tags %}
 {% block title %}Equipment | Terminal OES{% endblock %}
 {% block head %}
 <style>
@@ -42,9 +43,25 @@
   .equipment-name { display: block; font-weight: 700; }
   .equipment-meta { color: var(--muted); font-size: 12px; }
   .equipment-energy { text-align: right; font-variant-numeric: tabular-nums; }
-  .map-pane { min-width: 0; padding: 14px; background: #edf1ef; }
-  .map-frame { position: relative; height: 100%; min-height: 520px; border: 1px solid #bac3c0; background: #f8faf9; overflow: hidden; }
-  #equipment-map { width: 100%; height: 100%; min-height: 520px; display: block; }
+  .map-pane { min-width: 0; padding: 14px; background: #edf1ef; display: flex; flex-direction: column; gap: 8px; }
+  /* About one screen tall, so the Map toggle under it stays in view. */
+  .map-frame { position: relative; flex: 0 0 auto; height: max(520px, calc(100vh - 190px)); border: 1px solid #bac3c0; background: #f8faf9; overflow: hidden; }
+  /* The canvas fills the frame; the optional base map (POL-10) sits behind it. */
+  #equipment-map { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; display: block; }
+  #equipment-basemap { position: absolute; inset: 0; z-index: 0; visibility: hidden; }
+  .map-legend { z-index: 2; }
+  .map-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-height: 30px; font-size: 12px; color: #34403d; }
+  .map-toolbar-label { font-weight: 650; }
+  .map-modes { display: inline-flex; border: 1px solid #aab4b1; border-radius: 4px; overflow: hidden; background: #fff; }
+  .map-modes button { margin: 0; padding: 4px 12px; font: inherit; color: inherit; background: #fff; border: 0; border-left: 1px solid #aab4b1; cursor: pointer; }
+  .map-modes button:first-child { border-left: 0; }
+  .map-modes button[aria-pressed="true"] { color: #fff; background: #147d64; }
+  .map-modes button:disabled { color: #8a9391; cursor: not-allowed; background: #f1f3f2; }
+  .map-modes button:focus-visible { outline: 2px solid #2d678c; outline-offset: -2px; }
+  .map-note { color: #5b6664; }
+  .map-attribution { margin-left: auto; color: #5b6664; }
+  .map-attribution a { color: inherit; }
+  .map-note[hidden], .map-attribution[hidden] { display: none; }
   .map-legend {
     position: absolute;
     left: 12px;
@@ -58,6 +75,7 @@
     font-size: 12px;
   }
   .map-legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .map-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
   .inspector-body { padding: 14px; }
   .identity { padding-bottom: 14px; border-bottom: 1px solid var(--line); }
   .identity h2 { margin: 0 0 3px; font-size: 20px; letter-spacing: 0; }
@@ -76,6 +94,7 @@
   details { margin-top: 15px; border-top: 1px solid var(--line); padding-top: 12px; }
   summary { cursor: pointer; font-weight: 650; }
   pre { max-height: 220px; overflow: auto; padding: 9px; white-space: pre-wrap; word-break: break-word; background: #f1f4f2; font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .zone-note { margin: 0 0 4px; font-size: 12px; }
   .empty-state { padding: 40px 18px; color: var(--muted); text-align: center; }
   @media (max-width: 1180px) {
     .console-grid { grid-template-columns: 260px 1fr; }
@@ -87,9 +106,27 @@
     .console-toolbar form { width: 100%; }
     .console-grid { display: block; }
     .equipment-list { border-right: 0; max-height: 330px; overflow: auto; }
-    .map-frame, #equipment-map { min-height: 390px; }
+    .map-frame { height: max(390px, calc(100vh - 190px)); }
     .inspector-body { display: block; }
   }
+  /* POL-3 / POL-2: live status, action tags and the current-action block */
+  .live-stamp { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .connection-lost { padding: 3px 9px; color: #7f2020; background: #f8e1e1; border: 1px solid #e6b5b5; border-radius: 3px; font-size: 12px; font-weight: 650; white-space: nowrap; }
+  .action-tag { display: inline-block; padding: 1px 8px; border: 1px solid transparent; border-radius: 10px; font-size: 11px; font-weight: 650; line-height: 1.5; white-space: nowrap; }
+  .equipment-table .action-tag { display: block; width: fit-content; margin: 3px 0 0; }
+  .action-work { color: #0d5c49; background: var(--green-soft); border-color: #b5dccf; }
+  .action-wait { color: #7a4a0c; background: #fbeed9; border-color: #ecd0a1; }
+  .action-idle { color: #4a5553; background: #eef1ef; border-color: #d6dcda; }
+  .action-alert { color: #8a2525; background: #f8e1e1; border-color: #e6b5b5; }
+  .action-off { color: #fff; background: #6b7371; border-color: #6b7371; }
+  .stale-flag { padding: 0 6px; color: #4a5553; background: #e4e8e6; border-radius: 9px; font-size: 11px; font-weight: 650; }
+  .current-action { margin: 13px 0 0; padding: 11px 12px; background: #f6f9f7; border: 1px solid var(--line); border-left: 3px solid var(--green); }
+  .current-action h3 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: 0; }
+  .action-summary { margin: 6px 0 0; font-size: 15px; font-weight: 650; }
+  .action-details { margin: 9px 0 0; display: grid; grid-template-columns: 1fr 1fr; gap: 6px 14px; }
+  .action-details dt { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+  .action-details dd { margin: 1px 0 0; font-variant-numeric: tabular-nums; }
+  .connection-lost[hidden], .action-tag[hidden], .equipment-table .action-tag[hidden], .stale-flag[hidden], .action-details[hidden], .empty-state[hidden] { display: none; }
 </style>
 {% endblock %}
 {% block content %}
@@ -104,51 +141,69 @@
     </select>
     <button type="submit">Filter</button>
     <a class="button" href="{% url 'equipment-console-list' %}{% if selected %}?equipment={{ selected.pk }}{% endif %}">Refresh</a>
+    <span class="live-stamp" data-role="live-stamp" role="status"></span>
+    <span class="connection-lost" data-role="connection-lost" role="alert" hidden>Connection lost</span>
   </form>
 </section>
 {% include "execution/_demo_controls.html" %}
 
 <div class="console-grid">
   <aside class="equipment-list">
-    <div class="section-heading"><h2>CHE fleet</h2><span class="count">{{ equipment|length }}</span></div>
-    {% if equipment %}
-      <table class="equipment-table">
-        <tbody>
-        {% for item in equipment %}
-          <tr class="{% if selected.pk == item.pk %}selected{% endif %}">
-            <td>
-              {% if not item.device_connected or not item.data_valid %}<span class="status-dot stale" title="Device disconnected"></span>
-              {% elif item.last_seen_at < stale_before %}<span class="status-dot stale" title="Stale"></span>
-              {% elif not item.powered_on %}<span class="status-dot off" title="Powered off"></span>
-              {% elif item.working %}<span class="status-dot busy" title="Working"></span>
-              {% else %}<span class="status-dot live" title="Online"></span>{% endif %}
-            </td>
-            <td><a href="?{% if site_id %}site_id={{ site_id }}&amp;{% endif %}equipment={{ item.pk }}"><span class="equipment-name">{{ item.name }}</span><span class="equipment-meta">{{ item.equipment_type_code|default:"CHE" }} · {{ item.site.enterprise.code }}/{{ item.site.code }}</span></a></td>
-            <td class="equipment-energy">{% if item.energy_level is not None %}{{ item.energy_level|floatformat:0 }}%{% elif item.fuel_level is not None %}{{ item.fuel_level|floatformat:0 }}%{% else %}—{% endif %}</td>
-          </tr>
-        {% endfor %}
-        </tbody>
-      </table>
-    {% else %}<div class="empty-state">No equipment state received.</div>{% endif %}
+    <div class="section-heading"><h2>CHE fleet</h2><span class="count" data-role="equipment-count">{{ equipment|length }}</span></div>
+    <table class="equipment-table">
+      <tbody data-role="equipment-rows">
+      {% for item in equipment %}
+        <tr class="{% if selected.pk == item.pk %}selected{% endif %}" data-equipment-id="{{ item.pk }}">
+          <td>
+            {% if not item.device_connected or not item.data_valid %}<span class="status-dot stale" data-role="status-dot" title="Device disconnected"></span>
+            {% elif item.last_seen_at < stale_before %}<span class="status-dot stale" data-role="status-dot" title="Stale"></span>
+            {% elif not item.powered_on %}<span class="status-dot off" data-role="status-dot" title="Powered off"></span>
+            {% elif item.working %}<span class="status-dot busy" data-role="status-dot" title="Working"></span>
+            {% else %}<span class="status-dot live" data-role="status-dot" title="Online"></span>{% endif %}
+          </td>
+          <td><a href="?{% if site_id %}site_id={{ site_id }}&amp;{% endif %}equipment={{ item.pk }}"><span class="equipment-name" data-role="equipment-name">{{ item.name }}</span><span class="equipment-meta">{{ item.equipment_type_code|default:"CHE" }} · {{ item.site.enterprise.code }}/{{ item.site.code }}</span></a><span data-role="action-tag" hidden></span></td>
+          <td class="equipment-energy" data-role="equipment-energy">{% if item.energy_level is not None %}{{ item.energy_level|floatformat:0 }}%{% elif item.fuel_level is not None %}{{ item.fuel_level|floatformat:0 }}%{% else %}—{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <div class="empty-state" data-role="equipment-empty"{% if equipment %} hidden{% endif %}>No equipment state received.</div>
   </aside>
 
   <section class="map-pane">
     <div class="map-frame">
-      <canvas id="equipment-map"></canvas>
-      <div class="map-legend"><span><i class="status-dot live"></i>Online</span><span><i class="status-dot busy"></i>Working</span><span><i class="status-dot off"></i>Off</span><span><i class="status-dot stale"></i>Stale</span></div>
+      <div id="equipment-basemap" aria-hidden="true"></div>
+      <canvas id="equipment-map" aria-label="Terminal layout and equipment. Click a machine to select it."></canvas>
+      <div class="map-legend" data-role="map-legend"><span><i class="map-swatch" style="background:#147d64"></i>Working</span><span><i class="map-swatch" style="background:#c27712"></i>Waiting</span><span><i class="map-swatch" style="background:#4f6f8f"></i>Idle</span><span><i class="map-swatch" style="background:#c03535"></i>Failed</span><span><i class="map-swatch" style="background:#3d4544"></i>Off</span><span><i class="map-swatch" style="background:#a3aba9"></i>Stale</span></div>
+    </div>
+    <div class="map-toolbar" data-role="map-toolbar">
+      <span class="map-toolbar-label" id="map-mode-label">Map</span>
+      <div class="map-modes" role="group" aria-labelledby="map-mode-label">
+        <button type="button" data-map-mode="off" aria-pressed="true">Off</button>
+        <button type="button" data-map-mode="street" aria-pressed="false">Street</button>
+        <button type="button" data-map-mode="satellite" aria-pressed="false">Satellite</button>
+      </div>
+      <span class="map-note" data-role="map-note" role="status" hidden></span>
+      <span class="map-attribution" data-role="map-attribution" hidden></span>
     </div>
   </section>
 
   <aside class="inspector">
     <div class="section-heading"><h2>Equipment state</h2>{% if selected %}<span class="count">#{{ selected.tos_che_id }}</span>{% endif %}</div>
     {% if selected %}
-    <div class="inspector-body">
+    <div class="inspector-body" data-role="inspector-live" data-equipment-id="{{ selected.pk }}">
       <div>
         <div class="identity">
           <h2>{{ selected.name }}</h2>
-          <div class="identity-line"><strong>{{ selected.equipment_type_code|default:"CHE" }}</strong><span>·</span><span>{{ selected.site.enterprise.code }}/{{ selected.site.code }}</span></div>
+          <div class="identity-line"><strong>{{ selected.equipment_type_code|default:"CHE" }}</strong><span>·</span><span>{{ selected.site.enterprise.code }}/{{ selected.site.code }}</span><span class="stale-flag" data-role="stale-flag"{% if selected.device_connected and selected.data_valid and selected.last_seen_at >= stale_before %} hidden{% endif %}>Stale</span></div>
         </div>
-        <div class="facts">
+        <section class="current-action" data-role="current-action" aria-label="Current action">
+          <h3>Current action</h3>
+          <span data-role="action-tag-detail" hidden></span>
+          <p class="action-summary" data-role="action-summary">Loading current action…</p>
+          <dl class="action-details" data-role="action-details" hidden></dl>
+        </section>
+        <div class="facts" data-role="live-facts">
           <div class="fact"><span>Latitude</span><strong>{{ selected.latitude|default_if_none:"—"|floatformat:7 }}</strong></div>
           <div class="fact"><span>Longitude</span><strong>{{ selected.longitude|default_if_none:"—"|floatformat:7 }}</strong></div>
           <div class="fact"><span>Heading</span><strong>{{ selected.rotation|floatformat:1 }}°</strong></div>
@@ -158,9 +213,10 @@
           <div class="fact"><span>Source</span><strong>{{ selected.get_state_source_display }}</strong></div>
           <div class="fact"><span>Device link</span><strong>{% if selected.device_connected and selected.data_valid %}Connected{% else %}Disconnected{% endif %}</strong></div>
           <div class="fact"><span>Session</span><strong>{{ selected.simulation_session_id|default:"—" }}</strong></div>
-          <div class="fact"><span>Last seen</span><strong>{{ selected.last_seen_at|date:"Y-m-d H:i:s" }} UTC</strong></div>
+          <div class="fact"><span>Last seen</span><strong data-field="last-seen">{{ selected.last_seen_at|terminal_time:selected.site }}</strong></div>
         </div>
-        {% if selected.manual_override_at %}<p class="muted">Override {{ selected.manual_override_at|date:"Y-m-d H:i:s" }} UTC · {{ selected.manual_override_by }}</p>{% endif %}
+        {% if selected.manual_override_at %}<p class="muted">Override <span data-field="manual-override-at">{{ selected.manual_override_at|terminal_time:selected.site }}</span> · {{ selected.manual_override_by }}</p>{% endif %}
+        <p class="muted zone-note" data-field="zone-note">{{ selected.site|terminal_zone_note }}</p>
         <details><summary>Raw telemetry</summary><pre>{{ selected.raw_state }}</pre></details>
       </div>
 
@@ -191,96 +247,18 @@
   </aside>
 </div>
 {{ map_data|json_script:"equipment-map-data" }}
+{% load equipment_live_tags %}
+{% equipment_live_config site_options site_id as live_config %}
+{{ live_config|json_script:"equipment-live-config" }}
+{% equipment_layout_data site_options site_id as layout_data %}
+{{ layout_data|json_script:"equipment-layout-data" }}
+{% equipment_map_origin site_options site_id as map_origin %}
+{{ map_origin|json_script:"equipment-map-origin" }}
 {% endblock %}
 {% block scripts %}
-<script>
-(() => {
-  const canvas = document.getElementById("equipment-map");
-  const data = JSON.parse(document.getElementById("equipment-map-data").textContent);
-  if (!canvas) return;
-  const ctx = canvas.getContext("2d");
-  const selectedId = {{ selected.pk|default:"null" }};
-  const padding = 52;
-  let points = [];
-
-  function resize() {
-    const ratio = window.devicePixelRatio || 1;
-    const rect = canvas.getBoundingClientRect();
-    canvas.width = Math.max(1, Math.round(rect.width * ratio));
-    canvas.height = Math.max(1, Math.round(rect.height * ratio));
-    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-    draw(rect.width, rect.height);
-  }
-
-  function bounds() {
-    if (!data.length) return { minLat: -0.001, maxLat: 0.001, minLon: -0.001, maxLon: 0.001 };
-    let minLat = Math.min(...data.map(item => item.latitude));
-    let maxLat = Math.max(...data.map(item => item.latitude));
-    let minLon = Math.min(...data.map(item => item.longitude));
-    let maxLon = Math.max(...data.map(item => item.longitude));
-    const latSpan = Math.max(maxLat - minLat, 0.001);
-    const lonSpan = Math.max(maxLon - minLon, 0.001);
-    minLat -= latSpan * 0.12; maxLat += latSpan * 0.12;
-    minLon -= lonSpan * 0.12; maxLon += lonSpan * 0.12;
-    return { minLat, maxLat, minLon, maxLon };
-  }
-
-  function draw(width, height) {
-    ctx.clearRect(0, 0, width, height);
-    ctx.fillStyle = "#f8faf9";
-    ctx.fillRect(0, 0, width, height);
-    ctx.strokeStyle = "#dce3e0";
-    ctx.lineWidth = 1;
-    for (let i = 0; i <= 10; i += 1) {
-      const x = padding + (width - padding * 2) * i / 10;
-      const y = padding + (height - padding * 2) * i / 10;
-      ctx.beginPath(); ctx.moveTo(x, padding); ctx.lineTo(x, height - padding); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(padding, y); ctx.lineTo(width - padding, y); ctx.stroke();
-    }
-    const box = bounds();
-    points = data.map(item => ({
-      ...item,
-      x: padding + (item.longitude - box.minLon) / (box.maxLon - box.minLon) * (width - padding * 2),
-      y: padding + (box.maxLat - item.latitude) / (box.maxLat - box.minLat) * (height - padding * 2),
-    }));
-    points.forEach(item => drawEquipment(item));
-    ctx.fillStyle = "#66706f";
-    ctx.font = "11px system-ui";
-    ctx.fillText(`${box.maxLat.toFixed(6)}° N`, 8, padding + 4);
-    ctx.fillText(`${box.minLat.toFixed(6)}° N`, 8, height - padding + 4);
-    ctx.fillText(`${box.minLon.toFixed(6)}°`, padding, height - 18);
-    const eastLabel = `${box.maxLon.toFixed(6)}°`;
-    ctx.fillText(eastLabel, width - padding - ctx.measureText(eastLabel).width, height - 18);
-  }
-
-  function drawEquipment(item) {
-    const color = item.stale ? "#868e8c" : !item.powered_on ? "#b23a3a" : item.working ? "#b76a13" : "#147d64";
-    ctx.save();
-    ctx.translate(item.x, item.y);
-    ctx.rotate(item.rotation * Math.PI / 180);
-    ctx.fillStyle = color;
-    ctx.strokeStyle = item.id === selectedId ? "#111817" : "#ffffff";
-    ctx.lineWidth = item.id === selectedId ? 3 : 1.5;
-    ctx.fillRect(-14, -8, 28, 16);
-    ctx.strokeRect(-14, -8, 28, 16);
-    ctx.fillStyle = "#ffffff";
-    ctx.beginPath(); ctx.moveTo(0, -14); ctx.lineTo(-5, -5); ctx.lineTo(5, -5); ctx.closePath(); ctx.fill();
-    ctx.restore();
-    ctx.fillStyle = "#18201f";
-    ctx.font = item.id === selectedId ? "700 12px system-ui" : "12px system-ui";
-    ctx.textAlign = "center";
-    ctx.fillText(item.name, item.x, item.y + 25);
-  }
-
-  canvas.addEventListener("click", event => {
-    const rect = canvas.getBoundingClientRect();
-    const x = event.clientX - rect.left;
-    const y = event.clientY - rect.top;
-    const hit = points.find(item => Math.hypot(item.x - x, item.y - y) <= 18);
-    if (hit) window.location.href = `?{% if site_id %}site_id={{ site_id }}&{% endif %}equipment=${hit.id}`;
-  });
-  window.addEventListener("resize", resize);
-  resize();
-})();
-</script>
+{% equipment_console_basemap_script %}
+{% equipment_console_layout_script %}
+<script>EquipmentConsoleLayout.createMap(window, document);</script>
+{% equipment_console_live_script %}
+<script>EquipmentConsoleLive.init(window, document);</script>
 {% endblock %}

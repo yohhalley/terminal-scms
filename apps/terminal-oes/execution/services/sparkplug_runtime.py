@@ -21,6 +21,15 @@ from execution.services.handoffs import (
     close_session_handoffs,
     record_conflict,
 )
+from execution.services.contract_version import (
+    SUPPORTED_MAJORS,
+    UNSUPPORTED_VERSION_REASON,
+    effective_version,
+    parse_contract_version,
+    session_version,
+    skip_only_metrics_in,
+    supports_skip_results,
+)
 from execution.sparkplug import decode_payload, metrics_by_name, parse_topic
 
 logger = logging.getLogger(__name__)
@@ -38,6 +47,7 @@ NODE_ID_METRIC = "Session/Id"
 SITE_ID_METRIC = "Site/Id"
 REVISION_METRIC = "Configuration/Revision"
 CHECKSUM_METRIC = "Configuration/Checksum"
+CONTRACT_VERSION_METRIC = "Contract/Version"
 
 
 def _uuid(value, label):
@@ -236,6 +246,26 @@ def _route_result(command, event, metrics, result_id):
     return CommandResultReceipt.APPLIED
 
 
+def _require_skip_version(session, metrics, result_id):
+    """D-056 BE-0 (C6): below tcl-002.5 a result must carry no skip-only metric.
+
+    The version is read from the result's own session (already locked), never
+    from the latest NBIRTH of the site. Any skip-only metric rejects the result,
+    informational ones included, so a ``Synthetic=false`` result with a
+    ``SkipId`` cannot reach the skip store.
+    """
+    if supports_skip_results(session):
+        return
+    present = skip_only_metrics_in(metrics)
+    if present:
+        major, minor = session_version(session)
+        logger.warning(
+            "Result %s carries skip-only metrics %s in a tcl-%03d.%d session; rejected.",
+            result_id, ", ".join(name.rsplit("/", 1)[-1] for name in present), major, minor,
+        )
+        raise ResultRejected(UNSUPPORTED_VERSION_REASON)
+
+
 def _apply_command_result(metrics, session=None):
     """B4/B5: apply a Godot result once per ``Command/Result/Id``.
 
@@ -268,6 +298,7 @@ def _apply_command_result(metrics, session=None):
     reason = ""
     try:
         with transaction.atomic():
+            _require_skip_version(session or command.simulation_session, metrics, result_id)
             status = _route_result(command, event, metrics, result_id)
     except ResultRejected as exc:
         status, reason = CommandResultReceipt.REJECTED, exc.reason_code
@@ -329,13 +360,49 @@ def _optional_bool(metrics, name):
     return value if isinstance(value, bool) else None
 
 
+def _contract_version_of_nbirth(session, metrics):
+    """D-056 BE-0: the raw ``Contract/Version`` to store, or raise for an unknown major.
+
+    Runs before any session mutation. Missing or unparseable counts as
+    tcl-002.4 and logs one WARNING (at NBIRTH only). An unknown major drops the
+    NBIRTH with an ERROR. A rebirth that lowers the version logs an ERROR.
+    """
+    raw = metrics.get(CONTRACT_VERSION_METRIC)
+    raw = None if raw is None else str(raw)
+    parsed = parse_contract_version(raw)
+    if parsed is None:
+        logger.warning(
+            "NBIRTH for session %s has a missing or unparseable %s (%r); "
+            "treating the session as tcl-002.4.",
+            session.pk, CONTRACT_VERSION_METRIC, raw,
+        )
+    elif parsed[0] not in SUPPORTED_MAJORS:
+        logger.error(
+            "NBIRTH for session %s refused: unsupported contract major version %r.",
+            session.pk, raw,
+        )
+        raise ValidationError(f"Unsupported {CONTRACT_VERSION_METRIC} major version.")
+    previous = effective_version(session.contract_version)
+    current = effective_version(raw)
+    if current < previous:
+        logger.error(
+            "NBIRTH for session %s lowers the contract version from tcl-%03d.%d to "
+            "tcl-%03d.%d; skip results already acked in this session will now be rejected.",
+            session.pk, *previous, *current,
+        )
+    limit = SimulationSession._meta.get_field("contract_version").max_length
+    return raw[:limit] if raw is not None else None
+
+
 def _handle_nbirth(session, document, metrics):
     _require_session_identity(session, metrics)
     if "bdSeq" not in metrics:
         raise ValidationError("NBIRTH requires bdSeq.")
+    contract_version = _contract_version_of_nbirth(session, metrics)
     _track_sequence(session, document.get("seq"), reset=True)
     now = timezone.now()
     session.sparkplug_bdseq = int(metrics["bdSeq"])
+    session.contract_version = contract_version
     session.node_connected = True
     session.actual_state = SimulationSession.RUNNING
     session.started_at = session.started_at or now
