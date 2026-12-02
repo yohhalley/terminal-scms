@@ -1,8 +1,13 @@
-"""D-047: cancelling or excepting a discharge order frees its reserved yard slot.
+"""D-047 / D-063: a discharge order frees its reserved yard slot while the box is still at the QC.
 
-D-049: a cancel is refused once the box is on a truck (after the TT pickup);
-the release on cancel then only applies before the pickup. leg_failed,
-order_failed and handoff_exception still release.
+D-049: a cancel is refused once the box is on a truck (after the TT pickup).
+D-056 v0.3 (BE-3) reshapes the release to one predicate for every ending
+event (``order_cancelled``, ``order_failed``, ``leg_failed``,
+``handoff_exception``): the slot is released only while the box has not left
+the quay crane, the same test as the cancel refusal. After the TT pickup the
+slot stays reserved: the box is heading for it, or sits on a machine an
+operator decides about. A relocation that lands on the planned slot leaves it
+occupied.
 
 Stacked on TCL-012 (#38): the reservation lives on ``Position.is_reserved``.
 A release happens only while the container has not been dropped in that slot.
@@ -11,7 +16,7 @@ A release happens only while the container has not been dropped in that slot.
 import threading
 
 from django.core.exceptions import ValidationError
-from django.db import connection, connections
+from django.db import connection, connections, transaction
 from django.test import TransactionTestCase, override_settings
 from django.urls import reverse
 from rest_framework.test import APIClient
@@ -38,8 +43,8 @@ from minitos_core.services.order_execution import (
 from minitos_core.test_discharge_planning import (
     DischargePlanningTestBase,
     block_slots,
-    drop_seeded_orders,
 )
+from minitos_core.test_yard_planning import drop_seeded_orders
 
 LOGGER = 'minitos_core.services.yard_planning'
 
@@ -101,7 +106,7 @@ class SlotReleaseTests(DischargePlanningTestBase):
         )
 
     def test_exception_frees_the_reserved_slot(self):
-        """A handoff_exception that lands elsewhere frees the planned slot."""
+        """A handoff_exception before the TT pickup that lands elsewhere frees the planned slot."""
         order = self.orders[0]
         reserved = self.slot_for(order)
         elsewhere = (
@@ -233,7 +238,7 @@ class SlotReleaseTests(DischargePlanningTestBase):
         self.assertTrue(reserved.is_reserved)
         self.assertNotIn(reserved.pk, self.free_pks(reserved))
 
-    def test_leg_failed_also_frees_the_slot(self):
+    def test_leg_failed_before_pickup_frees_the_slot(self):
         order = self.orders[0]
         slot = self.slot_for(order)
         leg = order.order_legs.order_by('sequence').first()
@@ -244,7 +249,7 @@ class SlotReleaseTests(DischargePlanningTestBase):
         self.assertFalse(slot.is_reserved)
         self.assertIn(slot.pk, self.free_pks(slot))
 
-    def test_order_failed_also_frees_the_slot(self):
+    def test_order_failed_before_pickup_frees_the_slot(self):
         order = self.orders[0]
         slot = self.slot_for(order)
         apply_execution_event(order.pk, 'order_failed')
@@ -341,24 +346,76 @@ class SlotReleaseTests(DischargePlanningTestBase):
         order.refresh_from_db()
         self.assertNotEqual(order.status, Order.CANCELLED)
 
-    def test_failures_after_tt_pickup_still_free_the_slot(self):
-        """TL decision: leg_failed / order_failed still release after the TT pickup."""
+    def fail_event(self, order, event):
+        kwargs = {}
+        if event == 'leg_failed':
+            kwargs['leg_id'] = order.order_legs.order_by('sequence').first().pk
+        return apply_execution_event(order.pk, event, **kwargs)
+
+    def test_failures_on_the_qc_before_tt_pickup_free_the_slot(self):
+        """D-056 v0.3: the box is still on the quay crane, so the release applies."""
         for order, event in ((self.orders[0], 'leg_failed'), (self.orders[1], 'order_failed')):
             with self.subTest(event=event):
                 slot = self.slot_for(order)
-                self.transfer_to_tt(order)
-                kwargs = {}
-                if event == 'leg_failed':
-                    kwargs['leg_id'] = order.order_legs.order_by('sequence').first().pk
-                apply_execution_event(order.pk, event, **kwargs)
+                self.pick_on_qc(order)
+                self.fail_event(order, event)
                 slot.refresh_from_db()
                 order.refresh_from_db()
                 self.assertEqual(order.status, Order.FAILED)
                 self.assertFalse(slot.is_reserved)
                 self.assertIn(slot.pk, self.free_pks(slot))
 
-    def test_handoff_exception_after_tt_pickup_still_releases(self):
-        """D-049 only changes cancel; an exception elsewhere frees the planned slot."""
+    def test_failures_after_tt_pickup_keep_the_slot_reserved(self):
+        """D-056 v0.3 (BE-3): after the TT pickup the slot stays reserved.
+
+        The box is on the truck: it either still reaches the slot or waits on
+        its machine for an operator. Releasing would let planning hand the
+        slot to another box (flipped from D-049's "still free the slot").
+        """
+        for order, event in ((self.orders[0], 'leg_failed'), (self.orders[1], 'order_failed')):
+            with self.subTest(event=event):
+                slot = self.slot_for(order)
+                self.transfer_to_tt(order)
+                self.fail_event(order, event)
+                slot.refresh_from_db()
+                order.refresh_from_db()
+                self.assertEqual(order.status, Order.FAILED)
+                self.assertTrue(slot.is_reserved)
+                self.assertIsNone(slot.container_visit_id)
+                self.assertNotIn(slot.pk, self.free_pks(slot))
+
+    def test_planning_cannot_take_a_slot_kept_after_a_failure_past_pickup(self):
+        """The kept reservation holds against a later planning run (no double-booking)."""
+        order = self.orders[0]
+        slot = self.slot_for(order)
+        self.transfer_to_tt(order)
+        self.fail_event(order, 'leg_failed')
+        # Take every other BLOCK01 slot out of play: the only slot a planning
+        # run could use for a box without an open order is the kept one.
+        Order.objects.exclude(pk=order.pk).delete()
+        Position.objects.filter(
+            pile__storage_grid__name='BLOCK01',
+        ).exclude(pk=slot.pk).update(is_reserved=True)
+        visit = CarrierVisit.objects.get()
+        with self.assertRaises(DischargePlanningError) as caught:
+            plan_visit_discharge(visit)
+        self.assertEqual(caught.exception.planning_code, CODE_NO_FREE_SLOT)
+        slot.refresh_from_db()
+        self.assertTrue(slot.is_reserved)
+        self.assertIsNone(slot.container_visit_id)
+        self.assertFalse(
+            Order.objects.exclude(pk=order.pk)
+            .filter(to_position__stack_position=slot).exists()
+        )
+
+    def test_handoff_exception_after_tt_pickup_keeps_the_planned_slot_reserved(self):
+        """D-056 v0.3 / BE N15: the one 002.4 edge where relocation lands off the plan.
+
+        With the box on the TT, a handoff_exception relocates it to another
+        BLOCK01 slot. The predicate is the same as for every other event, so
+        the planned slot stays reserved (no handoff_exception special case).
+        BE-4 retires this path for simulator failures.
+        """
         order = self.orders[0]
         reserved = self.slot_for(order)
         self.transfer_to_tt(order)
@@ -368,19 +425,48 @@ class SlotReleaseTests(DischargePlanningTestBase):
             .filter(is_reserved=False, container_visit__isnull=True, pile__allows_20=True)
             .first()
         )
+        self.assertIsNotNone(elsewhere)
         apply_execution_event(
             order.pk, 'handoff_exception',
             details={'reason': 'SIMULATOR_FAILURE', 'destination_position_id': elsewhere.pk},
         )
         reserved.refresh_from_db()
+        elsewhere.refresh_from_db()
         order.refresh_from_db()
         self.assertEqual(order.status, Order.COMPLETE)
+        self.assertEqual(elsewhere.container_visit_id, order.container_number_id)
+        self.assertTrue(reserved.is_reserved)
+        self.assertIsNone(reserved.container_visit_id)
+        self.assertNotIn(reserved.pk, self.free_pks(reserved))
+
+    def test_handoff_exception_on_the_qc_frees_the_planned_slot(self):
+        """Box still on the quay crane when the exception arrives: the release applies."""
+        order = self.orders[0]
+        reserved = self.slot_for(order)
+        self.pick_on_qc(order)
+        elsewhere = (
+            block_slots()
+            .exclude(pk=reserved.pk)
+            .filter(is_reserved=False, container_visit__isnull=True, pile__allows_20=True)
+            .first()
+        )
+        self.assertIsNotNone(elsewhere)
+        apply_execution_event(
+            order.pk, 'handoff_exception',
+            details={'reason': 'SIMULATOR_FAILURE', 'destination_position_id': elsewhere.pk},
+        )
+        reserved.refresh_from_db()
         self.assertFalse(reserved.is_reserved)
         self.assertIn(reserved.pk, self.free_pks(reserved))
 
 
 class SlotReleasePostgresRaceTests(TransactionTestCase):
     """Cancel vs a concurrent planning run that wants the same slot.
+
+    Both orders are covered: cancel-wins (the cancel commits before planning
+    reads the free list; planning then takes the slot) and planning-wins
+    (planning's transaction has read the free list first; it finds no free
+    slot, the cancel then frees the slot, and a later run takes it).
 
     Skipped unless the database is Postgres: both paths use
     ``select_for_update``, which SQLite cannot interlock the same way.
@@ -541,3 +627,111 @@ class SlotReleasePostgresRaceTests(TransactionTestCase):
             f'{planned} planned onto the freed slot, {no_free} no_free_slot',
             flush=True,
         )
+
+    def _run_planning_wins(self, visit_id, holder_id, slot_id):
+        """Planning's transaction is open and has read the free list before the cancel runs.
+
+        Planning therefore sees the contested slot still reserved and finds no
+        free slot (it must not wait on the cancel, and the cancel must not
+        wait on it: no deadlock). The cancel commits second and frees the
+        slot. Planning has not claimed it, so afterwards the slot is
+        unreserved and free, and a later planning run takes it exactly once.
+        """
+        planned_read = threading.Event()
+        cancel_done = threading.Event()
+        errors = []
+        outcomes = {}
+
+        def plan_worker():
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SET lock_timeout = '8s'")
+                    cursor.execute("SET statement_timeout = '15s'")
+                with transaction.atomic():
+                    try:
+                        plan_visit_discharge(CarrierVisit.objects.get(pk=visit_id))
+                    except DischargePlanningError as exc:
+                        outcomes['plan'] = exc
+                    planned_read.set()
+                    if not cancel_done.wait(timeout=12):
+                        errors.append(('plan', 'cancel never finished (waiting on planning?)'))
+            except Exception as exc:  # noqa: BLE001 — surface any worker failure, including a deadlock
+                errors.append(('plan', exc))
+                planned_read.set()
+            finally:
+                connections.close_all()
+
+        def cancel_worker():
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SET lock_timeout = '8s'")
+                    cursor.execute("SET statement_timeout = '15s'")
+                if not planned_read.wait(timeout=12):
+                    errors.append(('cancel', 'planning never read the free list'))
+                    return
+                apply_execution_event(holder_id, 'order_cancelled')
+            except Exception as exc:  # noqa: BLE001 — surface any worker failure, including a deadlock
+                errors.append(('cancel', exc))
+            finally:
+                cancel_done.set()
+                connections.close_all()
+
+        threads = [
+            threading.Thread(target=plan_worker, name='d047-plan-first'),
+            threading.Thread(target=cancel_worker, name='d047-cancel-second'),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=self.join_timeout_s)
+        alive = [thread.name for thread in threads if thread.is_alive()]
+        if alive:
+            self.fail(f'deadlock or hang: threads still running: {alive}')
+        if errors:
+            self.fail(f'race errors: {errors!r}')
+
+        connection.ensure_connection()
+        plan_outcome = outcomes.get('plan')
+        self.assertIsInstance(plan_outcome, DischargePlanningError)
+        self.assertEqual(plan_outcome.planning_code, CODE_NO_FREE_SLOT)
+        holder = Order.objects.get(pk=holder_id)
+        self.assertEqual(holder.status, Order.CANCELLED)
+        slot = Position.objects.select_related('pile', 'pile__storage_grid').get(pk=slot_id)
+        self.assertFalse(slot.is_reserved)
+        self.assertIsNone(slot.container_visit_id)
+        grid = slot.pile.storage_grid
+        self.assertIn(slot.pk, [item.pk for item in yard_planning.free_yard_slots(grid)])
+        # Both boxes of the visit now lack an open order. Open one more slot
+        # so the next planning run can place both, and check the freed slot
+        # is taken exactly once.
+        for candidate in Position.objects.filter(
+            pile__storage_grid__name='BLOCK01', is_reserved=True,
+            container_visit__isnull=True,
+        ).exclude(pk=slot.pk).order_by('pk'):
+            Position.objects.filter(pk=candidate.pk).update(is_reserved=False)
+            if candidate.pk in [item.pk for item in yard_planning.free_yard_slots(grid)]:
+                break
+            Position.objects.filter(pk=candidate.pk).update(is_reserved=True)
+        else:
+            self.fail('no second slot could be opened for the follow-up planning run')
+        planned = [
+            item for item in plan_visit_discharge(CarrierVisit.objects.get(pk=visit_id))
+            if item.created
+        ]
+        self.assertEqual(len(planned), 2)
+        taken = [item.order.to_position.stack_position.pk for item in planned]
+        self.assertEqual(taken.count(slot.pk), 1)
+        self.assertEqual(len(set(taken)), 2)
+        slot.refresh_from_db()
+        self.assertTrue(slot.is_reserved)
+        self.assertEqual(
+            Order.objects.filter(to_position__stack_position=slot)
+            .exclude(status__in=yard_planning.CLOSED_ORDER_STATUSES).count(),
+            1,
+        )
+
+    def test_planning_wins_then_cancel_frees_the_slot_no_double_booking(self):
+        """D-056 v0.3 BE-3: the planning-wins order (the race test above is cancel-wins)."""
+        for _round in range(self.race_rounds):
+            visit_id, holder_id, slot_id = self._reset_and_contest_slot()
+            self._run_planning_wins(visit_id, holder_id, slot_id)

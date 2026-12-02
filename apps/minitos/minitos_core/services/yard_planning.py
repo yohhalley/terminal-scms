@@ -48,13 +48,15 @@ What "free" means (``free_yard_slots``)
     RTG drop enforces: 20' in odd bays, 40'/45' in even bays). No compatible
     free slot is ``discharge_no_free_slot`` as well.
 
-Releasing a reservation (D-047, ``release_reserved_slot``)
-    Yael (5 Nov 2026): cancelling an order, or completing it by exception,
-    frees its reserved yard slot immediately, in the same transaction, if the
-    container has not yet been dropped there. An already-dropped container
-    keeps the slot as occupied. The helper is idempotent (a second cancel is
-    a no-op) and locks the ``Position`` with ``select_for_update``, the same
-    way discharge planning locks the free list.
+Releasing a reservation (D-047 / D-063, ``release_reserved_slot``)
+    Yael (5 Nov 2026): cancelling an order, or ending it by exception, frees
+    its reserved yard slot immediately, in the same transaction, if the
+    container has not yet been dropped there. D-056 v0.3 (BE-3) narrows when
+    the caller releases: only while the box has not left the quay crane (see
+    ``order_execution``); after the TT pickup the slot stays reserved. An
+    already-dropped container keeps the slot as occupied. The helper is
+    idempotent (a second cancel is a no-op) and locks the ``Position`` with
+    ``select_for_update``, the same way discharge planning locks the free list.
 
 How seeding works (``slot_rng``)
     The draw uses its own ``random.Random`` (never the global ``random``

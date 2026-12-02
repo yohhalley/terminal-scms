@@ -52,6 +52,12 @@ NO_SHOW_ORDER_STATUS = Order.COMPLETE
 # before the TT pickup.
 CANCEL_REFUSED_IN_TRANSIT = 'cancel_refused_in_transit'
 
+# D-047 / D-056 v0.3 (BE-3): events that end the order before the drop and so
+# may free the reserved slot (if the box has not left the quay crane).
+SLOT_RELEASING_EVENTS = frozenset(
+    {'order_cancelled', 'handoff_exception', 'order_failed', 'leg_failed'}
+)
+
 
 def _check_container_identity(order, details):
     """QA/TL: an event naming a different container than the order is rejected."""
@@ -77,6 +83,33 @@ def _check_container_identity(order, details):
         )
 
 
+def _box_position_past_quay_crane(order):
+    """Where the order's box is once it has left the quay crane, else None.
+
+    D-049 / D-056 v0.3 (BE-3): the one test behind both the cancel refusal and
+    the slot release. Returns ``('carried', che)`` while the container is
+    carried by a CHE other than a quay crane (on the TT, or later on the RTG),
+    and ``('in_slot', slot)`` once it already sits in the order's planned yard
+    slot. Returns None on the vessel, on the quay crane, or with no container.
+    """
+    if not order.container_number_id:
+        return None
+    visit = (
+        ContainerVisit.objects.select_related('current_che__equipment_type')
+        .filter(pk=order.container_number_id)
+        .first()
+    )
+    if visit is None:
+        return None
+    che = visit.current_che
+    if visit.status == ContainerVisit.ON_EQUIPMENT and che is not None and not _is_quay_crane(che):
+        return ('carried', che)
+    slot = reserved_slot_for_order(order)
+    if slot is not None and slot.container_visit_id == visit.pk:
+        return ('in_slot', slot)
+    return None
+
+
 def _check_cancel_allowed(order):
     """D-049: refuse ``order_cancelled`` once the box has left the quay crane.
 
@@ -86,29 +119,23 @@ def _check_cancel_allowed(order):
     the QC); D-047 then frees the reserved slot. A repeated cancel of an
     already cancelled order stays an idempotent no-op.
     """
-    if order.status == Order.CANCELLED or not order.container_number_id:
+    if order.status == Order.CANCELLED:
         return
-    visit = (
-        ContainerVisit.objects.select_related('current_che__equipment_type')
-        .filter(pk=order.container_number_id)
-        .first()
-    )
-    if visit is None:
+    past = _box_position_past_quay_crane(order)
+    if past is None:
         return
-    che = visit.current_che
-    if visit.status == ContainerVisit.ON_EQUIPMENT and che is not None and not _is_quay_crane(che):
+    kind, where = past
+    if kind == 'carried':
         raise ValidationError(
-            f'{CANCEL_REFUSED_IN_TRANSIT}: the container is on {che.name}; '
+            f'{CANCEL_REFUSED_IN_TRANSIT}: the container is on {where.name}; '
             'after the TT pickup the order completes as planned (D-049).',
             code=CANCEL_REFUSED_IN_TRANSIT,
         )
-    slot = reserved_slot_for_order(order)
-    if slot is not None and slot.container_visit_id == visit.pk:
-        raise ValidationError(
-            f'{CANCEL_REFUSED_IN_TRANSIT}: the container is already in its planned '
-            'yard slot; the order completes as planned (D-049).',
-            code=CANCEL_REFUSED_IN_TRANSIT,
-        )
+    raise ValidationError(
+        f'{CANCEL_REFUSED_IN_TRANSIT}: the container is already in its planned '
+        'yard slot; the order completes as planned (D-049).',
+        code=CANCEL_REFUSED_IN_TRANSIT,
+    )
 
 
 def _event_time(value=None):
@@ -471,6 +498,9 @@ def apply_execution_event(
     occurred_at = _event_time(occurred_at)
     order = Order.objects.select_for_update().get(pk=order_id)
     _check_container_identity(order, details)
+    release_slot = (
+        event in SLOT_RELEASING_EVENTS and _box_position_past_quay_crane(order) is None
+    )
     terminal_id = order.work_queue.location_id
     leg = None
     if leg_id is not None:
@@ -561,9 +591,7 @@ def apply_execution_event(
                 )
     elif event == 'leg_exception':
         # TCL-011 §8 d / S2: same relocation as handoff_exception, but the
-        # trigger is a stall with no pending hand-off. D-047's
-        # release_reserved_slot lives on #39 (stacked on #38); hook
-        # leg_exception into that release once both PRs have landed.
+        # trigger is a stall with no pending hand-off.
         if not order.container_number_id:
             raise ValidationError('leg_exception requires an order container.')
         reason = details.get('reason')
@@ -638,13 +666,16 @@ def apply_execution_event(
         if che:
             _set_che_execution_state(che, dispatched=False, working=False, available=True)
 
-    # D-047: free the planned yard slot in this transaction when the order
-    # ends before the drop. handoff_exception may already have occupied the
-    # same slot (relocate ran above); release_reserved_slot is then a no-op.
-    # D-049: a cancel only gets here before the TT pickup (see
-    # _check_cancel_allowed); leg_failed / order_failed / handoff_exception
-    # still release at any point before the drop (TL decision).
-    if event in {'order_cancelled', 'handoff_exception', 'order_failed', 'leg_failed'}:
+    # D-047 / D-063, reshaped by D-056 v0.3 (BE-3): free the planned yard slot
+    # in this transaction only if the box had not left the quay crane when the
+    # event arrived (``release_slot``, read before the event moved anything).
+    # After the TT pickup the slot stays reserved: the box is on its way to it
+    # (D-049), or sits on a machine an operator decides about. A cancel only
+    # gets here before the pickup (see _check_cancel_allowed). No event gets a
+    # special case: handoff_exception, leg_failed and order_failed all use the
+    # same test. A relocation that lands on the planned slot leaves it occupied
+    # (release is then a no-op).
+    if release_slot:
         release_reserved_slot(order)
 
     order.refresh_from_db()
