@@ -30,6 +30,7 @@ from execution.services.dispatch import (
     TERMINAL_COMMAND_STATES,
     derived_id,
     event_time,
+    is_handoff_boundary,
     queue_cancel_dcmd,
     session_event_ms,
 )
@@ -258,6 +259,13 @@ def apply_handoff_completed(command, metrics, *, result_id, event_ms):
         event_id=derived_id("container_transferred", handoff.handoff_id),
     )
     finalize_outbox_event(outgoing)
+    if is_handoff_boundary(handoff.receiver_operation):
+        # POL-13 / Q18: H1 transferred, so the order is ready for its chained
+        # H2. No CHE is freed here: the sweep only finds CHEs whose last leg
+        # already ended with a terminal result.
+        from execution.services.auto_dispatch import schedule_auto_dispatch
+
+        schedule_auto_dispatch(order.site_id)
     return True
 
 
@@ -530,6 +538,10 @@ def apply_simulator_failure(command, *, event_ms=None, sim_ms=None):
     equipment.save(update_fields=[
         "working", "is_dispatched", "is_available", "idle_since_event_ms",
     ])
+    # POL-13: a terminal ``failed`` frees the CHE; auto mode re-sweeps after commit.
+    from execution.services.auto_dispatch import schedule_auto_dispatch
+
+    schedule_auto_dispatch(order.site_id)
 
     pending = list(
         Handoff.objects.select_for_update().filter(

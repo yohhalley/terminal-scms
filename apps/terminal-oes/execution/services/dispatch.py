@@ -67,6 +67,16 @@ SIMULATION_NOT_RUNNING_MESSAGE = (
     "running and connected (stopped, or the Edge Node is offline). The leg cannot "
     "progress; restart or reset the simulation."
 )
+# POL-13 / D-103(1) (``Design/POL-13-sim-check.md`` §2, §5 item 2): Godot
+# rejects a DCMD sent to a CHE that still holds a command with ``che_busy``,
+# or ``handoff_already_active`` when the CHE holds a hand-off. That is a
+# dispatch fault (sent too early), not a machine fault: it is labelled
+# "dispatch rejected: equipment not ready" and kept out of equipment-failure
+# counts. The raw reason is still stored and sent as is (§3.2c).
+PREMATURE_DISPATCH_REASONS = frozenset({"che_busy", "handoff_already_active"})
+FAILURE_CATEGORY_DISPATCH_REJECTED = "dispatch_rejected"
+FAILURE_CATEGORY_EQUIPMENT = "equipment_failure"
+DISPATCH_REJECTED_NOT_READY_LABEL = "dispatch rejected: equipment not ready"
 NO_EQUIPMENT_MESSAGE = "No fresh, available CHE satisfies this operation."
 EQUIPMENT_INVALID_MESSAGE = (
     "The requested CHE is not a fresh, available CHE of the right type in the active session."
@@ -79,6 +89,31 @@ DISPATCH_IN_FLIGHT_CODES = frozenset({
     DISPATCH_WAITING_FOR_HANDOFF,
     DISPATCH_EARLIER_INCOMPLETE,
 })
+
+
+def is_premature_dispatch_reason(reason):
+    """True for a Godot rejection of a DCMD that was sent too early."""
+    return str(reason or "").strip().lower() in PREMATURE_DISPATCH_REASONS
+
+
+def failure_category(reason):
+    """``dispatch_rejected`` for a premature-DCMD rejection, ``equipment_failure``
+    for any other failure reason, ``None`` when there is no failure reason."""
+    if not str(reason or "").strip():
+        return None
+    if is_premature_dispatch_reason(reason):
+        return FAILURE_CATEGORY_DISPATCH_REJECTED
+    return FAILURE_CATEGORY_EQUIPMENT
+
+
+def failure_label(reason):
+    """Operator wording for a failure reason: the D-103(1) label for a premature
+    DCMD, else the raw reason (``None`` when there is none)."""
+    if not str(reason or "").strip():
+        return None
+    if is_premature_dispatch_reason(reason):
+        return DISPATCH_REJECTED_NOT_READY_LABEL
+    return str(reason)
 
 
 def order_has_live_leg(order):
@@ -890,6 +925,11 @@ def apply_command_event(
     reason = "" if reason is None else str(reason)
     if failed and not reason.strip():
         reason = DEFAULT_FAILURE_REASON
+    if failed and is_premature_dispatch_reason(reason):
+        logger.warning(
+            "%s (%s) for command %s on %s: the DCMD was sent before the CHE was free.",
+            DISPATCH_REJECTED_NOT_READY_LABEL, reason.strip(), command.pk, equipment.name,
+        )
     if failed and reason.strip() == "SIMULATOR_FAILURE":
         # TCL-011 §8 d / S2: stall path, before leg_failed and the B-2 abort.
         # The Sparkplug router also calls this; the REST/operator path needs it too.
@@ -955,6 +995,11 @@ def apply_command_event(
     equipment.save(update_fields=[
         "working", "is_dispatched", "is_available", "idle_since_event_ms",
     ])
+    # POL-13: the CHE is free only now, on its terminal result; auto mode
+    # retries a deferred H2 / starts the next order after commit.
+    from execution.services.auto_dispatch import schedule_auto_dispatch
+
+    schedule_auto_dispatch(order.site_id)
 
     if failed or cancelled:
         # TL review B-2: the other side of a pending hand-off can never

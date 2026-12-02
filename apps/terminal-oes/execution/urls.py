@@ -14,6 +14,8 @@ from .views import (
     simulation_console,
 )
 
+from .auto_dispatch_views import equipment_auto_dispatch
+
 router = DefaultRouter()
 router.register("orders", ExecutionOrderViewSet, basename="execution-order")
 router.register("equipment", EquipmentStateViewSet, basename="equipment-state")
@@ -36,4 +38,9 @@ urlpatterns = [
     path("simulations/", simulation_console, name="simulation-console"),
     path("health/", health, name="health"),
     path("api/", include(router.urls)),
+    # POL-13 / D-101: auto-dispatch ("Run scenario") switch and status.
+    path(
+        "equipment/auto-dispatch.json", equipment_auto_dispatch,
+        name="equipment-auto-dispatch",
+    ),
 ]
