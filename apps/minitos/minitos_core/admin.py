@@ -163,7 +163,9 @@ class CarrierVisitAdminForm(forms.ModelForm):
             'etd_is_manual' in self.changed_data and not cleaned.get('etd_is_manual')
         ):
             cleaned['etd_is_manual'] = True
-        etd_error = CarrierVisit.etd_before_eta_message(cleaned.get('eta'), cleaned.get('etd'))
+        etd_error = CarrierVisit.manual_etd_before_eta_message(
+            cleaned.get('eta'), cleaned.get('etd'), cleaned.get('etd_is_manual'),
+        )
         if etd_error:
             self.add_error('etd', etd_error)
         return cleaned

@@ -198,6 +198,29 @@ class ManualEtdModelTests(TestCase):
         visit.etd_is_manual = True
         visit.clean()
 
+    def test_clean_allows_moving_eta_past_calculated_etd(self):
+        visit = self._visit()
+        self.assertFalse(visit.etd_is_manual)
+        later = self.eta + timedelta(days=5)
+        visit.eta = later
+        visit.clean()
+        visit.save()
+        visit.refresh_from_db()
+        self.assertFalse(visit.etd_is_manual)
+        self.assertEqual(visit.eta, later)
+        self.assertEqual(visit.etd, later + timedelta(minutes=3))
+
+    def test_clean_rejects_moving_eta_past_manual_etd(self):
+        visit = self._visit(etd=self.eta + timedelta(hours=12), etd_is_manual=True)
+        visit.eta = self.eta + timedelta(days=5)
+        with self.assertRaises(ValidationError) as caught:
+            visit.clean()
+        self.assertIn('etd', caught.exception.message_dict)
+        self.assertIn('earlier than ETA', caught.exception.message_dict['etd'][0])
+        visit.refresh_from_db()
+        self.assertEqual(visit.eta, self.eta)
+        self.assertEqual(visit.etd, self.eta + timedelta(hours=12))
+
 
 class ManualEtdAdminTests(TestCase):
     def setUp(self):
@@ -313,6 +336,37 @@ class ManualEtdAdminTests(TestCase):
         self.assertIn('earlier than ETA', form.errors['etd'][0])
         visit = CarrierVisit.objects.get(pk=self.visit.pk)
         self.assertEqual(visit.etd, self.eta + timedelta(minutes=3))
+
+    def test_admin_form_moving_eta_past_calculated_etd_recalculates(self):
+        later = self.eta + timedelta(days=5)
+        form = self.bind_form(
+            eta_0=later.date().isoformat(),
+            eta_1=later.time().strftime('%H:%M:%S'),
+        )
+        self.assertTrue(form.is_valid(), form.errors)
+        form.save()
+        visit = CarrierVisit.objects.get(pk=self.visit.pk)
+        self.assertFalse(visit.etd_is_manual)
+        self.assertEqual(visit.eta, later)
+        self.assertEqual(visit.etd, later + timedelta(minutes=3))
+
+    def test_admin_form_rejects_moving_eta_past_manual_etd(self):
+        CarrierVisit.objects.filter(pk=self.visit.pk).update(
+            etd=self.eta + timedelta(hours=12), etd_is_manual=True,
+        )
+        self.visit.refresh_from_db()
+        later = self.eta + timedelta(days=5)
+        form = self.bind_form(
+            eta_0=later.date().isoformat(),
+            eta_1=later.time().strftime('%H:%M:%S'),
+        )
+        self.assertFalse(form.is_valid())
+        self.assertIn('etd', form.errors)
+        self.assertIn('earlier than ETA', form.errors['etd'][0])
+        visit = CarrierVisit.objects.get(pk=self.visit.pk)
+        self.assertTrue(visit.etd_is_manual)
+        self.assertEqual(visit.eta, self.eta)
+        self.assertEqual(visit.etd, self.eta + timedelta(hours=12))
 
 
 class ManualEtdApiTests(APITestCase):
@@ -540,6 +594,37 @@ class ManualEtdApiTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
         self.assertIn('etd', response.data)
         self.assertFalse(CarrierVisit.objects.get(pk=created.data['id']).etd_is_manual)
+
+    def test_patch_eta_forward_recalculates_calculated_etd(self):
+        created = self._create()
+        later = self.eta + timedelta(days=5)
+        response = self.client.patch(
+            self._detail(created.data['id']),
+            {'eta': later.isoformat()},
+            format='json',
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertFalse(response.data['etd_is_manual'])
+        self.assertEqual(_parse_dt(response.data['eta']), later)
+        self.assertEqual(_parse_dt(response.data['etd']), later + timedelta(minutes=3))
+        self.assertEqual(_parse_dt(response.data['calculated_etd']), later + timedelta(minutes=3))
+
+    def test_patch_eta_forward_past_manual_etd_is_rejected(self):
+        manual = self.eta + timedelta(hours=12)
+        created = self._create(etd=manual.isoformat(), etd_is_manual=True)
+        later = self.eta + timedelta(days=5)
+        response = self.client.patch(
+            self._detail(created.data['id']),
+            {'eta': later.isoformat()},
+            format='json',
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+        self.assertIn('etd', response.data)
+        self.assertIn('earlier than ETA', str(response.data['etd']))
+        visit = CarrierVisit.objects.get(pk=created.data['id'])
+        self.assertTrue(visit.etd_is_manual)
+        self.assertEqual(visit.etd, manual)
+        self.assertEqual(visit.eta, self.eta)
 
 
 class SeededV001ManualEtdTests(TestCase):

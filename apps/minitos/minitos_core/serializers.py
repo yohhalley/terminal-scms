@@ -863,7 +863,10 @@ class CarrierVisitSerializer(serializers.ModelSerializer):
                 attrs['etd_is_manual'] = True
         eta = attrs.get('eta', getattr(self.instance, 'eta', None))
         etd = attrs.get('etd', getattr(self.instance, 'etd', None))
-        etd_error = CarrierVisit.etd_before_eta_message(eta, etd)
+        etd_is_manual = attrs.get(
+            'etd_is_manual', getattr(self.instance, 'etd_is_manual', False),
+        )
+        etd_error = CarrierVisit.manual_etd_before_eta_message(eta, etd, etd_is_manual)
         if etd_error:
             raise serializers.ValidationError({'etd': etd_error})
         return attrs

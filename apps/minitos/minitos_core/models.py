@@ -2790,6 +2790,17 @@ class CarrierVisit(models.Model):
             return 'ETD cannot be earlier than ETA.'
         return None
 
+    @classmethod
+    def manual_etd_before_eta_message(cls, eta, etd, etd_is_manual):
+        """Reject etd < eta only when the ETD is (or will be) manual.
+
+        A calculated ETD is recalculated in save() from the new eta, so moving
+        eta later past the old calculated etd must not fail validation.
+        """
+        if not etd_is_manual:
+            return None
+        return cls.etd_before_eta_message(eta, etd)
+
     # D-025 (Yael, 2 Nov 2026): in the MVP the visit status only moves forward,
     # one step at a time. A backward or skipped change is refused; setting the
     # current status again is a no-op. The initial status of a new visit is not
@@ -2883,7 +2894,7 @@ class CarrierVisit(models.Model):
         # with the message shown on the status field.
         super().clean()
         self.validate_status_transition()
-        etd_error = self.etd_before_eta_message(self.eta, self.etd)
+        etd_error = self.manual_etd_before_eta_message(self.eta, self.etd, self.etd_is_manual)
         if etd_error:
             raise ValidationError({'etd': etd_error})
         if self._enters_operation(self._stored_status()):
