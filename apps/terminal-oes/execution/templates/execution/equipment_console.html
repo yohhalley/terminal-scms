@@ -1,4 +1,5 @@
 {% extends "execution/base.html" %}
+{% load equipment_live_tags %}
 {% block title %}Equipment | Terminal OES{% endblock %}
 {% block head %}
 <style>
@@ -90,6 +91,24 @@
     .map-frame, #equipment-map { min-height: 390px; }
     .inspector-body { display: block; }
   }
+  /* POL-3 / POL-2: live status, action tags and the current-action block */
+  .live-stamp { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .connection-lost { padding: 3px 9px; color: #7f2020; background: #f8e1e1; border: 1px solid #e6b5b5; border-radius: 3px; font-size: 12px; font-weight: 650; white-space: nowrap; }
+  .connection-lost[hidden], .action-tag[hidden], .stale-flag[hidden], .action-details[hidden], .empty-state[hidden] { display: none; }
+  .action-tag { display: inline-block; padding: 1px 8px; border: 1px solid transparent; border-radius: 10px; font-size: 11px; font-weight: 650; line-height: 1.5; white-space: nowrap; }
+  .equipment-table .action-tag { margin: 0 0 0 8px; }
+  .action-work { color: #0d5c49; background: var(--green-soft); border-color: #b5dccf; }
+  .action-wait { color: #7a4a0c; background: #fbeed9; border-color: #ecd0a1; }
+  .action-idle { color: #4a5553; background: #eef1ef; border-color: #d6dcda; }
+  .action-alert { color: #8a2525; background: #f8e1e1; border-color: #e6b5b5; }
+  .action-off { color: #fff; background: #6b7371; border-color: #6b7371; }
+  .stale-flag { padding: 0 6px; color: #4a5553; background: #e4e8e6; border-radius: 9px; font-size: 11px; font-weight: 650; }
+  .current-action { margin: 13px 0 0; padding: 11px 12px; background: #f6f9f7; border: 1px solid var(--line); border-left: 3px solid var(--green); }
+  .current-action h3 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: 0; }
+  .action-summary { margin: 6px 0 0; font-size: 15px; font-weight: 650; }
+  .action-details { margin: 9px 0 0; display: grid; grid-template-columns: 1fr 1fr; gap: 6px 14px; }
+  .action-details dt { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+  .action-details dd { margin: 1px 0 0; font-variant-numeric: tabular-nums; }
 </style>
 {% endblock %}
 {% block content %}
@@ -104,31 +123,32 @@
     </select>
     <button type="submit">Filter</button>
     <a class="button" href="{% url 'equipment-console-list' %}{% if selected %}?equipment={{ selected.pk }}{% endif %}">Refresh</a>
+    <span class="live-stamp" data-role="live-stamp" role="status"></span>
+    <span class="connection-lost" data-role="connection-lost" role="alert" hidden>Connection lost</span>
   </form>
 </section>
 
 <div class="console-grid">
   <aside class="equipment-list">
-    <div class="section-heading"><h2>CHE fleet</h2><span class="count">{{ equipment|length }}</span></div>
-    {% if equipment %}
-      <table class="equipment-table">
-        <tbody>
-        {% for item in equipment %}
-          <tr class="{% if selected.pk == item.pk %}selected{% endif %}">
-            <td>
-              {% if not item.device_connected or not item.data_valid %}<span class="status-dot stale" title="Device disconnected"></span>
-              {% elif item.last_seen_at < stale_before %}<span class="status-dot stale" title="Stale"></span>
-              {% elif not item.powered_on %}<span class="status-dot off" title="Powered off"></span>
-              {% elif item.working %}<span class="status-dot busy" title="Working"></span>
-              {% else %}<span class="status-dot live" title="Online"></span>{% endif %}
-            </td>
-            <td><a href="?{% if site_id %}site_id={{ site_id }}&amp;{% endif %}equipment={{ item.pk }}"><span class="equipment-name">{{ item.name }}</span><span class="equipment-meta">{{ item.equipment_type_code|default:"CHE" }} · {{ item.site.enterprise.code }}/{{ item.site.code }}</span></a></td>
-            <td class="equipment-energy">{% if item.energy_level is not None %}{{ item.energy_level|floatformat:0 }}%{% elif item.fuel_level is not None %}{{ item.fuel_level|floatformat:0 }}%{% else %}—{% endif %}</td>
-          </tr>
-        {% endfor %}
-        </tbody>
-      </table>
-    {% else %}<div class="empty-state">No equipment state received.</div>{% endif %}
+    <div class="section-heading"><h2>CHE fleet</h2><span class="count" data-role="equipment-count">{{ equipment|length }}</span></div>
+    <table class="equipment-table">
+      <tbody data-role="equipment-rows">
+      {% for item in equipment %}
+        <tr class="{% if selected.pk == item.pk %}selected{% endif %}" data-equipment-id="{{ item.pk }}">
+          <td>
+            {% if not item.device_connected or not item.data_valid %}<span class="status-dot stale" data-role="status-dot" title="Device disconnected"></span>
+            {% elif item.last_seen_at < stale_before %}<span class="status-dot stale" data-role="status-dot" title="Stale"></span>
+            {% elif not item.powered_on %}<span class="status-dot off" data-role="status-dot" title="Powered off"></span>
+            {% elif item.working %}<span class="status-dot busy" data-role="status-dot" title="Working"></span>
+            {% else %}<span class="status-dot live" data-role="status-dot" title="Online"></span>{% endif %}
+          </td>
+          <td><a href="?{% if site_id %}site_id={{ site_id }}&amp;{% endif %}equipment={{ item.pk }}"><span class="equipment-name" data-role="equipment-name">{{ item.name }}</span><span class="equipment-meta">{{ item.equipment_type_code|default:"CHE" }} · {{ item.site.enterprise.code }}/{{ item.site.code }}</span></a><span data-role="action-tag" hidden></span></td>
+          <td class="equipment-energy" data-role="equipment-energy">{% if item.energy_level is not None %}{{ item.energy_level|floatformat:0 }}%{% elif item.fuel_level is not None %}{{ item.fuel_level|floatformat:0 }}%{% else %}—{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <div class="empty-state" data-role="equipment-empty"{% if equipment %} hidden{% endif %}>No equipment state received.</div>
   </aside>
 
   <section class="map-pane">
@@ -141,13 +161,19 @@
   <aside class="inspector">
     <div class="section-heading"><h2>Equipment state</h2>{% if selected %}<span class="count">#{{ selected.tos_che_id }}</span>{% endif %}</div>
     {% if selected %}
-    <div class="inspector-body">
+    <div class="inspector-body" data-role="inspector-live" data-equipment-id="{{ selected.pk }}">
       <div>
         <div class="identity">
           <h2>{{ selected.name }}</h2>
-          <div class="identity-line"><strong>{{ selected.equipment_type_code|default:"CHE" }}</strong><span>·</span><span>{{ selected.site.enterprise.code }}/{{ selected.site.code }}</span></div>
+          <div class="identity-line"><strong>{{ selected.equipment_type_code|default:"CHE" }}</strong><span>·</span><span>{{ selected.site.enterprise.code }}/{{ selected.site.code }}</span><span class="stale-flag" data-role="stale-flag"{% if selected.device_connected and selected.data_valid and selected.last_seen_at >= stale_before %} hidden{% endif %}>Stale</span></div>
         </div>
-        <div class="facts">
+        <section class="current-action" data-role="current-action" aria-label="Current action">
+          <h3>Current action</h3>
+          <span data-role="action-tag-detail" hidden></span>
+          <p class="action-summary" data-role="action-summary">Loading current action…</p>
+          <dl class="action-details" data-role="action-details" hidden></dl>
+        </section>
+        <div class="facts" data-role="live-facts">
           <div class="fact"><span>Latitude</span><strong>{{ selected.latitude|default_if_none:"—"|floatformat:7 }}</strong></div>
           <div class="fact"><span>Longitude</span><strong>{{ selected.longitude|default_if_none:"—"|floatformat:7 }}</strong></div>
           <div class="fact"><span>Heading</span><strong>{{ selected.rotation|floatformat:1 }}°</strong></div>
@@ -190,12 +216,14 @@
   </aside>
 </div>
 {{ map_data|json_script:"equipment-map-data" }}
+{% equipment_live_config site_options site_id as live_config %}
+{{ live_config|json_script:"equipment-live-config" }}
 {% endblock %}
 {% block scripts %}
 <script>
 (() => {
   const canvas = document.getElementById("equipment-map");
-  const data = JSON.parse(document.getElementById("equipment-map-data").textContent);
+  let data = JSON.parse(document.getElementById("equipment-map-data").textContent);
   if (!canvas) return;
   const ctx = canvas.getContext("2d");
   const selectedId = {{ selected.pk|default:"null" }};
@@ -279,7 +307,11 @@
     if (hit) window.location.href = `?{% if site_id %}site_id={{ site_id }}&{% endif %}equipment=${hit.id}`;
   });
   window.addEventListener("resize", resize);
+  // POL-3: the live poll hands over fresh positions; the selection stays as rendered.
+  document.addEventListener("oes:equipment-live", event => { data = event.detail.items; resize(); });
   resize();
 })();
 </script>
+{% equipment_console_live_script %}
+<script>EquipmentConsoleLive.init(window, document);</script>
 {% endblock %}

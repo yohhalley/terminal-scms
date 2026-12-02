@@ -47,6 +47,19 @@ three days later in wall-clock time gives the same dump; shifting a business tim
 appears literally; masked values still compare set versus unset; the allow-list
 names real fields only.
 
+POL-3 / POL-2 UI (2026-12-02) adds `execution/test_pol3_pol2_console_ui.py` and
+`execution/static/execution/equipment_console_live.test.js` (run in CI with
+`node --test`). The Django tests cover the rendered console: the live-stamp,
+Connection lost, Refresh fallback, row, current-action and map hooks, collapsed
+Raw telemetry, the poll config (live URL, site filter, terminal zone from the
+Site snapshot with a UTC fallback), the inlined script, and that the page works
+before `GET /equipment/live.json` is deployed. The Node tests cover the poller
+(2 s interval, `If-None-Match`, 304, Connection lost on network errors, 500 and
+a redirect to login, 10 s timeout, no overlapping polls, pause while the tab is
+hidden), the in-place updates (list, map items, inspector), the preserved
+selection, override form and Raw telemetry, the current-action pill and details
+for every tag, and that raw status and command fields are never shown.
+
 Additional cross-process checks:
 
 - `apps/simulator-runner/test_runner.py` verifies no process starts without a
