@@ -34,6 +34,8 @@ def bound_failure_reason(reason):
     return reason[:FAILURE_REASON_LIMIT - len(TRUNCATION_MARKER)] + TRUNCATION_MARKER
 
 
+# D-056 GD-3: the only timing profile that may carry SIMULATOR_FAULT_INJECT.
+FAULT_INJECT_PROFILE = "fast"
 ALLOWED_ENVIRONMENT = {
     "OES_URL",
     "SIMULATOR_SITE_ID",
@@ -71,6 +73,9 @@ ALLOWED_ENVIRONMENT = {
     "SIMULATOR_NO_SHOW_TIMEOUT_ENABLED",
     "SIMULATOR_COMMAND_TTL_S",
     "SIMULATOR_SCENARIO_ID",
+    # D-056 GD-3: test-only fault injection (NBIRTH Sim/FaultInject). Refused by
+    # validate_launch_environment unless SIMULATOR_TIMING_PROFILE=fast, as in Godot.
+    "SIMULATOR_FAULT_INJECT",
     "MQTT_HOST",
     "MQTT_PORT",
     "MQTT_USERNAME",
@@ -217,6 +222,17 @@ def validate_launch_environment(environment):
         raise ValueError(
             f"Invalid launch environment; missing={sorted(missing)}, unknown={sorted(unknown)}"
         )
+    # D-056 GD-3: a fault is test-only. The same rule as Godot: a non-blank
+    # SIMULATOR_FAULT_INJECT needs the fast profile (the Godot default is
+    # realistic, so an absent profile is refused too). Blank means no fault.
+    fault = str(environment.get("SIMULATOR_FAULT_INJECT", "")).strip()
+    if fault:
+        profile = str(environment.get("SIMULATOR_TIMING_PROFILE", "")).strip().lower()
+        if profile != FAULT_INJECT_PROFILE:
+            raise ValueError(
+                "SIMULATOR_FAULT_INJECT is test-only and needs "
+                f"SIMULATOR_TIMING_PROFILE={FAULT_INJECT_PROFILE}"
+            )
 
 
 class ProcessLauncher:

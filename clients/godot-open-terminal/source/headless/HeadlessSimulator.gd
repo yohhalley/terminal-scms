@@ -8,6 +8,7 @@ const SimRandom = preload("res://source/headless/SimRandom.gd")
 const QcDischarge = preload("res://source/headless/QcDischarge.gd")
 const RtgStack = preload("res://source/headless/RtgStack.gd")
 const SimTiming = preload("res://source/headless/SimTiming.gd")
+const FaultInject = preload("res://source/headless/FaultInject.gd")
 const COMMAND_EXECUTE_ORDER_LEG := "execute_order_leg"
 const COMMAND_QC_DISCHARGE := "qc_discharge"
 const COMMAND_CANCEL := "cancel"
@@ -94,6 +95,8 @@ const RUNTIME_STATE_PATH = "user://simulation_runtime_state.json"
 ## tcl-002.4 (TCL-034e, D-058): Sim/Timing/RtgPositioningS (Int64) added;
 ## D-059: the waiter repeats handoff_timed_out every time-out period while it
 ## keeps waiting (was: at most one report per HandoffId).
+## D-056 GD-3: NBIRTH Sim/FaultInject (String, empty when unset, test-only) is
+## optional and does NOT bump the version; the tcl-002.5 bump belongs to GD-1.
 const CONTRACT_VERSION := "tcl-002.4"
 
 var _bootstrap := OESBootstrapClient.new()
@@ -156,6 +159,12 @@ var _leg_stall_timeout_s := DEFAULT_LEG_STALL_TIMEOUT_S
 ## handoff_timed_out; waits still open and are reported (waiting_for_handoff).
 var _no_show_timeout_enabled := DEFAULT_NO_SHOW_TIMEOUT_ENABLED
 var _command_ttl_s := DEFAULT_COMMAND_TTL_S
+## D-056 GD-3: test-only fault injection (SIMULATOR_FAULT_INJECT, FaultInject.gd).
+## Fast profile only; empty = no fault and no behaviour change. NBIRTH
+## Sim/FaultInject carries the canonical text (empty when unset).
+var _fault_inject: Array = []
+var _fault_inject_text := ""
+var _fault_inject_error := ""
 
 
 func _ready():
@@ -169,6 +178,12 @@ func _ready():
 		return
 	_default_speed_mps = max(float(_env("SIMULATOR_DEFAULT_SPEED_MPS", "4.0")), 0.1)
 	_configure_simulation()
+	var fault_error = _configure_fault_inject_from_env()
+	if not fault_error.is_empty():
+		# A refused fault must never run as a silent normal run (D-056 GD-3).
+		push_error(fault_error)
+		get_tree().quit(2)
+		return
 	_load_runtime_state()
 	add_child(_bootstrap)
 	add_child(_mqtt)
@@ -260,6 +275,36 @@ func configure_timing_profile(text: String) -> bool:
 	_rtg_wait_s["hold"] = SimTiming.hold_range(name, "rtg")
 	_rtg_positioning_s = SimTiming.rtg_positioning_s(name)
 	return true
+
+
+## D-056 GD-3: applies SIMULATOR_FAULT_INJECT (or the local SIM_ alias) after the
+## timing profile. Returns "" when applied or unset, else the refusal text.
+func _configure_fault_inject_from_env() -> String:
+	var text = _env_any(["SIMULATOR_FAULT_INJECT", "SIM_FAULT_INJECT"], "")
+	if configure_fault_inject(text):
+		return ""
+	return "Refused SIMULATOR_FAULT_INJECT '%s': %s" % [text, _fault_inject_error]
+
+
+## Sets the fault list from the spec text (syntax: FaultInject.gd). Blank clears
+## it. A refused or invalid spec applies nothing (any earlier fault is cleared)
+## and returns false; fault injection needs the fast timing profile.
+func configure_fault_inject(text: String) -> bool:
+	var parsed = FaultInject.parse(text, _timing_profile)
+	_fault_inject = parsed.entries
+	_fault_inject_text = str(parsed.canonical)
+	_fault_inject_error = str(parsed.error)
+	if not bool(parsed.ok):
+		push_warning("SIMULATOR_FAULT_INJECT refused: %s" % _fault_inject_error)
+		return false
+	return true
+
+
+## True while a freeze fault holds this CHE (sim time, so reruns agree).
+func _fault_frozen(che_id) -> bool:
+	if _fault_inject.is_empty() or not _ches.has(che_id):
+		return false
+	return FaultInject.is_frozen(_fault_inject, str(_ches[che_id].get("name", "")), _clock.now_ms)
 
 
 ## Margin rule of TCL-011 §8(g) for the current values ([] = ok).
@@ -417,6 +462,8 @@ func _process(delta: float):
 ## hand-off chance: giver first (TCL-011 rev 2, S1).
 func _simulation_step(step_s: float):
 	for che_id in _ches.keys():
+		if _fault_frozen(che_id):
+			continue
 		var che: Dictionary = _ches[che_id]
 		if _active_commands.has(che_id):
 			if not _is_crane_command(_active_commands[che_id]):
@@ -425,10 +472,10 @@ func _simulation_step(step_s: float):
 			_consume_idle_energy(che, step_s)
 			_publish_when_due(che)
 	for che_id in _ches.keys():
-		if _active_commands.has(che_id) and _is_qc_command(_active_commands[che_id]):
+		if _active_commands.has(che_id) and _is_qc_command(_active_commands[che_id]) and not _fault_frozen(che_id):
 			_step_qc(int(che_id), _ches[che_id], _active_commands[che_id])
 	for che_id in _ches.keys():
-		if _active_commands.has(che_id) and _is_rtg_command(_active_commands[che_id]):
+		if _active_commands.has(che_id) and _is_rtg_command(_active_commands[che_id]) and not _fault_frozen(che_id):
 			_step_rtg(int(che_id), _ches[che_id], _active_commands[che_id])
 	_publish_due_handoff_timeouts()
 	_check_leg_stalls(int(round(step_s * 1000.0)))
@@ -509,6 +556,7 @@ func node_birth_metrics() -> Array:
 		{"name": "Sim/Timing/LegStallTimeoutS", "type": "Int64", "value": _leg_stall_timeout_s},
 		{"name": "Sim/Timing/NoShowTimeoutEnabled", "type": "Boolean", "value": _no_show_timeout_enabled},
 		{"name": "Sim/Timing/CommandTtlS", "type": "Int64", "value": _command_ttl_s},
+		{"name": "Sim/FaultInject", "type": "String", "value": _fault_inject_text},
 	]
 
 
@@ -1005,7 +1053,7 @@ func _ready_counterpart_for(qc_id: int, qc_command: Dictionary) -> int:
 		var other_id = int(other_key)
 		if other_id == qc_id or (expected_id > 0 and other_id != expected_id):
 			continue
-		if not _active_commands.has(other_id):
+		if not _active_commands.has(other_id) or _fault_frozen(other_id):
 			continue
 		var other: Dictionary = _active_commands[other_id]
 		if str(other.get("handoff_id", "")) != handoff_id:
@@ -1078,7 +1126,7 @@ func _ready_tt_for_rtg(rtg_id: int, rtg_command: Dictionary) -> int:
 		var other_id = int(other_key)
 		if other_id == rtg_id or (expected_id > 0 and other_id != expected_id):
 			continue
-		if not _active_commands.has(other_id):
+		if not _active_commands.has(other_id) or _fault_frozen(other_id):
 			continue
 		var other: Dictionary = _active_commands[other_id]
 		if str(other.get("handoff_id", "")) != handoff_id or _handoff_side(other) != "giver":
