@@ -279,6 +279,15 @@ with the zone on every displayed time, the single-string container number, the
 top tier first, then the row nearest the quay per D-079 with the `QUAY_SIDE`
 default), the 48 h lead counted from ETA, the ISO 6346 check-digit warning on S2 and in the
 admin (entry saves with a warning, never rejects), and the seeded FCL weights.
+POL-8 (`test_pol8_nav_time_labels.py`) covers the one demo header on the
+terminal browser, vessel visit panel, discharge list and berth plan (item
+order, the active page, the muted Inventory placeholder until POL-7, muted
+terminal items without a terminal or `can_manage_berth_plan`, the Equipment
+(OES) link from `OES_CONSOLE_URL`/`OES_CONSOLE_PORT`, no broken local nav
+link), and the zone labels with the UTC offset (#54 QA N3: Europe/Madrid across
+the autumn fall-back on the panel, S2 and the admin; negative and half-hour
+offsets; unknown zone falls back to a labelled UTC) with no zone label after a
+missing time (the "- UTC" fix).
 
 Not yet directly covered:
 

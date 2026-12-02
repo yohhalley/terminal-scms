@@ -14,7 +14,12 @@ admin changelists (S3). Yael answered the board-7 demo-screens card on
   local time (ensure this is clear at all times)").
 - MISSING_VALUE: ``-`` for missing info (D-077: 'default "-" for missing info').
 - TIME_FORMAT: the ``strftime`` format of every time on S2, the panel and the
-  admin. Templates use ``{{ value|demo_time:location }}`` and the zone label.
+  admin. Templates use ``{{ value|demo_time:location }}`` and
+  ``{{ value|demo_zone_label:location }}``.
+- zone_label (POL-8, #54 QA N3): the label next to a time names the zone *and*
+  that instant's UTC offset (``Europe/Madrid (UTC+02:00)``; plain ``UTC+00:00``
+  for UTC), so the repeated autumn fall-back hour is unambiguous. A missing
+  time has no label at all: it shows ``-``, never ``- UTC`` (POL-8).
 - stowage_sort_key: discharge list rows in stowage order: per bay, deck before
   hold, top tier first (D-077), and within a tier the row nearest the quay
   first (D-079). "Nearest the quay" is ``row_quay_distance`` with the
@@ -71,17 +76,64 @@ def display_timezone_name(location):
     return 'UTC'
 
 
-def format_local_time(value, location, *, with_zone=False):
-    """``YYYY-MM-DD HH:MM`` in the display zone (optionally followed by the zone)."""
-    if value is None:
-        return MISSING_VALUE
+def display_zone(location):
+    """``(zone name, ZoneInfo)`` of the display zone; an unknown name falls back to UTC."""
     zone_name = display_timezone_name(location)
     try:
-        zone = ZoneInfo(zone_name)
+        return zone_name, ZoneInfo(zone_name)
     except (ZoneInfoNotFoundError, ValueError):
-        zone_name, zone = 'UTC', ZoneInfo('UTC')
-    text = value.astimezone(zone).strftime(TIME_FORMAT)
-    return f'{text} {zone_name}' if with_zone else text
+        return 'UTC', ZoneInfo('UTC')
+
+
+def utc_offset_text(value):
+    """``UTC+02:00`` / ``UTC-06:00`` / ``UTC+00:00`` for an aware datetime."""
+    offset = value.utcoffset()
+    minutes = int(offset.total_seconds() // 60) if offset is not None else 0
+    sign = '-' if minutes < 0 else '+'
+    hours, minutes = divmod(abs(minutes), 60)
+    return f'UTC{sign}{hours:02d}:{minutes:02d}'
+
+
+def zone_label_for(zone_name, local_value):
+    """Label for a time already converted to ``zone_name``: zone name and UTC offset."""
+    offset = utc_offset_text(local_value)
+    if zone_name == 'UTC':
+        return offset
+    return f'{zone_name} ({offset})'
+
+
+def zone_label(value, location):
+    """The zone label shown next to ``value``, or ``''`` when the value is missing.
+
+    POL-8 (#54 QA N3): the zone name plus the UTC offset at that instant, e.g.
+    ``Europe/Madrid (UTC+02:00)`` and, one hour later in UTC on the autumn
+    fall-back night, ``Europe/Madrid (UTC+01:00)``. POL-8 "- UTC" fix: an
+    empty value gets no label.
+    """
+    if value is None:
+        return ''
+    zone_name, zone = display_zone(location)
+    return zone_label_for(zone_name, value.astimezone(zone))
+
+
+def current_zone_label(location, now=None):
+    """The display zone with its UTC offset right now (page headings, berth plan)."""
+    from django.utils import timezone as django_timezone
+
+    return zone_label(now or django_timezone.now(), location)
+
+
+def format_local_time(value, location, *, with_zone=False):
+    """``YYYY-MM-DD HH:MM`` in the display zone (optionally followed by the zone label).
+
+    A missing value is ``MISSING_VALUE`` with no zone label, even ``with_zone``.
+    """
+    if value is None:
+        return MISSING_VALUE
+    zone_name, zone = display_zone(location)
+    local_value = value.astimezone(zone)
+    text = local_value.strftime(TIME_FORMAT)
+    return f'{text} {zone_label_for(zone_name, local_value)}' if with_zone else text
 
 
 # A tier of 80 or more is on deck (ISO 9711: deck tiers from 82, hold from 02).

@@ -8,17 +8,17 @@
                     </div>
                     <div><span class="status" data-status="{{ row.visit.status }}">{{ row.visit.get_status_display }}</span></div>
                     <div class="times">
-                        <div><b>ETA</b> {{ row.visit.eta|demo_time:location }} <span class="zone" data-field="timezone">{{ timezone_name }}</span></div>
-                        <div><b>ETD</b> {{ row.visit.etd|demo_time:location }} <span class="zone" data-field="timezone">{{ timezone_name }}</span></div>
+                        <div><b>ETA</b> {{ row.visit.eta|demo_time:location }}{{ row.visit.eta|demo_zone:location }}</div>
+                        <div><b>ETD</b> {{ row.visit.etd|demo_time:location }}{{ row.visit.etd|demo_zone:location }}</div>
                     </div>
                     <div class="times">
-                        <div><b>Berthed</b> <span data-field="ata">{{ row.visit.ata|demo_time:location }}</span> <span class="zone" data-field="timezone">{{ timezone_name }}</span></div>
-                        <div><b>ATD</b> <span data-field="atd">{{ row.visit.atd|demo_time:location }}</span> <span class="zone" data-field="timezone">{{ timezone_name }}</span></div>
+                        <div><b>Berthed</b> <span data-field="ata">{{ row.visit.ata|demo_time:location }}</span>{{ row.visit.ata|demo_zone:location }}</div>
+                        <div><b>ATD</b> <span data-field="atd">{{ row.visit.atd|demo_time:location }}</span>{{ row.visit.atd|demo_zone:location }}</div>
                     </div>
                     <div class="cargo">
                         <div>{{ row.visit.inbound_container_count }} inbound</div>
                         <div>{{ row.visit.discharge_order_count }} discharge order{{ row.visit.discharge_order_count|pluralize }}</div>
-                        <div>Discharge list received <span data-field="discharge-list-received">{{ row.visit.discharge_list_received_at|demo_time:location }}</span> <span class="zone" data-field="timezone">{{ timezone_name }}</span></div>
+                        <div>Discharge list received <span data-field="discharge-list-received">{{ row.visit.discharge_list_received_at|demo_time:location }}</span>{{ row.visit.discharge_list_received_at|demo_zone:location }}</div>
                         <div><a data-link="discharge-list" href="{% url 'vessel_visit_discharge_list' location.id row.visit.id %}">Discharge list ({{ row.visit.inbound_container_count }})</a></div>
                     </div>
                     <div class="actions">

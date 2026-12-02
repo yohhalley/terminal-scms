@@ -8,8 +8,6 @@
         * { box-sizing: border-box; }
         :root { --ink: #17333a; --muted: #66777c; --line: #d9e1e3; --paper: #f4f7f7; --accent: #e85d2a; --teal: #0f766e; }
         body { margin: 0; min-height: 100vh; color: var(--ink); background: var(--paper); font-family: Inter, "Segoe UI", sans-serif; }
-        .topbar { height: 60px; display: flex; align-items: center; gap: 12px; padding: 0 24px; background: #fff; border-bottom: 1px solid var(--line); }
-        .topbar strong { margin-right: auto; font-size: 18px; }
         .button { display: inline-flex; align-items: center; min-height: 36px; padding: 8px 13px; border: 1px solid var(--line); border-radius: 5px; color: var(--ink); background: #fff; font-size: 13px; font-weight: 650; text-decoration: none; }
         .button:hover { color: var(--accent); border-color: var(--accent); }
         .button.primary { color: #fff; border-color: var(--accent); background: var(--accent); }
@@ -36,11 +34,7 @@
     </style>
 </head>
 <body>
-    <header class="topbar">
-        <strong>MiniTOS</strong>
-        <a class="button" href="/">Home</a>
-        <a class="button primary" href="{% url 'terminal_editor_new' %}">New Terminal</a>
-    </header>
+    {% include "_demo_nav.html" %}
     <main>
         <div class="heading">
             <div><h1>Terminal Browser</h1><p>Select a terminal and workspace.</p></div>
