@@ -371,18 +371,25 @@
     function mapItems(equipment) {
         return equipment
             .filter((item) => isNumber(item.latitude) && isNumber(item.longitude))
-            .map((item) => ({
-                id: item.id,
-                name: item.name,
-                type: item.type || "CHE",
-                latitude: item.latitude,
-                longitude: item.longitude,
-                rotation: isNumber(item.heading) ? item.heading : 0,
-                powered_on: item.powered_on,
-                working: item.working,
-                available: item.available,
-                stale: item.stale,
-            }));
+            .map((item) => mapItem(item, actionSummary(item.current_action)));
+    }
+
+    // POL-9: the drawn map colours each CHE by its current-action group.
+    function mapItem(item, action) {
+        return {
+            id: item.id,
+            name: item.name,
+            type: item.type || "CHE",
+            latitude: item.latitude,
+            longitude: item.longitude,
+            rotation: isNumber(item.heading) ? item.heading : 0,
+            powered_on: item.powered_on,
+            working: item.working,
+            available: item.available,
+            stale: item.stale,
+            action_tag: action.tag,
+            action_category: action.tag ? action.category : "",
+        };
     }
 
     function zoneFor(config, siteId) {
@@ -578,6 +585,11 @@
         });
         doc.addEventListener("visibilitychange", () => poller.onVisibilityChange());
         win.addEventListener("pagehide", () => poller.stop());
+        // Back/Forward from the bfcache: pagehide stopped the poller, so start it
+        // again (an immediate poll, then every 2 seconds).
+        win.addEventListener("pageshow", (event) => {
+            if (event && event.persisted && !poller.state.running) poller.start();
+        });
         poller.start();
         return poller;
     }

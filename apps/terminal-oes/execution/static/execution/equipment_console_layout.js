@@ -1,0 +1,972 @@
+/*
+ * POL-9: the drawn terminal layout on the OES equipment console.
+ *
+ * Draws the Site's published layout (from SiteProjection.snapshot_payload,
+ * embedded in the page by equipment_live_tags.equipment_layout_data) on the
+ * console <canvas>, with the CHEs on top as type icons (QC / RTG / TT) turned
+ * to their heading and coloured by their current action. Clicking a CHE selects
+ * it, the same as clicking it in the CHE list.
+ *
+ * Conventions (same as MiniTOS terminal_editor_map_tools.js):
+ *  - coordinates are WGS-84 [longitude, latitude];
+ *  - headings are degrees from true north, clockwise (0 = north, 90 = east);
+ *    "forward" is (sin h, cos h) in (east, north) metres, so on the canvas
+ *    (y grows downwards) an icon drawn pointing up is rotated by +h;
+ *  - an STS heading faces the water (che_rails.py), so the QC boom points forward;
+ *  - CHE GPS is the machine centre; a pile's latitude/longitude is the slot centre.
+ *
+ * The map is a local equirectangular projection (longitude scaled by cos(lat)),
+ * so shapes keep their real proportions. Nothing is fetched: the drawn layer
+ * works offline. The page inlines this file (the OES container serves no static
+ * files); Node tests load the same file.
+ */
+(function (global, factory) {
+    "use strict";
+
+    const layout = factory();
+    if (typeof module === "object" && module.exports) module.exports = layout;
+    if (global) global.EquipmentConsoleLayout = layout;
+}(typeof window !== "undefined" ? window : null, function () {
+    "use strict";
+
+    const M_PER_DEG_LAT = 110574;
+    const M_PER_DEG_LON = 111320;
+    const PADDING_PX = 36;
+    const MIN_SPAN_M = 40;
+    const HIT_RADIUS_PX = 16;
+    const TWEEN_MS = 450;
+
+    /* ---------- small helpers ---------- */
+
+    function num(value) {
+        if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
+        const number = Number(value);
+        return Number.isFinite(number) ? number : null;
+    }
+
+    function lonLat(pair) {
+        if (!Array.isArray(pair) || pair.length < 2) return null;
+        const lon = num(pair[0]);
+        const lat = num(pair[1]);
+        if (lon === null || lat === null || Math.abs(lon) > 180 || Math.abs(lat) > 90) return null;
+        return [lon, lat];
+    }
+
+    function pointOf(latitude, longitude) {
+        return lonLat([longitude, latitude]);
+    }
+
+    function line(points) {
+        if (!Array.isArray(points)) return [];
+        return points.map(lonLat).filter(Boolean);
+    }
+
+    function list(value) {
+        return Array.isArray(value) ? value.filter((item) => item && typeof item === "object") : [];
+    }
+
+    function enabled(row, key) {
+        return row[key] !== false;
+    }
+
+    function text(value) {
+        return typeof value === "string" ? value.trim() : (num(value) !== null ? String(value) : "");
+    }
+
+    function normalizeHeading(value) {
+        const number = num(value);
+        return number === null ? 0 : ((number % 360) + 360) % 360;
+    }
+
+    // Metres east/north of an origin, as [longitude, latitude].
+    function offsetLonLat(origin, eastM, northM) {
+        const cosine = Math.max(Math.cos(origin[1] * Math.PI / 180), 0.01);
+        return [origin[0] + eastM / (M_PER_DEG_LON * cosine), origin[1] + northM / M_PER_DEG_LAT];
+    }
+
+    function headingVectors(headingDeg) {
+        const heading = normalizeHeading(headingDeg) * Math.PI / 180;
+        return { forward: [Math.sin(heading), Math.cos(heading)], right: [Math.cos(heading), -Math.sin(heading)] };
+    }
+
+    function distanceM(first, second) {
+        const cosine = Math.cos((first[1] + second[1]) / 2 * Math.PI / 180);
+        const east = (second[0] - first[0]) * M_PER_DEG_LON * cosine;
+        const north = (second[1] - first[1]) * M_PER_DEG_LAT;
+        return Math.hypot(east, north);
+    }
+
+    // The part of a polyline between two chainages (metres from its start).
+    function slicePolyline(points, startM, endM) {
+        if (points.length < 2) return points.slice();
+        const low = Math.max(0, Math.min(startM, endM));
+        const high = Math.max(startM, endM);
+        const at = (a, b, ratio) => [a[0] + (b[0] - a[0]) * ratio, a[1] + (b[1] - a[1]) * ratio];
+        const result = [];
+        let walked = 0;
+        for (let index = 1; index < points.length; index += 1) {
+            const a = points[index - 1];
+            const b = points[index];
+            const length = distanceM(a, b);
+            const from = walked;
+            const to = walked + length;
+            if (to >= low && from <= high && length > 0) {
+                if (!result.length) result.push(at(a, b, Math.max(0, (low - from) / length)));
+                result.push(at(a, b, Math.min(1, (high - from) / length)));
+            }
+            walked = to;
+        }
+        return result.length >= 2 ? result : points.slice();
+    }
+
+    function geometryLines(geometry) {
+        if (!geometry || typeof geometry !== "object") return { lines: [], closed: false };
+        const coordinates = geometry.coordinates;
+        switch (geometry.type) {
+        case "Polygon":
+            return { lines: (Array.isArray(coordinates) ? coordinates.map(line) : []).filter((ring) => ring.length >= 3), closed: true };
+        case "MultiPolygon":
+            return {
+                lines: (Array.isArray(coordinates) ? coordinates : [])
+                    .flatMap((polygon) => (Array.isArray(polygon) ? polygon.map(line) : []))
+                    .filter((ring) => ring.length >= 3),
+                closed: true,
+            };
+        case "LineString":
+            return { lines: [line(coordinates)].filter((points) => points.length >= 2), closed: false };
+        case "MultiLineString":
+            return { lines: (Array.isArray(coordinates) ? coordinates.map(line) : []).filter((points) => points.length >= 2), closed: false };
+        default:
+            return { lines: [], closed: false };
+        }
+    }
+
+    function midpoint(points) {
+        if (!points.length) return null;
+        if (points.length === 1) return points[0];
+        const total = points.slice(1).reduce((sum, point, index) => sum + distanceM(points[index], point), 0);
+        const sliced = slicePolyline(points, total / 2, total / 2 + 0.001);
+        return sliced[0] || points[0];
+    }
+
+    function centroid(ring) {
+        const points = ring.length > 1 && ring[0][0] === ring[ring.length - 1][0] && ring[0][1] === ring[ring.length - 1][1]
+            ? ring.slice(0, -1) : ring;
+        if (!points.length) return null;
+        const sum = points.reduce((acc, point) => [acc[0] + point[0], acc[1] + point[1]], [0, 0]);
+        return [sum[0] / points.length, sum[1] / points.length];
+    }
+
+    /* ---------- extracting the layout from the snapshot ---------- */
+
+    // Accepts a whole snapshot payload ({layout: {...}}), one trimmed layout
+    // (what the page embeds) or a list of trimmed layouts (one per Site).
+    function layoutSources(source) {
+        if (Array.isArray(source)) return source.flatMap(layoutSources);
+        if (!source || typeof source !== "object") return [];
+        if (source.layout && typeof source.layout === "object" && !Array.isArray(source.layout)) return [source.layout];
+        return [source];
+    }
+
+    const AREA_ORDER = ["terminal", "land", "yard", "parking", "gate_area", "rail_area", "workshop", "building",
+        "transfer_zone", "other", "water", "quay"];
+
+    function emptyLayout() {
+        return {
+            areas: [], roads: [], berths: [], bollards: [], blocks: [],
+            transferLanes: [], transferPositions: [], routeEdges: [],
+        };
+    }
+
+    function extractOne(source, result) {
+        const assets = list(source.assets).filter((asset) => enabled(asset, "is_visible") && enabled(asset, "is_active"));
+        const assetById = new Map(list(source.assets).map((asset) => [asset.id, asset]));
+        const axes = list(source.linear_axes).filter((axis) => enabled(axis, "is_enabled"));
+        const axisById = new Map(axes.map((axis) => [axis.id, axis]));
+
+        // Areas (terminal, land, water, quay...) drawn underneath everything else.
+        assets.forEach((asset) => {
+            const kind = text(asset.asset_kind) || "other";
+            if (kind === "yard_block" || kind === "road") return;
+            const shape = geometryLines(asset.geometry);
+            if (!shape.closed || !shape.lines.length) return;
+            result.areas.push({ kind, code: text(asset.code), name: text(asset.name), rings: shape.lines });
+        });
+
+        // Roads: road centrelines with their width; a road asset without one draws its own line.
+        const roadAssetsWithAxis = new Set();
+        axes.forEach((axis) => {
+            const kind = text(axis.axis_kind);
+            if (kind !== "road_centerline" && kind !== "transfer_lane" && kind !== "free_drive_guide") return;
+            const points = line(axis.points);
+            if (points.length < 2) return;
+            roadAssetsWithAxis.add(axis.asset_id);
+            const lanes = Math.max(1, num(axis.lane_count) || 1);
+            result.roads.push({ code: text(axis.code), points, widthM: num(axis.width_m) || lanes * 3.5 });
+        });
+        assets.forEach((asset) => {
+            if (text(asset.asset_kind) !== "road" || roadAssetsWithAxis.has(asset.id)) return;
+            const shape = geometryLines(asset.geometry);
+            shape.lines.forEach((points) => {
+                if (shape.closed) result.areas.push({ kind: "road", code: text(asset.code), name: text(asset.name), rings: [points] });
+                else result.roads.push({ code: text(asset.code), points, widthM: 7 });
+            });
+        });
+
+        // Berths along the quay face, and the bollards on that face.
+        list(source.berth_segments).filter((segment) => enabled(segment, "is_active")).forEach((segment) => {
+            const axis = axisById.get(segment.quay_face_axis_id);
+            const face = axis ? line(axis.points) : [];
+            if (face.length < 2) return;
+            const start = num(segment.start_chainage_m) || 0;
+            const end = num(segment.end_chainage_m);
+            result.berths.push({
+                code: text(segment.code),
+                name: text(segment.name),
+                points: end === null ? face : slicePolyline(face, start, end),
+                waterSide: segment.water_side === "right" ? "right" : "left",
+            });
+        });
+        list(source.linear_markers).forEach((marker) => {
+            if (text(marker.marker_kind) !== "bollard") return;
+            const at = pointOf(marker.latitude, marker.longitude);
+            if (!at) return;
+            result.bollards.push({ label: text(marker.name) || text(marker.sequence), code: text(marker.code), at });
+        });
+
+        // Yard blocks: the block outline, its label and one cell per pile.
+        const grids = list(source.storage_grids);
+        const gridByAsset = new Map(grids.map((grid) => [grid.layout_asset_id, grid]));
+        const pilesByGrid = new Map();
+        list(source.piles).forEach((pile) => {
+            const key = pile.storage_grid_id;
+            if (!pilesByGrid.has(key)) pilesByGrid.set(key, []);
+            pilesByGrid.get(key).push(pile);
+        });
+        const blockFor = (grid, asset) => {
+            const outline = asset ? geometryLines(asset.geometry) : { lines: [], closed: false };
+            const ring = outline.closed && outline.lines.length ? outline.lines[0] : null;
+            const anchor = grid ? pointOf(grid.latitude, grid.longitude) : null;
+            return {
+                code: text(asset && asset.code) || text(grid && grid.name),
+                name: text(grid && grid.name) || text(asset && asset.code),
+                outline: ring,
+                labelAt: (ring && centroid(ring)) || anchor,
+                cells: grid ? pileCells(grid, pilesByGrid.get(grid.id) || []) : [],
+            };
+        };
+        assets.filter((asset) => text(asset.asset_kind) === "yard_block").forEach((asset) => {
+            result.blocks.push(blockFor(gridByAsset.get(asset.id), asset));
+        });
+        grids.filter((grid) => !assetById.has(grid.layout_asset_id)).forEach((grid) => {
+            result.blocks.push(blockFor(grid, null));
+        });
+
+        // Transfer lanes (QC01-L1, BLOCK01-TL...) and their positions.
+        const interfaces = list(source.transfer_interfaces).filter((item) => enabled(item, "is_enabled"));
+        interfaces.forEach((item) => {
+            const shape = geometryLines(item.geometry);
+            const points = shape.lines[0] || [];
+            if (!points.length) return;
+            const lanes = Math.max(1, num(item.lane_count) || 1);
+            result.transferLanes.push({
+                code: text(item.code),
+                name: text(item.name),
+                points,
+                widthM: lanes * (num(item.lane_spacing_m) || 3.5),
+            });
+        });
+        list(source.interface_positions).filter((item) => enabled(item, "is_enabled")).forEach((item) => {
+            const at = pointOf(item.latitude, item.longitude);
+            if (!at) return;
+            result.transferPositions.push({ code: text(item.code), at, heading: normalizeHeading(item.heading_deg) });
+        });
+
+        // Road route edges: thin links between the lanes, positions and roads.
+        const nodes = new Map(list(source.route_nodes).filter((node) => enabled(node, "is_enabled"))
+            .map((node) => [node.id, node.point && lonLat(node.point.coordinates)]));
+        list(source.route_edges).forEach((edge) => {
+            if (!enabled(edge, "is_enabled") || text(edge.movement_mode) !== "road") return;
+            const from = nodes.get(edge.from_node_id);
+            const to = nodes.get(edge.to_node_id);
+            if (from && to) result.routeEdges.push({ from, to });
+        });
+    }
+
+    function extractLayout(source) {
+        const result = emptyLayout();
+        layoutSources(source).forEach((item) => extractOne(item, result));
+        result.areas.sort((a, b) => areaRank(a.kind) - areaRank(b.kind));
+        return result;
+    }
+
+    function areaRank(kind) {
+        const index = AREA_ORDER.indexOf(kind);
+        return index === -1 ? AREA_ORDER.indexOf("other") : index;
+    }
+
+    function isEmptyLayout(layout) {
+        return !layout || Object.keys(emptyLayout()).every((key) => !layout[key] || layout[key].length === 0);
+    }
+
+    // One pile cell: centred on the pile, sized and turned like MiniTOS yardGridGuides.
+    function pileCells(grid, piles) {
+        const length = num(grid.pile_length_m) || 6.058;
+        const width = num(grid.pile_width_m) || 2.438;
+        const bayUsesHeading = grid.bay_use_heading_axis === true || String(grid.bay_use_heading_axis) === "true";
+        const forwardSize = bayUsesHeading ? length : width;
+        const rightSize = bayUsesHeading ? width : length;
+        const vectors = headingVectors((num(grid.heading_deg) || 0) + (num(grid.slot_heading_deg) || 0));
+        return piles.map((pile) => {
+            const centre = pointOf(pile.latitude, pile.longitude);
+            if (!centre) return null;
+            const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([f, r]) => offsetLonLat(
+                centre,
+                vectors.forward[0] * f * forwardSize / 2 + vectors.right[0] * r * rightSize / 2,
+                vectors.forward[1] * f * forwardSize / 2 + vectors.right[1] * r * rightSize / 2,
+            ));
+            return { bay: num(pile.bay), row: num(pile.row), centre, corners };
+        }).filter(Boolean);
+    }
+
+    function layoutPoints(layout) {
+        if (!layout) return [];
+        const points = [];
+        layout.areas.forEach((area) => area.rings.forEach((ring) => points.push(...ring)));
+        layout.roads.forEach((road) => points.push(...road.points));
+        layout.berths.forEach((berth) => points.push(...berth.points));
+        layout.bollards.forEach((bollard) => points.push(bollard.at));
+        layout.blocks.forEach((block) => {
+            if (block.outline) points.push(...block.outline);
+            block.cells.forEach((cell) => points.push(...cell.corners));
+        });
+        layout.transferLanes.forEach((lane) => points.push(...lane.points));
+        layout.transferPositions.forEach((position) => points.push(position.at));
+        return points;
+    }
+
+    /* ---------- bounds and projection ---------- */
+
+    function boxOf(points) {
+        if (!points.length) return null;
+        const box = { minLon: Infinity, maxLon: -Infinity, minLat: Infinity, maxLat: -Infinity };
+        points.forEach(([lon, lat]) => {
+            box.minLon = Math.min(box.minLon, lon);
+            box.maxLon = Math.max(box.maxLon, lon);
+            box.minLat = Math.min(box.minLat, lat);
+            box.maxLat = Math.max(box.maxLat, lat);
+        });
+        return box;
+    }
+
+    function chePoint(item) {
+        return item ? pointOf(item.latitude, item.longitude) : null;
+    }
+
+    // The terminal layout decides the view. A CHE just outside it is included;
+    // one far away (bad telemetry) is not allowed to shrink the terminal to a dot.
+    // Without a layout the CHEs decide, as before POL-9.
+    function computeBounds(layout, ches) {
+        const chePoints = (ches || []).map(chePoint).filter(Boolean);
+        const layoutBox = boxOf(layoutPoints(layout));
+        if (!layoutBox) {
+            const box = boxOf(chePoints);
+            return box ? { ...box, source: "equipment" } : { minLon: -0.0005, maxLon: 0.0005, minLat: -0.0005, maxLat: 0.0005, source: "empty" };
+        }
+        const centre = [(layoutBox.minLon + layoutBox.maxLon) / 2, (layoutBox.minLat + layoutBox.maxLat) / 2];
+        const spanM = Math.max(
+            distanceM([layoutBox.minLon, centre[1]], [layoutBox.maxLon, centre[1]]),
+            distanceM([centre[0], layoutBox.minLat], [centre[0], layoutBox.maxLat]),
+            MIN_SPAN_M,
+        );
+        const reach = Math.max(spanM * 0.25, 50);
+        const near = chePoints.filter(([lon, lat]) => {
+            const east = Math.max(layoutBox.minLon - lon, lon - layoutBox.maxLon, 0);
+            const north = Math.max(layoutBox.minLat - lat, lat - layoutBox.maxLat, 0);
+            return Math.hypot(east * M_PER_DEG_LON * Math.cos(centre[1] * Math.PI / 180), north * M_PER_DEG_LAT) <= reach;
+        });
+        const box = boxOf([[layoutBox.minLon, layoutBox.minLat], [layoutBox.maxLon, layoutBox.maxLat], ...near]);
+        return { ...box, source: "layout" };
+    }
+
+    // Local equirectangular projection fitted into the canvas (CSS pixels),
+    // one scale for both axes so nothing is stretched.
+    function createProjection(bounds, width, height, padding) {
+        const pad = padding === undefined ? PADDING_PX : padding;
+        const midLat = (bounds.minLat + bounds.maxLat) / 2;
+        const cosine = Math.max(Math.cos(midLat * Math.PI / 180), 0.01);
+        const toMetres = ([lon, lat]) => [(lon - bounds.minLon) * M_PER_DEG_LON * cosine, (bounds.maxLat - lat) * M_PER_DEG_LAT];
+        const spanX = Math.max((bounds.maxLon - bounds.minLon) * M_PER_DEG_LON * cosine, MIN_SPAN_M);
+        const spanY = Math.max((bounds.maxLat - bounds.minLat) * M_PER_DEG_LAT, MIN_SPAN_M);
+        const usableW = Math.max(width - pad * 2, 1);
+        const usableH = Math.max(height - pad * 2, 1);
+        const scale = Math.min(usableW / spanX, usableH / spanY);
+        const realX = (bounds.maxLon - bounds.minLon) * M_PER_DEG_LON * cosine;
+        const realY = (bounds.maxLat - bounds.minLat) * M_PER_DEG_LAT;
+        const offsetX = (width - realX * scale) / 2;
+        const offsetY = (height - realY * scale) / 2;
+        return {
+            scale,
+            project(point) {
+                const [x, y] = toMetres(point);
+                return { x: offsetX + x * scale, y: offsetY + y * scale };
+            },
+            unproject(x, y) {
+                const mx = (x - offsetX) / scale;
+                const my = (y - offsetY) / scale;
+                return [bounds.minLon + mx / (M_PER_DEG_LON * cosine), bounds.maxLat - my / M_PER_DEG_LAT];
+            },
+        };
+    }
+
+    /* ---------- CHE icons, colours and hit-testing ---------- */
+
+    const QC_TYPES = new Set(["STS", "QC"]);
+    const GANTRY_TYPES = new Set(["RTG", "ARTG", "RGC", "RMG", "ARMG", "ASC"]);
+    const VEHICLE_TYPES = new Set(["TT", "AVG", "AGV", "YT", "ITV", "TRUCK"]);
+
+    // Type code first; for a bare "CHE" (no type in the snapshot) the name decides.
+    function classifyChe(type, name) {
+        const code = text(type).toUpperCase();
+        if (QC_TYPES.has(code)) return "qc";
+        if (GANTRY_TYPES.has(code)) return "rtg";
+        if (VEHICLE_TYPES.has(code)) return "tt";
+        if (!code || code === "CHE") {
+            const label = text(name).toUpperCase();
+            if (/^(QC|STS)/.test(label)) return "qc";
+            if (/^(RTG|RMG|ASC)/.test(label)) return "rtg";
+            if (/^(TT|AGV|YT)/.test(label)) return "tt";
+        }
+        return "other";
+    }
+
+    // Same groups as the action pills (equipment_console_live.js TAG_CATEGORY).
+    const STATE_STYLE = {
+        work: { fill: "#147d64", label: "Working" },
+        wait: { fill: "#c27712", label: "Waiting" },
+        idle: { fill: "#4f6f8f", label: "Idle" },
+        alert: { fill: "#c03535", label: "Failed" },
+        off: { fill: "#3d4544", label: "Off" },
+        stale: { fill: "#a3aba9", label: "Stale" },
+    };
+
+    // Stale beats everything (the position may be old); then the reported
+    // current action; before the first poll, the power and working flags.
+    function cheState(item) {
+        if (!item) return "idle";
+        if (item.stale) return "stale";
+        const category = text(item.action_category);
+        if (category && Object.prototype.hasOwnProperty.call(STATE_STYLE, category) && category !== "stale") return category;
+        if (item.powered_on === false) return "off";
+        if (item.working) return "work";
+        return "idle";
+    }
+
+    function cheColour(item) {
+        return STATE_STYLE[cheState(item)].fill;
+    }
+
+    const ICON_PX = { qc: 34, rtg: 30, tt: 22, other: 20 };
+
+    function iconSize(kind, scale) {
+        // At least the fixed size; bigger only when zoomed in enough to show the real machine.
+        const real = { qc: 30, rtg: 26, tt: 7, other: 6 }[kind] * (scale || 0);
+        return Math.min(Math.max(ICON_PX[kind], real), ICON_PX[kind] * 2.5);
+    }
+
+    // Nearest CHE within its icon (or a comfortable minimum radius), else null.
+    function hitTest(points, x, y, minRadius) {
+        const floor = minRadius === undefined ? HIT_RADIUS_PX : minRadius;
+        let best = null;
+        let bestDistance = Infinity;
+        (points || []).forEach((point) => {
+            const distance = Math.hypot(point.x - x, point.y - y);
+            if (distance <= Math.max(point.r || 0, floor) && distance < bestDistance) {
+                best = point;
+                bestDistance = distance;
+            }
+        });
+        return best ? best.id : null;
+    }
+
+    /* ---------- drawing ---------- */
+
+    const COLOURS = {
+        background: "#eef2f0",
+        terminal: "#f7f8f4",
+        land: "#f1f2ec",
+        water: "#cfe3ef",
+        quay: "#d9d6cc",
+        yard: "#ecebe4",
+        road: "#cfd3d1",
+        other: "#ecece6",
+        outline: "#9da7a3",
+        roadEdge: "#b3b9b6",
+        roadCentre: "#ffffff",
+        block: "#586663",
+        cell: "#c3cbc8",
+        berth: "#1f5f8b",
+        bollard: "#1d2b2a",
+        lane: "#f3d98b",
+        laneEdge: "#c9a43a",
+        position: "#8a6a10",
+        label: "#2c3836",
+        muted: "#6f7a77",
+        halo: "#111817",
+    };
+
+    function tracePath(ctx, points, project, closed) {
+        ctx.beginPath();
+        points.forEach((point, index) => {
+            const { x, y } = project(point);
+            if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        if (closed) ctx.closePath();
+    }
+
+    function label(ctx, value, x, y, options = {}) {
+        if (!value) return;
+        ctx.font = options.font || "11px system-ui, sans-serif";
+        ctx.textAlign = options.align || "center";
+        ctx.textBaseline = options.baseline || "middle";
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "rgba(255,255,255,0.85)";
+        ctx.strokeText(value, x, y);
+        ctx.fillStyle = options.colour || COLOURS.label;
+        ctx.fillText(value, x, y);
+    }
+
+    function drawLayout(ctx, layout, projection) {
+        const project = projection.project;
+        const metres = (value) => Math.max(value * projection.scale, 1);
+
+        layout.areas.forEach((area) => {
+            area.rings.forEach((ring) => {
+                tracePath(ctx, ring, project, true);
+                ctx.fillStyle = COLOURS[area.kind] || COLOURS.other;
+                ctx.fill();
+                ctx.strokeStyle = area.kind === "terminal" ? COLOURS.block : COLOURS.outline;
+                ctx.lineWidth = area.kind === "terminal" ? 1.5 : 1;
+                ctx.stroke();
+            });
+        });
+
+        layout.routeEdges.forEach((edge) => {
+            tracePath(ctx, [edge.from, edge.to], project, false);
+            ctx.strokeStyle = "rgba(111,122,119,0.35)";
+            ctx.lineWidth = 1;
+            ctx.stroke();
+        });
+
+        layout.roads.forEach((road) => {
+            tracePath(ctx, road.points, project, false);
+            ctx.lineCap = "butt";
+            ctx.lineJoin = "round";
+            ctx.strokeStyle = COLOURS.roadEdge;
+            ctx.lineWidth = metres(road.widthM) + 2;
+            ctx.stroke();
+            ctx.strokeStyle = COLOURS.road;
+            ctx.lineWidth = metres(road.widthM);
+            ctx.stroke();
+            ctx.setLineDash([6, 6]);
+            ctx.strokeStyle = COLOURS.roadCentre;
+            ctx.lineWidth = 1;
+            ctx.stroke();
+            ctx.setLineDash([]);
+        });
+
+        layout.transferLanes.forEach((lane) => {
+            tracePath(ctx, lane.points, project, false);
+            ctx.strokeStyle = COLOURS.laneEdge;
+            ctx.lineWidth = metres(lane.widthM) + 2;
+            ctx.stroke();
+            ctx.strokeStyle = COLOURS.lane;
+            ctx.lineWidth = metres(lane.widthM);
+            ctx.stroke();
+        });
+
+        layout.blocks.forEach((block) => {
+            block.cells.forEach((cell) => {
+                tracePath(ctx, cell.corners, project, true);
+                ctx.fillStyle = "rgba(255,255,255,0.55)";
+                ctx.fill();
+                ctx.strokeStyle = COLOURS.cell;
+                ctx.lineWidth = 1;
+                ctx.stroke();
+            });
+            if (block.outline) {
+                tracePath(ctx, block.outline, project, true);
+                ctx.strokeStyle = COLOURS.block;
+                ctx.lineWidth = 1.5;
+                ctx.stroke();
+            }
+        });
+
+        layout.berths.forEach((berth) => {
+            tracePath(ctx, berth.points, project, false);
+            ctx.strokeStyle = COLOURS.berth;
+            ctx.lineWidth = 3;
+            ctx.lineCap = "round";
+            ctx.stroke();
+            ctx.lineCap = "butt";
+        });
+
+        layout.bollards.forEach((bollard) => {
+            const { x, y } = project(bollard.at);
+            ctx.beginPath();
+            ctx.arc(x, y, 2.5, 0, Math.PI * 2);
+            ctx.fillStyle = COLOURS.bollard;
+            ctx.fill();
+        });
+
+        layout.transferPositions.forEach((position) => {
+            const { x, y } = project(position.at);
+            ctx.beginPath();
+            ctx.moveTo(x, y - 4);
+            ctx.lineTo(x + 4, y);
+            ctx.lineTo(x, y + 4);
+            ctx.lineTo(x - 4, y);
+            ctx.closePath();
+            ctx.fillStyle = "#ffffff";
+            ctx.fill();
+            ctx.strokeStyle = COLOURS.position;
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+        });
+    }
+
+    // Labels go on after the CHE-free layer, so lane and block names stay readable.
+    function drawLayoutLabels(ctx, layout, projection) {
+        const project = projection.project;
+        layout.areas.filter((area) => area.kind === "quay" || area.kind === "water").forEach((area) => {
+            const at = centroid(area.rings[0]);
+            if (!at) return;
+            const { x, y } = project(at);
+            label(ctx, area.code, x, y, { colour: COLOURS.muted, font: "10px system-ui, sans-serif" });
+        });
+        layout.blocks.forEach((block) => {
+            if (!block.labelAt) return;
+            const { x, y } = project(block.labelAt);
+            label(ctx, block.name || block.code, x, y, { font: "700 12px system-ui, sans-serif", colour: COLOURS.block });
+        });
+        layout.berths.forEach((berth) => {
+            const start = project(berth.points[0]);
+            label(ctx, berth.code || berth.name, start.x + 4, start.y - 10, { align: "left", font: "700 11px system-ui, sans-serif", colour: COLOURS.berth });
+        });
+        layout.bollards.forEach((bollard) => {
+            const { x, y } = project(bollard.at);
+            label(ctx, bollard.label, x, y - 8, { font: "9px system-ui, sans-serif", colour: COLOURS.muted });
+        });
+        layout.transferLanes.forEach((lane) => {
+            const at = midpoint(lane.points);
+            if (!at) return;
+            const { x, y } = project(at);
+            label(ctx, lane.code, x, y + 11, { font: "600 10px system-ui, sans-serif", colour: COLOURS.position });
+        });
+    }
+
+    // Icons are drawn pointing up (canvas -y = forward) and rotated by the heading.
+    function drawIcon(ctx, kind, size, fill) {
+        const s = size;
+        ctx.fillStyle = fill;
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.25;
+        if (kind === "qc") {
+            // Gantry portal on the quay, boom reaching forward over the water.
+            ctx.fillRect(-s * 0.36, -s * 0.12, s * 0.72, s * 0.42);
+            ctx.strokeRect(-s * 0.36, -s * 0.12, s * 0.72, s * 0.42);
+            ctx.fillRect(-s * 0.08, -s * 0.62, s * 0.16, s * 0.98);
+            ctx.strokeRect(-s * 0.08, -s * 0.62, s * 0.16, s * 0.98);
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(-s * 0.06, -s * 0.48, s * 0.12, s * 0.1);
+            [[-0.36, -0.12], [0.36, -0.12], [-0.36, 0.3], [0.36, 0.3]].forEach(([x, y]) => {
+                ctx.beginPath();
+                ctx.arc(x * s, y * s, Math.max(s * 0.05, 1.5), 0, Math.PI * 2);
+                ctx.fill();
+            });
+        } else if (kind === "rtg") {
+            // Two tyre beams along the travel direction, joined by two girders.
+            const w = s * 0.62;
+            const l = s * 0.9;
+            const beam = Math.max(s * 0.12, 3);
+            ctx.fillRect(-w / 2, -l / 2, beam, l);
+            ctx.strokeRect(-w / 2, -l / 2, beam, l);
+            ctx.fillRect(w / 2 - beam, -l / 2, beam, l);
+            ctx.strokeRect(w / 2 - beam, -l / 2, beam, l);
+            ctx.fillRect(-w / 2, -l / 2, w, beam * 0.8);
+            ctx.fillRect(-w / 2, l / 2 - beam * 0.8, w, beam * 0.8);
+            ctx.beginPath();
+            ctx.moveTo(0, -l / 2 - s * 0.22);
+            ctx.lineTo(-s * 0.12, -l / 2 - s * 0.04);
+            ctx.lineTo(s * 0.12, -l / 2 - s * 0.04);
+            ctx.closePath();
+            ctx.fill();
+        } else if (kind === "tt") {
+            // Tractor cab in front, chassis behind.
+            const w = s * 0.46;
+            ctx.fillRect(-w / 2, -s * 0.5, w, s * 0.3);
+            ctx.strokeRect(-w / 2, -s * 0.5, w, s * 0.3);
+            ctx.globalAlpha = 0.8;
+            ctx.fillRect(-w / 2, -s * 0.16, w, s * 0.66);
+            ctx.globalAlpha = 1;
+            ctx.strokeRect(-w / 2, -s * 0.16, w, s * 0.66);
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(-w * 0.32, -s * 0.46, w * 0.64, s * 0.08);
+        } else {
+            ctx.fillRect(-s * 0.3, -s * 0.4, s * 0.6, s * 0.8);
+            ctx.strokeRect(-s * 0.3, -s * 0.4, s * 0.6, s * 0.8);
+            ctx.fillStyle = "#ffffff";
+            ctx.beginPath();
+            ctx.moveTo(0, -s * 0.34);
+            ctx.lineTo(-s * 0.16, -s * 0.06);
+            ctx.lineTo(s * 0.16, -s * 0.06);
+            ctx.closePath();
+            ctx.fill();
+        }
+    }
+
+    function drawChe(ctx, item, projection, selected) {
+        const at = chePoint(item);
+        if (!at) return null;
+        const { x, y } = projection.project(at);
+        const kind = classifyChe(item.type, item.name);
+        const size = iconSize(kind, projection.scale);
+        const state = cheState(item);
+        if (selected) {
+            ctx.beginPath();
+            ctx.arc(x, y, size * 0.62 + 5, 0, Math.PI * 2);
+            ctx.fillStyle = "rgba(255,255,255,0.75)";
+            ctx.fill();
+            ctx.strokeStyle = COLOURS.halo;
+            ctx.lineWidth = 2.5;
+            ctx.stroke();
+        }
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(normalizeHeading(item.rotation) * Math.PI / 180);
+        if (state === "stale") ctx.globalAlpha = 0.75;
+        drawIcon(ctx, kind, size, STATE_STYLE[state].fill);
+        ctx.restore();
+        label(ctx, item.name, x, y - size * 0.62 - (selected ? 12 : 8), {
+            font: selected ? "700 12px system-ui, sans-serif" : "600 11px system-ui, sans-serif",
+            colour: "#18201f",
+        });
+        return { id: item.id, x, y, r: size * 0.6, kind, state };
+    }
+
+    function drawScaleBar(ctx, projection, width, height) {
+        const target = 90 / projection.scale;
+        const steps = [5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000];
+        const metres = steps.find((step) => step >= target) || steps[steps.length - 1];
+        const px = metres * projection.scale;
+        const x = width - px - 16;
+        const y = height - 18;
+        ctx.strokeStyle = COLOURS.label;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(x, y - 4); ctx.lineTo(x, y); ctx.lineTo(x + px, y); ctx.lineTo(x + px, y - 4);
+        ctx.stroke();
+        label(ctx, `${metres} m`, x + px / 2, y - 9, { font: "10px system-ui, sans-serif" });
+        // North arrow: the map is north-up.
+        ctx.fillStyle = COLOURS.label;
+        ctx.beginPath();
+        ctx.moveTo(width - 22, 14); ctx.lineTo(width - 28, 30); ctx.lineTo(width - 16, 30);
+        ctx.closePath();
+        ctx.fill();
+        label(ctx, "N", width - 22, 38, { font: "700 10px system-ui, sans-serif" });
+    }
+
+    function drawFallbackGrid(ctx, width, height) {
+        ctx.strokeStyle = "#dce3e0";
+        ctx.lineWidth = 1;
+        for (let i = 0; i <= 10; i += 1) {
+            const x = PADDING_PX + (width - PADDING_PX * 2) * i / 10;
+            const y = PADDING_PX + (height - PADDING_PX * 2) * i / 10;
+            ctx.beginPath(); ctx.moveTo(x, PADDING_PX); ctx.lineTo(x, height - PADDING_PX); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(PADDING_PX, y); ctx.lineTo(width - PADDING_PX, y); ctx.stroke();
+        }
+    }
+
+    // Draws everything; returns the CHE hit points (CSS pixels).
+    function drawScene(ctx, scene) {
+        const { width, height } = scene;
+        const layout = scene.layout || emptyLayout();
+        const ches = scene.ches || [];
+        const projection = createProjection(computeBounds(layout, ches), width, height);
+        ctx.clearRect(0, 0, width, height);
+        ctx.fillStyle = COLOURS.background;
+        ctx.fillRect(0, 0, width, height);
+        if (isEmptyLayout(layout)) {
+            drawFallbackGrid(ctx, width, height);
+        } else {
+            drawLayout(ctx, layout, projection);
+            drawLayoutLabels(ctx, layout, projection);
+        }
+        const points = [];
+        // The selected CHE goes last so its halo and label sit on top.
+        const ordered = ches.filter((item) => item.id !== scene.selectedId)
+            .concat(ches.filter((item) => item.id === scene.selectedId));
+        ordered.forEach((item) => {
+            const point = drawChe(ctx, item, projection, item.id === scene.selectedId);
+            if (point) points.push(point);
+        });
+        drawScaleBar(ctx, projection, width, height);
+        return { points, projection };
+    }
+
+    /* ---------- smooth live updates ---------- */
+
+    function shortestTurn(from, to) {
+        return ((to - from + 540) % 360) - 180;
+    }
+
+    // Positions and headings between two polls, for a short tween.
+    function interpolate(previous, next, ratio) {
+        const before = new Map((previous || []).map((item) => [item.id, item]));
+        const t = Math.min(Math.max(ratio, 0), 1);
+        return next.map((item) => {
+            const old = before.get(item.id);
+            if (!old || !chePoint(old) || !chePoint(item)) return item;
+            const from = normalizeHeading(old.rotation);
+            return {
+                ...item,
+                latitude: old.latitude + (item.latitude - old.latitude) * t,
+                longitude: old.longitude + (item.longitude - old.longitude) * t,
+                rotation: normalizeHeading(from + shortestTurn(from, normalizeHeading(item.rotation)) * t),
+            };
+        });
+    }
+
+    /* ---------- wiring ---------- */
+
+    function readJson(doc, id, fallback) {
+        const element = doc.getElementById(id);
+        if (!element) return fallback;
+        try {
+            const value = JSON.parse(element.textContent);
+            return value === null || value === undefined ? fallback : value;
+        } catch (error) {
+            return fallback;
+        }
+    }
+
+    function createMap(win, doc, options = {}) {
+        const canvas = doc.getElementById("equipment-map");
+        if (!canvas || typeof canvas.getContext !== "function") return null;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return null;
+        const config = readJson(doc, "equipment-live-config", {}) || {};
+        const layoutData = extractLayout(readJson(doc, "equipment-layout-data", []));
+        const inspector = doc.querySelector("[data-role=\"inspector-live\"]");
+        const state = {
+            ches: readJson(doc, "equipment-map-data", []),
+            drawn: null,
+            points: [],
+            selectedId: inspector ? Number(inspector.getAttribute("data-equipment-id")) : null,
+            width: 0,
+            height: 0,
+            tween: null,
+        };
+        const now = options.now || (() => (win.performance && win.performance.now ? win.performance.now() : Date.now()));
+        const raf = options.requestAnimationFrame || (win.requestAnimationFrame ? win.requestAnimationFrame.bind(win) : null);
+        const navigate = options.navigate || ((url) => { win.location.href = url; });
+
+        function render() {
+            const ratio = win.devicePixelRatio || 1;
+            const rect = canvas.getBoundingClientRect();
+            const width = Math.max(1, rect.width);
+            const height = Math.max(1, rect.height);
+            if (width !== state.width || height !== state.height || canvas.width !== Math.round(width * ratio)) {
+                canvas.width = Math.max(1, Math.round(width * ratio));
+                canvas.height = Math.max(1, Math.round(height * ratio));
+                state.width = width;
+                state.height = height;
+            }
+            ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+            const ches = state.drawn || state.ches;
+            state.points = drawScene(ctx, { width, height, layout: layoutData, ches, selectedId: state.selectedId }).points;
+            canvas.setAttribute("data-che-count", String(state.points.length));
+            canvas.setAttribute("data-layout", isEmptyLayout(layoutData) ? "none" : "drawn");
+        }
+
+        function step() {
+            const tween = state.tween;
+            if (!tween) return;
+            const ratio = (now() - tween.start) / TWEEN_MS;
+            if (ratio >= 1) {
+                state.tween = null;
+                state.drawn = null;
+                render();
+                return;
+            }
+            state.drawn = interpolate(tween.from, state.ches, ratio);
+            render();
+            raf(step);
+        }
+
+        function update(items) {
+            if (!Array.isArray(items)) return;
+            const from = state.drawn || state.ches;
+            state.ches = items;
+            if (raf) {
+                state.tween = { from, start: now() };
+                state.drawn = interpolate(from, items, 0);
+                raf(step);
+            }
+            render();
+        }
+
+        function select(id) {
+            state.selectedId = id;
+            doc.querySelectorAll("[data-equipment-id]").forEach((row) => {
+                if (row.tagName !== "TR") return;
+                row.className = Number(row.getAttribute("data-equipment-id")) === id ? "selected" : "";
+            });
+            render();
+            const site = config.site_id ? `site_id=${encodeURIComponent(config.site_id)}&` : "";
+            navigate(`?${site}equipment=${id}`);
+        }
+
+        function eventPoint(event) {
+            const rect = canvas.getBoundingClientRect();
+            return [event.clientX - rect.left, event.clientY - rect.top];
+        }
+
+        canvas.addEventListener("click", (event) => {
+            const [x, y] = eventPoint(event);
+            const id = hitTest(state.points, x, y);
+            if (id !== null) select(id);
+        });
+        canvas.addEventListener("mousemove", (event) => {
+            const [x, y] = eventPoint(event);
+            const id = hitTest(state.points, x, y);
+            canvas.style.cursor = id === null ? "default" : "pointer";
+            const item = id === null ? null : state.ches.find((che) => che.id === id);
+            canvas.setAttribute("title", item ? item.name : "");
+        });
+        win.addEventListener("resize", render);
+        // POL-3: each live poll hands over fresh positions, headings and actions.
+        doc.addEventListener("oes:equipment-live", (event) => update(event.detail && event.detail.items));
+        render();
+        return { state, render, update, select, layout: layoutData };
+    }
+
+    return {
+        STATE_STYLE,
+        classifyChe,
+        cheColour,
+        cheState,
+        computeBounds,
+        createMap,
+        createProjection,
+        drawScene,
+        extractLayout,
+        hitTest,
+        iconSize,
+        interpolate,
+        isEmptyLayout,
+        layoutPoints,
+        pileCells,
+        slicePolyline,
+    };
+}));

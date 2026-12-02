@@ -471,7 +471,21 @@ test("a 200 updates the list, the inspector and returns map items", () => {
     assert.deepEqual(items[0], {
         id: 1, name: "QC01", type: "STS", latitude: 17.94, longitude: -102.15, rotation: 90,
         powered_on: true, working: false, available: true, stale: false,
+        action_tag: "Discharging", action_category: "work",
     });
+});
+
+test("POL-9: map items carry the current-action group for the icon colour, nothing raw", () => {
+    const view = live.createView(page().doc, { site_id: "" });
+    const items = view.applyPayload(payload(
+        che(1, { current_action: { tag: "Waiting", summary: "Waiting for TT01", command_status: "acknowledged" } }),
+        che(2, { current_action: null }),
+        che(3, { current_action: { tag: "Failed", summary: "Command failed" } }),
+    ));
+    assert.deepEqual(items.map((item) => [item.action_tag, item.action_category]), [["Waiting", "wait"], ["", ""], ["Failed", "alert"]]);
+    for (const item of items) {
+        assert.equal(Object.keys(item).some((key) => /status|command/.test(key)), false);
+    }
 });
 
 test("raw command fields never reach the operator text", () => {
@@ -673,6 +687,50 @@ test("init wires the poll, the map event, the stamp and the visibility handler",
     p.doc.hidden = true;
     p.doc.dispatchEvent({ type: "visibilitychange" });
     assert.equal(await poller.poll(), "hidden");
+});
+
+test("#87 QA: after pagehide stops polling, a bfcache pageshow (persisted) restarts it with a fresh poll", async () => {
+    const p = page();
+    const requests = [];
+    const timers = new Map();
+    let nextTimer = 1;
+    const listeners = {};
+    const win = {
+        fetch: (url, request) => { requests.push(url); return Promise.resolve(response(200, payload(che(1)))); },
+        setTimeout: (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms }); return id; },
+        clearTimeout: (id) => { timers.delete(id); },
+        AbortController,
+        CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init.detail; } },
+        addEventListener: (name, fn) => { (listeners[name] = listeners[name] || []).push(fn); },
+    };
+    const fireWin = (name, event) => (listeners[name] || []).forEach((fn) => fn(event));
+    const poller = live.init(win, p.doc);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(requests.length, 1);
+    assert.equal(poller.state.running, true);
+    assert.ok(listeners.pageshow && listeners.pageshow.length === 1, "pageshow listener registered");
+
+    // Leaving the page (into the bfcache) stops the poller and its timer.
+    fireWin("pagehide", { persisted: true });
+    assert.equal(poller.state.running, false);
+    assert.equal([...timers.values()].filter((timer) => timer.ms === 2000).length, 0);
+
+    // A normal (non-persisted) pageshow does nothing: that is a fresh page load.
+    fireWin("pageshow", { persisted: false });
+    assert.equal(poller.state.running, false);
+    assert.equal(requests.length, 1);
+
+    // Back/Forward restores the page from the bfcache: polling restarts at once.
+    fireWin("pageshow", { persisted: true });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(poller.state.running, true);
+    assert.equal(requests.length, 2, "a fresh poll right away");
+    assert.equal([...timers.values()].filter((timer) => timer.ms === 2000).length, 1, "and the 2 s cadence again");
+
+    // A second persisted pageshow while already running does not double the polling.
+    fireWin("pageshow", { persisted: true });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(requests.length, 2);
 });
 
 test("init does nothing without a config or without fetch", () => {

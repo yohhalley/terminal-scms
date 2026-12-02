@@ -162,9 +162,10 @@ class ConsoleLiveUiTests(TestCase):
 
     def test_map_listens_for_live_positions(self):
         html = self.console(equipment=self.equipment.pk)
-        self.assertIn('document.addEventListener("oes:equipment-live"', html)
+        # POL-9: the map script (equipment_console_layout.js) is inlined and listens for each poll.
+        self.assertIn('doc.addEventListener("oes:equipment-live"', html)
         self.assertIn('id="equipment-map-data"', html)
-        self.assertIn("let data = JSON.parse", html)
+        self.assertIn("EquipmentConsoleLayout.createMap(window, document)", html)
 
     def test_page_has_no_mexico_or_container_prefix_text(self):
         html = self.console(equipment=self.equipment.pk)

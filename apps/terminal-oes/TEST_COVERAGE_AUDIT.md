@@ -60,6 +60,23 @@ hidden), the in-place updates (list, map items, inspector), the preserved
 selection, override form and Raw telemetry, the current-action pill and details
 for every tag, and that raw status and command fields are never shown.
 
+POL-9 (2026-12-02) adds `execution/test_pol9_drawn_layout.py` and
+`execution/static/execution/equipment_console_layout.test.js` (run in CI with
+`node --test`). The Django tests cover the layout the console embeds from
+`SiteProjection.snapshot_payload` (quay, berth and bollards, yard block and
+piles, road, transfer lanes `QC01-L1` / `BLOCK01-TL` and their positions), that
+only drawable fields reach the page, the `?site_id=` filter, the inlined map
+script, the action-colour legend, and a 200 with no layout when the snapshot is
+missing, empty or malformed. The Node tests use the import_v1 snapshot fixture
+and cover extraction (including junk input), pile cells sized and turned like
+MiniTOS, bounds that fit the terminal (a nearby CHE is included, a far-away one
+is not, CHE-only fallback), the cos(lat) projection keeping real proportions,
+CHE icon classes (STS/QC, RTG, TT, fallback), action colours, hit-testing,
+heading rotation, click-to-select, hover, live redraws that keep the layout and
+the selection, and the HiDPI canvas size. `equipment_console_live.test.js` adds
+the #87 QA bfcache case: after `pagehide` stops polling, a persisted `pageshow`
+restarts it with an immediate poll.
+
 Additional cross-process checks:
 
 - `apps/simulator-runner/test_runner.py` verifies no process starts without a

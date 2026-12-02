@@ -1,0 +1,390 @@
+"use strict";
+
+// POL-9: drawn terminal layout, CHE icons and click-to-select on the OES console.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const map = require("./equipment_console_layout.js");
+
+// The published import_v1 snapshot OES already uses in its scenario tests (#77 seed).
+const FIXTURE = path.join(__dirname, "..", "..", "fixtures", "scenario_import_v1_events.json");
+const SNAPSHOT = JSON.parse(fs.readFileSync(FIXTURE, "utf8")).snapshot_document.payload;
+
+const M_LAT = 110574;
+const M_LON = 111320;
+
+function metres(a, b) {
+    const cosine = Math.cos((a[1] + b[1]) / 2 * Math.PI / 180);
+    return Math.hypot((b[0] - a[0]) * M_LON * cosine, (b[1] - a[1]) * M_LAT);
+}
+
+// What equipment_live_tags.site_layout embeds: the same lists, fewer fields.
+function trimmed(snapshot) {
+    const layout = snapshot.layout;
+    return {
+        site_id: 1, site_code: "site-a",
+        assets: layout.assets, linear_axes: layout.linear_axes, linear_markers: layout.linear_markers,
+        berth_segments: layout.berth_segments, storage_grids: layout.storage_grids, piles: layout.piles,
+        transfer_interfaces: layout.transfer_interfaces, interface_positions: layout.interface_positions,
+        route_nodes: layout.route_nodes, route_edges: layout.route_edges,
+    };
+}
+
+const CHES = [
+    { id: 1, name: "QC01", type: "STS", latitude: 17.9569567882103, longitude: -102.16112654646548, rotation: 0, powered_on: true },
+    { id: 2, name: "TT01", type: "TT", latitude: 17.95605847292618, longitude: -102.16197641858619, rotation: 90, powered_on: true },
+    { id: 3, name: "TT02", type: "TT", latitude: 17.95605847292618, longitude: -102.16178755811492, rotation: 90, powered_on: true },
+    { id: 4, name: "RTG01", type: "RTG", latitude: 17.95637288327562, longitude: -102.16150426740802, rotation: 90, powered_on: true },
+];
+
+/* ---------- extraction ---------- */
+
+test("extracts quay, berth and numbered bollards from the published snapshot", () => {
+    const layout = map.extractLayout(SNAPSHOT);
+    const kinds = layout.areas.map((area) => area.kind);
+    assert.deepEqual(kinds, ["terminal", "land", "water", "quay"], "drawn bottom to top, quay over the water");
+    assert.equal(layout.berths.length, 1);
+    const berth = layout.berths[0];
+    assert.equal(berth.code, "BERTH-01");
+    assert.equal(berth.waterSide, "left");
+    // The berth runs 0-300 m along QUAY-01.FACE.
+    assert.ok(Math.abs(metres(berth.points[0], berth.points[berth.points.length - 1]) - 300) < 0.5);
+    assert.equal(layout.bollards.length, 13);
+    assert.deepEqual(layout.bollards.map((bollard) => bollard.label), ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"]);
+});
+
+test("extracts the yard block outline and one cell per pile, sized and placed like MiniTOS", () => {
+    const layout = map.extractLayout(SNAPSHOT);
+    assert.equal(layout.blocks.length, 1);
+    const block = layout.blocks[0];
+    assert.equal(block.name, "BLOCK01");
+    assert.equal(block.outline.length, 5);
+    assert.equal(block.cells.length, 40, "10 bays x 4 rows");
+    const grid = SNAPSHOT.layout.storage_grids[0];
+    const first = block.cells.find((cell) => cell.bay === 1 && cell.row === 1);
+    // Heading 0, bays along the "right" (east) axis: 6.058 m east-west, 2.438 m north-south.
+    assert.ok(Math.abs(metres(first.corners[0], first.corners[3]) - grid.pile_length_m) < 0.01);
+    assert.ok(Math.abs(metres(first.corners[0], first.corners[1]) - grid.pile_width_m) < 0.01);
+    // The first slot's corner is the block's anchor corner.
+    assert.ok(metres(first.corners[0], [grid.longitude, grid.latitude]) < 0.05);
+    // Every cell sits inside the block outline.
+    const lons = block.outline.map((p) => p[0]);
+    const lats = block.outline.map((p) => p[1]);
+    for (const cell of block.cells) {
+        for (const [lon, lat] of cell.corners) {
+            assert.ok(lon >= Math.min(...lons) - 1e-6 && lon <= Math.max(...lons) + 1e-6);
+            assert.ok(lat >= Math.min(...lats) - 1e-6 && lat <= Math.max(...lats) + 1e-6);
+        }
+    }
+});
+
+test("a turned block turns its cells (no 90 degree slip)", () => {
+    const grid = { id: 9, heading_deg: 90, slot_heading_deg: 0, pile_length_m: 12, pile_width_m: 2.4, bay_use_heading_axis: false };
+    const [cell] = map.pileCells(grid, [{ id: 1, bay: 1, row: 1, latitude: 40, longitude: -3 }]);
+    // Heading 90: "right" points south, so the 12 m side now runs north-south.
+    const northSouth = metres(cell.corners[0], cell.corners[3]);
+    const eastWest = metres(cell.corners[0], cell.corners[1]);
+    assert.ok(Math.abs(northSouth - 12) < 0.01, `north-south ${northSouth}`);
+    assert.ok(Math.abs(eastWest - 2.4) < 0.01, `east-west ${eastWest}`);
+});
+
+test("extracts the road with its width, the transfer lanes and transfer positions", () => {
+    const layout = map.extractLayout(SNAPSHOT);
+    assert.deepEqual(layout.roads.map((road) => [road.code, road.widthM, road.points.length]), [["ROAD-01.CENTER", 14, 4]]);
+    assert.deepEqual(layout.transferLanes.map((lane) => lane.code).sort(), ["BLOCK01-TL", "QC01-L1"]);
+    assert.deepEqual(layout.transferPositions.map((position) => position.code).sort(), ["BLOCK01-TL.01", "BLOCK01-TL.02", "QC01-L1.01"]);
+    assert.equal(layout.transferPositions.find((position) => position.code === "QC01-L1.01").heading, 90);
+    assert.ok(layout.routeEdges.length > 0, "road route edges link lanes, positions and road");
+    assert.ok(layout.routeEdges.every((edge) => edge.from.length === 2 && edge.to.length === 2));
+});
+
+test("the trimmed per-Site layout the page embeds gives the same drawing as the whole snapshot", () => {
+    const whole = map.extractLayout(SNAPSHOT);
+    assert.deepEqual(map.extractLayout(trimmed(SNAPSHOT)), whole);
+    assert.deepEqual(map.extractLayout([trimmed(SNAPSHOT)]), whole);
+});
+
+test("missing, empty or malformed snapshots give an empty layout, never a throw", () => {
+    const junk = [null, undefined, 5, "x", [], {}, { layout: null }, { layout: [] }, { layout: {} },
+        { assets: "nope", piles: [null, 3, "x"], linear_axes: [{ points: "bad" }] },
+        { assets: [{ asset_kind: "quay", geometry: { type: "Polygon", coordinates: [[[999, 999], ["a", 1]]] } }] },
+        { berth_segments: [{ quay_face_axis_id: 77, end_chainage_m: 10 }], route_edges: [{ from_node_id: 1, to_node_id: 2, movement_mode: "road" }] },
+        { linear_markers: [{ marker_kind: "bollard", latitude: null, longitude: 4 }] }];
+    for (const value of junk) {
+        const layout = map.extractLayout(value);
+        assert.equal(map.isEmptyLayout(layout), true, JSON.stringify(value));
+    }
+});
+
+test("hidden or inactive assets and disabled lanes are not drawn", () => {
+    const layout = trimmed(SNAPSHOT);
+    layout.assets = layout.assets.map((asset) => (asset.code === "WATER" ? { ...asset, is_visible: false } : asset));
+    layout.transfer_interfaces = layout.transfer_interfaces.map((item) => (item.code === "QC01-L1" ? { ...item, is_enabled: false } : item));
+    const drawn = map.extractLayout(layout);
+    assert.equal(drawn.areas.some((area) => area.code === "WATER"), false);
+    assert.deepEqual(drawn.transferLanes.map((lane) => lane.code), ["BLOCK01-TL"]);
+});
+
+/* ---------- bounds and projection ---------- */
+
+test("bounds fit the terminal, not just the CHEs", () => {
+    const layout = map.extractLayout(SNAPSHOT);
+    const bounds = map.computeBounds(layout, CHES);
+    assert.equal(bounds.source, "layout");
+    const terminal = SNAPSHOT.layout.assets.find((asset) => asset.code === "TERMINAL").geometry.coordinates[0];
+    assert.equal(bounds.minLon, Math.min(...terminal.map((p) => p[0])));
+    assert.equal(bounds.maxLon, Math.max(...terminal.map((p) => p[0])));
+    assert.equal(bounds.minLat, Math.min(...terminal.map((p) => p[1])));
+    assert.equal(bounds.maxLat, Math.max(...terminal.map((p) => p[1])));
+});
+
+test("a CHE just outside the terminal is included; one far away is not allowed to shrink the map", () => {
+    const layout = map.extractLayout(SNAPSHOT);
+    const base = map.computeBounds(layout, []);
+    const nearby = { id: 9, name: "TT09", latitude: base.minLat - 20 / M_LAT, longitude: base.minLon };
+    const near = map.computeBounds(layout, [nearby]);
+    assert.ok(near.minLat < base.minLat, "the nearby CHE stays in view");
+    const lost = { id: 10, name: "TT10", latitude: 0, longitude: 0 };
+    assert.deepEqual(map.computeBounds(layout, [lost]), base);
+});
+
+test("without a layout the CHEs decide the bounds, as before POL-9", () => {
+    const bounds = map.computeBounds(map.extractLayout(null), CHES);
+    assert.equal(bounds.source, "equipment");
+    assert.equal(bounds.minLon, -102.16197641858619);
+    assert.equal(bounds.maxLat, 17.9569567882103);
+    const empty = map.computeBounds(map.extractLayout(null), []);
+    assert.equal(empty.source, "empty");
+});
+
+test("the projection keeps real proportions (cos(lat) scaling) and centres the terminal", () => {
+    const layout = map.extractLayout(SNAPSHOT);
+    const bounds = map.computeBounds(layout, []);
+    const projection = map.createProjection(bounds, 800, 800, 0);
+    const sw = projection.project([bounds.minLon, bounds.minLat]);
+    const ne = projection.project([bounds.maxLon, bounds.maxLat]);
+    const widthPx = ne.x - sw.x;
+    const heightPx = sw.y - ne.y;
+    const widthM = metres([bounds.minLon, bounds.minLat], [bounds.maxLon, bounds.minLat]);
+    const heightM = metres([bounds.minLon, bounds.minLat], [bounds.minLon, bounds.maxLat]);
+    // The terminal is about 400 m x 300 m: 4:3 on screen too, not stretched to the square canvas.
+    assert.ok(Math.abs(widthM - 400) < 3 && Math.abs(heightM - 300) < 3, `${widthM} x ${heightM}`);
+    assert.ok(Math.abs(widthPx / heightPx - widthM / heightM) < 0.01);
+    assert.ok(Math.abs(widthPx - 800) < 0.5, "fills the width");
+    assert.ok(Math.abs((sw.y + ne.y) / 2 - 400) < 0.5, "centred vertically");
+    assert.ok(ne.y < sw.y, "north is up");
+    const back = projection.unproject(sw.x, sw.y);
+    assert.ok(Math.abs(back[0] - bounds.minLon) < 1e-9 && Math.abs(back[1] - bounds.minLat) < 1e-9);
+});
+
+/* ---------- icons, colours, hit-test ---------- */
+
+test("CHE icons: STS/QC, RTG and TT by type code, then by name, else a fallback", () => {
+    assert.equal(map.classifyChe("STS", "X"), "qc");
+    assert.equal(map.classifyChe("qc", "X"), "qc");
+    assert.equal(map.classifyChe("RTG", "X"), "rtg");
+    assert.equal(map.classifyChe("RMG", "X"), "rtg");
+    assert.equal(map.classifyChe("TT", "X"), "tt");
+    assert.equal(map.classifyChe("AGV", "X"), "tt");
+    assert.equal(map.classifyChe("CHE", "QC01"), "qc");
+    assert.equal(map.classifyChe("", "RTG01"), "rtg");
+    assert.equal(map.classifyChe(null, "TT02"), "tt");
+    assert.equal(map.classifyChe("CHE", "FORK1"), "other");
+    assert.equal(map.classifyChe("RS", "TT01"), "other", "a real type code wins over the name");
+});
+
+test("icon colour follows the current action group; stale wins; flags before the first poll", () => {
+    assert.equal(map.cheState({ action_category: "work" }), "work");
+    assert.equal(map.cheState({ action_category: "wait" }), "wait");
+    assert.equal(map.cheState({ action_category: "idle", working: true }), "idle");
+    assert.equal(map.cheState({ action_category: "alert" }), "alert");
+    assert.equal(map.cheState({ action_category: "off" }), "off");
+    assert.equal(map.cheState({ action_category: "work", stale: true }), "stale");
+    assert.equal(map.cheState({ powered_on: false }), "off");
+    assert.equal(map.cheState({ powered_on: true, working: true }), "work");
+    assert.equal(map.cheState({ powered_on: true }), "idle");
+    assert.equal(map.cheState({ action_category: "bogus", powered_on: true }), "idle");
+    const fills = new Set(Object.values(map.STATE_STYLE).map((style) => style.fill));
+    assert.equal(fills.size, 6, "every group has its own colour");
+    assert.equal(map.cheColour({ action_category: "work" }), map.STATE_STYLE.work.fill);
+});
+
+test("hit-test picks the nearest CHE within its icon or a comfortable radius", () => {
+    const points = [{ id: 1, x: 100, y: 100, r: 20 }, { id: 2, x: 130, y: 100, r: 8 }, { id: 3, x: 300, y: 300, r: 6 }];
+    assert.equal(map.hitTest(points, 101, 99), 1);
+    assert.equal(map.hitTest(points, 126, 100), 2, "nearest wins where icons overlap");
+    assert.equal(map.hitTest(points, 312, 300), 3, "small icons still get the 16 px minimum");
+    assert.equal(map.hitTest(points, 320, 300), null);
+    assert.equal(map.hitTest([], 1, 1), null);
+});
+
+/* ---------- drawing ---------- */
+
+class FakeContext {
+    constructor() { this.calls = []; this.fillStyle = ""; this.strokeStyle = ""; this.font = ""; this.globalAlpha = 1; }
+}
+for (const name of ["clearRect", "fillRect", "strokeRect", "beginPath", "moveTo", "lineTo", "closePath", "arc", "fill",
+    "stroke", "save", "restore", "translate", "rotate", "fillText", "strokeText", "setLineDash", "setTransform"]) {
+    FakeContext.prototype[name] = function (...args) {
+        this.calls.push([name, args, name === "fillText" || name === "fill" || name === "fillRect" ? this.fillStyle : undefined]);
+    };
+}
+
+test("drawScene draws the layout under the CHEs and returns hit points for every placed CHE", () => {
+    const ctx = new FakeContext();
+    const ches = CHES.map((item) => ({ ...item, action_category: item.id === 2 ? "wait" : "work" }));
+    const { points } = map.drawScene(ctx, { width: 900, height: 600, layout: map.extractLayout(SNAPSHOT), ches, selectedId: 4 });
+    const texts = ctx.calls.filter((call) => call[0] === "fillText").map((call) => call[1][0]);
+    for (const expected of ["BLOCK01", "BERTH-01", "QC01-L1", "BLOCK01-TL", "1", "13", "QC01", "TT01", "TT02", "RTG01", "N"]) {
+        assert.ok(texts.includes(expected), `label ${expected}`);
+    }
+    // Layout first, CHE names after it; the selected CHE drawn last (on top).
+    assert.ok(texts.indexOf("BLOCK01") < texts.indexOf("QC01"));
+    const names = texts.filter((value) => ["QC01", "TT01", "TT02", "RTG01"].includes(value));
+    assert.equal(names[names.length - 1], "RTG01");
+    assert.deepEqual(points.map((point) => point.id).sort(), [1, 2, 3, 4]);
+    assert.deepEqual(Object.fromEntries(points.map((point) => [point.id, point.kind])), { 1: "qc", 2: "tt", 3: "tt", 4: "rtg" });
+    assert.equal(points.find((point) => point.id === 2).state, "wait");
+    // Each icon is turned to its heading (degrees from north, clockwise).
+    const rotations = ctx.calls.filter((call) => call[0] === "rotate").map((call) => Math.round(call[1][0] * 180 / Math.PI));
+    assert.deepEqual(rotations.sort((a, b) => a - b), [0, 90, 90, 90]);
+    // The waiting TT01 is painted in the waiting colour.
+    assert.ok(ctx.calls.some((call) => call[0] === "fillRect" && call[2] === map.STATE_STYLE.wait.fill));
+    // CHEs are inside the canvas and hit-testable at their drawn spot.
+    for (const point of points) {
+        assert.ok(point.x > 0 && point.x < 900 && point.y > 0 && point.y < 600);
+        assert.equal(map.hitTest(points, point.x + 2, point.y + 2), point.id);
+    }
+});
+
+test("drawScene without a layout still draws and places the CHEs (fallback grid)", () => {
+    const ctx = new FakeContext();
+    const { points } = map.drawScene(ctx, { width: 600, height: 400, layout: map.extractLayout(null), ches: CHES, selectedId: null });
+    assert.equal(points.length, 4);
+    const texts = ctx.calls.filter((call) => call[0] === "fillText").map((call) => call[1][0]);
+    assert.equal(texts.includes("BLOCK01"), false);
+});
+
+test("live updates tween positions and take the short way round for headings", () => {
+    const before = [{ id: 1, latitude: 10, longitude: 20, rotation: 350 }];
+    const after = [{ id: 1, latitude: 12, longitude: 22, rotation: 10 }, { id: 2, latitude: 1, longitude: 1, rotation: 0 }];
+    const half = map.interpolate(before, after, 0.5);
+    assert.equal(half[0].latitude, 11);
+    assert.equal(half[0].longitude, 21);
+    assert.ok(Math.abs(half[0].rotation - 0) < 1e-9 || Math.abs(half[0].rotation - 360) < 1e-9);
+    assert.deepEqual(half[1], after[1], "a new CHE appears where it is");
+    assert.deepEqual(map.interpolate(before, after, 1)[0], after[0]);
+});
+
+/* ---------- the page: createMap ---------- */
+
+function fakePage({ selected = 1, layout = [trimmed(SNAPSHOT)], ches = CHES, siteId = "" } = {}) {
+    const listeners = {};
+    const docListeners = {};
+    const ctx = new FakeContext();
+    const canvasListeners = {};
+    const canvas = {
+        width: 0, height: 0, style: {}, attrs: {},
+        getContext: () => ctx,
+        getBoundingClientRect: () => ({ left: 10, top: 20, width: 900, height: 600 }),
+        addEventListener: (name, fn) => { canvasListeners[name] = fn; },
+        setAttribute(name, value) { this.attrs[name] = value; },
+    };
+    const script = (value) => ({ textContent: JSON.stringify(value) });
+    const elements = {
+        "equipment-map": canvas,
+        "equipment-map-data": script(ches),
+        "equipment-layout-data": script(layout),
+        "equipment-live-config": script({ site_id: siteId }),
+    };
+    const rows = ches.map((item) => ({
+        tagName: "TR", className: item.id === selected ? "selected" : "",
+        getAttribute: () => String(item.id),
+    }));
+    const doc = {
+        getElementById: (id) => elements[id] || null,
+        querySelector: (selector) => (selector === "[data-role=\"inspector-live\"]" && selected
+            ? { getAttribute: () => String(selected) } : null),
+        querySelectorAll: () => rows,
+        addEventListener: (name, fn) => { docListeners[name] = fn; },
+    };
+    const frames = [];
+    let clock = 0;
+    const navigations = [];
+    const win = { devicePixelRatio: 2, addEventListener: (name, fn) => { listeners[name] = fn; } };
+    const handle = map.createMap(win, doc, {
+        navigate: (url) => navigations.push(url),
+        requestAnimationFrame: (fn) => frames.push(fn),
+        now: () => clock,
+    });
+    return {
+        handle, ctx, canvas, rows, navigations, frames, canvasListeners, docListeners,
+        tick(ms) { clock += ms; const pending = frames.splice(0); pending.forEach((fn) => fn()); },
+    };
+}
+
+test("createMap draws at devicePixelRatio and marks the layout as drawn", () => {
+    const page = fakePage();
+    assert.equal(page.canvas.width, 1800);
+    assert.equal(page.canvas.height, 1200);
+    assert.deepEqual(page.ctx.calls.find((call) => call[0] === "setTransform")[1], [2, 0, 0, 2, 0, 0]);
+    assert.equal(page.canvas.attrs["data-layout"], "drawn");
+    assert.equal(page.canvas.attrs["data-che-count"], "4");
+});
+
+test("clicking a CHE on the canvas selects it like the list does (row highlight, then its inspector)", () => {
+    const page = fakePage({ selected: 1, siteId: "7" });
+    const target = page.handle.state.points.find((point) => point.id === 4);
+    page.canvasListeners.click({ clientX: target.x + 10 + 3, clientY: target.y + 20 - 2 });
+    assert.equal(page.handle.state.selectedId, 4);
+    assert.deepEqual(page.rows.map((row) => row.className), ["", "", "", "selected"]);
+    assert.deepEqual(page.navigations, ["?site_id=7&equipment=4"]);
+    // Clicking empty ground does nothing.
+    page.canvasListeners.click({ clientX: 12, clientY: 22 });
+    assert.equal(page.navigations.length, 1);
+});
+
+test("hovering a CHE shows a pointer and its name", () => {
+    const page = fakePage();
+    const target = page.handle.state.points.find((point) => point.id === 2);
+    page.canvasListeners.mousemove({ clientX: target.x + 10, clientY: target.y + 20 });
+    assert.equal(page.canvas.style.cursor, "pointer");
+    assert.equal(page.canvas.attrs.title, "TT01");
+    page.canvasListeners.mousemove({ clientX: 12, clientY: 22 });
+    assert.equal(page.canvas.style.cursor, "default");
+});
+
+test("a live poll moves and recolours CHEs on the canvas without losing the layout or the selection", () => {
+    const page = fakePage({ selected: 2 });
+    const before = page.handle.state.points.find((point) => point.id === 2);
+    const moved = CHES.map((item) => (item.id === 2
+        ? { ...item, longitude: item.longitude + 0.0005, rotation: 180, action_category: "alert" }
+        : item));
+    page.docListeners["oes:equipment-live"]({ detail: { items: moved } });
+    page.tick(1000);
+    const after = page.handle.state.points.find((point) => point.id === 2);
+    assert.ok(after.x > before.x + 20, `moved east on screen: ${before.x} -> ${after.x}`);
+    assert.equal(after.state, "alert");
+    assert.equal(page.handle.state.selectedId, 2, "selection kept");
+    assert.equal(page.canvas.attrs["data-layout"], "drawn", "layout kept");
+    assert.equal(page.handle.state.tween, null, "tween finished");
+    assert.equal(page.navigations.length, 0, "a live update never navigates");
+    // Hit-testing follows the new spot.
+    assert.equal(map.hitTest(page.handle.state.points, after.x, after.y), 2);
+});
+
+test("createMap without a canvas or with junk JSON does not throw", () => {
+    assert.equal(map.createMap({}, { getElementById: () => null }), null);
+    const page = fakePage({ layout: null, ches: [] });
+    assert.equal(page.canvas.attrs["data-layout"], "none");
+    assert.equal(page.canvas.attrs["data-che-count"], "0");
+});
+
+test("the script can be inlined into a <script> element", () => {
+    const source = fs.readFileSync(path.join(__dirname, "equipment_console_layout.js"), "utf8");
+    assert.equal(source.toLowerCase().includes("</" + "script"), false);
+    assert.equal(source.includes("<" + "!--"), false);
+    assert.equal(/fetch\(|XMLHttpRequest|https?:\/\//.test(source), false, "no network: works offline");
+});

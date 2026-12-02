@@ -1,9 +1,14 @@
-"""POL-3: template helpers for the live equipment console.
+"""POL-3 / POL-9: template helpers for the live equipment console.
 
 ``equipment_live_config`` builds the small JSON config the poller reads, and
 ``equipment_console_live_script`` inlines ``static/execution/equipment_console_live.js``.
 The OES container runs gunicorn without a static-file server, so the script
 travels inside the page instead of being a separate request that would 404.
+
+POL-9: ``equipment_layout_data`` trims each Site's published layout out of
+``SiteProjection.snapshot_payload`` (only the geometry the drawn map needs) and
+``equipment_console_layout_script`` inlines ``equipment_console_layout.js``,
+which draws it. Nothing is fetched, so the drawn layer works offline.
 """
 
 from functools import lru_cache
@@ -16,7 +21,9 @@ from django.utils.safestring import mark_safe
 
 register = template.Library()
 
-SCRIPT_PATH = Path(__file__).resolve().parent.parent / "static" / "execution" / "equipment_console_live.js"
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static" / "execution"
+SCRIPT_PATH = STATIC_DIR / "equipment_console_live.js"
+LAYOUT_SCRIPT_PATH = STATIC_DIR / "equipment_console_layout.js"
 UTC_NAME = "UTC"
 POLL_INTERVAL_MS = 2000
 
@@ -54,14 +61,88 @@ def equipment_live_config(sites, site_id=""):
     }
 
 
-@lru_cache(maxsize=1)
-def _script_source():
-    source = SCRIPT_PATH.read_text(encoding="utf-8")
+@lru_cache(maxsize=4)
+def _script_source(path=SCRIPT_PATH):
+    source = Path(path).read_text(encoding="utf-8")
     if "</script" in source.lower() or "<!--" in source:
-        raise ValueError("equipment_console_live.js cannot be inlined into a <script> element")
+        raise ValueError(f"{Path(path).name} cannot be inlined into a <script> element")
     return source
 
 
 @register.simple_tag
 def equipment_console_live_script():
     return mark_safe(f"<script>\n{_script_source()}\n</script>")
+
+
+@register.simple_tag
+def equipment_console_layout_script():
+    return mark_safe(f"<script>\n{_script_source(LAYOUT_SCRIPT_PATH)}\n</script>")
+
+
+# ---------- POL-9: the published layout for the drawn map ----------
+
+# Only these fields of each snapshot list reach the page. Everything else in the
+# snapshot (location, zone, equipment rows, policies...) stays on the server.
+LAYOUT_FIELDS = {
+    "assets": ("id", "code", "name", "asset_kind", "geometry", "heading_deg", "is_visible", "is_active"),
+    "linear_axes": ("id", "asset_id", "code", "axis_kind", "points", "width_m", "lane_count", "is_enabled"),
+    "linear_markers": ("axis_id", "marker_kind", "sequence", "code", "name", "latitude", "longitude"),
+    "berth_segments": (
+        "code", "name", "quay_face_axis_id", "start_chainage_m", "end_chainage_m", "water_side", "is_active",
+    ),
+    "storage_grids": (
+        "id", "layout_asset_id", "name", "latitude", "longitude", "heading_deg", "slot_heading_deg",
+        "pile_length_m", "pile_width_m", "bay_use_heading_axis", "max_bays", "max_rows",
+    ),
+    "piles": ("id", "storage_grid_id", "bay", "row", "latitude", "longitude"),
+    "transfer_interfaces": (
+        "id", "code", "name", "interface_kind", "geometry", "lane_count", "lane_spacing_m", "is_enabled",
+    ),
+    "interface_positions": ("transfer_interface_id", "code", "latitude", "longitude", "heading_deg", "is_enabled"),
+    "route_nodes": ("id", "point", "is_enabled"),
+    "route_edges": ("from_node_id", "to_node_id", "movement_mode", "is_enabled"),
+}
+# A guard against a runaway snapshot bloating the page.
+MAX_ROWS_PER_LIST = 5000
+
+
+def _layout_rows(rows, fields):
+    if not isinstance(rows, list):
+        return []
+    trimmed = []
+    for row in rows[:MAX_ROWS_PER_LIST]:
+        if isinstance(row, dict):
+            trimmed.append({field: row[field] for field in fields if field in row})
+    return trimmed
+
+
+def site_layout(site):
+    """The drawable part of one Site's published layout, or None.
+
+    A missing, empty or malformed ``snapshot_payload`` gives None; the map then
+    fits the CHEs as before. Coordinates stay WGS-84 [longitude, latitude].
+    """
+    payload = getattr(site, "snapshot_payload", None)
+    layout = payload.get("layout") if isinstance(payload, dict) else None
+    if not isinstance(layout, dict):
+        return None
+    result = {key: _layout_rows(layout.get(key), fields) for key, fields in LAYOUT_FIELDS.items()}
+    if not any(result.values()):
+        return None
+    result["site_id"] = site.pk
+    result["site_code"] = getattr(site, "code", "")
+    return result
+
+
+@register.simple_tag
+def equipment_layout_data(sites, site_id=""):
+    """Layouts to draw: the filtered Site's, else every listed Site's."""
+    wanted = str(site_id or "").strip()
+    layouts = []
+    for site in sites:
+        if wanted and str(site.pk) != wanted:
+            continue
+        layout = site_layout(site)
+        if layout is not None:
+            layouts.append(layout)
+    return layouts
