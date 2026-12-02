@@ -115,6 +115,10 @@ jobs:
           c.vendor; print(c.vendor, c.pg_version)"
       - run: python manage.py makemigrations --check --dry-run
       - run: python manage.py test
+      - name: Run the OES tests under SCMS_CONTRACT_STRICT
+        env:
+          SCMS_CONTRACT_STRICT: "1"
+        run: python manage.py test
 
   simulator-runner:
     runs-on: ubuntu-latest
