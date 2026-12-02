@@ -1,3 +1,4 @@
+import logging
 import uuid
 
 from django.core.exceptions import ValidationError
@@ -16,6 +17,8 @@ from minitos_core.models import (
     OrderRoutePlan,
     Position,
 )
+from minitos_core.services import skip_events
+from minitos_core.services.status_events import current_context, queue_discharged_milestone
 from minitos_core.services.layout import resolved_interface_point
 from minitos_core.services.reset_epoch import stamp as stamp_reset_epoch
 from minitos_core.services.site_sync import ensure_site_for_location
@@ -35,7 +38,11 @@ EXECUTION_EVENTS = {
     'container_transferred',
     'handoff_exception',
     'leg_exception',
+    # D-056 BE-2: OES derives one per SkipId (design note v0.3, section 3.3).
+    'step_skipped',
 }
+
+logger = logging.getLogger(__name__)
 
 QUAY_CRANE_TYPES = {'STS', 'QC'}
 VESSEL_SOURCE = 'VESSEL'
@@ -272,6 +279,17 @@ def place_container_on_quay_crane(container_visit_id, che_id):
         return visit
     if not _is_quay_crane(che):
         raise ValidationError('Only a quay crane can take a container from the vessel.')
+    if (
+        visit.discharged_at is not None
+        and visit.exception_source == ContainerVisit.EXCEPTION_SOURCE_SKIP
+    ):
+        # D-056 BE-2: a synthetic QC-to-TT transfer already auto-placed and
+        # landed the box; a late vessel pickup from the QC is history.
+        logger.warning(
+            'Late container_picked_up for %s on %s ignored: already discharged by a '
+            'simulator skip.', visit.container_number_id, che.name,
+        )
+        return visit
     if visit.current_che_id:
         raise ValidationError('The container is already carried by another CHE.')
     if Position.objects.filter(container_visit=visit).exists():
@@ -289,20 +307,92 @@ def place_container_on_quay_crane(container_visit_id, che_id):
 
 
 @transaction.atomic
-def transfer_container(container_visit_id, from_che_id, to_che_id):
-    """T-006: one CHE-to-CHE hand-off recorded as one custody event. Idempotent."""
+def transfer_container(
+    container_visit_id, from_che_id, to_che_id, *, occurred_at=None, synthetic=False,
+    skip_id=None,
+):
+    """T-006: one CHE-to-CHE hand-off recorded as one custody event. Idempotent.
+
+    BL-37b / D-057: the first QC-to-TT landing (the giver is a quay crane) is
+    the Discharged milestone. The visit stays ``OnEquipment`` (now on the TT);
+    ``discharged_at`` is stamped once, in simulation time (the OES event time,
+    D-050), D-033 custody starts (``is_in_terminal``), and one Discharged
+    event is queued on ``scms.visit.status_changed.v1`` with
+    ``discharged_at_ms``. A replay, or the later TT-to-RTG transfer, changes
+    none of that.
+
+    D-056 BE-2: a synthetic transfer (``synthetic`` with ``skip_id``) passes
+    both flags on to Discharged. If the box is not on the giver yet (the skip
+    overtook the vessel pickup), it is auto-placed on the giver **only when the
+    giver is a quay crane** and the box is on no CHE and not in the yard
+    (design 2.4, as ``place_container_on_quay_crane``). For any other giver
+    the event fails loudly.
+    """
     visit = ContainerVisit.objects.select_for_update().get(pk=container_visit_id)
     from_che = _locked_che(from_che_id, visit.location_id)
     to_che = _locked_che(to_che_id, visit.location_id)
     if visit.status == ContainerVisit.ON_EQUIPMENT and visit.current_che_id == to_che.pk:
         return visit
+    giver_is_quay_crane = _is_quay_crane(from_che)
+    if synthetic and giver_is_quay_crane and visit.current_che_id is None:
+        _auto_place_on_quay_crane(visit, from_che)
     if visit.status != ContainerVisit.ON_EQUIPMENT or visit.current_che_id != from_che.pk:
+        if synthetic and visit.current_che_id != from_che.pk:
+            logger.error(
+                'Synthetic container_transferred for %s (skip %s) refused: the box is not '
+                'on the giver %s and auto-place is only allowed for a quay crane giver.',
+                visit.container_number_id, skip_id, from_che.name,
+            )
         raise ValidationError('The container is not carried by the giving CHE.')
     visit.current_che = to_che
     visit.latitude = to_che.latitude
     visit.longitude = to_che.longitude
-    visit.save(update_fields=['current_che', 'latitude', 'longitude', 'last_updated'])
+    update_fields = ['current_che', 'latitude', 'longitude', 'last_updated']
+    discharged = giver_is_quay_crane and visit.discharged_at is None
+    if discharged:
+        visit.discharged_at = _event_time(occurred_at)
+        update_fields.append('discharged_at')
+    visit.save(update_fields=update_fields)
+    if discharged:
+        if visit.container_number_id and not visit.container_number.is_in_terminal:
+            visit.container_number.is_in_terminal = True
+            visit.container_number.save(update_fields=['is_in_terminal'])
+        queue_discharged_milestone(
+            visit,
+            discharged_at_ms=_epoch_ms(visit.discharged_at),
+            synthetic=synthetic,
+            skip_id=skip_id,
+        )
     return visit
+
+
+def _epoch_ms(value):
+    """Simulation ms of an event time: OES sets occurred_at from Event/TimeMs."""
+    return int(round(value.timestamp() * 1000))
+
+
+def _auto_place_on_quay_crane(visit, che):
+    """D-056 BE-2 (design 2.4): put a box that is still on the vessel onto the QC giver.
+
+    The caller holds the visit and CHE locks and has checked the giver is a
+    quay crane. A box in the yard or on a closed visit is refused, as in
+    ``place_container_on_quay_crane``.
+    """
+    if Position.objects.filter(container_visit=visit).exists():
+        raise ValidationError('The container is in the yard, not on the vessel.')
+    if visit.status in {ContainerVisit.DEPARTED, ContainerVisit.COMPLETED}:
+        raise ValidationError('The container visit is closed.')
+    logger.info(
+        'Synthetic QC-to-TT transfer for %s overtook the vessel pickup; auto-placed on %s.',
+        visit.container_number_id, che.name,
+    )
+    visit.current_che = che
+    visit.status = ContainerVisit.ON_EQUIPMENT
+    visit.latitude = che.latitude
+    visit.longitude = che.longitude
+    visit.save(update_fields=[
+        'current_che', 'status', 'latitude', 'longitude', 'last_updated',
+    ])
 
 
 def _exception_slot(visit, preferred_position_id=None):
@@ -334,15 +424,21 @@ def _exception_slot(visit, preferred_position_id=None):
 
 @transaction.atomic
 def relocate_container_after_exception(
-    container_visit_id, reason, preferred_position_id=None, detail='',
+    container_visit_id, reason, preferred_position_id=None, detail='', occurred_at=None,
 ):
     """D-013/T-007: put the container straight into BLOCK01, flagged as an exception move.
 
     Idempotent: a visit already relocated for an exception is returned as is.
+    D-056 BE N13: a visit flagged by a simulator skip is not "already
+    relocated"; a relocation for it once it is in the yard fails loudly.
     """
     visit = ContainerVisit.objects.select_for_update().get(pk=container_visit_id)
     current = Position.objects.filter(container_visit=visit).first()
-    if current is not None and visit.exception_reason:
+    if (
+        current is not None
+        and visit.exception_reason
+        and visit.exception_source != ContainerVisit.EXCEPTION_SOURCE_SKIP
+    ):
         return visit
     if current is not None:
         raise ValidationError('The container is already in the yard.')
@@ -352,13 +448,20 @@ def relocate_container_after_exception(
     visit.current_che = None
     visit.status = ContainerVisit.AT_YARD
     visit.exception_reason = str(reason)[:40]
-    visit.exception_detail = str(detail or '')[:200]
+    if visit.exception_source == ContainerVisit.EXCEPTION_SOURCE_SKIP:
+        visit.exception_detail = skip_events.append_detail(visit.exception_detail, detail)
+    else:
+        visit.exception_detail = str(detail or '')[:200]
+    visit.exception_source = ContainerVisit.EXCEPTION_SOURCE_RELOCATION
+    if visit.dwell_started_at is None:
+        # AC3.8c: time-in at the relocation (the box never reached a TT).
+        visit.dwell_started_at = _event_time(occurred_at)
     if hasattr(target, 'operational_position'):
         visit.latitude = target.operational_position.latitude
         visit.longitude = target.operational_position.longitude
     visit.save(update_fields=[
         'current_che', 'status', 'exception_reason', 'exception_detail',
-        'latitude', 'longitude', 'last_updated',
+        'exception_source', 'dwell_started_at', 'latitude', 'longitude', 'last_updated',
     ])
     if visit.container_number_id and not visit.container_number.is_in_terminal:
         visit.container_number.is_in_terminal = True
@@ -367,7 +470,13 @@ def relocate_container_after_exception(
 
 
 @transaction.atomic
-def drop_container(container_visit_id, che_id, position_id):
+def drop_container(container_visit_id, che_id, position_id, occurred_at=None):
+    """A CHE sets the box down in a yard slot: ``AtYard``, in terminal, dwell starts.
+
+    D-074 E24: ``dwell_started_at`` is the first drop's event time (simulation
+    time), set once. D-063: the planned slot stays ``is_reserved`` and becomes
+    occupied (OT-5: clearing the flag is a separate card). Idempotent.
+    """
     visit = ContainerVisit.objects.select_for_update().get(pk=container_visit_id)
     che = _locked_che(che_id, visit.location_id)
     target = Position.objects.select_for_update().get(pk=position_id)
@@ -386,12 +495,14 @@ def drop_container(container_visit_id, che_id, position_id):
     target.save(update_fields=['container_visit', 'is_occupied'])
     visit.current_che = None
     visit.status = ContainerVisit.AT_YARD
+    update_fields = ['current_che', 'status', 'latitude', 'longitude', 'last_updated']
+    if visit.dwell_started_at is None:
+        visit.dwell_started_at = _event_time(occurred_at)
+        update_fields.append('dwell_started_at')
     if hasattr(target, 'operational_position'):
         visit.latitude = target.operational_position.latitude
         visit.longitude = target.operational_position.longitude
-    visit.save(update_fields=[
-        'current_che', 'status', 'latitude', 'longitude', 'last_updated',
-    ])
+    visit.save(update_fields=update_fields)
     if visit.container_number_id and not visit.container_number.is_in_terminal:
         visit.container_number.is_in_terminal = True
         visit.container_number.save(update_fields=['is_in_terminal'])
@@ -476,7 +587,8 @@ def apply_execution_event(
     elif event == 'container_dropped':
         if not order.container_number_id or not che or position_id is None:
             raise ValidationError('container_dropped requires a container, CHE, and position_id.')
-        drop_container(order.container_number_id, che.pk, position_id)
+        skip_events.mark_synthetic_event(order, details)
+        drop_container(order.container_number_id, che.pk, position_id, occurred_at=occurred_at)
     elif event == 'container_transferred':
         from_che_id = details.get('from_che_id')
         to_che_id = details.get('to_che_id')
@@ -484,7 +596,17 @@ def apply_execution_event(
             raise ValidationError(
                 'container_transferred requires a container, from_che_id and to_che_id.'
             )
-        transfer_container(order.container_number_id, int(from_che_id), int(to_che_id))
+        skip_id = skip_events.mark_synthetic_event(order, details)
+        transfer_container(
+            order.container_number_id, int(from_che_id), int(to_che_id),
+            occurred_at=occurred_at, synthetic=skip_id is not None, skip_id=skip_id,
+        )
+    elif event == 'step_skipped':
+        # D-056 BE-2: record the skip and flag order and visit; nothing moves.
+        skip_events.apply_step_skipped(
+            order, terminal_id=terminal_id, leg=leg, che=che, occurred_at=occurred_at,
+            event_id=current_context()['causation_id'], details=details,
+        )
     elif event == 'handoff_exception':
         if not order.container_number_id:
             raise ValidationError('handoff_exception requires an order container.')
@@ -499,7 +621,7 @@ def apply_execution_event(
             )
         relocate_container_after_exception(
             order.container_number_id, reason, details.get('destination_position_id'),
-            detail=details.get('detail') or '',
+            detail=details.get('detail') or '', occurred_at=occurred_at,
         )
         if order.status not in {Order.COMPLETE, Order.CANCELLED}:
             # D-017: completed by exception; N-6: event time.
@@ -535,7 +657,7 @@ def apply_execution_event(
             )
         relocate_container_after_exception(
             order.container_number_id, reason, details.get('destination_position_id'),
-            detail=details.get('detail') or '',
+            detail=details.get('detail') or '', occurred_at=occurred_at,
         )
         if order.status not in {Order.COMPLETE, Order.CANCELLED}:
             order.status = NO_SHOW_ORDER_STATUS
@@ -557,6 +679,7 @@ def apply_execution_event(
     elif event == 'leg_completed':
         if not leg:
             raise ValidationError('leg_completed requires leg_id.')
+        skip_events.mark_synthetic_event(order, details)
         leg.status = OrderLeg.COMPLETE
         leg.actual_end = occurred_at
         leg.save(update_fields=['status', 'actual_end'])

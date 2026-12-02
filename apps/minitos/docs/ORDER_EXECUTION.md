@@ -44,6 +44,38 @@ container from its static `Position`, sets the visit to `OnEquipment`, and recor
 the carrying CHE. Drop atomically rejects an occupied destination, assigns the
 container to the destination, and returns the visit to `AtYard`.
 
+## Discharged milestone and simulator skips (BL-37b, D-056 BE-2)
+
+**Discharged (D-057).** The first `container_transferred` whose giver is a quay
+crane (the QC-to-TT landing) is the Discharged milestone. The visit stays
+`OnEquipment` (now on the TT); MiniTOS stamps `ContainerVisit.discharged_at`
+once, in simulation time (the OES event time, i.e. `Event/TimeMs`, D-050), sets
+D-033 custody (`ContainerUnit.is_in_terminal`), and queues one
+`scms.visit.status_changed.v1` event with `from_status` = `to_status` =
+`OnEquipment` and `data.milestone = "Discharged"`, `data.discharged_at_ms`
+(sim ms) and, after a skip, `data.synthetic = true` and `data.skip_id`. A
+replay or the later TT-to-RTG transfer emits nothing and never moves
+`discharged_at`. The first drop stamps `dwell_started_at` (D-074 E24); a
+no-show relocation (AC3.8c) stamps it there and emits no Discharged.
+
+**`step_skipped` (D-056).** OES derives one per `SkipId`. MiniTOS stores one
+`ExecutionSkip` row per `skip_id` (reason, detail, wait, skipped step,
+`stuck_since_ms`, `affected_che_ids`, hand-off id, from/to CHE, the skipped
+leg and CHE, container visit and number) and flags the visit
+`SIMULATOR_FAILURE` with `exception_source = "skip"` (no relocation; a
+second skip appends `"; <detail>"`, 200 characters at most) and the order
+`skipped_by_simulator`. Nothing moves and the yard slot stays reserved (D-063).
+
+**Synthetic events.** `container_transferred`, `container_dropped` and
+`leg_completed` with `synthetic: true` and `skip_id` are applied like the real
+ones and also set both flags (so a lost `step_skipped` still flags the job).
+If a synthetic transfer arrives while the box is still on the vessel, it is
+auto-placed on the giver **only when the giver is a quay crane**; any other
+giver fails the event (ERROR log, inbox row FAILED). A skipped job ends
+`complete`, not by exception, in its planned slot (SME N4). A relocation of a
+skip-flagged visit already in the yard is refused (BE N13). Replays, by event
+id or by `skip_id`, write nothing.
+
 ## Configuration
 
 Set the same secret in MiniTOS and terminal-oes:
