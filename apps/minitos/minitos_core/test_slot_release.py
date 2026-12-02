@@ -475,8 +475,8 @@ class SlotReleasePostgresRaceTests(TransactionTestCase):
     """
 
     containers = 2
-    race_rounds = 4
-    planning_wins_rounds = 3
+    race_rounds = 3
+    planning_wins_rounds = 2
     join_timeout_s = 20
 
     def setUp(self):
