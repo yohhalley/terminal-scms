@@ -36,7 +36,9 @@ STATIC_DIR = Path(__file__).resolve().parent / 'static'
 
 
 def field_values(html, field):
-    return [match['value'] for match in re.finditer(FIELD_RE.format(field=field), html)]
+    # A zone label inside the field starts with demo_zone's leading space; strip it
+    # so the captured time still compares equal to the bare formatted value.
+    return [match['value'].rstrip() for match in re.finditer(FIELD_RE.format(field=field), html)]
 
 
 def make_location(name, timezone='UTC'):
@@ -263,6 +265,42 @@ class DischargeListLiveTests(LiveRefreshTestCase):
         for name in re.findall(r'data-field="([^"]+)"', fields):
             with self.subTest(field=name):
                 self.assertEqual(field_values(fields, name), field_values(facts, name))
+
+    def test_live_time_fields_include_the_zone_label(self):
+        """#82 QA should-fix 2: the zone lives inside the live field so a poll keeps it."""
+        self.location.timezone = 'Europe/Madrid'
+        self.location.save()
+        # 2026-12-01 is winter in Madrid (UTC+01:00).
+        self.visit.discharge_list_received_at = datetime(2026, 12, 1, 6, 0, tzinfo=UTC)
+        self.visit.ata = None
+        self.visit.save()
+        live = self.client.get(self.list_live_url()).content.decode()
+        page = self.client.get(self.list_url()).content.decode()
+        received = (
+            '<span data-field="discharge-list-received">2026-12-01 07:00 '
+            '<span class="zone" data-field="timezone">Europe/Madrid (UTC+01:00)</span></span>'
+        )
+        self.assertIn(received, live)
+        self.assertIn(received, page)
+        self.assertIn('<span data-field="ata">-</span>', live)
+        self.assertIn('<span data-field="ata">-</span>', page)
+        self.assertIsNone(
+            re.search(r'data-field="ata">-</span>\s*<span class="zone"', live + page),
+            'a missing ATA must stay a bare dash with no zone',
+        )
+        self.assertNotIn('- Europe/Madrid', live)
+        self.assertNotIn('- Europe/Madrid', page)
+
+        self.visit.ata = datetime(2026, 12, 1, 7, 0, tzinfo=UTC)
+        self.visit.save()
+        live = self.client.get(self.list_live_url()).content.decode()
+        page = self.client.get(self.list_url()).content.decode()
+        berthed = (
+            '<span data-field="ata">2026-12-01 08:00 '
+            '<span class="zone" data-field="timezone">Europe/Madrid (UTC+01:00)</span></span>'
+        )
+        self.assertIn(berthed, live)
+        self.assertIn(berthed, page)
 
     def test_query_count_does_not_grow_with_containers(self):
         from django.db import connection

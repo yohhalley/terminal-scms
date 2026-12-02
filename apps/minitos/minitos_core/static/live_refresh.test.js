@@ -29,6 +29,17 @@ class FakeElement {
     get outerHTML() { return this.html; }
     getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null; }
     hasAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name); }
+    querySelectorAll(selector) {
+        const found = [];
+        const walk = (node) => {
+            if (selector === 'input[name="csrfmiddlewaretoken"]' && node.inputName === "csrfmiddlewaretoken") {
+                found.push(node);
+            }
+            node.childList.forEach(walk);
+        };
+        this.childList.forEach(walk);
+        return found;
+    }
     append(...nodes) { nodes.forEach((node) => this.insertBefore(node, null)); return this; }
     insertBefore(node, reference) {
         if (node.parent) node.remove();
@@ -50,8 +61,23 @@ class FakeElement {
     }
 }
 
+function csrfInput(token) {
+    const input = new FakeElement(null, `<input type="hidden" name="csrfmiddlewaretoken" value="${token}">`);
+    input.inputName = "csrfmiddlewaretoken";
+    input.value = token;
+    return input;
+}
+
 function row(key, text, token = "tok-a") {
-    return new FakeElement(key, `<div data-live-key="${key}">${text}<input type="hidden" name="csrfmiddlewaretoken" value="${token}"></div>`);
+    const tokens = Array.isArray(token) ? token : [token];
+    const inputs = tokens.map((value) => `<input type="hidden" name="csrfmiddlewaretoken" value="${value}">`).join("");
+    const element = new FakeElement(key, `<div data-live-key="${key}">${text}${inputs}</div>`);
+    tokens.forEach((value) => element.append(csrfInput(value)));
+    return element;
+}
+
+function csrfValues(element) {
+    return element.querySelectorAll('input[name="csrfmiddlewaretoken"]').map((input) => input.value);
 }
 
 function region(...rows) {
@@ -82,6 +108,7 @@ test("unchanged rows keep their node even with a new csrf token; changed rows ar
     assert.deepEqual(keys(current), ["visit-1", "visit-2"]);
     assert.equal(current.children[0], keep);
     assert.equal(keep.moves, 0);
+    assert.deepEqual(csrfValues(keep), ["tok-b"]);
     assert.equal(current.children[1], freshChange);
     assert.equal(result.changed, 1);
 });
@@ -95,6 +122,27 @@ test("nothing changed means no DOM work at all", () => {
     const result = live.reconcile(current, region(row("cv-1", "AtQC", "x"), row("cv-2", "Preadvised", "y")), notBusy);
     assert.deepEqual(result, { changed: 0, skipped: false });
     assert.equal(a.moves + b.moves, 0);
+    assert.deepEqual(csrfValues(a), ["x"]);
+    assert.deepEqual(csrfValues(b), ["y"]);
+});
+
+test("unchanged rows receive the fresh csrf token values, including several in order", () => {
+    const keep = row("visit-1", "Arrived", "tok-old");
+    const second = row("visit-2", "Planned", ["a", "b"]);
+    const current = region(keep, second);
+    keep.moves = 0;
+    second.moves = 0;
+    const result = live.reconcile(
+        current,
+        region(row("visit-1", "Arrived", "tok-new"), row("visit-2", "Planned", ["c", "d"])),
+        notBusy,
+    );
+    assert.deepEqual(result, { changed: 0, skipped: false });
+    assert.equal(current.children[0], keep);
+    assert.equal(current.children[1], second);
+    assert.equal(keep.moves + second.moves, 0);
+    assert.deepEqual(csrfValues(keep), ["tok-new"]);
+    assert.deepEqual(csrfValues(second), ["c", "d"]);
 });
 
 test("new rows are inserted in order, vanished rows removed, order follows the server", () => {

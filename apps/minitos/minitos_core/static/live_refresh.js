@@ -14,13 +14,19 @@
  *   left alone while any of its rows is busy, so nothing focused is moved.
  * - Once a form in the page is submitted, polling stops (the page is leaving).
  * - CSRF tokens differ on every render, so they are ignored when comparing rows;
- *   a replaced row brings its own fresh, valid token (same session secret).
+ *   a replaced row brings its own fresh, valid token (same session secret). An
+ *   unchanged row keeps its DOM node, and the fresh token is copied into its
+ *   csrfmiddlewaretoken inputs so a later click still posts after the secret
+ *   has rotated (e.g. a login in another tab).
  * - The window scroll position is restored after every update.
  * - Status: "Updated HH:MM:SS <zone>" (server time in the terminal zone) after a
  *   good poll, "Connection lost" after a network error, a non-2xx status, a
  *   redirect (e.g. to the login page) or a response without the live regions.
- * - `[data-live-fields]` in the response: each `[data-field]` text is copied to
- *   the same `[data-field]` inside the page's `[data-live-facts]` section.
+ * - `[data-live-fields]` in the response: each top-level `[data-field]`'s HTML
+ *   is copied to the same `[data-field]` inside the page's `[data-live-facts]`
+ *   section (so a zone label inside a time field comes along; empty times stay
+ *   a bare dash). Nested `[data-field]` nodes (the zone span) are not copied
+ *   on their own.
  *
  * No dependencies; works offline. Exported for node tests (live_refresh.test.js).
  */
@@ -50,6 +56,18 @@
 
     function sameRow(a, b) {
         return comparableHtml(a.outerHTML) === comparableHtml(b.outerHTML);
+    }
+
+    function csrfInputs(row) {
+        if (!row || typeof row.querySelectorAll !== "function") return [];
+        return Array.from(row.querySelectorAll('input[name="csrfmiddlewaretoken"]'));
+    }
+
+    function copyCsrfTokens(currentRow, freshRow) {
+        const currentInputs = csrfInputs(currentRow);
+        const freshInputs = csrfInputs(freshRow);
+        const count = Math.min(currentInputs.length, freshInputs.length);
+        for (let i = 0; i < count; i++) currentInputs[i].value = freshInputs[i].value;
     }
 
     function keyOf(element, index) {
@@ -83,7 +101,11 @@
             const old = oldByKey.get(freshKeys[index]);
             if (old) {
                 oldByKey.delete(freshKeys[index]);
-                if (isBusy(old) || sameRow(old, row)) return old;
+                const unchanged = sameRow(old, row);
+                if (isBusy(old) || unchanged) {
+                    if (unchanged) copyCsrfTokens(old, row);
+                    return old;
+                }
             }
             changed += 1;
             return row;
@@ -152,8 +174,12 @@
             const fields = fragment.querySelector("[data-live-fields]");
             if (!facts || !fields) return;
             for (const field of fields.querySelectorAll("[data-field]")) {
+                // Zone labels live inside the time field as a nested [data-field="timezone"];
+                // copying them on their own would write the last one into the first target.
+                if (field.parentElement && typeof field.parentElement.closest === "function"
+                    && field.parentElement.closest("[data-field]")) continue;
                 const target = facts.querySelector('[data-field="' + field.getAttribute("data-field") + '"]');
-                if (target && target.textContent !== field.textContent) target.textContent = field.textContent;
+                if (target && target.innerHTML !== field.innerHTML) target.innerHTML = field.innerHTML;
             }
         }
 

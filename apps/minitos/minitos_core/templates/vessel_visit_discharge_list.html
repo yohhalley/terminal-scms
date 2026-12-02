@@ -37,8 +37,8 @@
         <section class="facts" aria-label="Vessel visit" data-live-facts>
             <div><b>Vessel / voyage</b> <span data-field="vessel">{{ visit.vessel_name|default:missing }}{% if visit.voyage_number %} · {{ visit.voyage_number }}{% endif %}</span></div>
             <div><b>Status</b> <span data-field="visit-status">{{ visit.get_status_display }}</span></div>
-            <div><b>Discharge list received</b> <span data-field="discharge-list-received">{{ visit.discharge_list_received_at|demo_time:location }}</span>{{ visit.discharge_list_received_at|demo_zone:location }}</div>
-            <div><b>Berthed</b> <span data-field="ata">{{ visit.ata|demo_time:location }}</span>{{ visit.ata|demo_zone:location }}</div>
+            <div><b>Discharge list received</b> <span data-field="discharge-list-received">{{ visit.discharge_list_received_at|demo_time:location }}{{ visit.discharge_list_received_at|demo_zone:location }}</span></div>
+            <div><b>Berthed</b> <span data-field="ata">{{ visit.ata|demo_time:location }}{{ visit.ata|demo_zone:location }}</span></div>
             <div><b>Containers</b> <span data-field="container-count">{{ rows|length }}</span></div>
         </section>
         <table aria-label="Discharge list">
@@ -48,6 +48,6 @@
             {% include "_discharge_list_rows.html" %}
         </table>
     </main>
-    {% load static %}<script src="{% static 'live_refresh.js' %}?v=pol4-1" defer></script>
+    {% load static %}<script src="{% static 'live_refresh.js' %}?v=pol4-2" defer></script>
 </body>
 </html>
