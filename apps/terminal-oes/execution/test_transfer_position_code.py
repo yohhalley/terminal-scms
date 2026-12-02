@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 from django.test import TestCase
 
+from .models import OutboxEvent
 from .services.dispatch import dispatch_next_operation, snapshot_lane_code
 from .services.simulations import (
     bootstrap_document,
@@ -19,6 +20,7 @@ from .services.simulations import (
     claim_next_session,
     start_simulation,
 )
+from .sparkplug import DATA_TYPES, decode_payload
 from .test_handoffs import HandoffTestBase
 from .test_scenario_reset import project_import_v1
 
@@ -60,6 +62,25 @@ class TransferPositionCodeTests(HandoffTestBase):
         self.assertEqual(metrics["Command/TransferPositionId"], position_id)
         self.assertEqual(metrics.get("Command/TransferPositionCode"), code)
         self.assertEqual(command.payload["data"]["transfer_position_code"], code)
+        self.assert_transfer_datatypes(command, has_code=code is not None)
+
+    def assert_transfer_datatypes(self, command, has_code=True):
+        """BL-66b (#68 QA S1): the Sparkplug datatypes on the wire, not only the
+        values (metrics_by_name drops the type, and Godot's str() reader would
+        not notice an Int64 code)."""
+        event = OutboxEvent.objects.get(event_id=command.command_id)
+        decoded = {
+            metric["name"]: metric
+            for metric in decode_payload(bytes(event.payload_bytes))["metrics"]
+        }
+        position_id = decoded["Command/TransferPositionId"]
+        self.assertEqual(position_id["type"], "Int64")
+        self.assertEqual(position_id["datatype"], DATA_TYPES["Int64"])
+        if has_code:
+            lane_code = decoded["Command/TransferPositionCode"]
+            self.assertEqual(lane_code["type"], "String")
+            self.assertEqual(lane_code["datatype"], DATA_TYPES["String"])
+            self.assertIsInstance(lane_code["value"], str)
 
     def test_h1_giver_and_receiver_carry_the_qc_lane_code(self):
         qc_cmd, _tt, tt_cmd = self.h1_commands()

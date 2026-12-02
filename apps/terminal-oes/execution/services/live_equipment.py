@@ -1,0 +1,551 @@
+"""POL-1: session-auth live equipment snapshot for the OES console.
+
+``GET /equipment/live.json`` is a cheap poll for Flycatcher's POL-3 refresh.
+The payload mirrors the flags, telemetry and stale rule the console already
+renders, plus structured ``current_action`` fields that POL-2 / POL-3 can
+show. Operator wording follows Rabbid's POL-2 SME review (PR #79).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import timedelta
+from datetime import timezone as datetime_timezone
+
+from django.conf import settings
+from django.db.models import Prefetch
+from django.utils import timezone
+
+from execution.models import (
+    CommandResultReceipt,
+    DispatchAssignment,
+    EquipmentCommand,
+    EquipmentState,
+    Handoff,
+)
+from execution.services.dispatch import (
+    COMMAND_CANCEL,
+    QC_EQUIPMENT_TYPE_CODES,
+    transfer_position_code,
+)
+
+ACTIVE_ASSIGNMENT_STATES = frozenset({
+    DispatchAssignment.ASSIGNED,
+    DispatchAssignment.ACCEPTED,
+    DispatchAssignment.EXECUTING,
+})
+FINISHED_ASSIGNMENT_STATES = frozenset({
+    DispatchAssignment.COMPLETE,
+    DispatchAssignment.FAILED,
+    DispatchAssignment.CANCELLED,
+})
+WAIT_RECEIPT_EVENTS = frozenset({
+    "waiting_for_handoff",
+    "arrived_at_destination",
+})
+ACCEPTED_RECEIPT_STATES = frozenset({
+    CommandResultReceipt.APPLIED,
+    CommandResultReceipt.INFORMATIONAL,
+})
+
+TAG_IDLE = "Idle"
+TAG_ASSIGNED = "Assigned"
+TAG_DISCHARGING = "Discharging"
+TAG_LOADING = "Loading"
+TAG_DRIVING = "Driving"
+TAG_MOVING = "Moving"
+TAG_STACKING = "Stacking"
+TAG_WAITING = "Waiting"
+TAG_HANDOFF = "Hand-off"
+TAG_FAILED = "Failed"
+TAG_CANCELLED = "Cancelled"
+TAG_MAINTENANCE = "Maintenance"
+TAG_POWERED_OFF = "Powered off"
+TAG_UNAVAILABLE = "Unavailable"
+TAG_WORKING = "Working"
+
+KIND_QC = "QC"
+KIND_TT = "TT"
+KIND_RTG = "RTG"
+
+
+def iso_utc(value):
+    """Format a datetime as ISO 8601 UTC with a trailing Z, or None."""
+    if value is None:
+        return None
+    if timezone.is_naive(value):
+        value = timezone.make_aware(value, datetime_timezone.utc)
+    value = value.astimezone(datetime_timezone.utc)
+    return value.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def is_equipment_stale(item, *, now=None, stale_before=None):
+    """Same stale rule the equipment console uses for dots and the map."""
+    if stale_before is None:
+        now = now or timezone.now()
+        stale_before = now - timedelta(seconds=settings.EQUIPMENT_STALE_SECONDS)
+    return (
+        not item.device_connected
+        or not item.data_valid
+        or item.last_seen_at < stale_before
+    )
+
+
+def if_none_match(request, etag):
+    """True when ``If-None-Match`` lists ``etag`` (or ``*``)."""
+    header = request.headers.get("If-None-Match", "").strip()
+    if not header:
+        return False
+    if header == "*":
+        return True
+    wanted = _normalize_etag(etag)
+    return any(_normalize_etag(part) == wanted for part in header.split(","))
+
+
+def build_live_equipment_payload(site_id=None, *, now=None):
+    """Return ``(payload, etag)`` for the live equipment snapshot.
+
+    ``generated_at`` is the request time and is not part of the ETag, so an
+    unchanged fleet yields a stable ETag and a cheap 304.
+    """
+    now = now or timezone.now()
+    stale_before = now - timedelta(seconds=settings.EQUIPMENT_STALE_SECONDS)
+    queryset = _equipment_queryset(site_id)
+    equipment = [
+        _serialize_equipment(item, now=now, stale_before=stale_before)
+        for item in queryset
+    ]
+    etag = _etag_for(equipment)
+    payload = {
+        "generated_at": iso_utc(now),
+        "equipment": equipment,
+    }
+    return payload, etag
+
+
+def _equipment_queryset(site_id=None):
+    receipts = CommandResultReceipt.objects.filter(
+        event__in=WAIT_RECEIPT_EVENTS,
+        status__in=ACCEPTED_RECEIPT_STATES,
+    )
+    assignment_qs = DispatchAssignment.objects.select_related(
+        "operation__order",
+        "operation",
+        "equipment",
+    ).prefetch_related(
+        Prefetch(
+            "commands",
+            queryset=EquipmentCommand.objects.exclude(
+                command_type=COMMAND_CANCEL,
+            ).prefetch_related(
+                Prefetch("result_receipts", queryset=receipts),
+            ).order_by("-created_at"),
+        ),
+        "operation__order__operations",
+        Prefetch(
+            "operation__outgoing_handoffs",
+            queryset=Handoff.objects.select_related(
+                "receiver_equipment",
+                "giver_equipment",
+                "order__site",
+                "giver_operation",
+                "receiver_operation",
+            ),
+        ),
+        Prefetch(
+            "operation__incoming_handoffs",
+            queryset=Handoff.objects.select_related(
+                "giver_equipment",
+                "receiver_equipment",
+                "order__site",
+                "giver_operation",
+                "receiver_operation",
+            ),
+        ),
+    ).order_by("-assigned_at")
+    queryset = EquipmentState.objects.select_related(
+        "site__enterprise", "simulation_session",
+    ).prefetch_related(
+        Prefetch("assignments", queryset=assignment_qs),
+    ).order_by("site__enterprise__code", "site__code", "name")
+    if site_id is not None:
+        queryset = queryset.filter(site_id=site_id)
+    return queryset
+
+
+def _serialize_equipment(item, *, now, stale_before):
+    connected = bool(item.device_connected and item.data_valid)
+    override = (
+        item.state_source == EquipmentState.MANUAL
+        or item.manual_override_at is not None
+    )
+    return {
+        "id": item.pk,
+        "tos_che_id": item.tos_che_id,
+        "code": item.name,
+        "name": item.name,
+        "type": item.equipment_type_code or "CHE",
+        "site_id": item.site_id,
+        "site_code": item.site.code,
+        "enterprise_code": item.site.enterprise.code,
+        "powered_on": item.powered_on,
+        "working": item.working,
+        "available": item.is_available,
+        "dispatched": item.is_dispatched,
+        "in_maintenance": item.is_in_maintenance,
+        "override": override,
+        "manual_override_at": iso_utc(item.manual_override_at),
+        "manual_override_by": item.manual_override_by or None,
+        "state_source": item.state_source,
+        "device_connected": item.device_connected,
+        "data_valid": item.data_valid,
+        "connected": connected,
+        "stale": is_equipment_stale(item, stale_before=stale_before),
+        "last_seen": iso_utc(item.last_seen_at),
+        "latitude": item.latitude,
+        "longitude": item.longitude,
+        "heading": item.rotation,
+        "speed_mps": item.speed_mps,
+        "fuel_level": item.fuel_level,
+        "energy_level": item.energy_level,
+        "simulation_session_id": (
+            str(item.simulation_session_id) if item.simulation_session_id else None
+        ),
+        "current_action": current_action_for(item),
+    }
+
+
+def current_action_for(item):
+    """Structured current action for one CHE, always a complete object."""
+    assignments = list(item.assignments.all())
+    active = next(
+        (row for row in assignments if row.status in ACTIVE_ASSIGNMENT_STATES),
+        None,
+    )
+    if active is None:
+        return _inactive_action(item, assignments)
+    return _active_action(item, active)
+
+
+def _inactive_action(item, assignments):
+    """Out-of-service and last-job states, else Idle.
+
+    A stale or disconnected CHE keeps this last known line; POL-3 shows the
+    stale / connection-lost treatment separately.
+    """
+    if item.is_in_maintenance:
+        return _action_fields(
+            status="maintenance",
+            summary=TAG_MAINTENANCE,
+            tag=TAG_MAINTENANCE,
+        )
+    if not item.powered_on:
+        return _action_fields(
+            status="powered_off",
+            summary=TAG_POWERED_OFF,
+            tag=TAG_POWERED_OFF,
+        )
+    if not item.is_available:
+        return _action_fields(
+            status="unavailable",
+            summary=TAG_UNAVAILABLE,
+            tag=TAG_UNAVAILABLE,
+        )
+
+    latest = assignments[0] if assignments else None
+    if latest is not None and latest.status == DispatchAssignment.FAILED:
+        reason = (latest.failure_reason or "").strip()
+        summary = f"Job failed: {reason}" if reason else "Job failed"
+        return _action_fields(
+            status="failed",
+            summary=summary,
+            tag=TAG_FAILED,
+            order_id=latest.operation.order.tos_order_id,
+            container_number=latest.operation.order.container_number or None,
+        )
+    if latest is not None and latest.status == DispatchAssignment.CANCELLED:
+        return _action_fields(
+            status="cancelled",
+            summary="Job cancelled",
+            tag=TAG_CANCELLED,
+            order_id=latest.operation.order.tos_order_id,
+            container_number=latest.operation.order.container_number or None,
+        )
+
+    finished = next(
+        (
+            row for row in assignments
+            if row.status == DispatchAssignment.COMPLETE and row.completed_at
+        ),
+        None,
+    )
+    idle_since = iso_utc(finished.completed_at) if finished else None
+    if finished and finished.completed_at:
+        clock = finished.completed_at.astimezone(datetime_timezone.utc).strftime("%H:%M")
+        summary = f"Idle since {clock} UTC"
+    else:
+        summary = "Idle"
+    return _action_fields(
+        status="idle",
+        summary=summary,
+        tag=TAG_IDLE,
+        idle_since=idle_since,
+    )
+
+
+def _active_action(item, assignment):
+    operation = assignment.operation
+    order = operation.order
+    command = next(iter(assignment.commands.all()), None)
+    handoff, role, partner = _handoff_context(item, operation)
+    kind = _equipment_kind(item)
+    dest_slot = _destination_code(operation)
+    place = _action_place(operation, handoff, role=role, kind=kind)
+    container = order.container_number or None
+    command_type = command.command_type if command else None
+    started = (
+        assignment.status == DispatchAssignment.EXECUTING
+        or assignment.started_at is not None
+    )
+    waiting = _is_waiting(command, handoff)
+    stacking = _is_stacking(kind, role, handoff)
+    summary, tag = _action_copy(
+        kind=kind,
+        command_type=command_type,
+        started=started,
+        waiting=waiting,
+        stacking=stacking,
+        container=container,
+        place=place,
+        dest_slot=dest_slot,
+        partner=partner,
+        role=role,
+    )
+    return _action_fields(
+        status=assignment.status,
+        summary=summary,
+        tag=tag,
+        order_id=order.tos_order_id,
+        container_number=container,
+        step_number=operation.sequence,
+        total_steps=len(order.operations.all()),
+        handoff_partner=partner,
+        handoff_role=role,
+        started_at=iso_utc(assignment.started_at),
+        command_type=command_type,
+        command_status=command.status if command else None,
+        idle_since=None,
+    )
+
+
+def _equipment_kind(item):
+    code = (item.equipment_type_code or "").upper()
+    if code in QC_EQUIPMENT_TYPE_CODES:
+        return KIND_QC
+    if code == "RTG":
+        return KIND_RTG
+    return KIND_TT
+
+
+def _handoff_context(item, operation):
+    handoffs = list(operation.outgoing_handoffs.all()) + list(
+        operation.incoming_handoffs.all(),
+    )
+    if not handoffs:
+        return None, None, None
+    pending = [row for row in handoffs if row.status == Handoff.PENDING]
+    chosen = pending[0] if pending else handoffs[-1]
+    if chosen.giver_equipment_id == item.pk:
+        return chosen, Handoff.GIVER, chosen.receiver_equipment.name
+    if chosen.receiver_equipment_id == item.pk:
+        return chosen, Handoff.RECEIVER, chosen.giver_equipment.name
+    return chosen, None, None
+
+
+def _destination_code(operation):
+    if operation is None:
+        return None
+    return ((operation.source_payload or {}).get("destination_position_code") or "").strip() or None
+
+
+def _transfer_place(handoff):
+    """Incoming/outgoing transfer point: slot code if known, else lane code."""
+    if handoff is None:
+        return None
+    # The giver's destination is the transfer slot (QC01-L1.01, BLOCK01-TL.01).
+    # Do not use the receiver's destination: on the truck's quay trip that is
+    # the yard transfer point, the wrong end of the journey.
+    slot = _destination_code(getattr(handoff, "giver_operation", None))
+    if slot:
+        return slot
+    payload = getattr(getattr(handoff, "receiver_operation", None), "source_payload", None) or {}
+    source = (payload.get("source_position_code") or "").strip()
+    if source:
+        return source
+    return transfer_position_code(handoff) or None
+
+
+def _action_place(operation, handoff, *, role, kind):
+    if _is_stacking(kind, role, handoff):
+        return _destination_code(operation)
+    if role in {Handoff.RECEIVER, Handoff.GIVER}:
+        return _transfer_place(handoff) or (
+            _destination_code(operation) if role == Handoff.GIVER else None
+        )
+    return _destination_code(operation)
+
+
+def _is_waiting(command, handoff):
+    """True only when a wait receipt exists and the hand-off is still pending."""
+    if command is None or handoff is None or handoff.status != Handoff.PENDING:
+        return False
+    return any(
+        receipt.event in WAIT_RECEIPT_EVENTS
+        for receipt in command.result_receipts.all()
+    )
+
+
+def _is_stacking(kind, role, handoff):
+    return (
+        kind == KIND_RTG
+        and role == Handoff.RECEIVER
+        and handoff is not None
+        and handoff.status == Handoff.TRANSFERRED
+    )
+
+
+def _action_copy(
+    *,
+    kind,
+    command_type,
+    started,
+    waiting,
+    stacking,
+    container,
+    place,
+    dest_slot,
+    partner,
+    role,
+):
+    """Operator wording for tag and summary (POL-2 SME review)."""
+    box = container or "the container"
+    if waiting:
+        where = f" at {place}" if place else ""
+        if partner:
+            return f"Waiting for {partner}{where}", TAG_WAITING
+        return (f"Waiting{where}" if where else "Waiting"), TAG_WAITING
+
+    if command_type == "qc_discharge":
+        if not started:
+            return f"Assigned to discharge {box}", TAG_ASSIGNED
+        return f"Discharging {box} from the vessel", TAG_DISCHARGING
+    if command_type == "qc_load":
+        if not started:
+            return f"Assigned to load {box}", TAG_ASSIGNED
+        return f"Loading {box} onto the vessel", TAG_LOADING
+    if command_type == "assign_handoff":
+        if role == Handoff.GIVER and partner:
+            where = f" at {place}" if place else ""
+            return f"Handing over {box} to {partner}{where}", TAG_HANDOFF
+        if role == Handoff.RECEIVER and partner:
+            where = f" at {place}" if place else ""
+            return f"Receiving {box} from {partner}{where}", TAG_HANDOFF
+        return f"Hand-off: {box}", TAG_HANDOFF
+
+    if kind == KIND_RTG:
+        if stacking:
+            slot = dest_slot or place
+            if slot:
+                return f"Stacking {box} in {slot}", TAG_STACKING
+            return f"Stacking {box}", TAG_STACKING
+        if role == Handoff.RECEIVER and partner:
+            destination = f" to {place}" if place else ""
+            return (
+                f"Moving{destination} to receive {box} from {partner}",
+                TAG_MOVING,
+            )
+        if place:
+            return f"Moving to {place}", TAG_MOVING
+        if partner:
+            return f"Assigned to collect {box} from {partner}", TAG_ASSIGNED
+        if not started:
+            return f"Assigned to collect {box}", TAG_ASSIGNED
+        return _working_line(box, place)
+
+    if role == Handoff.RECEIVER and partner:
+        destination = f" to {place}" if place else ""
+        return (
+            f"Driving{destination} to receive {box} from {partner}",
+            TAG_DRIVING,
+        )
+    if role == Handoff.GIVER and partner:
+        destination = f" to {place}" if place else ""
+        return (
+            f"Driving{destination} to hand over {box} to {partner}",
+            TAG_DRIVING,
+        )
+    if place and container:
+        return f"Driving to {place} with {box}", TAG_DRIVING
+    if place:
+        return f"Driving to {place}", TAG_DRIVING
+    if not started:
+        if partner:
+            return f"Assigned to collect {box} from {partner}", TAG_ASSIGNED
+        return f"Assigned to collect {box}", TAG_ASSIGNED
+    return _working_line(box, place)
+
+
+def _working_line(box, place):
+    """Last-resort wording. Never include raw command names."""
+    if place:
+        return f"Working on {box} to {place}", TAG_WORKING
+    return f"Working on {box}", TAG_WORKING
+
+
+def _action_fields(
+    *,
+    status,
+    summary,
+    tag,
+    order_id=None,
+    container_number=None,
+    step_number=None,
+    total_steps=None,
+    handoff_partner=None,
+    handoff_role=None,
+    started_at=None,
+    command_type=None,
+    command_status=None,
+    idle_since=None,
+):
+    return {
+        "status": status,
+        "summary": summary,
+        "tag": tag,
+        "order_id": order_id,
+        "container_number": container_number,
+        "step_number": step_number,
+        "total_steps": total_steps,
+        "handoff_partner": handoff_partner,
+        "handoff_role": handoff_role,
+        "started_at": started_at,
+        "command_type": command_type,
+        "command_status": command_status,
+        "idle_since": idle_since,
+    }
+
+
+def _etag_for(equipment):
+    canonical = json.dumps(equipment, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f'"{digest}"'
+
+
+def _normalize_etag(value):
+    text = value.strip()
+    if text.startswith("W/") or text.startswith("w/"):
+        text = text[2:].strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
+        text = text[1:-1]
+    return text
