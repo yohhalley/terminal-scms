@@ -1476,9 +1476,51 @@ class WorkQueue(models.Model):
         'Location',
         on_delete=models.RESTRICT, blank=True, null=True
     )
+    # D-098 (POL-11): one queue per crane (QC) per vessel visit. Both links are
+    # nullable so queues that predate D-098 (and the generic work-queue API)
+    # keep working; discharge planning falls back to an unlinked queue only
+    # when the visit has no queue of its own.
+    crane = models.ForeignKey(
+        'Che', related_name='work_queues', on_delete=models.RESTRICT,
+        blank=True, null=True,
+        help_text='The quay crane (STS) that works this queue.',
+    )
+    carrier_visit = models.ForeignKey(
+        'CarrierVisit', related_name='work_queues', on_delete=models.RESTRICT,
+        blank=True, null=True,
+        help_text='The vessel visit this queue belongs to.',
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['crane', 'carrier_visit'],
+                condition=models.Q(crane__isnull=False, carrier_visit__isnull=False),
+                name='unique_work_queue_per_crane_per_visit',
+                violation_error_message='This crane already has a work queue for this vessel visit.',
+            ),
+        ]
 
     def __str__(self):
         return self.name
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.crane_id is not None:
+            crane = self.crane
+            if crane.equipment_type.equipment_type != EquipmentType.STS:
+                errors['crane'] = 'A work queue crane must be a quay crane (STS).'
+            elif self.location_id is not None and crane.location_id != self.location_id:
+                errors['crane'] = 'Crane belongs to another terminal.'
+        if self.carrier_visit_id is not None:
+            visit = self.carrier_visit
+            if visit.visit_type != CarrierVisit.VESSEL:
+                errors['carrier_visit'] = 'A work queue can only belong to a vessel visit.'
+            elif self.location_id is not None and visit.location_id != self.location_id:
+                errors['carrier_visit'] = 'Vessel visit belongs to another terminal.'
+        if errors:
+            raise ValidationError(errors)
 
 
 ###################################

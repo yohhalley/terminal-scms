@@ -58,6 +58,7 @@ from .serializers import (
 )
 from .services.discharge_planning import DischargePlanningError
 from .services.vessel_slots import vessel_slots_for
+from .services import crane_plan
 from . import demo_display
 from .permissions import IsMESService, IsOESServiceOrAuthenticated
 from .services import (
@@ -274,7 +275,7 @@ def _discharge_list_rows(visit):
         .prefetch_related(models.Prefetch(
             'container_visit',
             queryset=Order.objects.filter(order_type=Order.MOVE_IN)
-            .select_related('to_position').order_by('-pk'),
+            .select_related('to_position', 'work_queue__crane').order_by('-pk'),
             to_attr='discharge_orders',
         ))
         .order_by(models.F('container_number_id').asc(nulls_last=True), 'pk')
@@ -298,6 +299,12 @@ def _discharge_list_rows(visit):
             'current_che': container_visit.current_che.name if container_visit.current_che_id else demo_display.MISSING_VALUE,
             'order_status': order.get_status_display() if order else demo_display.MISSING_VALUE,
             'planned_yard_slot': order.to_position.code if order and order.to_position_id else demo_display.MISSING_VALUE,
+            # POL-11 (D-098): the job's work queue and that queue's crane.
+            'queue': order.work_queue.name if order and order.work_queue_id else demo_display.MISSING_VALUE,
+            'crane': (
+                order.work_queue.crane.name
+                if order and order.work_queue_id and order.work_queue.crane_id else demo_display.MISSING_VALUE
+            ),
         })
     # D-077: stowage order (deck before hold, top tier first); the query's
     # container-number order breaks ties (sorted() is stable).
@@ -326,7 +333,24 @@ def vessel_visit_discharge_list_view(request, location_id, visit_id):
         'weight_header': demo_display.WEIGHT_HEADER,
         'weight_note': demo_display.WEIGHT_NOTE,
         'rows': _discharge_list_rows(visit),
+        'crane_plan': crane_plan.get_vessel_visit_crane_plan(visit),
     })
+
+
+# POL-11 (D-098): the Crane plan of one vessel visit, as JSON (the same dict as
+# the ``crane_plan`` template variable of the discharge list). Same gate as the
+# discharge list: login (anonymous requests redirect to the admin login), then
+# can_view_terminal (403), then 404 for another terminal's or a non-vessel visit
+# or a non-terminal location; GET/HEAD only (405).
+@login_required(login_url='admin:login')
+@require_safe
+def vessel_visit_crane_plan_json(request, location_id, visit_id):
+    """GET /terminals/<location_id>/vessel-visits/<visit_id>/crane-plan.json"""
+    location = _view_location(request, location_id)
+    visit = get_object_or_404(
+        CarrierVisit, pk=visit_id, location=location, visit_type__in=VESSEL_VISIT_PANEL_TYPES,
+    )
+    return JsonResponse(crane_plan.get_vessel_visit_crane_plan(visit))
 
 
 @login_required(login_url='admin:login')

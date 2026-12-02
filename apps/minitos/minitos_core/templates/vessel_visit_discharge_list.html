@@ -1,4 +1,4 @@
-{% load demo_display_tags %}<!DOCTYPE html>
+{% load static demo_display_tags crane_plan_tags %}<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -25,6 +25,8 @@
         .warning { display: block; margin-top: 3px; color: #b54708; font-family: Inter, "Segoe UI", sans-serif; font-size: 11px; }
         .zone { color: var(--muted); font-size: 11px; }
     </style>
+    <link rel="stylesheet" href="{% static 'crane_plan.css' %}?v=20261202-1">
+    <script src="{% static 'crane_plan_live.js' %}?v=20261202-1" defer></script>
 </head>
 <body>
     <header class="topbar">
@@ -44,9 +46,10 @@
             <div><b>Berthed</b> <span data-field="ata">{{ visit.ata|demo_time:location }}</span> <span class="zone" data-field="timezone">{{ timezone_name }}</span></div>
             <div><b>Containers</b> <span data-field="container-count">{{ rows|length }}</span></div>
         </section>
+        {% crane_plan_section crane_plan location visit %}
         <table aria-label="Discharge list">
             <thead>
-                <tr><th>Container number</th><th>Size-type</th><th title="{{ weight_note }}" data-field="weight-header">{{ weight_header }}</th><th>Vessel slot</th><th>Status</th><th>Discharge order</th><th>Planned yard slot</th><th>Current CHE</th></tr>
+                <tr><th>Container number</th><th>Size-type</th><th title="{{ weight_note }}" data-field="weight-header">{{ weight_header }}</th><th>Vessel slot</th><th>Status</th><th>Discharge order</th><th>Planned yard slot</th><th data-field="queue-header">Queue</th><th data-field="crane-header">Quay crane (QC)</th><th>Current CHE</th></tr>
             </thead>
             <tbody>
             {% for row in rows %}
@@ -58,10 +61,12 @@
                     <td data-field="status">{{ row.status }}</td>
                     <td data-field="order-status">{{ row.order_status }}</td>
                     <td class="mono" data-field="planned-yard-slot">{{ row.planned_yard_slot }}</td>
+                    <td class="mono" data-field="queue">{{ row.queue }}</td>
+                    <td class="mono" data-field="crane">{{ row.crane }}</td>
                     <td data-field="current-che">{{ row.current_che }}</td>
                 </tr>
             {% empty %}
-                <tr><td colspan="8" class="empty">No inbound containers on this visit's discharge list.</td></tr>
+                <tr><td colspan="10" class="empty">No inbound containers on this visit's discharge list.</td></tr>
             {% endfor %}
             </tbody>
         </table>

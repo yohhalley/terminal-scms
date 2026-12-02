@@ -292,10 +292,26 @@ def _equipment_types(visit):
 
 
 def _work_queue(visit):
-    # PLACEHOLDER until a stowage import exists (post-MVP): takes the first
-    # active work queue at the terminal. A real plan would pick the queue of
-    # the crane assigned to the container's bay.
-    queue = WorkQueue.objects.filter(location=visit.location, is_active=True).order_by('name').first()
+    """The work queue the visit's discharge orders go into.
+
+    D-098 (POL-11): a queue belongs to one crane and one vessel visit, so the
+    visit's own active queue is used (the first by crane name, then queue
+    name; a stowage import that assigns bays to cranes, POL-16, will pick the
+    queue of the crane that works each container's bay). A visit that has no
+    queue of its own (a terminal set up before D-098) falls back to the first
+    active queue at the terminal that is not linked to another visit. A visit
+    whose queues are all inactive is refused; it does not borrow another
+    visit's queue.
+    """
+    own = WorkQueue.objects.filter(carrier_visit=visit)
+    if own.exists():
+        queue = own.filter(is_active=True).order_by('crane__name', 'name').first()
+        if queue is None:
+            _fail(visit, CODE_NO_WORK_QUEUE, f'no active work queue for {visit.name}')
+        return queue
+    queue = WorkQueue.objects.filter(
+        location=visit.location, is_active=True, carrier_visit__isnull=True,
+    ).order_by('name').first()
     if queue is None:
         _fail(visit, CODE_NO_WORK_QUEUE, f'no active work queue at {visit.location}')
     return queue

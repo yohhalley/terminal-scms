@@ -1,0 +1,319 @@
+"use strict";
+
+// POL-11 FE: crane_plan_live.js. Markup (against the golden HTML the Django template also
+// has to produce), words, times, and the poll loop on a tiny fake DOM.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const live = require("./crane_plan_live.js");
+
+const FIXTURES = path.join(__dirname, "..", "test_fixtures", "crane_plan");
+const plan = JSON.parse(fs.readFileSync(path.join(FIXTURES, "plan.json"), "utf8"));
+const config = JSON.parse(fs.readFileSync(path.join(FIXTURES, "config.json"), "utf8"));
+const golden = fs.readFileSync(path.join(FIXTURES, "body.golden.html"), "utf8").trim();
+
+const clone = (value) => JSON.parse(JSON.stringify(value));
+const textOf = (html) => html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+
+test("the markup is exactly the golden HTML the Django template also produces", () => {
+    assert.equal(live.renderBody(plan, config), golden);
+});
+
+test("the golden page has the SME words: Discharge / Load, Done, Remaining, Quay crane (QC)", () => {
+    const html = live.renderBody(plan, config);
+    assert.match(html, /Quay crane \(QC\)/);
+    assert.match(html, /<td data-cp-field="move">Discharge<\/td>/);
+    assert.match(html, /<td data-cp-field="move">Load<\/td>/);
+    assert.doesNotMatch(html, /Move In|Move Out|Complete/);
+    assert.match(html, /cp-pill-complete">Done</);
+    assert.match(html, /data-count="remaining"/);
+});
+
+test("counts: remaining is planned + released + in progress; draft/failed/cancelled only when non-zero", () => {
+    const items = live.countItems({ planned: 2, released: 1, in_progress: 3, done: 4, draft: 0, failed: 0, cancelled: 0, total: 10 }, config);
+    assert.deepEqual(items.map((item) => [item.key, item.value]), [
+        ["planned", 2], ["released", 1], ["in_progress", 3], ["done", 4], ["remaining", 6], ["total", 10],
+    ]);
+    const withExtras = live.countItems({ planned: 0, released: 0, in_progress: 0, done: 0, draft: 1, failed: 0, cancelled: 2, total: 3 }, config);
+    assert.deepEqual(withExtras.map((item) => item.key).slice(6), ["draft", "cancelled"]);
+    assert.equal(withExtras.find((item) => item.key === "remaining").value, 0);
+    assert.deepEqual(live.countItems({}, config).map((item) => item.value), [0, 0, 0, 0, 0, 0]);
+});
+
+test("move types: IN Discharge, OT Load, others plain, unknown and empty gracefully", () => {
+    assert.equal(live.orderTypeLabel("IN", config), "Discharge");
+    assert.equal(live.orderTypeLabel("OT", config), "Load");
+    assert.equal(live.orderTypeLabel("HK", config), "Housekeeping");
+    assert.equal(live.orderTypeLabel("SF", config), "Shift");
+    assert.equal(live.orderTypeLabel("XX", config), "Other move (XX)");
+    assert.equal(live.orderTypeLabel(null, config), "-");
+});
+
+test("one word for finished: complete and done both read Done; unknown status uses its display text", () => {
+    assert.equal(live.statusLabel({ status: "complete", status_display: "Complete" }, config), "Done");
+    assert.equal(live.statusLabel({ status: "done" }, config), "Done");
+    assert.equal(live.statusLabel({ status: "in_progress" }, config), "In progress");
+    assert.equal(live.statusLabel({ status: "parked", status_display: "Parked" }, config), "Parked");
+    assert.equal(live.statusLabel({}, config), "-");
+});
+
+test("times: terminal zone with the UTC offset (winter and summer), '-' with no zone when empty", () => {
+    const madrid = { missing: "-", timezone: "Europe/Madrid" };
+    assert.deepEqual(live.localTime("2026-12-02T09:15:00+00:00", madrid), { text: "2026-12-02 10:15", zone: "UTC+01:00" });
+    assert.deepEqual(live.localTime("2026-07-02T09:15:00+00:00", madrid), { text: "2026-07-02 11:15", zone: "UTC+02:00" });
+    assert.deepEqual(live.localTime("2026-12-02T00:05:00+00:00", { missing: "-", timezone: "UTC" }), { text: "2026-12-02 00:05", zone: "UTC+00:00" });
+    assert.deepEqual(live.localTime("2026-12-02T09:15:00+00:00", { missing: "-", timezone: "America/Sao_Paulo" }), { text: "2026-12-02 06:15", zone: "UTC-03:00" });
+    assert.deepEqual(live.localTime("2026-12-02T09:15:00+00:00", { missing: "-", timezone: "Asia/Kolkata" }), { text: "2026-12-02 14:45", zone: "UTC+05:30" });
+    assert.deepEqual(live.localTime(null, madrid), { text: "-", zone: "" });
+    assert.deepEqual(live.localTime("", madrid), { text: "-", zone: "" });
+    assert.deepEqual(live.localTime("not a time", madrid), { text: "not a time", zone: "" });
+    assert.equal(live.localTime("2026-12-02T09:15:00+00:00", { missing: "-", timezone: "Not/AZone" }).zone, "UTC+00:00");
+});
+
+test("midnight does not print as hour 24", () => {
+    assert.equal(live.localTime("2026-12-02T23:05:00+00:00", { missing: "-", timezone: "Europe/Madrid" }).text, "2026-12-03 00:05");
+});
+
+test("the 'Updated' stamp is HH:MM:SS with the zone and offset", () => {
+    const stamp = live.stampFrom(new Date("2026-12-02T08:41:07Z"), { timezone: "Europe/Madrid" });
+    assert.equal(live.stampText(stamp), "Updated 09:41:07 Europe/Madrid (UTC+01:00)");
+    assert.equal(live.stampText(live.stampFrom(new Date("2026-12-02T08:41:07Z"), { timezone: "UTC" })), "Updated 08:41:07 UTC+00:00");
+});
+
+test("empty states: no queues, a queue without jobs; unassigned crane title", () => {
+    const empty = { visit: {}, cranes: [], job_counts: { planned: 0, released: 0, in_progress: 0, done: 0, draft: 0, failed: 0, cancelled: 0, total: 0 } };
+    const html = live.renderBody(empty, config);
+    assert.match(html, /data-cp="no-queues">No work queues are linked to this vessel visit yet\./);
+    assert.doesNotMatch(html, /cp-chip-draft|cp-chip-failed|cp-chip-cancelled/);
+    const rendered = live.renderBody(plan, config);
+    assert.match(rendered, /data-cp="no-jobs">No jobs in this queue yet\./);
+    assert.match(rendered, /<span class="cp-crane-name">Unassigned crane<\/span>/);
+});
+
+test("everything from the data is escaped", () => {
+    const hostile = clone(plan);
+    hostile.cranes[0].crane.name = '<img src=x onerror=alert(1)>';
+    hostile.cranes[0].queues[0].name = '"><script>alert(1)</script>';
+    hostile.cranes[0].queues[0].jobs[0].container_number_display = "<b>x</b>";
+    const html = live.renderBody(hostile, config);
+    assert.doesNotMatch(html, /<img|<script|<b>x/);
+    assert.match(html, /&lt;img src=x/);
+});
+
+test("isPlan accepts a crane plan and refuses anything else", () => {
+    assert.equal(live.isPlan(plan), true);
+    for (const bad of [null, {}, "x", [], { cranes: {}, job_counts: {} }, { cranes: [] }, { job_counts: {} }]) {
+        assert.equal(live.isPlan(bad), false);
+    }
+});
+
+// ---- the poll loop on a fake DOM ------------------------------------------------------------
+
+class Details {
+    constructor(id, open = true) {
+        this.id = id; this.open = open; this.scrollLeft = 0;
+        this.scroller = { scrollLeft: 0 };
+        this.summary = { tagName: "SUMMARY", focused: 0, focus() { this.focused += 1; } };
+    }
+    getAttribute(name) { return name === "data-queue-id" ? this.id : null; }
+    querySelector(selector) { return selector === ".cp-scroll" ? this.scroller : selector === "summary" ? this.summary : null; }
+}
+
+function setup(options = {}) {
+    const listeners = { doc: {}, win: {} };
+    const timers = [];
+    const detailsList = options.details || [];
+    const body = {
+        innerHTML: "initial",
+        querySelectorAll: () => detailsList,
+        contains: () => false,
+    };
+    const status = { textContent: "Updated 09:00:00 UTC+00:00" };
+    const lost = { textContent: "" };
+    const section = {
+        getAttribute: (name) => (name === "data-cp-url" ? "/plan.json" : null),
+        querySelector: (selector) => ({ "[data-cp-body]": body, "[data-cp-status]": status, "[data-cp-lost]": lost })[selector],
+    };
+    const doc = {
+        hidden: false,
+        activeElement: null,
+        addEventListener: (name, handler) => { listeners.doc[name] = handler; },
+    };
+    let scrolls = [];
+    const fetches = [];
+    const win = {
+        scrollX: 0, scrollY: 480,
+        scrollTo: (x, y) => { scrolls.push([x, y]); win.scrollX = x; win.scrollY = y; },
+        addEventListener: (name, handler) => { listeners.win[name] = handler; },
+        setTimeout: (fn, ms) => {
+            const timer = { ms, live: true, fn: () => { timer.live = false; return fn(); } };
+            timers.push(timer);
+            return timers.length - 1;
+        },
+        clearTimeout: (id) => { if (id !== null && timers[id]) timers[id].live = false; },
+        AbortController: class { constructor() { this.signal = {}; this.aborted = false; } abort() { this.aborted = true; } },
+        fetch: (url, init) => {
+            const call = { url, init, resolve: null, reject: null };
+            fetches.push(call);
+            return new Promise((resolve, reject) => { call.resolve = resolve; call.reject = reject; });
+        },
+    };
+    const controller = live.createController(section, doc, win, config, options.initial === undefined ? plan : options.initial, options.settings);
+    return { controller, body, status, lost, doc, win, listeners, timers, fetches, scrolls: () => scrolls };
+}
+
+const ok = (data, dateHeader) => ({
+    ok: true, type: "basic", redirected: false, status: 200,
+    headers: { get: (name) => (name === "Date" && dateHeader ? dateHeader : null) },
+    json: async () => data,
+});
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const liveTimers = (env) => env.timers.filter((timer) => timer.live);
+
+test("a poll is scheduled every 5 s, same-origin credentials, no-store, redirects not followed", async () => {
+    const env = setup();
+    assert.equal(liveTimers(env).length, 1);
+    assert.equal(liveTimers(env)[0].ms, 5000);
+    liveTimers(env)[0].fn();
+    assert.equal(env.fetches.length, 1);
+    assert.equal(env.fetches[0].url, "/plan.json");
+    assert.equal(env.fetches[0].init.credentials, "same-origin");
+    assert.equal(env.fetches[0].init.cache, "no-store");
+    assert.equal(env.fetches[0].init.redirect, "manual");
+    env.fetches[0].resolve(ok(plan, "Wed, 02 Dec 2026 08:41:07 GMT"));
+    await flush();
+    assert.equal(env.status.textContent, "Updated 09:41:07 Europe/Madrid (UTC+01:00)");
+});
+
+test("unchanged data does not redraw; changed data redraws once and keeps scroll, open state and table scroll", async () => {
+    const queue21 = new Details("21", false);
+    queue21.scroller.scrollLeft = 120;
+    const env = setup({ details: [queue21] });
+    liveTimers(env)[0].fn();
+    env.fetches[0].resolve(ok(plan));
+    await flush();
+    assert.equal(env.body.innerHTML, "initial");
+    assert.equal(env.controller.state.renders, 0);
+
+    const changed = clone(plan);
+    changed.cranes[0].queues[0].jobs[3].status = "released";
+    changed.cranes[0].queues[0].jobs[3].released_at = "2026-12-02T10:00:00+00:00";
+    liveTimers(env)[0].fn();
+    env.fetches[1].resolve(ok(changed));
+    await flush();
+    assert.equal(env.controller.state.renders, 1);
+    assert.equal(env.body.innerHTML, live.renderBody(changed, config));
+    assert.equal(queue21.open, false, "a closed queue stays closed");
+    assert.equal(queue21.scroller.scrollLeft, 120);
+    assert.equal(env.win.scrollY, 480);
+});
+
+test("requests never overlap: a due timer while one is in flight starts nothing", async () => {
+    const env = setup();
+    liveTimers(env)[0].fn();
+    assert.equal(env.fetches.length, 1);
+    env.controller.poll();
+    env.controller.poll();
+    assert.equal(env.fetches.length, 1);
+    env.fetches[0].resolve(ok(plan));
+    await flush();
+    assert.equal(liveTimers(env).length, 1, "the next poll is scheduled after the answer");
+});
+
+test("an answer older than the newest request (after a restart) is dropped", async () => {
+    const env = setup();
+    liveTimers(env)[0].fn();
+    const stale = env.fetches[0];
+    env.controller.restart();
+    assert.equal(stale.init.signal === undefined, false);
+    liveTimers(env).at(-1).fn();
+    assert.equal(env.fetches.length, 2);
+    const changed = clone(plan);
+    changed.job_counts.done = 99;
+    env.fetches[1].resolve(ok(changed));
+    await flush();
+    const old = clone(plan);
+    old.job_counts.done = 1;
+    stale.resolve(ok(old));
+    await flush();
+    assert.equal(env.body.innerHTML, live.renderBody(changed, config), "the old answer did not overwrite the newer one");
+});
+
+test("hidden tab: no polling; visible again: poll at once; pageshow from the bfcache restarts and drops the frozen request", async () => {
+    const env = setup();
+    env.doc.hidden = true;
+    env.listeners.doc.visibilitychange();
+    assert.equal(liveTimers(env).length, 0);
+    liveTimers(env);
+    env.doc.hidden = false;
+    env.listeners.doc.visibilitychange();
+    assert.equal(liveTimers(env).length, 1);
+    assert.equal(liveTimers(env)[0].ms, 0);
+    liveTimers(env)[0].fn();
+    assert.equal(env.fetches.length, 1);
+    const frozen = env.fetches[0];
+    env.listeners.win.pageshow({ persisted: false });
+    assert.equal(env.controller.state.inFlight, true, "a normal pageshow changes nothing");
+    env.listeners.win.pageshow({ persisted: true });
+    assert.equal(env.controller.state.inFlight, false);
+    assert.equal(liveTimers(env).at(-1).ms, 0);
+    liveTimers(env).at(-1).fn();
+    assert.equal(env.fetches.length, 2);
+    frozen.reject(new Error("frozen request aborted"));
+    await flush();
+    assert.equal(env.lost.textContent, "", "the dropped request does not show a lost connection");
+});
+
+test("a poll that finishes while the tab is hidden does not schedule the next one", async () => {
+    const env = setup();
+    liveTimers(env)[0].fn();
+    env.doc.hidden = true;
+    env.fetches[0].resolve(ok(plan));
+    await flush();
+    assert.equal(liveTimers(env).length, 0);
+});
+
+test("connection lost: network error, HTTP error, login redirect and bad data each fill the banner once; recovery clears it", async () => {
+    const env = setup();
+    const failures = [
+        (call) => call.reject(new TypeError("Failed to fetch")),
+        (call) => call.resolve({ ok: false, type: "basic", redirected: false, status: 500, json: async () => ({}) }),
+        (call) => call.resolve({ ok: false, type: "opaqueredirect", redirected: false, status: 0, json: async () => ({}) }),
+        (call) => call.resolve({ ok: true, type: "basic", redirected: true, status: 200, json: async () => plan }),
+        (call) => call.resolve({ ok: true, type: "basic", redirected: false, status: 200, json: async () => { throw new SyntaxError("<html>"); } }),
+        (call) => call.resolve(ok({ unexpected: true })),
+    ];
+    for (const [index, fail] of failures.entries()) {
+        liveTimers(env).at(-1).fn();
+        fail(env.fetches[index]);
+        await flush();
+        assert.equal(env.lost.textContent, live.LOST_TEXT, `failure ${index}`);
+        assert.equal(env.status.textContent, "Updated 09:00:00 UTC+00:00", "the last good stamp stays");
+        assert.equal(liveTimers(env).length >= 1, true, "it keeps retrying");
+    }
+    liveTimers(env).at(-1).fn();
+    env.fetches[failures.length].resolve(ok(plan, "Wed, 02 Dec 2026 08:50:00 GMT"));
+    await flush();
+    assert.equal(env.lost.textContent, "");
+    assert.equal(env.status.textContent, "Updated 09:50:00 Europe/Madrid (UTC+01:00)");
+});
+
+test("startAll reads config and the initial plan from the page and builds a controller per section", () => {
+    const section = {
+        getAttribute: () => "/plan.json",
+        querySelector: () => ({ textContent: "", contains: () => false, querySelectorAll: () => [] }),
+    };
+    const elements = { "crane-plan-config": { textContent: JSON.stringify(config) }, "crane-plan-data": { textContent: JSON.stringify(plan) } };
+    const doc = {
+        hidden: true,
+        getElementById: (id) => elements[id] || null,
+        querySelectorAll: () => [section],
+        addEventListener() {},
+    };
+    const win = { addEventListener() {}, setTimeout: () => 0, clearTimeout() {} };
+    const controllers = live.startAll(doc, win);
+    assert.equal(controllers.length, 1);
+    assert.equal(controllers[0].state.lastKey, JSON.stringify(plan));
+    assert.deepEqual(live.startAll({ getElementById: () => null }, win), []);
+});
