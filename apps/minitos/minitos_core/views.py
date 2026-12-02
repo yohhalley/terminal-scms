@@ -458,13 +458,35 @@ def vessel_visit_release_next_view(request, location_id, visit_id):
     - 403: authenticated but without ``can_manage_berth_plan``.
     - 404: unknown location, or not a vessel visit of this terminal, or the
       optional ``order_id`` / ``work_queue_id`` is not on this visit/terminal.
-    - 409: ``release_order`` refused (for example no active route).
+    - 409 ``visit_not_in_operation``: the visit is not In Operation (same
+      guard, status, reason, ``visit_status`` and detail wording as
+      ``release-all.json``); nothing is released.
+    - 409 ``release_refused``: ``release_order`` refused (for example no
+      active route).
     - 405 / 302: non-POST / anonymous (login redirect).
     """
     location = _panel_location(request, location_id)
     visit = get_object_or_404(
         CarrierVisit, pk=visit_id, location=location, visit_type__in=VESSEL_VISIT_PANEL_TYPES,
     )
+    if visit.status != CarrierVisit.IN_OPERATION:
+        remaining = Order.objects.filter(
+            order_type=Order.MOVE_IN, container_number__ib_carrier=visit,
+            status=Order.PLANNED,
+        ).count()
+        return JsonResponse(
+            {
+                'released': False,
+                'reason': 'visit_not_in_operation',
+                'visit_status': visit.status,
+                'detail': (
+                    f'Visit {visit.name} is {visit.get_status_display()}; discharge orders '
+                    'can only be released while the visit is In Operation.'
+                ),
+                'remaining_planned': remaining,
+            },
+            status=409,
+        )
     payload = _request_payload(request)
     if payload is None:
         return JsonResponse({'error': 'invalid_json', 'detail': 'Request body is not valid JSON.'}, status=400)

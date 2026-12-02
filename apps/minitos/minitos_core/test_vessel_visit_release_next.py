@@ -135,15 +135,48 @@ class VesselVisitReleaseNextTests(TestCase):
             IntegrationOutbox.objects.filter(schema=RELEASED_SCHEMA).count(), 1,
         )
 
-    def test_visit_without_planning_is_no_planned_orders(self):
+    def test_visit_without_planning_is_refused_as_not_in_operation(self):
         reset_scenario('import_v1')
         self.location = Location.objects.get(name=import_v1.LOCATION_NAME)
         self.visit = CarrierVisit.objects.get(name=import_v1.VISIT_NAME, location=self.location)
         self.url = release_url(self.location, self.visit)
+        self.assertEqual(self.visit.status, CarrierVisit.ARRIVED)
         response = self.post()
-        self.assertEqual(response.status_code, 200, response.content)
-        self.assertEqual(response.json()['reason'], 'no_planned_orders')
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertEqual(response.json()['reason'], 'visit_not_in_operation')
+        self.assertEqual(response.json()['visit_status'], CarrierVisit.ARRIVED)
         self.assertEqual(response.json()['remaining_planned'], 0)
+        self.assertFalse(response.json()['released'])
+        self.assertFalse(IntegrationOutbox.objects.filter(schema=RELEASED_SCHEMA).exists())
+
+    def test_visit_that_is_not_in_operation_is_409(self):
+        # Same statuses, reason, visit_status and detail wording as release-all.json.
+        # There is no "Scheduled" status; Created (PLANNED) is the pre-operation one.
+        planned = Order.objects.filter(order_type=Order.MOVE_IN, status=Order.PLANNED).count()
+        self.assertGreater(planned, 0)
+        for status in (
+            CarrierVisit.PLANNED, CarrierVisit.ANNOUNCED, CarrierVisit.ARRIVED,
+            CarrierVisit.COMPLETE, CarrierVisit.DEPARTED,
+        ):
+            CarrierVisit.objects.filter(pk=self.visit.pk).update(status=status)
+            self.visit.refresh_from_db()
+            response = self.post()
+            self.assertEqual(response.status_code, 409, (status, response.content))
+            body = response.json()
+            self.assertEqual(body['reason'], 'visit_not_in_operation')
+            self.assertEqual(body['visit_status'], status)
+            self.assertFalse(body['released'])
+            self.assertEqual(body['remaining_planned'], planned)
+            self.assertEqual(
+                body['detail'],
+                f'Visit {self.visit.name} is {self.visit.get_status_display()}; '
+                'discharge orders can only be released while the visit is In Operation.',
+            )
+            self.assertEqual(
+                Order.objects.filter(order_type=Order.MOVE_IN, status=Order.PLANNED).count(),
+                planned,
+            )
+        self.assertFalse(Order.objects.filter(status=Order.RELEASED).exists())
         self.assertFalse(IntegrationOutbox.objects.filter(schema=RELEASED_SCHEMA).exists())
 
     def test_does_not_release_another_visit_order(self):
