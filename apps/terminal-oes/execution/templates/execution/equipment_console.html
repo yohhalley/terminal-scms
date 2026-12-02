@@ -1,5 +1,4 @@
 {% extends "execution/base.html" %}
-{% load equipment_live_tags %}
 {% block title %}Equipment | Terminal OES{% endblock %}
 {% block head %}
 <style>
@@ -216,6 +215,7 @@
   </aside>
 </div>
 {{ map_data|json_script:"equipment-map-data" }}
+{% load equipment_live_tags %}
 {% equipment_live_config site_options site_id as live_config %}
 {{ live_config|json_script:"equipment-live-config" }}
 {% endblock %}
