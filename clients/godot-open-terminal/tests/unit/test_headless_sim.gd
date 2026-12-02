@@ -42,6 +42,8 @@ class FakeSparkplugManager:
 	## QoS 1 packet ids as the real manager hands them out (PUBACK simulated by the test).
 	var last_packet_id := 0
 	var _next_packet_id := 0
+	## Test hook: called with (device_id, metrics) right before a result is recorded as published.
+	var on_result := Callable()
 
 	func is_broker_connected():
 		return connected
@@ -59,6 +61,8 @@ class FakeSparkplugManager:
 			return false
 		_next_packet_id = _next_packet_id % 65535 + 1
 		last_packet_id = _next_packet_id
+		if on_result.is_valid():
+			on_result.call(device_id, metrics)
 		calls.append(["RESULT", device_id, metrics, last_packet_id])
 		return true
 
@@ -136,6 +140,11 @@ func _initialize():
 	_test_no_show_clock_restarts_per_period()
 	_test_no_show_repeats_while_waiting()
 	_test_margins_skip_no_show_when_off()
+	# S6: checkpoint throttling (coalesced writes, write-ahead, cached journal text).
+	_test_checkpoint_writes_are_throttled()
+	_test_checkpoint_is_written_before_result_goes_out()
+	_test_checkpoint_json_matches_stringify()
+	_test_checkpoint_restart_after_throttling()
 	_cleanup_state_file()
 	if not _failed:
 		print("Headless simulation checks passed")
@@ -2220,6 +2229,225 @@ func _test_margins_skip_no_show_when_off():
 	_assert(simulator.timing_margin_violations().is_empty(), "Off: no-show margins are skipped (%s)" % [simulator.timing_margin_violations()])
 	simulator.configure_leg_stall_timeout("1")
 	_assert(simulator.timing_margin_violations().size() == 1, "Off: the stall margin is still checked")
+	_free_simulator(simulator)
+
+
+# --- S6: checkpoint throttling ------------------------------------------------------
+
+func _checkpoint_text() -> String:
+	return FileAccess.get_file_as_string("user://simulation_runtime_state.json")
+
+
+func _ddata_count(simulator) -> int:
+	var count := 0
+	for call in simulator._mqtt._manager.calls:
+		if str(call[0]) == "DDATA":
+			count += 1
+	return count
+
+
+## Two QC -> TT -> RTG chains with checkpoints on. Old behaviour: a write per
+## journal append, per post-publish bookkeeping, per PUBACK and per DDATA publish.
+## Now: one write-ahead per result (state change included) plus the
+## SIM_TIME_CHECKPOINT_MS cadence; PUBACKs, packet ids and DDATA never write.
+func _test_checkpoint_writes_are_throttled():
+	var simulator = _new_chain_simulator(42, QC_LAT)
+	for run in range(2):
+		_command_counter = 200 + run * 10
+		_run_chain(simulator, false)
+		_assert(simulator._active_commands.is_empty(), "Checkpoint throttling: chain %s finishes" % run)
+	var results = _results(simulator).size()
+	var ddata = _ddata_count(simulator)
+	var sim_seconds = int(simulator._clock.now_ms / 1000)
+	var writes = simulator.checkpoint_write_count()
+	var old_lower_bound = 3 * results + ddata
+	_assert(writes > 0, "Checkpoint throttling: the checkpoint is still written (%s writes)" % writes)
+	_assert(writes <= results + sim_seconds + 8, "At most one write per result plus the 1 s cadence: %s writes, %s results, %s s" % [writes, results, sim_seconds])
+	_assert(writes * 4 < old_lower_bound * 3, "Far fewer writes than the per-event scheme (>= %s): %s" % [old_lower_bound, writes])
+	# PUBACKs and DDATA publishes are not checkpoint triggers.
+	var before = simulator.checkpoint_write_count()
+	_ack_all(simulator)
+	for che_id in simulator._ches.keys():
+		simulator._publish_equipment_state(simulator._ches[che_id], true)
+	simulator._on_broker_lost()
+	_assert(simulator.checkpoint_write_count() == before, "PUBACKs, DDATA publishes and a broker loss write nothing (%s -> %s)" % [before, simulator.checkpoint_write_count()])
+	# Many state changes in one go: one write; nothing changed: no write.
+	for _i in range(5):
+		simulator._mark_runtime_state_dirty()
+	simulator._flush_runtime_state()
+	simulator._flush_runtime_state()
+	_assert(simulator.checkpoint_write_count() == before + 1, "Five state changes are coalesced into one write")
+	# The write is a complete, parseable checkpoint; no temp file is left behind.
+	var saved = JSON.parse_string(_checkpoint_text())
+	_assert(saved is Dictionary and int(saved.get("event_seq", -1)) == simulator._event_seq, "The checkpoint holds the current Sim/EventSeq")
+	_assert(not FileAccess.file_exists("user://simulation_runtime_state.json.tmp"), "No temp checkpoint file is left behind")
+	_free_simulator(simulator)
+
+
+## Write-ahead: when a result reaches the broker, the checkpoint on disk already
+## holds its journal entry (and the Sim/EventSeq that produced it).
+func _test_checkpoint_is_written_before_result_goes_out():
+	var simulator = _new_chain_simulator(42, QC_LAT)
+	var fake = simulator._mqtt._manager
+	var checked := [0, 0]
+	fake.on_result = func(_device_id: String, metrics: Array):
+		var result_id := ""
+		var seq := -1
+		for metric in metrics:
+			if str(metric.name) == "Command/Result/Id":
+				result_id = str(metric.value)
+			elif str(metric.name) == "Sim/EventSeq":
+				seq = int(metric.value)
+		var saved = JSON.parse_string(_checkpoint_text())
+		checked[0] += 1
+		if not saved is Dictionary:
+			return
+		var found := false
+		for entry in saved.get("result_outbox", []):
+			if str(entry.get("result_id", "")) == result_id:
+				found = true
+		if found and int(saved.get("event_seq", -1)) >= seq:
+			checked[1] += 1
+	_command_counter = 200
+	_run_chain(simulator, false)
+	_assert(checked[0] >= 19, "Write-ahead: the hook saw every result (%s)" % checked[0])
+	_assert(checked[1] == checked[0], "Write-ahead: the checkpoint held %s of %s results before they were published" % [checked[1], checked[0]])
+	fake.on_result = Callable()
+	_free_simulator(simulator)
+
+
+func _runtime_state_dictionary(simulator) -> Dictionary:
+	return {
+		"session_id": simulator._session_id, "site_id": simulator._site_id,
+		"configuration_revision": simulator._configuration_revision,
+		"configuration_checksum": simulator._configuration_checksum,
+		"ches": simulator._ches, "active_commands": simulator._active_commands,
+		"command_outcomes": simulator._command_outcomes, "result_outbox": simulator._result_outbox,
+		"sim_time_ms": simulator._clock.now_ms, "start_epoch_ms": simulator._start_epoch_ms,
+		"event_seq": simulator._event_seq, "run_seed": simulator._random.run_seed,
+	}
+
+
+## The checkpoint text re-uses serialized journal entries; it must stay
+## byte-identical to a plain JSON.stringify of the state, also after entries
+## change (PUBACK, replay, resend) and after a restore from disk.
+func _test_checkpoint_json_matches_stringify():
+	var simulator = _new_chain_simulator(42, QC_LAT)
+	var same = func(label: String):
+		_assert(simulator._runtime_state_json() == JSON.stringify(_runtime_state_dictionary(simulator)), "Checkpoint text matches JSON.stringify: %s" % label)
+	_command_counter = 200
+	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
+	var tt = _command(TT_ID, _tt_metrics())
+	_send(simulator, TT_ID, tt)
+	same.call("after the first commands")
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 3000), "H1 completes")
+	same.call("mid-run (cache warm)")
+	_ack_all(simulator)
+	same.call("after PUBACKs")
+	# A redelivered DCMD puts its journal entry back to pending (same result_id).
+	_send(simulator, TT_ID, tt)
+	same.call("after a duplicate DCMD replay")
+	simulator._on_broker_lost()
+	same.call("after a broker loss")
+	simulator._result_outbox[0]["acked"] = false
+	same.call("after an edited entry")
+	_run_until(simulator, func(): return simulator._active_commands.is_empty() or _tt_phase(simulator) == "at_destination_waiting", 3000)
+	same.call("later in the run")
+	simulator._save_runtime_state()
+	var restarted = HeadlessSimulator.new()
+	restarted._session_id = SESSION_ID
+	restarted._site_id = SITE_ID
+	restarted._configuration_revision = 7
+	restarted._configuration_checksum = "checksum-7"
+	restarted._ches = {QC_ID: _che(QC_ID, "QC01", QC_LAT, QC_LON), TT_ID: _che(TT_ID, "TT01", QC_LAT, QC_LON)}
+	restarted._load_runtime_state()
+	restarted._restore_runtime_state()
+	_assert(restarted._runtime_state_json() == JSON.stringify(_runtime_state_dictionary(restarted)), "Checkpoint text matches JSON.stringify after a restore")
+	_assert(JSON.parse_string(restarted._runtime_state_json()) is Dictionary, "The restored checkpoint text parses")
+	restarted._mqtt.free()
+	restarted._bootstrap.free()
+	restarted.free()
+	_free_simulator(simulator)
+
+
+## Crash and restart with throttled writes: the recovered simulator has the same
+## Sim/EventSeq, journal, outcomes and active legs, dedups a redelivered DCMD
+## and goes on exactly as the one that did not crash (same next result: id,
+## Sim/EventSeq, Sim/TimeMs), without re-emitting what was already published.
+func _test_checkpoint_restart_after_throttling():
+	var simulator = _new_chain_simulator(42, QC_LAT)
+	_command_counter = 200
+	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
+	var tt = _command(TT_ID, _tt_metrics())
+	_send(simulator, TT_ID, tt)
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 3000), "H1 completes")
+	_ack_all(simulator)
+	# Cross the cadence while the TT drives: the PUBACKs reach the checkpoint.
+	_run_steps(simulator, 12)
+	var published = _results(simulator).size()
+	var seq_at_crash = simulator._event_seq
+	var restarted = HeadlessSimulator.new()
+	var fake = FakeSparkplugManager.new()
+	restarted._session_id = SESSION_ID
+	restarted._site_id = SITE_ID
+	restarted._configuration_revision = 7
+	restarted._configuration_checksum = "checksum-7"
+	restarted._mqtt._manager = fake
+	restarted._mqtt._connected = true
+	restarted._mqtt_connected = true
+	restarted._random = SimRandom.new(42, "test-run")
+	restarted._clock = SimClock.new(100, 1.0)
+	restarted._start_epoch_ms = 1764583200000
+	restarted.configure_timing_profile(_harness_profile())
+	restarted._ches = {
+		QC_ID: _che(QC_ID, "QC01", QC_LAT, QC_LON),
+		TT_ID: _che(TT_ID, "TT01", QC_LAT, QC_LON),
+		RTG_ID: _che(RTG_ID, "RTG01", BLOCK_LAT, QC_LON),
+	}
+	restarted._load_runtime_state()
+	restarted._restore_runtime_state()
+	_assert(restarted._event_seq == simulator._event_seq, "Restart: Sim/EventSeq survives (%s vs %s)" % [restarted._event_seq, simulator._event_seq])
+	_assert(restarted._active_commands.keys() == simulator._active_commands.keys(), "Restart: the active legs survive")
+	_assert(str(restarted._active_commands[TT_ID].command_id) == str(simulator._active_commands[TT_ID].command_id), "Restart: the TT leg is the same command")
+	var outcome_ids = simulator._command_outcomes.keys()
+	outcome_ids.sort()
+	var restored_outcome_ids = restarted._command_outcomes.keys()
+	restored_outcome_ids.sort()
+	_assert(restored_outcome_ids == outcome_ids, "Restart: every command outcome survives")
+	var journal: Array = []
+	for item in simulator._result_outbox:
+		journal.append(str(item.result_id))
+	var restored_journal: Array = []
+	for item in restarted._result_outbox:
+		restored_journal.append(str(item.result_id))
+	_assert(restored_journal == journal, "Restart: the whole result journal survives, in order (%s entries)" % journal.size())
+	_assert(restarted.pending_result_count() == 0, "Restart: acknowledged results stay acknowledged")
+	var lost_ms = simulator._clock.now_ms - restarted._clock.now_ms
+	_assert(lost_ms >= 0 and lost_ms <= HeadlessSimulator.SIM_TIME_CHECKPOINT_MS, "Restart: at most one cadence of sim time is lost (%s ms)" % lost_ms)
+	# A redelivered DCMD replays the recorded result and starts nothing new.
+	var tt_outcome_id = str(restarted._command_outcomes[str(tt["Command/Id"])].result_id)
+	_send(restarted, TT_ID, tt)
+	var replayed = _results(restarted)
+	_assert(replayed.size() == 1 and str(replayed[0].m["Command/Result/Id"]) == tt_outcome_id, "Restart: a redelivered DCMD replays the recorded Result/Id")
+	_assert(restarted._active_commands.size() == simulator._active_commands.size() and restarted._event_seq == simulator._event_seq, "Restart: a redelivered DCMD starts nothing new")
+	# Both go on: the next result of the recovered simulator is the next one of the original.
+	var arrived = func(sim) -> bool:
+		for item in _results(sim):
+			if str(item.m["Command/Result/Event"]) == "arrived_at_destination":
+				return true
+		return false
+	_assert(_run_until(simulator, func(): return arrived.call(simulator), 3000), "Original reaches BLOCK01-TL")
+	_assert(_run_until(restarted, func(): return arrived.call(restarted), 3000), "Recovered simulator reaches BLOCK01-TL")
+	var original_next = _find(_results(simulator).slice(published), "TT01", "arrived_at_destination")
+	var restarted_next = _find(_results(restarted).slice(1), "TT01", "arrived_at_destination")
+	for name in ["Command/Result/Id", "Sim/EventSeq", "Sim/TimeMs", "Command/Result/CommandId"]:
+		_assert(original_next.get(name) == restarted_next.get(name), "Restart: next result matches the original on %s (%s vs %s)" % [name, original_next.get(name), restarted_next.get(name)])
+	for item in _results(restarted).slice(1):
+		_assert(int(item.m["Sim/EventSeq"]) > seq_at_crash, "Restart: %s %s is new (Sim/EventSeq %s > %s), nothing published before the crash is emitted again" % [item.device, item.m["Command/Result/Event"], item.m["Sim/EventSeq"], seq_at_crash])
+	restarted._mqtt.free()
+	restarted._bootstrap.free()
+	restarted.free()
+	fake.free()
 	_free_simulator(simulator)
 
 

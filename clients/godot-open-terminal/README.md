@@ -90,7 +90,10 @@ The headless simulator publishes working CHE every two seconds and idle CHE
 every twenty seconds. Commands complete within a 0.5-meter target radius.
 Its session-specific `user://simulation_runtime_state.json` records command IDs,
 in-flight actions, and recent CHE positions so a restart resumes the same
-configuration revision without duplicating an action. On Linux, Godot 4.2
+configuration revision without duplicating an action. The file is written
+(temp file + rename) before a result is published, after every command and
+simulation step that changed state, and at least once per simulated second;
+PUBACKs and device-data publishes do not trigger a write. On Linux, Godot 4.2
 stores `user://` under `$XDG_DATA_HOME/godot/app_userdata/Open terminal/`
 (default `XDG_DATA_HOME` is `~/.local/share`). This project does not set
 `use_custom_user_dir`. `.github/scripts/run-godot-test.sh` always gives each
