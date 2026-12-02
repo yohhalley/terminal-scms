@@ -1,0 +1,38 @@
+{% load static minitos_demo_controls_tags %}{% discharge_demo_controls user location visit as dc %}{% if dc.can_manage %}
+{# POL-12 / POL-13 UI (D-101): "Run scenario" and the internal step button. JS: static/discharge_demo_controls.js #}
+<style>
+    .dc-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 16px 0 0; padding: 12px 16px; border: 1px solid #d9e1e3; border-left: 3px solid #0f766e; border-radius: 6px; background: #fff; font-size: 13px; }
+    .dc-bar h2 { margin: 0 6px 0 0; font-size: 11px; font-weight: 750; color: #66777c; text-transform: uppercase; letter-spacing: 0; }
+    .dc-bar .dc-primary, .dc-bar .dc-secondary { min-height: 34px; padding: 7px 13px; border: 1px solid #d9e1e3; border-radius: 5px; font: inherit; font-weight: 650; cursor: pointer; }
+    .dc-bar .dc-primary { color: #fff; background: #0f766e; border-color: #0f766e; }
+    .dc-bar .dc-secondary { color: #17333a; background: #fff; }
+    .dc-bar .dc-secondary:hover:not(:disabled) { color: #e85d2a; border-color: #e85d2a; }
+    .dc-bar button:disabled { opacity: .55; cursor: not-allowed; }
+    .dc-bar button:focus-visible { outline: 2px solid #2d678c; outline-offset: 2px; }
+    .dc-meta { color: #66777c; }
+    .dc-meta b { color: #17333a; font-variant-numeric: tabular-nums; }
+    .dc-hint { flex-basis: 100%; margin: 0; color: #7a4a0c; font-size: 12px; }
+    .dc-banner { flex-basis: 100%; margin: 0; padding: 8px 11px; border: 1px solid transparent; border-radius: 4px; font-size: 13px; }
+    .dc-banner[data-dc-tone="ok"] { color: #0d5c49; background: #e3f3ee; border-color: #b5dccf; }
+    .dc-banner[data-dc-tone="neutral"], .dc-banner[data-dc-tone="busy"] { color: #34403d; background: #eef1ef; border-color: #d6dcda; }
+    .dc-banner[data-dc-tone="warn"] { color: #7a4a0c; background: #fbeed9; border-color: #ecd0a1; }
+    .dc-banner[data-dc-tone="error"] { color: #8a2525; background: #f8e1e1; border-color: #e6b5b5; }
+    .dc-banner a { margin-left: 8px; color: inherit; font-weight: 650; }
+    .dc-bar [hidden] { display: none !important; }
+</style>
+<section class="dc-bar" aria-label="Scenario and release controls" data-dc-root="discharge"
+         data-dc-release-all-url="{{ dc.release_all_url }}" data-dc-release-next-url="{{ dc.release_next_url }}"
+         data-dc-visit-status="{{ dc.visit_status }}">
+    {% csrf_token %}
+    <h2>Scenario &amp; release controls</h2>
+    <button type="button" class="dc-primary" data-dc-action="release-all" disabled
+            title="Release every planned discharge order of this visit (all or nothing)">Run scenario (Release all)</button>
+    <button type="button" class="dc-secondary" data-dc-action="release-next" disabled
+            title="Internal testing: release only the next planned discharge order">Release next</button>
+    <span class="dc-meta">Planned, not released: <b data-dc-role="remaining">{{ dc.remaining_planned }}</b></span>
+    {% if not dc.in_operation %}<p class="dc-hint" data-dc-role="status-hint">Visit is {{ dc.visit_status_display }}. Discharge orders can only be released while the visit is In Operation; set it on the Vessel Visits panel first.</p>{% endif %}
+    <p class="dc-banner" data-dc-role="banner" aria-live="polite" hidden><span data-dc-role="banner-text"></span><a data-dc-role="reload" href="" hidden>Refresh list</a></p>
+    <noscript><p class="dc-hint">These controls need JavaScript. With JavaScript off the discharge list stays read-only.</p></noscript>
+</section>
+<script src="{% static 'discharge_demo_controls.js' %}?v=20261202-1" defer></script>
+{% endif %}

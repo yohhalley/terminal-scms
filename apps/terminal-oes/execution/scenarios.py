@@ -144,12 +144,16 @@ def wait_for_ready_site(site_code=None, *, min_revision=1, timeout=60.0, interva
         sleep(interval)
 
 
-def next_dispatchable_order(tos_order_id=None):
+def next_dispatchable_order(tos_order_id=None, *, site_id=None, order_id=None):
     orders = ExecutionOrder.objects.filter(
         status__in=[ExecutionOrder.RELEASED, ExecutionOrder.IN_PROGRESS],
     )
     if tos_order_id is not None:
         orders = orders.filter(tos_order_id=tos_order_id)
+    if site_id is not None:
+        orders = orders.filter(site_id=site_id)
+    if order_id is not None:
+        orders = orders.filter(pk=order_id)
     order = orders.order_by("priority", "tos_order_id", "pk").first()
     if order is None:
         raise ValidationError(

@@ -1,0 +1,325 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const dc = require("./discharge_demo_controls.js");
+
+/* ---------- a tiny DOM: just what the controls use ---------- */
+
+class El {
+    constructor(tag, attrs = {}, children = []) {
+        this.tagName = tag.toUpperCase();
+        this.attrs = { ...attrs };
+        this.children = [];
+        this.hidden = Object.prototype.hasOwnProperty.call(attrs, "hidden");
+        this.disabled = Object.prototype.hasOwnProperty.call(attrs, "disabled");
+        this.value = attrs.value || "";
+        this._text = "";
+        this.listeners = {};
+        children.forEach((child) => this.appendChild(child));
+    }
+
+    appendChild(child) { this.children.push(child); return child; }
+    getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; }
+    setAttribute(name, value) { this.attrs[name] = String(value); }
+    get textContent() { return this._text + this.children.map((child) => child.textContent).join(""); }
+    set textContent(value) { this.children = []; this._text = String(value); }
+    addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+    click() { (this.listeners.click || []).forEach((fn) => fn({ preventDefault() {} })); }
+
+    matches(selector) {
+        const match = /^([a-z]*)(?:\[([\w-]+)(?:="([^"]*)")?\])?$/.exec(selector);
+        if (!match) throw new Error(`unsupported selector ${selector}`);
+        const [, tag, attr, value] = match;
+        if (tag && this.tagName !== tag.toUpperCase()) return false;
+        if (attr === undefined) return true;
+        const actual = attr === "name" || attr === "value" ? this.attrs[attr] : this.getAttribute(attr);
+        if (actual === null || actual === undefined) return false;
+        return value === undefined || actual === value;
+    }
+
+    all() { return this.children.flatMap((child) => [child, ...child.all()]); }
+    querySelectorAll(selector) { return this.all().filter((el) => el.matches(selector)); }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+}
+
+function bar({ token = "tok-123" } = {}) {
+    return new El("section", {
+        "data-dc-root": "discharge",
+        "data-dc-release-all-url": "/terminals/1/vessel-visits/2/release-all.json",
+        "data-dc-release-next-url": "/terminals/1/vessel-visits/2/release-next.json",
+    }, [
+        new El("input", { type: "hidden", name: "csrfmiddlewaretoken", value: token }),
+        new El("button", { "data-dc-action": "release-all", disabled: "" }),
+        new El("button", { "data-dc-action": "release-next", disabled: "" }),
+        new El("b", { "data-dc-role": "remaining" }),
+        new El("p", { "data-dc-role": "banner", hidden: "" }, [
+            new El("span", { "data-dc-role": "banner-text" }),
+            new El("a", { "data-dc-role": "reload", hidden: "" }),
+        ]),
+    ]);
+}
+
+function jsonResponse(status, body) {
+    return {
+        status,
+        type: "basic",
+        redirected: false,
+        headers: { get: (name) => (name === "Content-Type" ? "application/json" : null) },
+        json: async () => body,
+    };
+}
+
+function deps(fetchImpl, extra = {}) {
+    return {
+        fetch: fetchImpl,
+        setTimeout: (fn, ms) => setTimeout(fn, ms),
+        clearTimeout: (id) => clearTimeout(id),
+        AbortController,
+        document: { cookie: "" },
+        currentUrl: () => "/terminals/1/vessel-visits/2/discharge-list/",
+        ...extra,
+    };
+}
+
+/* ---------- describeReleaseNext ---------- */
+
+test("release next: released shows container, queue and remaining", () => {
+    const outcome = dc.describeReleaseNext({ kind: "http", status: 200, body: {
+        released: true, order_id: 1, container_number: "QZXU1234568", work_queue: "QC01-WQ",
+        work_queue_id: 1, status: "released", remaining_planned: 2,
+    } });
+    assert.equal(outcome.tone, "ok");
+    assert.equal(outcome.text, "Released QZXU1234568 to work queue QC01-WQ. 2 planned orders left.");
+    assert.equal(outcome.remaining, 2);
+    assert.equal(outcome.changed, true);
+});
+
+test("release next: last one says none left; missing queue is fine", () => {
+    const outcome = dc.describeReleaseNext({ kind: "http", status: 200, body: {
+        released: true, order_id: 7, container_number: null, work_queue: null, remaining_planned: 0,
+    } });
+    assert.equal(outcome.text, "Released order 7. No planned discharge orders left.");
+});
+
+test("release next: one left is singular", () => {
+    const outcome = dc.describeReleaseNext({ kind: "http", status: 200, body: {
+        released: true, order_id: 7, container_number: "QZXU1", work_queue: "WQ", remaining_planned: 1,
+    } });
+    assert.match(outcome.text, /1 planned order left\.$/);
+});
+
+test("release next: no planned orders is a calm neutral note", () => {
+    const outcome = dc.describeReleaseNext({ kind: "http", status: 200, body: {
+        released: false, reason: "no_planned_orders", remaining_planned: 0, detail: "No planned discharge orders.",
+    } });
+    assert.equal(outcome.tone, "neutral");
+    assert.equal(outcome.text, "No planned discharge orders left to release.");
+    assert.equal(outcome.changed, undefined);
+});
+
+test("release next: 409 release_refused is an error with the server detail", () => {
+    const outcome = dc.describeReleaseNext({ kind: "http", status: 409, body: {
+        released: false, reason: "release_refused", detail: "No active route", remaining_planned: 3,
+    } });
+    assert.equal(outcome.tone, "error");
+    assert.equal(outcome.text, "Release refused. No active route.");
+    assert.equal(outcome.remaining, 3);
+});
+
+test("release next: 403, 404, 400, 500 have readable messages", () => {
+    assert.match(dc.describeReleaseNext({ kind: "http", status: 403, body: null }).text, /permission/);
+    assert.match(dc.describeReleaseNext({ kind: "http", status: 404, body: { detail: "Not found" } }).text, /not found/);
+    assert.match(dc.describeReleaseNext({ kind: "http", status: 400, body: { error: "invalid_request", detail: "order_id: Must be an integer." } }).text, /rejected the request\. order_id: Must be an integer\./);
+    assert.match(dc.describeReleaseNext({ kind: "http", status: 500, body: null }).text, /server error \(HTTP 500\)/);
+    for (const status of [403, 404, 400, 500]) {
+        assert.equal(dc.describeReleaseNext({ kind: "http", status, body: null }).tone, "error");
+    }
+});
+
+test("login redirect, network error and timeout are readable errors", () => {
+    assert.match(dc.describeReleaseNext({ kind: "login", status: 0 }).text, /session has expired/);
+    assert.match(dc.describeReleaseAll({ kind: "network" }).text, /network error/);
+    assert.match(dc.describeReleaseAll({ kind: "timeout" }).text, /did not answer in time/);
+});
+
+test("200 that is not JSON is an error, not a success", () => {
+    assert.equal(dc.describeReleaseNext({ kind: "http", status: 200, body: null }).tone, "error");
+    assert.equal(dc.describeReleaseAll({ kind: "http", status: 200, body: null }).tone, "error");
+});
+
+/* ---------- describeReleaseAll ---------- */
+
+test("release all: counts released orders", () => {
+    const outcome = dc.describeReleaseAll({ kind: "http", status: 200, body: {
+        released_count: 10, order_ids: [1, 2], remaining_planned: 0,
+    } });
+    assert.equal(outcome.tone, "ok");
+    assert.equal(outcome.text, "Scenario running: released 10 planned discharge orders. No planned discharge orders left.");
+    assert.equal(outcome.changed, true);
+});
+
+test("release all: one order is singular", () => {
+    const outcome = dc.describeReleaseAll({ kind: "http", status: 200, body: { released_count: 1, order_ids: [1], remaining_planned: 0 } });
+    assert.match(outcome.text, /released 1 planned discharge order\./);
+});
+
+test("release all: zero released says already released", () => {
+    const outcome = dc.describeReleaseAll({ kind: "http", status: 200, body: { released_count: 0, order_ids: [], remaining_planned: 0 } });
+    assert.equal(outcome.tone, "neutral");
+    assert.equal(outcome.text, "All planned orders are already released.");
+});
+
+test("release all: 409 visit_not_in_operation is an amber warning naming the status", () => {
+    const outcome = dc.describeReleaseAll({ kind: "http", status: 409, body: {
+        released_count: 0, order_ids: [], reason: "visit_not_in_operation", visit_status: "Arrived",
+        detail: "Visit V1 is Arrived; discharge orders can only be released while the visit is In Operation.",
+        remaining_planned: 10,
+    } });
+    assert.equal(outcome.tone, "warn");
+    assert.match(outcome.text, /^Visit must be In Operation before releasing \(current status: Arrived\)\. Visit V1 is Arrived;/);
+    assert.equal(outcome.remaining, 10);
+});
+
+test("release all: 409 release_refused names the container once", () => {
+    const withName = dc.describeReleaseAll({ kind: "http", status: 409, body: {
+        released_count: 0, order_ids: [], reason: "release_refused", order_id: 4, container_number: "QZXU1234568",
+        detail: "Container QZXU1234568 (order 4): no active route", remaining_planned: 10,
+    } });
+    assert.equal(withName.tone, "error");
+    assert.equal(withName.text, "Release refused. Container QZXU1234568 (order 4): no active route. Nothing was released.");
+    assert.equal(withName.container, "QZXU1234568");
+    const bare = dc.describeReleaseAll({ kind: "http", status: 409, body: {
+        reason: "release_refused", container_number: "QZXU1234568", detail: "no active route", remaining_planned: 10,
+    } });
+    assert.equal(bare.text, "Release refused for container QZXU1234568. no active route. Nothing was released.");
+});
+
+/* ---------- CSRF ---------- */
+
+test("CSRF token comes from the embedded input, else the cookie", () => {
+    assert.equal(dc.readCsrfToken(bar({ token: "from-input" }), { cookie: "csrftoken=from-cookie" }), "from-input");
+    assert.equal(dc.readCsrfToken(bar({ token: "" }), { cookie: "a=1; csrftoken=from%20cookie" }), "from cookie");
+    assert.equal(dc.readCsrfToken(bar({ token: "" }), { cookie: "" }), "");
+});
+
+/* ---------- postJson ---------- */
+
+test("postJson sends JSON with the CSRF header and manual redirects", async () => {
+    let seen;
+    const result = await dc.postJson(deps(async (url, init) => { seen = { url, init }; return jsonResponse(200, { ok: 1 }); }), "/x.json", "tok", {});
+    assert.equal(seen.url, "/x.json");
+    assert.equal(seen.init.method, "POST");
+    assert.equal(seen.init.redirect, "manual");
+    assert.equal(seen.init.credentials, "same-origin");
+    assert.equal(seen.init.headers["X-CSRFToken"], "tok");
+    assert.equal(seen.init.headers["Content-Type"], "application/json");
+    assert.equal(seen.init.body, "{}");
+    assert.deepEqual(result, { kind: "http", status: 200, body: { ok: 1 } });
+});
+
+test("postJson maps redirects, network errors and non-JSON bodies", async () => {
+    assert.equal((await dc.postJson(deps(async () => ({ type: "opaqueredirect", status: 0 })), "/x", "t")).kind, "login");
+    assert.equal((await dc.postJson(deps(async () => ({ type: "basic", redirected: true, status: 200 })), "/x", "t")).kind, "login");
+    assert.equal((await dc.postJson(deps(async () => { throw new TypeError("offline"); }), "/x", "t")).kind, "network");
+    const html = await dc.postJson(deps(async () => ({ status: 500, type: "basic", headers: { get: () => "text/html" }, json: async () => { throw new Error("no"); } })), "/x", "t");
+    assert.deepEqual(html, { kind: "http", status: 500, body: null });
+});
+
+test("postJson times out into a timeout result", async () => {
+    const hang = (url, init) => new Promise((resolve, reject) => {
+        init.signal.addEventListener("abort", () => { const e = new Error("aborted"); e.name = "AbortError"; reject(e); });
+    });
+    const result = await dc.postJson(deps(hang, { timeoutMs: 5 }), "/x", "t");
+    assert.equal(result.kind, "timeout");
+});
+
+/* ---------- controller ---------- */
+
+test("controller enables the buttons, posts, shows the banner and updates remaining", async () => {
+    const root = bar();
+    const calls = [];
+    const events = [];
+    const controls = dc.createControls(root, deps(async (url, init) => {
+        calls.push({ url, token: init.headers["X-CSRFToken"] });
+        return jsonResponse(200, { released: true, order_id: 1, container_number: "QZXU1234568", work_queue: "QC01-WQ", remaining_planned: 9 });
+    }, { dispatch: (name, detail) => events.push({ name, detail }) }));
+    const [all, next] = root.querySelectorAll("[data-dc-action]");
+    assert.equal(all.disabled, false);
+    assert.equal(next.disabled, false);
+    const outcome = await controls.run("release-next");
+    assert.equal(outcome.tone, "ok");
+    assert.deepEqual(calls, [{ url: "/terminals/1/vessel-visits/2/release-next.json", token: "tok-123" }]);
+    const banner = root.querySelector('[data-dc-role="banner"]');
+    assert.equal(banner.hidden, false);
+    assert.equal(banner.getAttribute("role"), "status");
+    assert.equal(banner.getAttribute("data-dc-tone"), "ok");
+    assert.match(banner.textContent, /Released QZXU1234568 to work queue QC01-WQ\. 9 planned orders left\./);
+    assert.equal(root.querySelector('[data-dc-role="remaining"]').textContent, "9");
+    const reload = root.querySelector('[data-dc-role="reload"]');
+    assert.equal(reload.hidden, false);
+    assert.equal(reload.getAttribute("href"), "/terminals/1/vessel-visits/2/discharge-list/");
+    assert.deepEqual(events, [{ name: dc.RELEASED_EVENT, detail: { action: "release-next", remaining: 9 } }]);
+});
+
+test("controller blocks double clicks while a request is in flight", async () => {
+    const root = bar();
+    let resolve;
+    let count = 0;
+    const controls = dc.createControls(root, deps(() => { count += 1; return new Promise((r) => { resolve = r; }); }));
+    const first = controls.run("release-all");
+    assert.equal(controls.isBusy(), true);
+    root.querySelectorAll("[data-dc-action]").forEach((button) => assert.equal(button.disabled, true));
+    assert.equal(root.getAttribute("aria-busy"), "true");
+    root.querySelector('[data-dc-action="release-all"]').click();
+    assert.equal(await controls.run("release-next"), null);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(count, 1);
+    assert.equal(root.querySelector('[data-dc-role="banner"]').getAttribute("data-dc-tone"), "busy");
+    resolve(jsonResponse(200, { released_count: 3, order_ids: [1, 2, 3], remaining_planned: 0 }));
+    const outcome = await first;
+    assert.equal(outcome.tone, "ok");
+    assert.equal(controls.isBusy(), false);
+    root.querySelectorAll("[data-dc-action]").forEach((button) => assert.equal(button.disabled, false));
+});
+
+test("controller shows 409 errors as alerts and keeps the reload link hidden", async () => {
+    const root = bar();
+    const controls = dc.createControls(root, deps(async () => jsonResponse(409, {
+        released_count: 0, order_ids: [], reason: "visit_not_in_operation", visit_status: "Arrived", detail: "Not yet.", remaining_planned: 10,
+    })));
+    const outcome = await controls.run("release-all");
+    assert.equal(outcome.tone, "warn");
+    const banner = root.querySelector('[data-dc-role="banner"]');
+    assert.equal(banner.getAttribute("role"), "alert");
+    assert.equal(root.querySelector('[data-dc-role="reload"]').hidden, true);
+    assert.equal(root.querySelector('[data-dc-role="remaining"]').textContent, "10");
+});
+
+test("controller survives a network failure and stays usable", async () => {
+    const root = bar();
+    let fail = true;
+    const controls = dc.createControls(root, deps(async () => {
+        if (fail) throw new TypeError("offline");
+        return jsonResponse(200, { released: false, reason: "no_planned_orders", remaining_planned: 0 });
+    }));
+    assert.equal((await controls.run("release-next")).tone, "error");
+    fail = false;
+    assert.equal((await controls.run("release-next")).tone, "neutral");
+});
+
+test("buttons trigger the matching endpoint on click", async () => {
+    const root = bar();
+    const urls = [];
+    dc.createControls(root, deps(async (url) => { urls.push(url); return jsonResponse(200, { released_count: 0, order_ids: [], remaining_planned: 0 }); }));
+    root.querySelector('[data-dc-action="release-all"]').click();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual(urls, ["/terminals/1/vessel-visits/2/release-all.json"]);
+});
+
+test("the script never builds absolute or external URLs", () => {
+    const source = require("node:fs").readFileSync(require("node:path").join(__dirname, "discharge_demo_controls.js"), "utf-8");
+    assert.doesNotMatch(source, /https?:\/\//);
+    assert.doesNotMatch(source, /innerHTML/);
+});

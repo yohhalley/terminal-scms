@@ -16,11 +16,12 @@ Including another URLconf
 """
 from django.contrib import admin
 from django.urls import include, path
+from minitos_core.views_auto_run import vessel_visit_release_all_view
 from rest_framework.urlpatterns import format_suffix_patterns
 from minitos_core.views import (
     berth_plan_view, che_editor_view, landing_page, terminal_browser_view,
     terminal_editor_view, vessel_visit_discharge_list_view, vessel_visit_panel_view,
-    vessel_visit_transition_view,
+    vessel_visit_release_next_view, vessel_visit_transition_view,
 )
 
 
@@ -43,7 +44,16 @@ urlpatterns = [
         'terminals/<int:location_id>/vessel-visits/<int:visit_id>/discharge-list/',
         vessel_visit_discharge_list_view, name='vessel_visit_discharge_list',
     ),
+    path(
+        'terminals/<int:location_id>/vessel-visits/<int:visit_id>/release-next.json',
+        vessel_visit_release_next_view, name='vessel_visit_release_next',
+    ),
     path('api_auth/', include('rest_framework.urls')),
     path('minitos_core/', include('minitos_core.urls')),
     path('admin/', admin.site.urls),
+    # POL-13 / D-101: "Run scenario" releases the whole discharge of a visit.
+    path(
+        'terminals/<int:location_id>/vessel-visits/<int:visit_id>/release-all.json',
+        vessel_visit_release_all_view, name='vessel_visit_release_all',
+    ),
 ]

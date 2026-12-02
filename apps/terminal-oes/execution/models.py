@@ -74,6 +74,12 @@ class SiteProjection(models.Model):
     snapshot_path = models.CharField(max_length=300, blank=True)
     snapshot_payload = models.JSONField(default=dict)
     simulation_enabled = models.BooleanField(default=True)
+    # POL-13 / D-101: OES auto-dispatch ("Run scenario") for this Site. Off by
+    # default so manual steps and the s1-slice stay as they are. Kept on the
+    # Site (not the session) so it survives a simulator restart; Site sync
+    # never writes it, and ``scenario_reset`` wipes the row, so a reset turns
+    # auto mode off again.
+    auto_dispatch_enabled = models.BooleanField(default=False)
     last_reconciled_at = models.DateTimeField(blank=True, null=True)
     last_error = models.TextField(blank=True)
     source_payload = models.JSONField(default=dict)

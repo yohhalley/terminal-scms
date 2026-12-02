@@ -11,7 +11,11 @@ permissions:
 jobs:
   minitos:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # 10 was tight: the pre-merge suite already took ~8 min on a
+    # typical runner, and a slower one hit the job cap mid-test
+    # (~10m15s) with Postgres still progressing (no hung test).
+    # origin/main added more MiniTOS tests (#80/#81/#78).
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:17
@@ -46,6 +50,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      # POL-12 / POL-13 UI: both demo-controls scripts (the OES one runs here,
+      # where Node is already set up; it needs no Python).
+      - name: POL-12/13 demo controls JS tests
+        run: |
+          node --test minitos_core/static/discharge_demo_controls.test.js
+          node --test ../terminal-oes/execution/static/execution/equipment_console_demo_controls.test.js
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r requirements.txt
       - run: python manage.py makemigrations --check --dry-run

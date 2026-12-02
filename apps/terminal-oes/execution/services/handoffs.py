@@ -26,10 +26,12 @@ from execution.models import (
 from execution.services.dispatch import (
     COMMAND_ASSIGN_HANDOFF,
     COMMAND_CANCEL,
+    DISPATCH_REJECTED_NOT_READY_LABEL,
     QC_EQUIPMENT_TYPE_CODES,
     TERMINAL_COMMAND_STATES,
     derived_id,
     event_time,
+    is_handoff_boundary,
     queue_cancel_dcmd,
     session_event_ms,
 )
@@ -258,6 +260,154 @@ def apply_handoff_completed(command, metrics, *, result_id, event_ms):
         event_id=derived_id("container_transferred", handoff.handoff_id),
     )
     finalize_outbox_event(outgoing)
+    if is_handoff_boundary(handoff.receiver_operation):
+        # POL-13 / Q18: H1 transferred, so the order is ready for its chained
+        # H2. No CHE is freed here: the sweep only finds CHEs whose last leg
+        # already ended with a terminal result.
+        from execution.services.auto_dispatch import schedule_auto_dispatch
+
+        schedule_auto_dispatch(order.site_id)
+    return True
+
+
+def _reset_for_retry(operation, *, assignment_status, reason, detail, free_equipment, event_ms):
+    """Put ``operation`` back to ``planned`` so a later sweep dispatches it again.
+
+    Its live commands end (a cancel DCMD is queued when ``free_equipment`` is
+    set, which is for the counterpart that really holds the new command), the
+    assignment row is kept for the retry (``_assign``), and the operation keeps
+    the rejection reason as its "will retry" marker until it is dispatched again.
+    """
+    now = timezone.now()
+    assignment = DispatchAssignment.objects.filter(operation=operation).first()
+    if assignment is not None:
+        for live in assignment.commands.exclude(command_type=COMMAND_CANCEL).exclude(
+            status__in=TERMINAL_COMMAND_STATES,
+        ).order_by("created_at", "command_id"):
+            if free_equipment and live.command_type != COMMAND_ASSIGN_HANDOFF:
+                cancel_command(live, reason=reason)
+            else:
+                live.status = EquipmentCommand.CANCELLED
+                live.completed_at = now
+                live.save(update_fields=["status", "completed_at"])
+        assignment.status = assignment_status
+        assignment.completed_at = now
+        assignment.failure_reason = reason
+        assignment.failure_detail = detail
+        assignment.save(update_fields=[
+            "status", "completed_at", "failure_reason", "failure_detail",
+        ])
+        if free_equipment:
+            equipment = assignment.equipment
+            equipment.working = False
+            equipment.is_dispatched = False
+            equipment.is_available = equipment.powered_on and not equipment.is_in_maintenance
+            live_command = assignment.commands.exclude(simulation_session=None).first()
+            equipment.idle_since_event_ms = session_event_ms(
+                live_command.simulation_session if live_command is not None else None, event_ms,
+            )
+            equipment.save(update_fields=[
+                "working", "is_dispatched", "is_available", "idle_since_event_ms",
+            ])
+    operation.status = ExecutionOperation.PLANNED
+    operation.actual_start = None
+    operation.actual_end = None
+    operation.failure_reason = reason
+    operation.failure_detail = detail
+    operation.save(update_fields=[
+        "status", "actual_start", "actual_end", "failure_reason", "failure_detail",
+    ])
+
+
+def roll_back_premature_dispatch(command, *, reason, event_ms=None):
+    """POL-13 / F1: undo a dispatch the simulator refused as "equipment not ready".
+
+    Godot answers ``che_busy`` / ``handoff_already_active`` when OES sent a DCMD
+    to a CHE that still holds a command or a hand-off. That is a dispatch fault,
+    not a failed leg, so:
+
+    * the rejected command ends ``failed`` (kept as history) and its operation
+      goes back to ``planned`` (the order goes back to ``released`` if nothing
+      of it ever ran); the order is NOT failed and the TOS gets no ``leg_failed``;
+    * the CHE that rejected keeps its flags: it is busy with its real job, and
+      its own terminal result (or telemetry) frees it;
+    * no sweep is started here; the next terminal result retries;
+    * the pending hand-off (never transferred) is deleted, and a counterpart leg
+      that was dispatched in the same step is cancelled with a cancel DCMD and
+      reset too, so no half-dispatched pair and no pending hand-off is left. A
+      counterpart that already carries a transferred container (the TT giver of
+      an H2) is left running.
+
+    A rejected ``assign_handoff`` leaves its giver leg alone and resets the
+    receiver leg only. Returns ``False`` (nothing done) when the operation is not
+    freshly ``dispatched``, so the normal failure path applies.
+    """
+    assignment = command.assignment
+    operation = assignment.operation
+    if operation.status != ExecutionOperation.DISPATCHED:
+        return False
+    order = ExecutionOrder.objects.select_for_update().get(pk=operation.order_id)
+    now = timezone.now()
+    label = DISPATCH_REJECTED_NOT_READY_LABEL
+    command.status = EquipmentCommand.FAILED
+    command.completed_at = now
+    command.save(update_fields=["status", "completed_at"])
+    pending = list(
+        Handoff.objects.select_for_update().filter(
+            Q(giver_operation=operation) | Q(receiver_operation=operation),
+            status=Handoff.PENDING,
+        ).select_related("giver_operation", "receiver_operation").order_by(
+            "created_at", "handoff_id",
+        )
+    )
+    if command.command_type != COMMAND_ASSIGN_HANDOFF:
+        # The rejected leg command ends its other add-ons (if any) without a DCMD.
+        _reset_for_retry(
+            operation, assignment_status=DispatchAssignment.FAILED, reason=reason.strip(),
+            detail=label, free_equipment=False, event_ms=event_ms,
+        )
+    for handoff in pending:
+        counterpart = (
+            handoff.receiver_operation
+            if handoff.giver_operation_id == operation.pk
+            else handoff.giver_operation
+        )
+        fresh = counterpart.status in {
+            ExecutionOperation.DISPATCHED, ExecutionOperation.WORKING,
+        } and not counterpart.incoming_handoffs.filter(status=Handoff.TRANSFERRED).exists()
+        if fresh:
+            _reset_for_retry(
+                counterpart, assignment_status=DispatchAssignment.CANCELLED,
+                reason=reason.strip(), detail=label, free_equipment=True, event_ms=event_ms,
+            )
+        elif handoff.giver_operation_id == counterpart.pk:
+            # The TT giver keeps its leg; the assign_handoff it was given for
+            # the dropped hand-off ends in OES (the retry sends a new one).
+            giver_assignment = DispatchAssignment.objects.filter(operation=counterpart).first()
+            for stale in (
+                giver_assignment.commands.filter(command_type=COMMAND_ASSIGN_HANDOFF).exclude(
+                    status__in=TERMINAL_COMMAND_STATES,
+                ) if giver_assignment is not None else []
+            ):
+                if (stale.payload.get("data") or {}).get("handoff_id") == str(handoff.handoff_id):
+                    stale.status = EquipmentCommand.CANCELLED
+                    stale.completed_at = now
+                    stale.save(update_fields=["status", "completed_at"])
+        logger.warning(
+            "Hand-off %s dropped (%s); leg %s will be dispatched again.",
+            handoff.handoff_id, label, operation.tos_leg_id,
+        )
+        handoff.delete()
+    if not order.operations.exclude(status=ExecutionOperation.PLANNED).exists() \
+            and order.status == ExecutionOrder.IN_PROGRESS:
+        order.status = ExecutionOrder.RELEASED
+        order.started_at = None
+        order.save(update_fields=["status", "started_at", "updated_at"])
+    logger.warning(
+        "%s (%s) for command %s on %s: the DCMD was sent before the CHE was free; "
+        "the leg stays planned and %s keeps its flags.",
+        label, reason.strip(), command.pk, assignment.equipment.name, assignment.equipment.name,
+    )
     return True
 
 
@@ -428,6 +578,11 @@ def apply_handoff_timed_out(command, metrics, *, event_ms, sim_ms=None):
             operation, reason=reason, event_ms=event_ms, anchor_sim_ms=sim_ms,
         ):
             cancelled_legs.append(operation.tos_leg_id)
+    # POL-13 / F3: the cancels above freed both machines without a terminal
+    # result (the later ``cancelled`` is dropped), so auto mode sweeps here.
+    from execution.services.auto_dispatch import schedule_auto_dispatch
+
+    schedule_auto_dispatch(order.site_id)
     order.status = NO_SHOW_ORDER_STATUS
     order.failure_reason = reason
     order.completed_at = event_time(session_event_ms(handoff.simulation_session, event_ms))
@@ -530,6 +685,10 @@ def apply_simulator_failure(command, *, event_ms=None, sim_ms=None):
     equipment.save(update_fields=[
         "working", "is_dispatched", "is_available", "idle_since_event_ms",
     ])
+    # POL-13: a terminal ``failed`` frees the CHE; auto mode re-sweeps after commit.
+    from execution.services.auto_dispatch import schedule_auto_dispatch
+
+    schedule_auto_dispatch(order.site_id)
 
     pending = list(
         Handoff.objects.select_for_update().filter(

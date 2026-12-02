@@ -1,0 +1,58 @@
+{% load demo_controls_tags %}{% equipment_demo_controls site_id as dc %}
+{# POL-12 / POL-13 UI (D-101): auto-dispatch ("Run scenario") and the internal "Dispatch next step" button. #}
+<style>
+  .dc-bar { padding: 9px 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; border-bottom: 1px solid var(--line); background: #fbfcfb; font-size: 13px; }
+  .dc-bar h2 { margin: 0; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0; }
+  .dc-site { color: var(--muted); }
+  .dc-site b { color: var(--ink, #1f2a28); }
+  .dc-bar button { min-height: 32px; }
+  .dc-bar button[aria-pressed="true"] { color: #fff; background: #34403d; border-color: #34403d; }
+  .dc-bar button:disabled { opacity: .55; cursor: not-allowed; }
+  .dc-pill { display: inline-block; padding: 2px 10px; border: 1px solid transparent; border-radius: 10px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+  .dc-pill[data-dc-tone="off"] { color: #4a5553; background: #eef1ef; border-color: #d6dcda; }
+  .dc-pill[data-dc-tone="running"] { color: #0d5c49; background: #e3f3ee; border-color: #b5dccf; }
+  .dc-pill[data-dc-tone="waiting"] { color: #7a4a0c; background: #fbeed9; border-color: #ecd0a1; }
+  .dc-pill[data-dc-tone="idle"] { color: #1f4d78; background: #e4eef8; border-color: #b9d0e6; }
+  .dc-state-detail { color: #7a4a0c; font-size: 12px; }
+  .dc-state-detail[data-dc-tone="idle"], .dc-state-detail[data-dc-tone="off"], .dc-state-detail[data-dc-tone="running"] { color: var(--muted); }
+  .dc-counters { display: inline-flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; padding: 0; list-style: none; color: var(--muted); font-size: 12px; }
+  .dc-counters b { color: var(--ink, #1f2a28); font-variant-numeric: tabular-nums; }
+  .dc-counters li[data-dc-tone="failed"] b { color: #8a2525; }
+  .dc-counters li[data-dc-tone="retry"] b { color: #7a4a0c; }
+  .dc-lost { padding: 2px 9px; color: #7f2020; background: #f8e1e1; border: 1px solid #e6b5b5; border-radius: 3px; font-size: 12px; font-weight: 650; }
+  .dc-banner, .dc-failures { flex-basis: 100%; margin: 0; }
+  .dc-banner { padding: 7px 10px; border: 1px solid transparent; border-radius: 4px; }
+  .dc-banner[data-dc-tone="ok"] { color: #0d5c49; background: #e3f3ee; border-color: #b5dccf; }
+  .dc-banner[data-dc-tone="neutral"], .dc-banner[data-dc-tone="busy"] { color: #34403d; background: #eef1ef; border-color: #d6dcda; }
+  .dc-banner[data-dc-tone="warn"] { color: #7a4a0c; background: #fbeed9; border-color: #ecd0a1; }
+  .dc-banner[data-dc-tone="error"] { color: #8a2525; background: #f8e1e1; border-color: #e6b5b5; }
+  .dc-failures { display: grid; gap: 4px; padding: 0; list-style: none; font-size: 12px; }
+  .dc-failures li { padding: 5px 9px; border: 1px solid transparent; border-left-width: 3px; border-radius: 3px; }
+  .dc-failures li[data-dc-tone="retry"] { color: #7a4a0c; background: #fbeed9; border-color: #ecd0a1; border-left-color: #d08a1e; }
+  .dc-failures li[data-dc-tone="failed"] { color: #8a2525; background: #f8e1e1; border-color: #e6b5b5; border-left-color: #b42318; }
+  .dc-failures .dc-badge { margin-right: 6px; font-weight: 750; text-transform: uppercase; font-size: 11px; }
+  .dc-bar [hidden] { display: none !important; }
+</style>
+<section class="dc-bar" aria-label="Scenario and dispatch controls" data-dc-root="equipment"
+         data-dc-site-id="{{ dc.site_id|default_if_none:'' }}" data-dc-auto-dispatch-url="{{ dc.auto_dispatch_url }}"
+         data-dc-dispatch-next-url="{{ dc.dispatch_next_url }}" data-dc-interval-ms="{{ dc.interval_ms }}">
+  {% csrf_token %}
+  <h2>Scenario &amp; dispatch controls</h2>
+  {% if dc.site_id %}
+    <span class="dc-site">Site <b data-dc-role="site">{{ dc.site_label }}</b>{% if not dc.site_from_filter %} (pick a Site in the filter to change){% endif %}</span>
+    <button type="button" data-dc-action="toggle" aria-pressed="false" disabled>Run scenario (auto-dispatch)</button>
+    <span class="dc-pill" data-dc-role="state" data-dc-tone="off" role="status">Auto-dispatch: &hellip;</span>
+    <span class="dc-state-detail" data-dc-role="state-detail" hidden></span>
+    <ul class="dc-counters" data-dc-role="counters" aria-label="Auto-dispatch counters"></ul>
+    <button type="button" data-dc-action="dispatch-next" disabled title="Internal testing: dispatch the next ready step of the next released order">Dispatch next step</button>
+    <span class="dc-lost" data-dc-role="connection-lost" role="alert" hidden>Connection lost</span>
+    <p class="dc-banner" data-dc-role="banner" aria-live="polite" hidden></p>
+    <ul class="dc-failures" data-dc-role="failures" aria-label="Order failures" hidden></ul>
+    <noscript><span class="dc-state-detail">These controls need JavaScript; with JavaScript off nothing is dispatched from here.</span></noscript>
+  {% else %}
+    <span class="dc-site" data-dc-role="no-site">No Site yet. The controls need a Site projected from MiniTOS (import the scenario first).</span>
+    <button type="button" disabled>Run scenario (auto-dispatch)</button>
+    <button type="button" disabled>Dispatch next step</button>
+  {% endif %}
+</section>
+{% if dc.site_id %}{% equipment_demo_controls_script %}{% endif %}
