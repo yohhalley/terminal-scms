@@ -295,9 +295,12 @@
                 return;
             }
             clearTimeoutTimer();
-            state.status = state.tileErrors > 0 ? "partial" : "ready";
+            const status = state.tileErrors > 0 ? "partial" : "ready";
+            const note = state.tileErrors > 0 ? NOTES.partial : "";
+            if (state.status === status && state.note === note) return;   // MapLibre fires idle after every move
+            state.status = status;
             state.reason = state.tileErrors > 0 ? "partial" : "";
-            setNote(state.tileErrors > 0 ? NOTES.partial : "");
+            setNote(note);
             publish();
         }
 

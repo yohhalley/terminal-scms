@@ -297,6 +297,18 @@ test("Street, Satellite and Off switch cleanly; going back is instant (no second
     assert.equal(page.loader.requests, requests + 1, "load() is asked again but the loader is cached (see the loader tests)");
 });
 
+test("MapLibre's idle events after every move do not redraw the console again and again", async () => {
+    const page = setup();
+    page.controller.setMode("street");
+    await page.settleLoader();
+    const map = FakeMap.instances[0];
+    map.fire("idle");
+    const changes = page.changes.length;
+    map.fire("idle"); map.fire("idle");
+    map.fire("data", { dataType: "source", tile: {} });
+    assert.equal(page.changes.length, changes, "status did not change: nothing to publish");
+});
+
 test("clicking the mode that is already on does nothing", async () => {
     const page = setup();
     page.controller.setMode("street");
