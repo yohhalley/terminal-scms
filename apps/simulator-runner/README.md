@@ -150,8 +150,8 @@ or publish telemetry from that sim second on (default 0); it still receives
 and acknowledges its commands, and the simulator's own stall and no-show
 clocks keep running. NBIRTH carries the canonical text as `Sim/FaultInject`
 (String, empty when unset). `Contract/Version` is unchanged by this key. Never
-set it on the demo or testing server. OES does not pass it on today (its claim
-environment is a separate list).
+set it on the demo or testing server. OES forwards it when set, through
+`SIMULATOR_SIM_SETTING_NAMES` in the claim environment.
 
 `SIMULATOR_DEVICE_ID_MODE` defaults to `name` in the simulator (device id =
 MiniTOS `Che.name`, e.g. `QC01`, as the contract and OES expect); set it to

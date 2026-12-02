@@ -134,6 +134,10 @@ SIMULATOR_SIM_SETTING_NAMES = (
     "SIMULATOR_NO_SHOW_TIMEOUT_ENABLED",
     "SIMULATOR_COMMAND_TTL_S",
     "SIMULATOR_DEFAULT_SPEED_MPS",
+    # D-056 GD-3: test-only fault injection, so QA-1 can pass it through OES.
+    # Godot and the runner refuse it unless SIMULATOR_TIMING_PROFILE=fast.
+    # D-101 / D-102: AUTO (auto-dispatch) is never a simulator setting.
+    "SIMULATOR_FAULT_INJECT",
 )
 SIMULATOR_SIM_SETTINGS = {
     name: os.environ[name].strip()
