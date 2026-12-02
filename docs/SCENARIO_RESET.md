@@ -155,7 +155,12 @@ If `simulation_stop` times out, check `make logs-runner`; as a last resort run
 ## What `import_v1` seeds
 
 - Location "Test Terminal" (time zone `UTC`, D-089), Enterprise `terminal-velocity`,
-  Site `test-terminal`.
+  Site `test-terminal`. D-096: its location and map origin are the public point
+  `[-102.1677284, 17.9680731]` (longitude, latitude), Lázaro Cárdenas, México
+  (`MAP_ORIGIN_LONGITUDE` / `MAP_ORIGIN_LATITUDE` in `scenarios/import_v1.py`). The
+  origin is the local (0, 0): the 400 x 300 m terminal runs 400 m east and 300 m
+  north from it, and every layout and CHE coordinate is derived from it. No operator
+  or company is named. After changing it, regenerate the OES event fixture (below).
 - Layout v1 (published): TERMINAL, LAND, WATER; road `ROAD-01`; quay `QUAY-01`
   with `BERTH-01` and 13 bollards; yard block `BLOCK01` (10 bays x 4 rows x 3 tiers,
   the D-017 exception block); truck hand-off lanes `QC01-L1` (under the crane)

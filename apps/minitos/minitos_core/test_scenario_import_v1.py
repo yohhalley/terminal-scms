@@ -270,6 +270,23 @@ class ImportV1SeedContentTests(TestCase):
             'TT02': EquipmentType.TT, 'RTG01': EquipmentType.RTG,
         })
 
+    def test_location_and_map_origin_are_the_d096_point(self):
+        # D-096: Yael's point, Lazaro Cardenas, [longitude, latitude]. Public coordinates only.
+        location = self.result['layout'].location
+        self.assertEqual((location.longitude, location.latitude), (-102.1677284, 17.9680731))
+        self.assertEqual((location.map_origin_longitude, location.map_origin_latitude), (-102.1677284, 17.9680731))
+        self.assertEqual((import_v1.MAP_ORIGIN_LONGITUDE, import_v1.MAP_ORIGIN_LATITUDE), (-102.1677284, 17.9680731))
+        self.assertEqual(location.timezone, 'UTC', 'D-089: the neutral zone stays')
+        self.assertEqual(location.name, 'Test Terminal')
+        # The origin is the local (0, 0): the terminal's south-west corner sits exactly on it.
+        terminal = self.result['layout'].assets.get(asset_kind=LayoutAsset.TERMINAL)
+        corners = terminal.geometry['coordinates'][0]
+        self.assertEqual(min(point[0] for point in corners), -102.1677284)
+        self.assertEqual(min(point[1] for point in corners), 17.9680731)
+        # The published snapshot carries the same origin to OES.
+        document = scenario_events('import_v1')['snapshot_document']['payload']['location']
+        self.assertEqual((document['map_origin_longitude'], document['map_origin_latitude']), (-102.1677284, 17.9680731))
+
     def test_ches_start_powered_on_available_and_not_dispatched(self):
         # Spec K3 (QA Y2): QC01, TT01, TT02, RTG01 all available and not dispatched.
         states = {
