@@ -790,6 +790,7 @@ class CarrierVisitSerializer(serializers.ModelSerializer):
     expected_productivity_per_hour = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     calculated_duration_minutes = serializers.IntegerField(read_only=True)
     calculated_duration_display = serializers.CharField(read_only=True)
+    calculated_etd = serializers.DateTimeField(read_only=True)
     equipment_requirements = CarrierVisitEquipmentRequirementSerializer(many=True, read_only=True)
 
     def get_container_count(self, obj):
@@ -802,7 +803,8 @@ class CarrierVisitSerializer(serializers.ModelSerializer):
         model = CarrierVisit
         fields = [
             'id', 'name', 'visit_type', 'visit_type_display', 'status', 'status_display',
-            'location', 'location_name', 'eta', 'etd', 'ata', 'atd', 'vessel_name',
+            'location', 'location_name', 'eta', 'etd', 'etd_is_manual', 'calculated_etd',
+            'ata', 'atd', 'vessel_name',
             'voyage_number', 'carrier', 'berth', 'planned_berth',
             'berth_start_bollard', 'berth_end_bollard', 'container_count',
             'carrier_service', 'carrier_service_name', 'planned_berth_name',
@@ -816,7 +818,7 @@ class CarrierVisitSerializer(serializers.ModelSerializer):
             'created_at', 'last_updated'
         ]
         read_only_fields = [
-            'created_at', 'last_updated', 'container_count', 'etd',
+            'created_at', 'last_updated', 'container_count', 'calculated_etd',
             'expected_productivity_per_hour', 'calculated_duration_minutes',
             'calculated_duration_display',
         ]
@@ -847,6 +849,14 @@ class CarrierVisitSerializer(serializers.ModelSerializer):
         ]:
             if marker and not self._marker_is_on_berth(marker, berth):
                 raise serializers.ValidationError({field: 'The bollard must belong to the selected berth segment.'})
+        # POL-6 / D-097: writing a concrete etd marks it manual; etd=null or
+        # etd_is_manual=False clears it so save() falls back to calculated_etd.
+        if 'etd' in attrs and attrs['etd'] is None:
+            attrs['etd_is_manual'] = False
+        elif attrs.get('etd_is_manual') is False:
+            pass
+        elif 'etd' in attrs and attrs['etd'] is not None:
+            attrs.setdefault('etd_is_manual', True)
         return attrs
 
     @staticmethod

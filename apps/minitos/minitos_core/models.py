@@ -2649,6 +2649,13 @@ class CarrierVisit(models.Model):
     )
     eta = models.DateTimeField(blank=True, null=True)
     etd = models.DateTimeField(blank=True, null=True)
+    # POL-6 / D-097: a planner-set ETD wins until it is cleared. `etd` stays
+    # the effective ETD so existing readers (berth_plan.html, serializers)
+    # automatically show the right value. calculated_etd is the hint.
+    etd_is_manual = models.BooleanField(
+        default=False,
+        help_text='When true, etd is a planner-set value and save() will not overwrite it.',
+    )
     ata = models.DateTimeField(blank=True, null=True)
     atd = models.DateTimeField(blank=True, null=True)
     # D-031 (demo screens, TCL-demo-screens): when the terminal received the
@@ -2731,6 +2738,35 @@ class CarrierVisit(models.Model):
     @property
     def calculated_duration_display(self):
         return format_duration_minutes(self.calculated_duration_minutes)
+
+    @property
+    def calculated_etd(self):
+        """ETD implied by eta + calculated duration, or None if it cannot be calculated.
+
+        Always the computed hint, even while a manual ETD is the effective `etd`.
+        """
+        duration_minutes = self.calculated_duration_minutes
+        if self.eta and duration_minutes is not None:
+            return self.eta + timedelta(minutes=duration_minutes)
+        return None
+
+    def _apply_etd_policy(self):
+        """D-097: keep a manual ETD; otherwise fill `etd` from calculated_etd.
+
+        Clearing is either `etd_is_manual=False` or `etd=None`. Returns the
+        names of fields that changed, so save() can extend update_fields.
+        """
+        changed = []
+        if self.etd_is_manual and self.etd is not None:
+            return changed
+        if self.etd_is_manual:
+            self.etd_is_manual = False
+            changed.append('etd_is_manual')
+        calculated = self.calculated_etd
+        if self.etd != calculated:
+            self.etd = calculated
+            changed.append('etd')
+        return changed
 
     # D-025 (Yael, 2 Nov 2026): in the MVP the visit status only moves forward,
     # one step at a time. A backward or skipped change is refused; setting the
@@ -2848,9 +2884,11 @@ class CarrierVisit(models.Model):
         if status_saved:
             self.validate_status_transition()
         enters_operation = status_saved and self._enters_operation(self._stored_status())
-        duration_minutes = self.calculated_duration_minutes
-        if self.eta and duration_minutes is not None:
-            self.etd = self.eta + timedelta(minutes=duration_minutes)
+        # POL-6 / D-097: do not overwrite a planner-set ETD. When the manual
+        # value is cleared, fall back to the calculated hint.
+        etd_fields = self._apply_etd_policy()
+        if etd_fields and update_fields is not None:
+            kwargs['update_fields'] = list(dict.fromkeys([*update_fields, *etd_fields]))
         if not enters_operation:
             super().save(*args, **kwargs)
             return
