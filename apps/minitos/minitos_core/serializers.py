@@ -849,14 +849,23 @@ class CarrierVisitSerializer(serializers.ModelSerializer):
         ]:
             if marker and not self._marker_is_on_berth(marker, berth):
                 raise serializers.ValidationError({field: 'The bollard must belong to the selected berth segment.'})
-        # POL-6 / D-097: writing a concrete etd marks it manual; etd=null or
-        # etd_is_manual=False clears it so save() falls back to calculated_etd.
+        # POL-6 / D-097: writing a new concrete etd marks it manual; etd=null
+        # or etd_is_manual=False clears it so save() falls back to calculated_etd.
+        # Echoing the stored etd (PUT/PATCH of the GET payload) must not pin a
+        # calculated ETD as manual; send etd_is_manual=true to pin it.
         if 'etd' in attrs and attrs['etd'] is None:
             attrs['etd_is_manual'] = False
         elif attrs.get('etd_is_manual') is False:
             pass
-        elif 'etd' in attrs and attrs['etd'] is not None:
-            attrs.setdefault('etd_is_manual', True)
+        elif 'etd' in attrs and attrs['etd'] is not None and 'etd_is_manual' not in attrs:
+            stored = getattr(self.instance, 'etd', None)
+            if self.instance is None or attrs['etd'] != stored:
+                attrs['etd_is_manual'] = True
+        eta = attrs.get('eta', getattr(self.instance, 'eta', None))
+        etd = attrs.get('etd', getattr(self.instance, 'etd', None))
+        etd_error = CarrierVisit.etd_before_eta_message(eta, etd)
+        if etd_error:
+            raise serializers.ValidationError({'etd': etd_error})
         return attrs
 
     @staticmethod

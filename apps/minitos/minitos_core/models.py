@@ -3,7 +3,7 @@ from django.core.validators import MaxValueValidator, MinValueValidator, RegexVa
 from django.db.models import Q
 from django.db.models.signals import post_save
 from django.core.exceptions import ValidationError
-from datetime import timedelta
+from datetime import timedelta, timezone
 from decimal import Decimal, ROUND_CEILING
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import math
@@ -2753,8 +2753,11 @@ class CarrierVisit(models.Model):
     def _apply_etd_policy(self):
         """D-097: keep a manual ETD; otherwise fill `etd` from calculated_etd.
 
-        Clearing is either `etd_is_manual=False` or `etd=None`. Returns the
-        names of fields that changed, so save() can extend update_fields.
+        Clearing is either `etd_is_manual=False` or `etd=None`. When nothing
+        can be calculated (no eta or no moves), a non-manual existing ETD is
+        left alone, matching main before this field (QA #84 must-fix).
+        Returns the names of fields that changed, so save() can extend
+        update_fields.
         """
         changed = []
         if self.etd_is_manual and self.etd is not None:
@@ -2763,10 +2766,29 @@ class CarrierVisit(models.Model):
             self.etd_is_manual = False
             changed.append('etd_is_manual')
         calculated = self.calculated_etd
+        if calculated is None:
+            return changed
         if self.etd != calculated:
             self.etd = calculated
             changed.append('etd')
         return changed
+
+    @staticmethod
+    def etd_before_eta_message(eta, etd):
+        """Return an error message if ETD is earlier than ETA, else None."""
+        if eta is None or etd is None:
+            return None
+        try:
+            earlier = etd < eta
+        except TypeError:
+            if eta.tzinfo is None:
+                eta = eta.replace(tzinfo=timezone.utc)
+            if etd.tzinfo is None:
+                etd = etd.replace(tzinfo=timezone.utc)
+            earlier = etd < eta
+        if earlier:
+            return 'ETD cannot be earlier than ETA.'
+        return None
 
     # D-025 (Yael, 2 Nov 2026): in the MVP the visit status only moves forward,
     # one step at a time. A backward or skipped change is refused; setting the
@@ -2861,6 +2883,9 @@ class CarrierVisit(models.Model):
         # with the message shown on the status field.
         super().clean()
         self.validate_status_transition()
+        etd_error = self.etd_before_eta_message(self.eta, self.etd)
+        if etd_error:
+            raise ValidationError({'etd': etd_error})
         if self._enters_operation(self._stored_status()):
             # TCL-010: refuse InOperation in the form (field error on status)
             # if discharge planning could not run, instead of failing in save().
