@@ -39,7 +39,7 @@ Still needed:
 2. [ ] `make create-minitos-admin` and `make create-oes-admin` (interactive) ✔.
 3. [ ] `make ps`: every service is `running`/`healthy`. If not, run `make diagnose`.
 4. [ ] `make scenario-reset SCENARIO=import_v1` (**TCL-006, missing**). Expect the known state (spec §1, K1–K7):
-   - MiniTOS has 1 quay, `BLOCK01`, roads, `QC01`, `TT01`, `TT02`, `RTG01`, 1 vessel visit and 1 import container `MSCU1234566`, inbound, advised on the vessel.
+   - MiniTOS has 1 quay, `BLOCK01`, roads, `QC01`, `TT01`, `TT02`, `RTG01`, 1 vessel visit and 1 import container `QZXU1234568`, inbound, advised on the vessel.
    - In OES, the Site projection is `ready`.
 5. [ ] In a separate terminal: `mosquitto_sub -h localhost -p ${MQTT_PORT:-1883} -t 'scms/v2/#' -v` (business events). Optionally,
    in a second terminal: `mosquitto_sub -h localhost -p ${MQTT_PORT:-1883} -t 'spBv1.0/#' -v`. Sparkplug payloads are protobuf, so expect unreadable bytes.
@@ -85,7 +85,7 @@ General pass rules for the run:
 | `make test-minitos` | `manage.py test --settings=minitos_site.settings_test` | custody, D-015, release payload, visit transition (#21) |
 | `make test-oes` | `manage.py test` | dispatch, hand-offs, D-014/016/017, contracts |
 | `make test-runner` | `unittest` for `apps/simulator-runner` | session claim/runner |
-| `make test-godot` | `test_headless_sim.gd`, `test_terminal_integration.gd`, `test_che_rails.gd`, `test_cancel_regression.gd`, `requires-TCL-014a/test_acceptance_d012_d013.gd` | QC/TT state machine, seed replay, D-012/D-013 |
+| `make test-godot` | `test_headless_sim.gd`, `test_terminal_integration.gd`, `test_che_rails.gd`, `test_cancel_regression.gd`, `acceptance/test_acceptance_d012_d013.gd` | QC/TT state machine, seed replay, D-012/D-013 |
 | `make test` | all of the above | — |
 
 For reference, QA ran these on `main` @ `83949ef` on 27 Oct, outside Docker (SQLite, Python 3.13, Godot 4.2.1 headless); that is no substitute for compose:

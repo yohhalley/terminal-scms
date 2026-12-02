@@ -51,7 +51,7 @@ class OrderExecutionTests(LayoutTestCase):
             name='Execution Line', code='EXEC', is_shippingline=True,
         )
         self.container = ContainerUnit.objects.create(
-            container_number='MSCU1234567',
+            container_number='QZXU1234568',
             iso_type=self.iso_type,
             owner=self.owner,
             is_in_terminal=True,
@@ -272,7 +272,7 @@ class OrderExecutionTests(LayoutTestCase):
     def test_drop_is_atomic_when_target_is_occupied(self):
         pickup_container(self.visit.pk, self.che.pk)
         second_container = ContainerUnit.objects.create(
-            container_number='MSCU7654321',
+            container_number='QZXU7654320',
             iso_type=self.iso_type,
             owner=self.owner,
             is_in_terminal=True,
@@ -311,9 +311,10 @@ class LegMovementModeTests(TestCase):
 
     @classmethod
     def setUpTestData(cls):
-        from minitos_core.scenarios import reset_scenario
+        from minitos_core.scenarios import reset_scenario, run_step
 
         reset_scenario('import_v1')
+        run_step('import_v1', 'visit-in-operation')  # TCL-010b: planning creates the order
         cls.leg = OrderLeg.objects.get(sequence=2)
         cls.road_edges = list(
             RouteEdge.objects.filter(movement_mode=RouteEdge.ROAD).order_by('pk')[:4]

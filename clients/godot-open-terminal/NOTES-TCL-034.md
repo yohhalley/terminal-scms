@@ -1,5 +1,15 @@
 # TCL-034: simulation timing parameters, no-show time-outs and leg stall clock
 
+> **TCL-034e update (D-051 to D-060):** see `NOTES-TCL-034e.md`. The realistic
+> profile is now a 60 s QC and RTG cycle (hold = cycle - simulated motion; the
+> RTG positions 30 s before the pick, D-058). W4 starts at ready-to-pick, after
+> positioning. A global no-show switch
+> `SIMULATOR_NO_SHOW_TIMEOUT_ENABLED` / `Sim/Timing/NoShowTimeoutEnabled`
+> (default true) is back; when off, the stall clock is the backstop (D-060).
+> A no-show is reported again every period while the CHE keeps waiting
+> (D-059). `ContractVersion` is `tcl-002.4`. The values below that say
+> otherwise are historical.
+
 Implements the Godot side of the TCL-011 hand-off design (§6.1 to §6.3) and D-027
 (every CHE has the same failure logic; the time-out is a user parameter at
 simulation initialisation).
@@ -83,15 +93,30 @@ that break the margin are logged as warnings and are not rejected.
 
 ## Open points (for BE / TL)
 
-* BE: OES accepts `handoff_timed_out` from the TT (W2/W3) and the RTG (W4), and
-  handles `failed` + `SIMULATOR_FAILURE` from the stall clock (§6.3). Unconfirmed.
-* BE: OES will persist the five confirmed NBIRTH fields on SimulationSession
-  (Archer, 15 Nov 2026); the follow-up still has to land.
+* BE: OES accepts `handoff_timed_out` from either side (QC or TT at H1, TT
+  or RTG at H2; W1–W4). Landed in #42 (TCL-034 BE): the first report wins
+  and raises `SIMULATOR_FAILURE` with detail `no <QC|TT|RTG> within N s`
+  (N from the absent CHE type's session timeout); a late or duplicate
+  report on `exception` or `cancelled` is an INFORMATIONAL no-op; a report
+  after `transferred` is rejected and flagged, and does not undo the
+  transfer. Stall-clock `failed` + `SIMULATOR_FAILURE` (TCL-011 §8 d)
+  landed in #43 (TCL-034b): the result arrives on the live leg command
+  id (including while the TT holds an H2 `assign_handoff`); a pending
+  hand-off is closed as `handoff_exception`, otherwise OES emits
+  `leg_exception`; both complete the order by exception and cancel
+  remaining live legs. The stall detail is `no progress on <CHE>
+  within N s` (N from the session's `leg_stall_timeout_s`).
+* BE: OES persists the five confirmed NBIRTH fields on SimulationSession
+  (`tt_no_show_timeout_s`, already present, plus `qc_no_show_timeout_s`,
+  `rtg_no_show_timeout_s`, `leg_stall_timeout_s` and `timing_profile`).
+  Landed in #42 (migration `0012_session_timing_timeout_params`; Archer
+  confirmed the names on 15 Nov 2026).
 * Same-tick giver-first rule (TCL-011 rev 2, S1): if the giver and receiver
   no-show clocks expire in the same tick, Godot publishes only the giver's
   `handoff_timed_out` and closes the hand-off locally. The receiver publishes
-  only if its clock expired and the giver's did not. One report per HandoffId,
-  independent of CHE iteration order. Covered by W3+W4 and W1+W2 regression
+  only if its clock expired and the giver's did not. One reporter per
+  HandoffId, independent of CHE iteration order (D-059: that reporter repeats
+  every period while it keeps waiting; see NOTES-TCL-034e). Covered by W3+W4 and W1+W2 regression
   tests (including reversed CHE maps) and a receiver-due-first case.
 * A stall on one side of an open hand-off closes it locally so the counterpart
   no-show cannot later publish a second `handoff_timed_out`.

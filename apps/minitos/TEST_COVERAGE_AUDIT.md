@@ -206,6 +206,21 @@ Substantive automated coverage exists for:
   stacks without floating containers; a fully stacked BLOCK01 refuses
   InOperation with `discharge_no_free_slot`; two resets (also followed by
   planning) give an identical canonical dump.
+- TCL-010c lane codes (`test_tcl010c_lane_rename.py`, 4 tests): `import_v1`
+  seeds the hand-off lanes as `QC01-L1` and `BLOCK01-TL` (positions
+  `QC01-L1.01`, `BLOCK01-TL.01/.02`, `logical_address['interface']`) with no
+  old `QC01.LANE` / `BLOCK01.TL` code or name left. Data migration 0049 is run
+  with the historical models: backwards restores the old codes, forwards
+  returns the exact seeded canonical dump; it skips an interface whose asset
+  already has the target code, and is a no-op without the lanes.
+- BL-53a published snapshot lane codes (`test_bl53a_snapshot_lane_codes.py`,
+  6 tests): data migration 0051 applies the 0049 rename to published
+  `SiteConfigurationSnapshot` payloads. A pre-rename snapshot ends with the new
+  codes, a checksum from `site_sync.snapshot_checksum`, and the same `layout`
+  the publisher builds from the renamed rows; its undelivered published event
+  gets the new checksum, delivered events are left alone; backwards restores
+  the original payload and checksum; an already-new snapshot, a clashing target
+  code and no snapshots are no-ops.
 - Multi-Site release contracts: v2 Enterprise/Site topic identity is the
   default; opt-in legacy dual publication reuses the same event ID. The removed
   MiniTOS simulator account tests reflect that headless Godot now bootstraps only
@@ -230,6 +245,26 @@ covers list rendering (status, eta/etd, ata/atd in the terminal timezone),
 buttons per status from the D-025 rules, CSRF-protected transition POSTs,
 server-side refusal of backward/skipped/unknown statuses, and the
 InOperation save path that TCL-010 discharge planning hooks into.
+The demo screens (D-041, D-031; `test_vessel_visit_discharge_list.py`) cover
+the read-only discharge list page (container number, vessel slot via
+`logical_address.container_visit_id` in the current layout, as planning,
+discharge order and planned yard slot, '-' for missing values, terminal-time
+"Discharge list received" and "Berthed" with the zone named, login and
+`can_view_terminal`/404 scoping, GET/HEAD-only, query count independent of the
+number of containers), the panel's link and received time, the
+`services/vessel_slots.py` helper (real slot, planning placeholder, malformed
+stow, other position kinds, non-current layouts), the `demo_display.py`
+placeholder switches rendered through S2, the panel and the admin, the
+ContainerVisit/Order/CarrierVisit admin changelist columns (CarrierVisit `ata`
+and received time in the same display zone), and the import_v1
+seed before and after InOperation.
+D-077 (`D077DecisionTests`, `D077SeedWeightTests`) covers terminal local time
+with the zone on every displayed time, the single-string container number, the
+6-character BBRRTT slot display (3-digit bay above 99; stored code unchanged),
+"-" for missing info, the weight column, stowage row order (deck before hold,
+top tier first, then the row nearest the quay per D-079 with the `QUAY_SIDE`
+default), the 48 h lead counted from ETA, the ISO 6346 check-digit warning on S2 and in the
+admin (entry saves with a warning, never rejects), and the seeded FCL weights.
 
 Not yet directly covered:
 

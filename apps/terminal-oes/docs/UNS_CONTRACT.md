@@ -109,12 +109,45 @@ file preserves active commands and recent CHE state across process restart.
   `EQUIPMENT_COMMAND_TTL_SIM_SECONDS` (default 600). OES also sends it to the
   simulator as `SIMULATOR_COMMAND_TTL_S` in the claim environment. OES stores
   the NBIRTH timing params Godot ran with: `Sim/Timing/{Tt,Qc,Rtg}NoShowTimeoutS`,
-  `Sim/Timing/LegStallTimeoutS` and `Sim/Timing/Profile` (TCL-034).
+  `Sim/Timing/LegStallTimeoutS` and `Sim/Timing/Profile` (TCL-034), and the
+  no-show switch `Sim/Timing/NoShowTimeoutEnabled` (Boolean, TCL-034e / D-053;
+  env `SIMULATOR_NO_SHOW_TIMEOUT_ENABLED`, default `true`). A missing or
+  non-Boolean switch is stored as NULL and read as on. The timeout values are
+  stored as reported whether the switch is on or off.
 - **Paired dispatch (T-006).** A hand-off pair shares `Command/HandoffId` and
   carries `Command/HandoffRole` (`giver`/`receiver`), `Command/CounterpartCheId`
   and `Command/TransferPositionId`. A QC giver gets `Command/Type=qc_discharge`.
   The TT->RTG hand-off (H2) is dispatched only after H1 has transferred (Q18):
   the TT gets `assign_handoff` (giver) and the RTG `execute_order_leg` (receiver).
+  Both sides of each hand-off also carry `Command/TransferPositionCode`
+  (String, BL-53c). **Despite its name, this metric carries the transfer LANE
+  code, NOT the position code:**
+  - The value is the code of the transfer lane (MiniTOS `TransferInterface`)
+    that the hand-off position belongs to. It ends in `-L1` for a QC lane or
+    `-TL` for a block truck lane: `QC01-L1` for H1, `BLOCK01-TL` for H2.
+    It is never a position code such as `QC01-L1.01` or `BLOCK01-TL.01`.
+  - `Command/TransferPositionId` (Int64) names the exact position: the MiniTOS
+    operational position id, i.e. the giver leg's destination, else the
+    receiver leg's source. That position's own code (e.g. `BLOCK01-TL.01`) is
+    not sent in this metric.
+  - OES takes the lane from the Site snapshot: the operational position's
+    `logical_address.interface`, else its interface position's transfer
+    interface. `Command/TransferPositionCode` is **omitted** when the lane is
+    unknown (the snapshot does not have the position or its lane);
+    `Command/TransferPositionId` is still sent then. Both are omitted when the
+    hand-off has no transfer position.
+  - Why a lane code: Godot's RTG block check (D-011, `rtg_block_mismatch`)
+    takes the block from a code that ends in `-TL` (`BLOCK01-TL` ->
+    `BLOCK01`). A position code would switch the check off.
+- **Start-up (bootstrap) CHE field `block_code` (BL-53c).** The OES simulation
+  bootstrap (`scms.oes.simulation-bootstrap.v1`, fetched by Godot at session
+  start) sets `equipment_state[].block_code` (String) for a CHE whose MiniTOS
+  `current_asset` is a yard block, e.g. RTG01 -> `BLOCK01` in import_v1. It is
+  absent for every other CHE (QC, TT). Godot merges it into its CHE record and
+  uses it as the block the RTG serves in the RTG block check. The check compares
+  `block_code` with the block of `Command/TransferPositionCode` on the RTG's
+  receiver leg, and fails the leg with `rtg_block_mismatch` if they differ. It
+  is skipped if either is missing.
 - **Destination.** Every leg DCMD with a destination carries
   `Command/DestinationPositionId` (Int64, MiniTOS operational position),
   `Command/DestinationPositionCode` (String, its readable code, e.g. a block
@@ -142,17 +175,60 @@ file preserves active commands and recent CHE state across process restart.
   `detail` `"no <QC|TT|RTG> within <N> s"`. The absent type is the
   counterpart of the waiter; N is that type's session timeout
   (`Sim/Timing/{Qc,Tt,Rtg}NoShowTimeoutS`, else the matching
-  `SIMULATOR_*_NO_SHOW_TIMEOUT_S`, else 300). Remaining live legs are
-  cancelled (`Command/Reason` = the same code) and the order ends complete
-  by exception (D-017). A late or duplicate report on a hand-off already in
-  `exception` or `cancelled` is an INFORMATIONAL no-op; a report after
+  `SIMULATOR_*_NO_SHOW_TIMEOUT_S`, else 300). `Sim/Timing/NoShowTimeoutEnabled`
+  is one switch for every no-show clock (W1 to W4). While it is `false`,
+  Godot sends no `handoff_timed_out` (the CHEs keep waiting and
+  `waiting_for_handoff` is still reported); if one arrives anyway, OES
+  applies it as below and logs a WARNING. The 10-minute leg stall
+  (`Sim/Timing/LegStallTimeoutS`, `failed`/`SIMULATOR_FAILURE`) does not
+  depend on the switch and still ends the job when it is off (D-060). With
+  the switch off, the stall clock keeps running in open hand-off waits;
+  after `LegStallTimeoutS` only the waiting leg fails with
+  `SIMULATOR_FAILURE`, and the counterpart keeps its leg until OES cancels
+  it. Remaining live legs are cancelled (`Command/Reason` = the same code)
+  and the order ends complete by exception (D-017). With the switch on,
+  hand-off waits (W1 to W4) pause the stall clock; the clock still runs in
+  motion and work states (including RTG `gantry_to_bay` positioning). Each
+  waiting period starts its own no-show clock. A CHE that keeps waiting
+  re-reports `handoff_timed_out` every timeout period (D-059) until the
+  wait ends (OES cancel of the waiting leg, or, once built, a D-056 skip),
+  each with a new `Command/Result/Id`. One CHE reports per `HandoffId`
+  (the giver on a same-tick tie); its repeats use the same command id as
+  its first report (for the TT at H2, the `assign_handoff` id). OES raises
+  the exception once, and a late or duplicate report on a hand-off already
+  in `exception` or `cancelled` (same side, any time later, also after the
+  order has completed by exception) is an INFORMATIONAL no-op: no second
+  `handoff_exception`, no cancel, no conflict flag. A report after
   `transferred` is a contract breach (WARNING, `handoff_not_pending`,
-  flagged on the hand-off) and does not undo the transfer. `reason` is an
-  extensible enum (OES `HandoffExceptionReason`, MiniTOS
-  `ExceptionReason`); MiniTOS rejects a missing reason (`reason_required`)
-  or an unknown one (`reason_unknown`). `detail` is optional free text. A
-  rejected result is stored with a reason and logged, never rolled back
-  into the DDATA.
+  flagged on the hand-off) and does not undo the transfer. A Godot `failed`
+  result with `Command/Result/Reason` `SIMULATOR_FAILURE` is a stall
+  (TCL-011 §8 d): it arrives on the live leg command id, even while the TT
+  holds an H2 `assign_handoff`. The stalled leg is marked failed. A pending
+  hand-off is closed as `handoff_exception`; otherwise OES emits
+  `leg_exception`. Both complete the order by exception and cancel remaining
+  live legs. The stall `detail` is `"no progress on <CHE> within <N> s"`
+  (N = this session's NBIRTH `Sim/Timing/LegStallTimeoutS`, else OES
+  `SIMULATOR_LEG_STALL_TIMEOUT_S`, else 600). Godot does not follow a stall
+  with `handoff_timed_out`; a late one is an idempotent no-op (or, after
+  transfer, the S-1 conflict path above). `reason` is an extensible enum
+  (OES `HandoffExceptionReason`, MiniTOS `ExceptionReason`); MiniTOS rejects
+  a missing reason (`reason_required`) or an unknown one (`reason_unknown`).
+  `detail` is optional free text for the consumer (the schema requires it on
+  both exception events). A rejected result is stored with a reason and
+  logged, never rolled back into the DDATA.
+- **RTG positioning (TCL-034e, D-058, `Contract/Version` `tcl-002.4`).** Godot publishes NBIRTH
+  `Sim/Timing/RtgPositioningS` (`Int64`, whole seconds of sim time). There
+  is no env key; the value comes from the timing profile only: `realistic`
+  30 (`SimTiming.REALISTIC_RTG_POSITIONING_S`), `fast` 0. From its command
+  the RTG stays in `gantry_to_bay` for this long and cannot pick, even if
+  the TT is already at the lane. The RTG no-show clock (W4) starts only when
+  positioning ends and the RTG is at the bay and ready to pick (D-052); if
+  the TT is already ready at that moment, the pick happens at once and no
+  W4 opens. `Sim/Timing/RtgHold{Min,Max}S` is the hold after the pick (on
+  `realistic`, hold = 60 s cycle − 30 s positioning = 30 s). OES does not
+  persist `RtgPositioningS` on the session (it stores the no-show and stall
+  timeouts, the profile, and the switch). MiniTOS does not consume the
+  metric.
 - **Aborted hand-offs.** A failed or cancelled leg cancels its pending
   hand-off and the counterpart leg (cancel DCMD). Stopping, a runner
   stop/failure, NDEATH after stop, or NBIRTH of a new session closes the

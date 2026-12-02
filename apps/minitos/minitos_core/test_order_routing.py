@@ -105,7 +105,7 @@ class GateToYardOrderRoutingTests(LayoutTestCase):
             name='Routing Line', code='ROUT', is_shippingline=True,
         )
         container = ContainerUnit.objects.create(
-            container_number='MSCU1234567',
+            container_number='QZXU1234568',
             iso_type=iso_type,
             owner=owner,
         )

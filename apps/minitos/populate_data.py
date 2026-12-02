@@ -32,7 +32,7 @@ location, _ = Location.objects.get_or_create(
         'map_origin_longitude': -102.162543,
         'map_width_m': 900,
         'map_height_m': 650,
-        'timezone': 'America/Mexico_City',
+        'timezone': 'UTC',
     },
 )
 if location.map_origin_latitude is None or location.map_origin_longitude is None:
@@ -150,7 +150,7 @@ for index, (code, x_m, y_m) in enumerate([
         asset=block,
         code=f'{code}.TL',
         defaults={
-            'name': f'{code} truck transfer lane',
+            'name': f'{code} truck lane',
             'storage_grid': grid,
             'axis': road_axis,
             'access_policy': tt_policy,
