@@ -37,6 +37,7 @@
             <h1>Discharge list · {{ visit.name }}</h1>
             <p>{{ location.name }} · times in {{ timezone_name }} (terminal local time) · read-only</p>
         </div>
+        {% include "_demo_controls.html" %}
         <section class="facts" aria-label="Vessel visit">
             <div><b>Vessel / voyage</b> <span data-field="vessel">{{ visit.vessel_name|default:missing }}{% if visit.voyage_number %} · {{ visit.voyage_number }}{% endif %}</span></div>
             <div><b>Status</b> <span data-field="visit-status">{{ visit.get_status_display }}</span></div>

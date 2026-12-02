@@ -106,6 +106,7 @@
     <a class="button" href="{% url 'equipment-console-list' %}{% if selected %}?equipment={{ selected.pk }}{% endif %}">Refresh</a>
   </form>
 </section>
+{% include "execution/_demo_controls.html" %}
 
 <div class="console-grid">
   <aside class="equipment-list">

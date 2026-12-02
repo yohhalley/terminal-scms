@@ -1,0 +1,310 @@
+/*
+ * POL-12 / POL-13 UI (D-101): "Scenario & release controls" on the MiniTOS
+ * discharge list.
+ *
+ * "Run scenario (Release all)" POSTs release-all.json; "Release next" (internal
+ * testing) POSTs release-next.json. Every outcome lands in one inline banner,
+ * so the page (scroll position, the list, anything else on it) is never lost.
+ * The CSRF token comes from the {% csrf_token %} input inside the bar, so an
+ * HttpOnly CSRF cookie works too. No dependencies; Node tests load this file.
+ */
+(function (global, factory) {
+    "use strict";
+
+    const controls = factory();
+    if (typeof module === "object" && module.exports) module.exports = controls;
+    if (global) {
+        global.DischargeDemoControls = controls;
+        if (global.document) controls.autoInit(global, global.document);
+    }
+}(typeof window !== "undefined" ? window : null, function () {
+    "use strict";
+
+    const TIMEOUT_MS = 15000;
+    const RELEASED_EVENT = "minitos:discharge-released";
+
+    function plural(count, one, many) {
+        return `${count} ${count === 1 ? one : many}`;
+    }
+
+    function isNumber(value) {
+        return typeof value === "number" && Number.isFinite(value);
+    }
+
+    function remainingText(remaining) {
+        if (!isNumber(remaining)) return "";
+        if (remaining === 0) return "No planned discharge orders left.";
+        return `${plural(remaining, "planned order", "planned orders")} left.`;
+    }
+
+    function joinText(...parts) {
+        return parts.filter((part) => typeof part === "string" && part.trim()).map((part) => part.trim()).join(" ");
+    }
+
+    function sentence(text) {
+        if (typeof text !== "string" || !text.trim()) return "";
+        const trimmed = text.trim();
+        return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+    }
+
+    /* ---------- errors shared by both buttons ---------- */
+
+    function describeTransportFailure(result) {
+        if (result.kind === "network") {
+            return { tone: "error", text: "Could not reach MiniTOS (network error). Nothing changed on this page; try again." };
+        }
+        if (result.kind === "timeout") {
+            return { tone: "error", text: "MiniTOS did not answer in time. Refresh the list to see whether anything was released." };
+        }
+        if (result.kind === "login") {
+            return { tone: "error", text: "Your session has expired. Sign in again, then retry." };
+        }
+        return null;
+    }
+
+    function describeHttpError(status, body) {
+        const detail = body && typeof body.detail === "string" ? body.detail : "";
+        if (status === 403) {
+            return { tone: "error", text: "You do not have permission to release discharge orders at this terminal (berth plan managers only)." };
+        }
+        if (status === 404) {
+            return { tone: "error", text: joinText("This vessel visit, order or work queue was not found.", sentence(detail), "Reload the page.") };
+        }
+        if (status === 400) {
+            return { tone: "error", text: joinText("MiniTOS rejected the request.", sentence(detail)) };
+        }
+        if (status === 405) {
+            return { tone: "error", text: "MiniTOS refused the request method (HTTP 405)." };
+        }
+        if (status >= 500) {
+            return { tone: "error", text: `MiniTOS hit a server error (HTTP ${status}). Nothing changed on this page; try again.` };
+        }
+        return { tone: "error", text: joinText(`Unexpected answer from MiniTOS (HTTP ${status}).`, sentence(detail)) };
+    }
+
+    function describeRefused(body, { releaseAll }) {
+        const detail = body && typeof body.detail === "string" ? body.detail : "";
+        const container = body && typeof body.container_number === "string" ? body.container_number : "";
+        const head = container && !detail.includes(container)
+            ? `Release refused for container ${container}.`
+            : "Release refused.";
+        return {
+            tone: "error",
+            text: joinText(head, sentence(detail), releaseAll ? "Nothing was released." : ""),
+            container,
+        };
+    }
+
+    function describeNotInOperation(body) {
+        const status = body && typeof body.visit_status === "string" ? body.visit_status : "";
+        const detail = body && typeof body.detail === "string" ? body.detail : "";
+        return {
+            tone: "warn",
+            text: joinText(
+                `Visit must be In Operation before releasing${status ? ` (current status: ${status})` : ""}.`,
+                sentence(detail),
+            ),
+        };
+    }
+
+    /* ---------- outcomes ---------- */
+
+    function describeReleaseNext(result) {
+        const transport = describeTransportFailure(result);
+        if (transport) return transport;
+        const { status, body } = result;
+        if (status === 200 && body && body.released === true) {
+            const container = body.container_number || `order ${body.order_id}`;
+            const queue = body.work_queue ? ` to work queue ${body.work_queue}` : "";
+            return {
+                tone: "ok",
+                text: joinText(`Released ${container}${queue}.`, remainingText(body.remaining_planned)),
+                remaining: body.remaining_planned,
+                changed: true,
+            };
+        }
+        if (status === 200 && body && body.released === false) {
+            if (body.reason === "no_planned_orders") {
+                return { tone: "neutral", text: "No planned discharge orders left to release.", remaining: body.remaining_planned };
+            }
+            return { tone: "neutral", text: joinText("Nothing was released.", sentence(body.detail)), remaining: body.remaining_planned };
+        }
+        if (status === 409 && body) {
+            const outcome = body.reason === "visit_not_in_operation"
+                ? describeNotInOperation(body)
+                : describeRefused(body, { releaseAll: false });
+            return { ...outcome, remaining: body.remaining_planned };
+        }
+        if (status === 200) return { tone: "error", text: "Unexpected answer from MiniTOS (not JSON)." };
+        return describeHttpError(status, body);
+    }
+
+    function describeReleaseAll(result) {
+        const transport = describeTransportFailure(result);
+        if (transport) return transport;
+        const { status, body } = result;
+        if (status === 200 && body && isNumber(body.released_count)) {
+            if (body.released_count === 0) {
+                return { tone: "neutral", text: "All planned orders are already released.", remaining: body.remaining_planned };
+            }
+            return {
+                tone: "ok",
+                text: joinText(
+                    `Scenario running: released ${plural(body.released_count, "planned discharge order", "planned discharge orders")}.`,
+                    remainingText(body.remaining_planned),
+                ),
+                remaining: body.remaining_planned,
+                changed: true,
+            };
+        }
+        if (status === 409 && body) {
+            const outcome = body.reason === "visit_not_in_operation"
+                ? describeNotInOperation(body)
+                : describeRefused(body, { releaseAll: true });
+            return { ...outcome, remaining: body.remaining_planned };
+        }
+        if (status === 200) return { tone: "error", text: "Unexpected answer from MiniTOS (not JSON)." };
+        return describeHttpError(status, body);
+    }
+
+    /* ---------- transport ---------- */
+
+    function readCsrfToken(root, doc) {
+        const input = root && root.querySelector ? root.querySelector('input[name="csrfmiddlewaretoken"]') : null;
+        if (input && input.value) return input.value;
+        const cookie = doc && typeof doc.cookie === "string" ? doc.cookie : "";
+        const match = cookie.split(";").map((part) => part.trim()).find((part) => part.startsWith("csrftoken="));
+        return match ? decodeURIComponent(match.slice("csrftoken=".length)) : "";
+    }
+
+    async function postJson(deps, url, token, payload) {
+        const controller = deps.AbortController ? new deps.AbortController() : null;
+        const timer = controller ? deps.setTimeout(() => controller.abort(), deps.timeoutMs || TIMEOUT_MS) : null;
+        let response;
+        try {
+            response = await deps.fetch(url, {
+                method: "POST",
+                credentials: "same-origin",
+                redirect: "manual",
+                cache: "no-store",
+                headers: {
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "X-CSRFToken": token,
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+                body: JSON.stringify(payload || {}),
+                signal: controller ? controller.signal : undefined,
+            });
+        } catch (error) {
+            return { kind: error && error.name === "AbortError" ? "timeout" : "network" };
+        } finally {
+            if (timer !== null) deps.clearTimeout(timer);
+        }
+        if (response.type === "opaqueredirect" || response.redirected || (response.status >= 300 && response.status < 400)) {
+            return { kind: "login", status: response.status };
+        }
+        let body = null;
+        const type = response.headers && response.headers.get ? (response.headers.get("Content-Type") || "") : "";
+        if (type.includes("application/json")) {
+            try {
+                body = await response.json();
+            } catch (error) {
+                body = null;
+            }
+        }
+        return { kind: "http", status: response.status, body };
+    }
+
+    /* ---------- controller ---------- */
+
+    function createControls(root, deps) {
+        const buttons = Array.from(root.querySelectorAll("[data-dc-action]"));
+        const banner = root.querySelector('[data-dc-role="banner"]');
+        const bannerText = root.querySelector('[data-dc-role="banner-text"]');
+        const reload = root.querySelector('[data-dc-role="reload"]');
+        const remainingEl = root.querySelector('[data-dc-role="remaining"]');
+        const urls = {
+            "release-all": root.getAttribute("data-dc-release-all-url"),
+            "release-next": root.getAttribute("data-dc-release-next-url"),
+        };
+        let busy = false;
+
+        function setBusy(value) {
+            busy = value;
+            buttons.forEach((button) => { button.disabled = value; });
+            root.setAttribute("aria-busy", value ? "true" : "false");
+        }
+
+        function show(outcome) {
+            if (!banner) return;
+            banner.hidden = false;
+            banner.setAttribute("data-dc-tone", outcome.tone);
+            banner.setAttribute("role", outcome.tone === "warn" || outcome.tone === "error" ? "alert" : "status");
+            (bannerText || banner).textContent = outcome.text;
+            if (reload) {
+                reload.hidden = !outcome.changed;
+                if (outcome.changed) reload.setAttribute("href", deps.currentUrl ? deps.currentUrl() : "");
+            }
+            if (remainingEl && isNumber(outcome.remaining)) remainingEl.textContent = String(outcome.remaining);
+        }
+
+        async function run(action) {
+            if (busy || !urls[action]) return null;
+            setBusy(true);
+            show({ tone: "busy", text: action === "release-all" ? "Releasing all planned discharge orders\u2026" : "Releasing the next planned discharge order\u2026" });
+            let outcome;
+            try {
+                const result = await postJson(deps, urls[action], readCsrfToken(root, deps.document), {});
+                outcome = action === "release-all" ? describeReleaseAll(result) : describeReleaseNext(result);
+            } catch (error) {
+                outcome = { tone: "error", text: "Something went wrong in the page script. Nothing changed on this page; try again." };
+            }
+            show(outcome);
+            setBusy(false);
+            if (outcome.changed && deps.dispatch) deps.dispatch(RELEASED_EVENT, { action, remaining: outcome.remaining });
+            return outcome;
+        }
+
+        buttons.forEach((button) => {
+            button.addEventListener("click", (event) => {
+                if (event && event.preventDefault) event.preventDefault();
+                run(button.getAttribute("data-dc-action"));
+            });
+        });
+        setBusy(false);
+        return { run, isBusy: () => busy, show };
+    }
+
+    function autoInit(win, doc) {
+        const start = () => {
+            const roots = doc.querySelectorAll ? doc.querySelectorAll('[data-dc-root="discharge"]') : [];
+            Array.from(roots).forEach((root) => {
+                if (root.getAttribute("data-dc-ready") === "true") return;
+                root.setAttribute("data-dc-ready", "true");
+                createControls(root, {
+                    fetch: win.fetch.bind(win),
+                    setTimeout: win.setTimeout.bind(win),
+                    clearTimeout: win.clearTimeout.bind(win),
+                    AbortController: win.AbortController,
+                    document: doc,
+                    currentUrl: () => win.location.pathname + win.location.search,
+                    dispatch: (name, detail) => doc.dispatchEvent(new win.CustomEvent(name, { detail })),
+                });
+            });
+        };
+        if (doc.readyState === "loading") doc.addEventListener("DOMContentLoaded", start);
+        else start();
+    }
+
+    return {
+        RELEASED_EVENT,
+        TIMEOUT_MS,
+        autoInit,
+        createControls,
+        describeReleaseAll,
+        describeReleaseNext,
+        postJson,
+        readCsrfToken,
+    };
+}));
