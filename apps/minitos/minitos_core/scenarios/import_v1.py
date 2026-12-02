@@ -56,6 +56,11 @@ DEFAULT_SEED = 1
 MAX_CONTAINERS = 5
 
 LOCATION_NAME = 'Test Terminal'
+# D-096: the map shows a real place. The site's location and map origin are Yael's point,
+# Lazaro Cardenas, Mexico, GeoJSON order [longitude, latitude]. Public coordinates only: no
+# operator or company is named. The whole layout is built from this origin (_coordinate).
+MAP_ORIGIN_LONGITUDE = -102.1677284
+MAP_ORIGIN_LATITUDE = 17.9680731
 SITE_CODE = 'test-terminal'
 VISIT_NAME = 'V001'
 OWNER_CODE = 'QZXU'  # Check digits are real ISO 6346.
@@ -413,8 +418,8 @@ def seed(rng=None, containers=1):
     rng = rng or random.Random(DEFAULT_SEED)
     location = Location.objects.create(
         name=LOCATION_NAME, location_type=Location.TL,
-        latitude=17.954711, longitude=-102.162543,
-        map_origin_latitude=17.954711, map_origin_longitude=-102.162543,
+        latitude=MAP_ORIGIN_LATITUDE, longitude=MAP_ORIGIN_LONGITUDE,
+        map_origin_latitude=MAP_ORIGIN_LATITUDE, map_origin_longitude=MAP_ORIGIN_LONGITUDE,
         map_width_m=400, map_height_m=300, timezone='UTC',
     )
     types = _seed_equipment_types()

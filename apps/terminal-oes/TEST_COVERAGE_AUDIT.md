@@ -47,6 +47,57 @@ three days later in wall-clock time gives the same dump; shifting a business tim
 appears literally; masked values still compare set versus unset; the allow-list
 names real fields only.
 
+POL-3 / POL-2 UI (2026-12-02) adds `execution/test_pol3_pol2_console_ui.py` and
+`execution/static/execution/equipment_console_live.test.js` (run in CI with
+`node --test`). The Django tests cover the rendered console: the live-stamp,
+Connection lost, Refresh fallback, row, current-action and map hooks, collapsed
+Raw telemetry, the poll config (live URL, site filter, terminal zone from the
+Site snapshot with a UTC fallback), the inlined script, and that the page works
+before `GET /equipment/live.json` is deployed. The Node tests cover the poller
+(2 s interval, `If-None-Match`, 304, Connection lost on network errors, 500 and
+a redirect to login, 10 s timeout, no overlapping polls, pause while the tab is
+hidden), the in-place updates (list, map items, inspector), the preserved
+selection, override form and Raw telemetry, the current-action pill and details
+for every tag, and that raw status and command fields are never shown.
+
+POL-9 (2026-12-02) adds `execution/test_pol9_drawn_layout.py` and
+`execution/static/execution/equipment_console_layout.test.js` (run in CI with
+`node --test`). The Django tests cover the layout the console embeds from
+`SiteProjection.snapshot_payload` (quay, berth and bollards, yard block and
+piles, road, transfer lanes `QC01-L1` / `BLOCK01-TL` and their positions), that
+only drawable fields reach the page, the `?site_id=` filter, the inlined map
+script, the action-colour legend, and a 200 with no layout when the snapshot is
+missing, empty or malformed. The Node tests use the import_v1 snapshot fixture
+and cover extraction (including junk input), pile cells sized and turned like
+MiniTOS, bounds that fit the terminal (a nearby CHE is included, a far-away one
+is not, CHE-only fallback), the cos(lat) projection keeping real proportions,
+CHE icon classes (STS/QC, RTG, TT, fallback), action colours, hit-testing,
+heading rotation, click-to-select, hover, live redraws that keep the layout and
+the selection, and the HiDPI canvas size. `equipment_console_live.test.js` adds
+the #87 QA bfcache case: after `pagehide` stops polling, a persisted `pageshow`
+restarts it with an immediate poll.
+
+POL-10 / D-096 (2026-12-02) adds the Map toggle (Off / Street / Satellite) under the
+drawn layout. `execution/static/execution/equipment_console_basemap.test.js` covers the
+loader (nothing is requested until a map is chosen; the CSS and script are added once
+with integrity hashes; the promise is cached; a failed or timed-out load is forgotten so
+a click can retry), the toggle state machine with a fake MapLibre (Off by default, Street
+and Satellite switch on one map, going back is instant, quick toggles never create a
+stale map, a saved choice per tab, blocked storage), the offline fallbacks (library
+blocked, WebGL missing, every tile failing, the Street style failing, some tiles failing,
+a timeout), and that the Street and Satellite styles and the MapLibre version equal the
+MiniTOS terminal editor's. `equipment_console_geo.test.js` covers the D-096 origin in the
+published snapshot (the terminal's south-west corner is Yael's point, 400 x 300 m), the
+Web Mercator view against an independent reference of what MapLibre does with a camera
+(including resizes, zoom cap, poles), see-through drawing over a map, the Map toggle wired
+into `createMap` (view and size passed on every redraw, live polls, no-location sites),
+and the two POL-9 QA fixes (a snapshot of only empty shells counts as no layout; the
+no-layout view pads enough that the halo and name of the top CHE never clip, at any zoom).
+`execution/test_pol10_basemap.py` covers the map origin the page embeds, the toolbar, the
+inlined script, and that opening the console requests nothing outside this server. Real
+browser checks (headless Chrome against a local OES server) cover the live MapLibre map:
+alignment with `map.project`, resize, live polls, and offline / blocked CDN or tiles.
+
 Additional cross-process checks:
 
 - `apps/simulator-runner/test_runner.py` verifies no process starts without a
