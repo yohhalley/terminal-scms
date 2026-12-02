@@ -544,9 +544,11 @@ class D077DecisionTests(DemoScreenTestCase):
         self.assertEqual(field_values(s2, 'timezone'), ['Etc/GMT+6', 'Etc/GMT+6'])
         self.assertIn('times in Etc/GMT+6 (terminal local time)', s2)
         panel = self.client.get(reverse('vessel_visit_panel', args=[self.location.pk])).content.decode()
-        # ETA, ETD, Berthed, ATD and the received time each carry the zone.
-        self.assertEqual(field_values(panel, 'timezone'), ['Etc/GMT+6'] * 5)
+        # ETA, Berthed, ATD and the received time each carry the zone; the empty
+        # ETD shows '-' with no zone (POL-6, same rule as POL-8's "- UTC" fix).
+        self.assertEqual(field_values(panel, 'timezone'), ['Etc/GMT+6'] * 4)
         self.assertIn('<b>ETA</b> 2026-11-02 23:00 <span class="zone" data-field="timezone">Etc/GMT+6</span>', panel)
+        self.assertIn('<b>ETD</b> -</div>', panel)
         self.assertIn('times in Etc/GMT+6 (terminal local time)', panel)
 
     def test_container_number_is_one_string(self):

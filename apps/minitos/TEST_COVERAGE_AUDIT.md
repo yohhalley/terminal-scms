@@ -265,6 +265,20 @@ with the zone on every displayed time, the single-string container number, the
 top tier first, then the row nearest the quay per D-079 with the `QUAY_SIDE`
 default), the 48 h lead counted from ETA, the ISO 6346 check-digit warning on S2 and in the
 admin (entry saves with a warning, never rejects), and the seeded FCL weights.
+POL-6 UI (`test_pol6_manual_etd_ui.py`, `static/manual_etd.test.js`, D-097)
+covers the vessel visit panel's ETD cell: "ETD (planned)" / "ETD (calculated)"
+per row, the muted "Calculated:" hint beside a planned ETD in the terminal zone,
+"-" with no zone for an empty ETD, and the editor markup (PATCH url from the
+`carrier-visit-detail` route, CSRF input, no `<form>` so POL-4's live refresh
+keeps polling). The panel reads `etd_is_manual` / `calculated_etd`
+defensively, so it renders on `main` before #84 merges (visit-like objects and
+a descriptor stand in for the fields); the tests that PATCH set / clear / 400
+against the real fields skip until #84 merges. The Node suite covers terminal
+wall time <-> ISO-8601 (Europe/Madrid, both DST changes, a zone with no DST,
+half-hour offsets), the labels and hint, the set / clear PATCH payloads, DRF
+error messages, and the editor flow on a fake cell (CSRF header, in-place update
+from the 200, the 400 message with the input kept, network and non-JSON errors,
+double-submit guard, delegated handlers).
 
 Not yet directly covered:
 
