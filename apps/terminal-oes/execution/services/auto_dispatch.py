@@ -13,15 +13,19 @@ keeps every manual-dispatch rule (``Design/POL-13-sim-check.md`` §5):
 3. Every transfer gets a fresh ``HandoffId`` (a new ``Handoff`` row).
 4. A chained H2 that found RTG01 busy (``no_equipment``) is retried by the
    sweep that RTG01's terminal ``completed`` triggers, so the second truck never
-   waits at the block lane forever.
+   waits at the truck lane forever.
 5. ``Command/ExpiresAtMs`` is stamped when the DCMD is built and queued, in the
    same transaction (no DCMD is built early and sent later).
 
 Sweeps are triggered after commit (``schedule_auto_dispatch``) by: auto mode
 switched on, a released order ingested from MiniTOS, an H1 hand-off that
-transferred (the order is ready for H2, Q18), and any terminal command result
-(the CHE is free again). Never by ``handoff_completed`` on its own (the giver
-QC/RTG is still busy until ``completed``) or by DDATA ``State/IsAvailable``.
+transferred (the order is ready for H2, Q18), any terminal command result (the
+CHE is free again), a hand-off time-out (both CHEs freed by the cancels), the
+session becoming RUNNING (NBIRTH), and a CHE that becomes ready without a job
+result (first valid data, back from stale / fault / maintenance, F2). Never by
+``handoff_completed`` on its own (the giver QC/RTG is still busy until
+``completed``) or by DDATA ``State/IsAvailable`` of a CHE that has a live leg.
+A premature rejection ("equipment not ready") starts no sweep either.
 
 The switch lives on the Site rather than on ``SimulationSession``: the Site
 row matches the pages' ``?site_id=``, survives a simulator stop/start (a new
@@ -34,10 +38,16 @@ runner refuses unknown keys.
 import logging
 from dataclasses import dataclass, field
 
+from datetime import timedelta
+
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.utils import timezone
 
-from execution.models import ExecutionOrder, SimulationSession, SiteProjection
+from execution.models import (
+    DispatchAssignment, ExecutionOrder, SimulationSession, SiteProjection,
+)
 from execution.services import dispatch as dispatch_service
 
 logger = logging.getLogger(__name__)
@@ -69,6 +79,36 @@ def _site_id(site_or_session):
     if isinstance(site_or_session, SimulationSession):
         return site_or_session.site_id
     return int(site_or_session)
+
+
+def equipment_is_ready(equipment, *, now=None):
+    """The ``_eligible_equipment`` gate, read on one CHE row (no query)."""
+    now = now or timezone.now()
+    stale_seconds = int(getattr(settings, "EQUIPMENT_STALE_SECONDS", 60))
+    return bool(
+        equipment.powered_on and equipment.is_available and not equipment.working
+        and not equipment.is_dispatched and not equipment.is_in_maintenance
+        and equipment.device_connected and equipment.data_valid
+        and equipment.last_seen_at is not None
+        and equipment.last_seen_at >= now - timedelta(seconds=stale_seconds)
+    )
+
+
+def schedule_if_equipment_became_ready(equipment, was_ready):
+    """POL-13 / F2: a CHE that was unavailable, stale, faulted, in maintenance or
+    never seen is ready now (first valid data, or back in service).
+
+    Not a CHE that merely finished a job: while OES still has a live leg on it,
+    only its terminal result frees it (``SC`` rule 1; never ``IsAvailable``
+    alone). ``was_ready`` is ``equipment_is_ready`` before the telemetry applied.
+    """
+    if was_ready or not equipment_is_ready(equipment):
+        return
+    if DispatchAssignment.objects.filter(
+        equipment=equipment, operation__status__in=dispatch_service.ACTIVE_OPERATION_STATES,
+    ).exists():
+        return
+    schedule_auto_dispatch(equipment.site_id)
 
 
 def running_session_exists(site_id):

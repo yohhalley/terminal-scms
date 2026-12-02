@@ -15,8 +15,10 @@ from django.db.models import Count, Q
 from django.http import JsonResponse
 from django.views.decorators.http import require_http_methods
 
-from .models import ExecutionOrder, SiteProjection
-from .services.auto_dispatch import auto_dispatch_sweep, running_session_exists
+from .models import EquipmentState, ExecutionOperation, ExecutionOrder, SiteProjection
+from .services.auto_dispatch import (
+    SWEEP_ORDERING, auto_dispatch_sweep, equipment_is_ready, running_session_exists,
+)
 from .services.dispatch import (
     FAILURE_CATEGORY_DISPATCH_REJECTED, failure_category, failure_label,
 )
@@ -90,8 +92,61 @@ def _enabled_from(payload):
     return enabled
 
 
+WAITING_NO_SIMULATION = "no_simulation"
+WAITING_NO_READY_EQUIPMENT = "no_ready_equipment"
+WAITING_EQUIPMENT_BUSY = "equipment_busy"
+STATE_WAITING = "waiting"
+
+
+def _waiting_reason(site, *, remaining, active, simulation_running):
+    """Why auto mode is on, orders are open and nothing is moving, else ``None``.
+
+    * ``no_simulation``: no running, connected simulation session.
+    * ``no_ready_equipment``: running, nothing in flight, and no CHE of the type
+      the next released order needs is ready (not reporting yet, stale, powered
+      off, in maintenance).
+    * ``equipment_busy``: as above, but such a CHE exists and is busy or
+      dispatched (an in-flight job in the simulator that OES has no order for).
+    With a leg in flight, or a ready CHE for the next order (the next sweep
+    dispatches it), auto mode is ``running``.
+    """
+    if not (remaining or active):
+        return None
+    if not simulation_running:
+        return WAITING_NO_SIMULATION
+    if active:
+        return None
+    next_order = (
+        ExecutionOrder.objects.filter(site=site, status=ExecutionOrder.RELEASED)
+        .order_by(*SWEEP_ORDERING).first()
+    )
+    operation = (
+        next_order.operations.filter(status=ExecutionOperation.PLANNED).order_by("sequence").first()
+        if next_order is not None else None
+    )
+    machines = EquipmentState.objects.filter(site=site, powered_on=True, is_in_maintenance=False)
+    if operation is not None and operation.required_equipment_type_id:
+        machines = machines.filter(equipment_type_id=operation.required_equipment_type_id)
+    machines = list(machines)
+    if any(equipment_is_ready(machine) for machine in machines):
+        return None
+    if any(machine.device_connected and (machine.working or machine.is_dispatched)
+           for machine in machines):
+        return WAITING_EQUIPMENT_BUSY
+    return WAITING_NO_READY_EQUIPMENT
+
+
 def auto_dispatch_status(site):
-    """Status counts for the "Running / Idle" display (OES order states)."""
+    """Status counts, ``state`` and ``waiting_reason`` (OES order states).
+
+    ``state``: ``off`` (switch off), ``running`` (a leg is in flight or a ready
+    machine can take the next order), ``waiting`` (on, orders open, nothing
+    moving or dispatchable: ``waiting_reason`` is ``no_simulation``,
+    ``no_ready_equipment`` or ``equipment_busy``; a sweep starts by itself when
+    that changes), ``idle`` (on, no open orders). ``waiting_reason`` is ``null``
+    outside ``waiting``. ``failures[]`` lists failed / cancelled orders and open
+    orders waiting for a retry (``will_retry`` true, "equipment not ready").
+    """
     orders = ExecutionOrder.objects.filter(site=site)
     counts = orders.aggregate(
         remaining=Count("pk", filter=Q(status=ExecutionOrder.RELEASED)),
@@ -100,48 +155,81 @@ def auto_dispatch_status(site):
         failed_total=Count("pk", filter=Q(status=ExecutionOrder.FAILED)),
         cancelled=Count("pk", filter=Q(status=ExecutionOrder.CANCELLED)),
     )
-    failures = [
-        {
+    # Orders that ended failed / cancelled, plus (F1) open orders that have a leg
+    # waiting for a retry after "equipment not ready" (will_retry).
+    items = []
+    retrying_ids = set(
+        ExecutionOperation.objects.filter(
+            order__site=site,
+            order__status__in=[ExecutionOrder.RELEASED, ExecutionOrder.IN_PROGRESS],
+            status=ExecutionOperation.PLANNED,
+        ).exclude(failure_reason="").values_list("order_id", flat=True)
+    )
+    for order in orders.filter(
+        Q(status__in=[ExecutionOrder.FAILED, ExecutionOrder.CANCELLED]) | Q(pk__in=retrying_ids),
+    ).order_by("priority", "tos_order_id", "pk"):
+        reason = order.failure_reason
+        will_retry = order.pk in retrying_ids
+        if will_retry:
+            reason = next(
+                (
+                    operation.failure_reason
+                    for operation in order.operations.order_by("sequence")
+                    if operation.status == ExecutionOperation.PLANNED and operation.failure_reason
+                ),
+                "",
+            )
+        items.append({
             "order_id": order.pk,
             "tos_order_id": order.tos_order_id,
             "container_number": order.container_number or None,
             "status": order.status,
-            "failure_reason": order.failure_reason,
-            "failure_category": failure_category(order.failure_reason),
-            "failure_label": failure_label(order.failure_reason),
-        }
-        for order in orders.filter(
-            status__in=[ExecutionOrder.FAILED, ExecutionOrder.CANCELLED],
-        ).order_by("priority", "tos_order_id", "pk")
-    ]
+            "failure_reason": reason,
+            "failure_category": failure_category(reason),
+            "failure_label": failure_label(reason),
+            "will_retry": will_retry,
+        })
     dispatch_rejected = sum(
-        1 for item in failures
+        1 for item in items
+        if item["failure_category"] == FAILURE_CATEGORY_DISPATCH_REJECTED
+    )
+    failed_rejected = sum(
+        1 for item in items
         if item["status"] == ExecutionOrder.FAILED
         and item["failure_category"] == FAILURE_CATEGORY_DISPATCH_REJECTED
     )
     simulation_running = running_session_exists(site.pk)
-    open_orders = counts["remaining"] + counts["active"]
+    waiting_reason = None
     if not site.auto_dispatch_enabled:
         state = STATE_OFF
-    elif open_orders and simulation_running:
-        state = STATE_RUNNING
     else:
-        state = STATE_IDLE
+        waiting_reason = _waiting_reason(
+            site, remaining=counts["remaining"], active=counts["active"],
+            simulation_running=simulation_running,
+        )
+        if waiting_reason:
+            state = STATE_WAITING
+        elif counts["remaining"] or counts["active"]:
+            state = STATE_RUNNING
+        else:
+            state = STATE_IDLE
     return {
         "site_id": site.pk,
         "site_code": site.code,
         "auto_dispatch_enabled": site.auto_dispatch_enabled,
         "state": state,
+        "waiting_reason": waiting_reason,
         "simulation_running": simulation_running,
         "remaining_orders": counts["remaining"],
         "active_orders": counts["active"],
         "completed_orders": counts["completed"],
-        # D-103(1): equipment failures only; premature DCMD rejections are
-        # counted apart in dispatch_rejected_orders.
-        "failed_orders": counts["failed_total"] - dispatch_rejected,
+        # D-103(1): equipment failures only; "equipment not ready" rejections
+        # are counted apart in dispatch_rejected_orders (orders retrying or
+        # that ended failed with such a reason).
+        "failed_orders": counts["failed_total"] - failed_rejected,
         "dispatch_rejected_orders": dispatch_rejected,
         "cancelled_orders": counts["cancelled"],
-        "failures": failures,
+        "failures": items,
     }
 
 

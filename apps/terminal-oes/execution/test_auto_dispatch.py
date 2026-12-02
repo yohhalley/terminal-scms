@@ -13,6 +13,7 @@ each committed DDATA in the MQTT consumer.
 
 import json
 import uuid
+from datetime import timedelta
 
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -24,9 +25,11 @@ from django.utils import timezone
 
 from .models import (
     EquipmentCommand,
+    EquipmentState,
     ExecutionOperation,
     ExecutionOrder,
     Handoff,
+    OutboxEvent,
     SimulationSession,
     SiteProjection,
 )
@@ -43,12 +46,15 @@ from .services.dispatch import (
     DISPATCH_WAITING_FOR_HANDOFF,
     FAILURE_CATEGORY_DISPATCH_REJECTED,
     FAILURE_CATEGORY_EQUIPMENT,
+    derived_id,
     dispatch_next_operation,
     failure_category,
     failure_label,
 )
 from .services.ingestion import ingest_released_order
-from .test_handoffs import CONTAINER, QC_TYPE, RESULT_NS, RTG_TYPE, TT_TYPE, HandoffTestBase
+from .services.sparkplug_runtime import process_sparkplug_message
+from .sparkplug import encode_payload
+from .test_handoffs import CONTAINER, QC_TYPE, START_EPOCH_MS, RESULT_NS, RTG_TYPE, TT_TYPE, HandoffTestBase
 
 SECOND_CONTAINER = "QZXU7654321"
 URL_NAME = "equipment-auto-dispatch"
@@ -121,14 +127,15 @@ class AutoDispatchTestBase(HandoffTestBase):
         return ExecutionOperation.objects.get(order=order, sequence=sequence)
 
     def leg_command(self, order, sequence):
+        """The latest leg DCMD of the operation (a retry adds a new one)."""
         return EquipmentCommand.objects.filter(
             assignment__operation__order=order, assignment__operation__sequence=sequence,
-        ).exclude(command_type__in=["assign_handoff", "cancel"]).get()
+        ).exclude(command_type__in=["assign_handoff", "cancel"]).order_by("created_at").last()
 
     def assign_command(self, order):
         return EquipmentCommand.objects.filter(
             assignment__operation__order=order, command_type="assign_handoff",
-        ).get()
+        ).order_by("created_at").last()
 
     def counts(self):
         return (
@@ -343,7 +350,8 @@ class AutoDispatchTriggerTests(AutoDispatchTestBase):
         self.assertEqual(body["dispatched_count"], 0)
         self.assertEqual(body["sweep_reason"], DISPATCH_NO_SIMULATION)
         self.assertFalse(body["simulation_running"])
-        self.assertEqual(body["state"], "idle")
+        self.assertEqual(body["state"], "waiting")
+        self.assertEqual(body["waiting_reason"], "no_simulation")
         self.assertFalse(EquipmentCommand.objects.exists())
 
     def test_manual_dispatch_alongside_auto_mode_never_double_dispatches(self):
@@ -386,41 +394,376 @@ class AutoDispatchTriggerTests(AutoDispatchTestBase):
         self.assertEqual(sweep.dispatched_order_ids, [self.box1.pk])
 
 
-class PrematureDispatchClassificationTests(AutoDispatchTestBase):
-    def reject(self, reason):
+class AutoDispatchStallTriggerTests(AutoDispatchTestBase):
+    """F2 / F3: no machine result is coming, so these events must start the sweep."""
+
+    topic = "spBv1.0/ENTERPRISE_A/{}/SCMS_ENTERPRISE_A_SITE_A{}"
+
+    def nbirth(self):
+        with self.captureOnCommitCallbacks(execute=True):
+            process_sparkplug_message(self.topic.format("NBIRTH", ""), encode_payload([
+                {"name": "bdSeq", "type": "Int64", "value": 1},
+                {"name": "Session/Id", "type": "String", "value": str(self.session.pk)},
+                {"name": "Site/Id", "type": "String", "value": str(self.site.source_id)},
+                {"name": "Configuration/Revision", "type": "Int64", "value": 1},
+                {"name": "Configuration/Checksum", "type": "String", "value": "a" * 64},
+                {"name": "Sim/Seed", "type": "Int64", "value": 4242},
+                {"name": "Sim/StartEpochMs", "type": "Int64", "value": START_EPOCH_MS},
+            ], sequence=0))
+
+    def ddata(self, name, seq, *, capture=True, **states):
+        metrics = [
+            {"name": "Session/Id", "type": "String", "value": str(self.session.pk)},
+            {"name": "State/PoweredOn", "type": "Boolean", "value": True},
+            {"name": "State/IsAvailable", "type": "Boolean", "value": True},
+            {"name": "State/Working", "type": "Boolean", "value": False},
+            {"name": "State/IsDispatched", "type": "Boolean", "value": False},
+        ]
+        for key, value in states.items():
+            for metric in metrics:
+                if metric["name"] == key:
+                    metric["value"] = value
+        with self.captureOnCommitCallbacks(execute=capture) as callbacks:
+            process_sparkplug_message(
+                self.topic.format("DDATA", f"/{name}"), encode_payload(metrics, sequence=seq),
+            )
+        return callbacks
+
+    def start_without_simulation(self):
+        SimulationSession.objects.filter(pk=self.session.pk).update(
+            actual_state=SimulationSession.STARTING, node_connected=False,
+        )
+        EquipmentState.objects.filter(site=self.site).update(
+            device_connected=False, data_valid=False,
+        )
+
+    def test_enable_before_the_simulation_is_up_then_it_starts(self):
+        self.start_without_simulation()
+        body = self.enable()
+        self.assertEqual(body["dispatched_count"], 0)
+        self.assertEqual(body["sweep_reason"], DISPATCH_NO_SIMULATION)
+        self.assertEqual((body["state"], body["waiting_reason"]), ("waiting", "no_simulation"))
+
+        # The session becomes RUNNING: a sweep runs, but no machine has reported.
+        self.nbirth()
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.actual_state, SimulationSession.RUNNING)
+        self.assertFalse(EquipmentCommand.objects.exists())
+        status = self.client.get(self.url, {"site_id": self.site.pk}).json()
+        self.assertEqual((status["state"], status["waiting_reason"]), ("waiting", "no_ready_equipment"))
+
+        # Each machine's first valid data may start a sweep; the last one completes the set.
+        for seq, name in enumerate(["QC01", "TT01", "TT02", "RTG01"], start=1):
+            self.ddata(name, seq)
+        qc1 = self.leg_command(self.box1, 1)
+        self.assertEqual(qc1.assignment.equipment, self.qc)
+        self.assertEqual(self.op(self.box1, 2).status, ExecutionOperation.DISPATCHED)
+        status = self.client.get(self.url, {"site_id": self.site.pk}).json()
+        self.assertEqual((status["state"], status["waiting_reason"]), ("running", None))
+
+    def test_session_running_with_auto_mode_off_dispatches_nothing(self):
+        self.start_without_simulation()
+        self.nbirth()
+        for seq, name in enumerate(["QC01", "TT01", "TT02", "RTG01"], start=1):
+            self.ddata(name, seq)
+        self.assertFalse(EquipmentCommand.objects.exists())
+
+    def test_nbirth_schedules_a_sweep_for_the_site(self):
+        self.start_without_simulation()
+        with self.captureOnCommitCallbacks(execute=False) as callbacks:
+            process_sparkplug_message(self.topic.format("NBIRTH", ""), encode_payload([
+                {"name": "bdSeq", "type": "Int64", "value": 1},
+                {"name": "Session/Id", "type": "String", "value": str(self.session.pk)},
+                {"name": "Site/Id", "type": "String", "value": str(self.site.source_id)},
+                {"name": "Configuration/Revision", "type": "Int64", "value": 1},
+                {"name": "Configuration/Checksum", "type": "String", "value": "a" * 64},
+            ], sequence=0))
+        self.assertEqual(len(callbacks), 1)
+
+    def test_a_machine_back_from_maintenance_starts_a_sweep(self):
+        EquipmentState.objects.filter(pk=self.qc.pk).update(is_in_maintenance=True)
+        SiteProjection.objects.filter(pk=self.site.pk).update(auto_dispatch_enabled=True)
+        self.assertEqual(auto_dispatch_sweep(self.site).dispatched_order_ids, [])
+        status = self.client.get(self.url, {"site_id": self.site.pk}).json()
+        self.assertEqual((status["state"], status["waiting_reason"]), ("waiting", "no_ready_equipment"))
+        self.ddata("QC01", 1, **{"State/IsAvailable": True})  # still in maintenance in OES
+        self.assertFalse(EquipmentCommand.objects.exists())
+        EquipmentState.objects.filter(pk=self.qc.pk).update(is_in_maintenance=False, is_available=False)
+        self.ddata("QC01", 2)
+        self.assertEqual(self.leg_command(self.box1, 1).assignment.equipment, self.qc)
+
+    def test_a_stale_machine_reporting_again_starts_a_sweep(self):
+        EquipmentState.objects.filter(site=self.site).update(
+            last_seen_at=timezone.now() - timedelta(minutes=10),
+        )
+        SiteProjection.objects.filter(pk=self.site.pk).update(auto_dispatch_enabled=True)
+        self.assertEqual(auto_dispatch_sweep(self.site).dispatched_order_ids, [])
+        for seq, name in enumerate(["QC01", "TT01", "TT02", "RTG01"], start=1):
+            self.ddata(name, seq)
+        self.assertEqual(self.leg_command(self.box1, 1).assignment.equipment, self.qc)
+
+    def test_telemetry_of_a_machine_with_a_live_leg_starts_no_sweep(self):
         self.enable()
         qc1 = self.leg_command(self.box1, 1)
-        with self.assertLogs("execution.services.dispatch", level="WARNING") as logs:
-            self.committed(qc1, "failed", 0, **{"Command/Result/Reason": reason})
+        self.committed(qc1, "acknowledged", 0)
+        before = self.counts()
+        # The simulator already reports the QC free (e.g. IsDispatched false)
+        # but OES has not seen its terminal result: only that result frees it.
+        EquipmentState.objects.filter(pk=self.qc.pk).update(is_available=False, working=True)
+        callbacks = self.ddata("QC01", 1, capture=False)
+        self.assertEqual(callbacks, [])
+        self.assertEqual(self.counts(), before)
+
+    def test_waiting_reasons(self):
+        SiteProjection.objects.filter(pk=self.site.pk).update(auto_dispatch_enabled=True)
+        EquipmentState.objects.filter(pk=self.qc.pk).update(device_connected=False)
+        status = self.client.get(self.url, {"site_id": self.site.pk}).json()
+        self.assertEqual((status["state"], status["waiting_reason"]), ("waiting", "no_ready_equipment"))
+        EquipmentState.objects.filter(pk=self.qc.pk).update(device_connected=True, working=True)
+        status = self.client.get(self.url, {"site_id": self.site.pk}).json()
+        self.assertEqual((status["state"], status["waiting_reason"]), ("waiting", "equipment_busy"))
+        EquipmentState.objects.filter(pk=self.qc.pk).update(working=False)
+        status = self.client.get(self.url, {"site_id": self.site.pk}).json()
+        self.assertEqual((status["state"], status["waiting_reason"]), ("running", None))
+        SimulationSession.objects.filter(pk=self.session.pk).update(node_connected=False)
+        status = self.client.get(self.url, {"site_id": self.site.pk}).json()
+        self.assertEqual((status["state"], status["waiting_reason"]), ("waiting", "no_simulation"))
+
+    def test_idle_when_nothing_is_left(self):
+        SiteProjection.objects.filter(pk=self.site.pk).update(auto_dispatch_enabled=True)
+        ExecutionOrder.objects.update(status=ExecutionOrder.COMPLETE)
+        status = self.client.get(self.url, {"site_id": self.site.pk}).json()
+        self.assertEqual((status["state"], status["waiting_reason"]), ("idle", None))
+        self.assertEqual(status["completed_orders"], 2)
+
+    def test_handoff_timed_out_sweeps_and_dispatches_the_next_order(self):
+        self.enable()
+        qc1 = self.leg_command(self.box1, 1)
+        tt1 = self.leg_command(self.box1, 2)
+        self.committed(qc1, "acknowledged", 0)
+        self.committed(qc1, "started", 0)
+        self.committed(tt1, "acknowledged", 0)
+        self.committed(tt1, "started", 0)
+        self.committed(qc1, "waiting_for_handoff", 20_000)
+        self.assertFalse(
+            EquipmentCommand.objects.filter(assignment__operation__order=self.box2).exists()
+        )
+        with self.captureOnCommitCallbacks(execute=False) as callbacks:
+            self.result(qc1, "handoff_timed_out", 320_000)
+        self.assertEqual(len(callbacks), 1)
+        self.assertEqual(Handoff.objects.get().status, Handoff.EXCEPTION)
+        # The cancels freed QC01 and the TT without any terminal result; the
+        # sweep that follows the time-out puts the next box on them.
+        for callback in callbacks:
+            callback()
+        self.assertEqual(self.leg_command(self.box2, 1).assignment.equipment, self.qc)
+        self.assertEqual(self.op(self.box2, 2).status, ExecutionOperation.DISPATCHED)
+
+    def test_simulator_failure_stall_sweeps_and_dispatches_the_next_order(self):
+        self.enable()
+        qc1 = self.leg_command(self.box1, 1)
+        tt1 = self.leg_command(self.box1, 2)
+        for command in (qc1, tt1):
+            self.committed(command, "acknowledged", 0)
+            self.committed(command, "started", 0)
+        self.committed(qc1, "waiting_for_handoff", 20_000)
+        self.assertFalse(
+            EquipmentCommand.objects.filter(assignment__operation__order=self.box2).exists()
+        )
+        with self.captureOnCommitCallbacks(execute=False) as callbacks:
+            self.result(qc1, "failed", 320_000, **{"Command/Result/Reason": "SIMULATOR_FAILURE"})
+        self.assertEqual(len(callbacks), 1)
+        self.box1.refresh_from_db()
+        self.assertEqual(self.box1.failure_reason, "SIMULATOR_FAILURE")
+        for callback in callbacks:
+            callback()
+        # The stall freed QC01 and the TT without a further result; the sweep
+        # that follows it puts the next box on them.
+        self.assertEqual(self.leg_command(self.box2, 1).assignment.equipment, self.qc)
+        self.assertEqual(self.op(self.box2, 2).status, ExecutionOperation.DISPATCHED)
+
+    def test_simulator_failure_stall_without_auto_mode_dispatches_nothing(self):
+        dispatch_next_operation(self.box1.pk)
+        qc1 = self.leg_command(self.box1, 1)
+        self.committed(qc1, "acknowledged", 0)
+        self.committed(qc1, "started", 0)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.result(qc1, "failed", 320_000, **{"Command/Result/Reason": "SIMULATOR_FAILURE"})
+        self.assertFalse(
+            EquipmentCommand.objects.filter(assignment__operation__order=self.box2).exists()
+        )
+
+    def test_handoff_timed_out_without_auto_mode_dispatches_nothing(self):
+        dispatch_next_operation(self.box1.pk)
+        qc1 = self.leg_command(self.box1, 1)
+        self.committed(qc1, "acknowledged", 0)
+        self.committed(qc1, "waiting_for_handoff", 20_000)
+        self.committed(qc1, "handoff_timed_out", 320_000)
+        self.assertFalse(
+            EquipmentCommand.objects.filter(assignment__operation__order=self.box2).exists()
+        )
+
+
+class PrematureDispatchClassificationTests(AutoDispatchTestBase):
+    """F1: "equipment not ready" is a retryable dispatch fault, not a failed leg."""
+
+    def assert_rolled_back(self, reason):
+        """Box 1 H1 (QC01 + one TT) is dispatched; the simulator refuses the QC
+        command because QC01 still holds another command."""
+        self.enable()
+        qc1 = self.leg_command(self.box1, 1)
+        tt_cmd = self.leg_command(self.box1, 2)
+        tt = tt_cmd.assignment.equipment
+        self.qc.refresh_from_db()
+        qc_flags = (self.qc.is_dispatched, self.qc.working, self.qc.is_available)
+        events_before = list(
+            OutboxEvent.objects.filter(schema="scms.execution.event.v1")
+            .values_list("event_id", flat=True)
+        )
+        with self.assertLogs("execution.services.handoffs", level="WARNING") as logs, \
+                self.captureOnCommitCallbacks(execute=True) as callbacks:
+            receipt = self.result(qc1, "failed", 0, **{"Command/Result/Reason": reason})
+        self.assertEqual(receipt.status, "applied")
         self.assertIn(DISPATCH_REJECTED_NOT_READY_LABEL, "\n".join(logs.output))
+        # No sweep was scheduled by the rejection.
+        self.assertEqual(callbacks, [])
+
+        # Order is not failed; the QC leg is planned again, and nothing of the
+        # order ever ran, so it is back to released.
+        self.box1.refresh_from_db()
+        self.assertEqual(self.box1.status, ExecutionOrder.RELEASED)
+        self.assertEqual(self.box1.failure_reason, "")
+        self.assertEqual(self.op(self.box1, 1).status, ExecutionOperation.PLANNED)
+        self.assertEqual(self.op(self.box1, 2).status, ExecutionOperation.PLANNED)
+        # No leg_failed (or any new TOS event) for the rejection.
+        events = OutboxEvent.objects.filter(schema="scms.execution.event.v1").exclude(
+            event_id__in=events_before,
+        )
+        self.assertFalse([e.payload["data"]["event"] for e in events])
+        self.assertFalse(
+            OutboxEvent.objects.filter(payload__data__event="leg_failed").exists()
+        )
+        # The busy QC keeps its flags; no second order was put on it.
+        self.qc.refresh_from_db()
+        self.assertEqual(
+            (self.qc.is_dispatched, self.qc.working, self.qc.is_available), qc_flags,
+        )
+        self.assertFalse(
+            EquipmentCommand.objects.filter(
+                assignment__operation__order=self.box2,
+            ).exists()
+        )
+        # The counterpart TT is freed with a cancel DCMD; no pending hand-off.
+        tt.refresh_from_db()
+        self.assertFalse(tt.is_dispatched)
+        self.assertTrue(tt.is_available)
+        tt_cmd.refresh_from_db()
+        self.assertEqual(tt_cmd.status, EquipmentCommand.CANCELLED)
+        self.assertTrue(
+            EquipmentCommand.objects.filter(
+                command_type="cancel", assignment=tt_cmd.assignment,
+            ).exists()
+        )
+        self.assertFalse(Handoff.objects.exists())
         return qc1
 
-    def assert_dispatch_rejected(self, reason):
-        self.reject(reason)
-        operation = self.op(self.box1, 1)
-        self.assertEqual(operation.failure_reason, reason)  # raw code kept (§3.2c)
-        data = ExecutionOperationSerializer(operation).data
-        self.assertEqual(data["failure_category"], FAILURE_CATEGORY_DISPATCH_REJECTED)
-        self.assertEqual(data["failure_label"], "dispatch rejected: equipment not ready")
-        self.box1.refresh_from_db()
-        order_data = ExecutionOrderSerializer(self.box1).data
-        self.assertEqual(order_data["failure_label"], "dispatch rejected: equipment not ready")
+    def test_che_busy_is_retryable_and_cascades_nowhere(self):
+        self.assert_rolled_back("che_busy")
+        # Even an explicit sweep does not hand the busy QC to the next order.
+        self.assertEqual(auto_dispatch_sweep(self.site).dispatched_order_ids, [])
+        self.assertFalse(
+            EquipmentCommand.objects.filter(assignment__operation__order=self.box2).exists()
+        )
+
+    def test_handoff_already_active_is_retryable(self):
+        self.assert_rolled_back("handoff_already_active")
+
+    def test_status_shows_a_retry_not_a_failure(self):
+        self.assert_rolled_back("che_busy")
         status = self.client.get(self.url, {"site_id": self.site.pk}).json()
-        self.assertEqual(status["dispatch_rejected_orders"], 1)
         self.assertEqual(status["failed_orders"], 0)
-        self.assertEqual(status["failures"][0]["failure_category"], "dispatch_rejected")
-        self.assertEqual(status["failures"][0]["failure_reason"], reason)
+        self.assertEqual(status["dispatch_rejected_orders"], 1)
+        self.assertEqual((status["remaining_orders"], status["active_orders"]), (2, 0))
+        item = status["failures"][0]
+        self.assertTrue(item["will_retry"])
+        self.assertEqual(item["status"], "released")
+        self.assertEqual(item["failure_reason"], "che_busy")
+        self.assertEqual(item["failure_category"], "dispatch_rejected")
+        self.assertEqual(item["failure_label"], "dispatch rejected: equipment not ready")
 
-    def test_che_busy_is_a_dispatch_rejection(self):
-        self.assert_dispatch_rejected("che_busy")
+    def test_the_retry_uses_fresh_command_and_handoff_ids(self):
+        qc1 = self.assert_rolled_back("che_busy")
+        old_tt = self.leg_command(self.box1, 2)
+        original_handoff = derived_id(
+            "handoff", self.session.pk, self.box1.tos_order_id,
+            self.op(self.box1, 1).tos_leg_id, self.op(self.box1, 2).tos_leg_id,
+        )
+        # The busy QC's real job ends (its terminal result / telemetry frees it)
+        # and the sweep that follows dispatches the box again.
+        EquipmentState.objects.filter(pk=self.qc.pk).update(is_dispatched=False, is_available=True)
+        sweep = auto_dispatch_sweep(self.site)
+        self.assertEqual(sweep.dispatched_order_ids, [self.box1.pk])
+        new_qc = self.leg_command(self.box1, 1)
+        new_tt = self.leg_command(self.box1, 2)
+        self.assertNotEqual(new_qc.command_id, qc1.command_id)
+        self.assertNotEqual(new_tt.command_id, old_tt.command_id)
+        handoff = Handoff.objects.get()
+        self.assertEqual(handoff.status, Handoff.PENDING)
+        self.assertNotEqual(handoff.handoff_id, original_handoff)
+        self.assertEqual(new_qc.payload["data"]["handoff_id"], str(handoff.handoff_id))
+        self.assertEqual(new_tt.payload["data"]["handoff_id"], str(handoff.handoff_id))
+        self.box1.refresh_from_db()
+        self.assertEqual(self.box1.status, ExecutionOrder.IN_PROGRESS)
+        self.assertEqual(self.op(self.box1, 1).failure_reason, "")
+        self.assertEqual(self.op(self.box1, 1).status, ExecutionOperation.DISPATCHED)
 
-    def test_handoff_already_active_is_a_dispatch_rejection(self):
-        self.assert_dispatch_rejected("handoff_already_active")
+    def test_rejection_of_the_tt_leg_resets_the_qc_too(self):
+        self.enable()
+        qc1 = self.leg_command(self.box1, 1)
+        tt_cmd = self.leg_command(self.box1, 2)
+        self.committed(tt_cmd, "failed", 0, **{"Command/Result/Reason": "che_busy"})
+        self.box1.refresh_from_db()
+        self.assertEqual(self.box1.status, ExecutionOrder.RELEASED)
+        qc1.refresh_from_db()
+        self.assertEqual(qc1.status, EquipmentCommand.CANCELLED)
+        self.assertEqual(self.op(self.box1, 1).status, ExecutionOperation.PLANNED)
+        self.assertFalse(Handoff.objects.exists())
+        self.assertFalse(OutboxEvent.objects.filter(payload__data__event="leg_failed").exists())
 
-    def test_equipment_failure_stays_an_equipment_failure(self):
+    def test_receiver_rejection_on_the_chained_h2_leaves_the_tt_running(self):
+        self.enable()
+        qc1 = self.leg_command(self.box1, 1)
+        tt1 = self.leg_command(self.box1, 2)
+        for command in (qc1, tt1):
+            self.committed(command, "acknowledged", 0)
+            self.committed(command, "started", 0)
+        self.committed(qc1, "handoff_completed", 20_000)
+        h2 = self.assign_command(self.box1)
+        rtg1 = self.leg_command(self.box1, 3)
+        tt = tt1.assignment.equipment
+        self.committed(rtg1, "failed", 20_000, **{"Command/Result/Reason": "che_busy"})
+        self.box1.refresh_from_db()
+        self.assertEqual(self.box1.status, ExecutionOrder.IN_PROGRESS)
+        self.assertEqual(self.op(self.box1, 3).status, ExecutionOperation.PLANNED)
+        # The TT keeps its leg with the container; only the dropped hand-off's
+        # assign_handoff ends in OES, and the pending H2 hand-off is gone.
+        self.assertIn(
+            self.op(self.box1, 2).status,
+            {ExecutionOperation.DISPATCHED, ExecutionOperation.WORKING},
+        )
+        h2.refresh_from_db()
+        self.assertEqual(h2.status, EquipmentCommand.CANCELLED)
+        self.assertFalse(Handoff.objects.filter(status=Handoff.PENDING).exists())
+        self.assertFalse(OutboxEvent.objects.filter(payload__data__event="leg_failed").exists())
+        tt.refresh_from_db()
+        self.assertTrue(tt.is_dispatched)
+
+    def test_equipment_failure_still_fails_the_order(self):
         self.enable()
         qc1 = self.leg_command(self.box1, 1)
         self.committed(qc1, "failed", 0, **{"Command/Result/Reason": "motor_fault"})
+        self.box1.refresh_from_db()
+        self.assertEqual(self.box1.status, ExecutionOrder.FAILED)
         data = ExecutionOperationSerializer(self.op(self.box1, 1)).data
         self.assertEqual(data["failure_category"], FAILURE_CATEGORY_EQUIPMENT)
         self.assertEqual(data["failure_label"], "motor_fault")
@@ -433,6 +776,8 @@ class PrematureDispatchClassificationTests(AutoDispatchTestBase):
         self.assertIsNone(failure_category(""))
         self.assertIsNone(failure_label(None))
         self.assertEqual(failure_label("UNSPECIFIED"), "UNSPECIFIED")
+        serialized = ExecutionOrderSerializer(self.box1).data
+        self.assertIsNone(serialized["failure_category"])
 
 
 class AutoKeyNotInSimulatorEnvironmentTests(AutoDispatchTestBase):
@@ -470,6 +815,7 @@ class AutoDispatchEndpointTests(AutoDispatchTestBase):
             "site_code": "site-a",
             "auto_dispatch_enabled": False,
             "state": "off",
+            "waiting_reason": None,
             "simulation_running": True,
             "remaining_orders": 2,
             "active_orders": 0,

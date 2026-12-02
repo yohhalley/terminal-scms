@@ -657,10 +657,21 @@ def queue_cancel_dcmd(command, *, reason, anchor_sim_ms=None):
 
 
 def _create_handoff(session, order, giver_operation, receiver_operation, giver, receiver):
-    handoff_id = derived_id(
+    parts = [
         "handoff", session.pk, order.tos_order_id,
         giver_operation.tos_leg_id, receiver_operation.tos_leg_id,
-    )
+    ]
+    # POL-13 / F1: a transfer re-dispatched after a premature rejection is a
+    # new transfer and gets a new HandoffId (the rejected attempt's command
+    # rows are kept as FAILED, so the count is the attempt number). Zero for
+    # every transfer that was never rejected, so existing ids are unchanged.
+    attempts = EquipmentCommand.objects.filter(
+        assignment__operation__in=[giver_operation, receiver_operation],
+        status=EquipmentCommand.FAILED,
+    ).count()
+    if attempts:
+        parts.append(f"retry{attempts}")
+    handoff_id = derived_id(*parts)
     return Handoff.objects.create(
         handoff_id=handoff_id,
         simulation_session=session,
@@ -684,6 +695,31 @@ def _transfer_sim_ms(session, giver_operation):
     if session.start_epoch_ms is None:
         return None
     return incoming.transferred_event_ms - session.start_epoch_ms
+
+
+def _assign(operation, equipment):
+    """The operation's assignment for ``equipment``.
+
+    An operation rolled back after a premature rejection keeps its (failed or
+    cancelled) assignment row, because the assignment is one-to-one with the
+    operation; the retry reuses it, with the earlier attempt's commands kept
+    on it as history, and clears the "will retry" marker on the operation.
+    """
+    assignment = DispatchAssignment.objects.filter(operation=operation).first()
+    if assignment is None:
+        return DispatchAssignment.objects.create(operation=operation, equipment=equipment)
+    assignment.equipment = equipment
+    assignment.status = DispatchAssignment.ASSIGNED
+    assignment.accepted_at = None
+    assignment.started_at = None
+    assignment.completed_at = None
+    assignment.failure_reason = ""
+    assignment.failure_detail = ""
+    assignment.save()
+    operation.failure_reason = ""
+    operation.failure_detail = ""
+    operation.save(update_fields=["failure_reason", "failure_detail"])
+    return assignment
 
 
 def _mark_dispatched(order, operation, equipment):
@@ -768,9 +804,7 @@ def dispatch_next_operation(order_id, *, equipment_id=None):
         handoff = _create_handoff(session, order, first, receiver_operation, giver, receiver)
         anchor = _transfer_sim_ms(session, first)
         _issue_assign_handoff(session, order, first, handoff, receiver, anchor_sim_ms=anchor)
-        assignment = DispatchAssignment.objects.create(
-            operation=receiver_operation, equipment=receiver,
-        )
+        assignment = _assign(receiver_operation, receiver)
         _issue_leg_command(
             session, order, receiver_operation, receiver, assignment,
             handoffs=[(handoff, Handoff.RECEIVER, giver)], anchor_sim_ms=anchor,
@@ -796,7 +830,7 @@ def dispatch_next_operation(order_id, *, equipment_id=None):
         receiver = _choose(receiver_operation, session, order, exclude={equipment.pk})
         handoff = _create_handoff(session, order, first, receiver_operation, equipment, receiver)
 
-    assignment = DispatchAssignment.objects.create(operation=first, equipment=equipment)
+    assignment = _assign(first, equipment)
     _issue_leg_command(
         session, order, first, equipment, assignment,
         handoffs=[(handoff, Handoff.GIVER, receiver)] if handoff else (),
@@ -807,9 +841,7 @@ def dispatch_next_operation(order_id, *, equipment_id=None):
         order.save(update_fields=["status", "started_at", "updated_at"])
     _mark_dispatched(order, first, equipment)
     if handoff is not None:
-        receiver_assignment = DispatchAssignment.objects.create(
-            operation=receiver_operation, equipment=receiver,
-        )
+        receiver_assignment = _assign(receiver_operation, receiver)
         _issue_leg_command(
             session, order, receiver_operation, receiver, receiver_assignment,
             handoffs=[(handoff, Handoff.RECEIVER, equipment)],
@@ -926,8 +958,16 @@ def apply_command_event(
     if failed and not reason.strip():
         reason = DEFAULT_FAILURE_REASON
     if failed and is_premature_dispatch_reason(reason):
+        # POL-13 / F1: "equipment not ready" means try again later. The busy
+        # CHE keeps its flags (it is working its real job), no sweep starts
+        # (the next terminal result of that job retries), the order is not
+        # failed and the TOS gets no ``leg_failed``.
+        from execution.services.handoffs import roll_back_premature_dispatch
+
+        if roll_back_premature_dispatch(command, reason=reason, event_ms=event_ms):
+            return command
         logger.warning(
-            "%s (%s) for command %s on %s: the DCMD was sent before the CHE was free.",
+            "%s (%s) for command %s on %s: not retryable (leg already started).",
             DISPATCH_REJECTED_NOT_READY_LABEL, reason.strip(), command.pk, equipment.name,
         )
     if failed and reason.strip() == "SIMULATOR_FAILURE":

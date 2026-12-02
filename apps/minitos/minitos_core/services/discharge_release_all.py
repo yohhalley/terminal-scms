@@ -21,14 +21,16 @@ from minitos_core.services.order_execution import release_order
 
 
 RELEASE_REFUSED = 'release_refused'
+VISIT_NOT_IN_OPERATION = 'visit_not_in_operation'
 
 
 class ReleaseAllRefused(ValidationError):
     """``release_order`` refused one order; the whole release-all rolled back."""
 
-    def __init__(self, message, *, order_id):
+    def __init__(self, message, *, order_id, container_number=None):
         super().__init__(message, code=RELEASE_REFUSED)
         self.order_id = order_id
+        self.container_number = container_number
 
 
 @dataclass
@@ -48,6 +50,14 @@ def visit_discharge_orders(visit):
 
 def planned_discharge_count(visit):
     return visit_discharge_orders(visit).filter(status=Order.PLANNED).count()
+
+
+def _container_number(order_id):
+    """ISO container number of a discharge order (``None`` if it has none)."""
+    order = Order.objects.select_related('container_number').filter(pk=order_id).first()
+    if order is None or order.container_number is None:
+        return None
+    return order.container_number.container_number_id or None
 
 
 @transaction.atomic
@@ -70,8 +80,11 @@ def release_all_planned_discharge(visit):
         try:
             release_order(order_id)
         except ValidationError as error:
+            number = _container_number(order_id)
+            who = f'Container {number} (order {order_id})' if number else f'Order {order_id}'
             raise ReleaseAllRefused(
-                f'Order {order_id}: ' + '; '.join(error.messages), order_id=order_id,
+                f'{who}: ' + '; '.join(error.messages),
+                order_id=order_id, container_number=number,
             ) from error
         released.append(order_id)
     return ReleaseAllResult(

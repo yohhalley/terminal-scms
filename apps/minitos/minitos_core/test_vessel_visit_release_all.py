@@ -1,16 +1,20 @@
 """POL-13 / D-101: session POST that releases a visit's whole discharge ("Run scenario")."""
 
 import json
+import threading
+import time
 from unittest import mock
 
 from django.contrib.auth.models import User
-from django.test import Client, TestCase
+from django.db import connection, connections, transaction
+from django.test import Client, TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 
 from minitos_core.models import (
     CarrierVisit, IntegrationOutbox, Location, Order, OrderRoutePlan,
 )
 from minitos_core.scenarios import import_v1, reset_scenario, run_step
+from minitos_core.services.discharge_release_all import release_all_planned_discharge
 
 RELEASED_SCHEMA = 'scms.order.released.v1'
 
@@ -110,6 +114,12 @@ class VesselVisitReleaseAllTests(TestCase):
         self.assertEqual(body['order_ids'], [])
         self.assertEqual(body['remaining_planned'], self.containers)
         self.assertIn('active route plan', body['detail'])
+        number = blocked.container_number.container_number_id
+        self.assertEqual(body['container_number'], number)
+        self.assertTrue(
+            body['detail'].startswith(f'Container {number} (order {blocked.pk}): '),
+            body['detail'],
+        )
         self.assertEqual(len(self.planned()), self.containers)
         self.assertEqual(self.released_events().count(), 0)
 
@@ -173,15 +183,126 @@ class VesselVisitReleaseAllTests(TestCase):
         )
 
 
-class VesselVisitReleaseAllBeforeInOperationTests(TestCase):
-    def test_no_orders_yet_answers_zero(self):
+class VesselVisitReleaseAllVisitStatusTests(TestCase):
+    def setUp(self):
+        reset_scenario('import_v1', containers=2)
+        run_step('import_v1', 'visit-in-operation')
+        self.location = Location.objects.get(name=import_v1.LOCATION_NAME)
+        self.visit = CarrierVisit.objects.get(name=import_v1.VISIT_NAME, location=self.location)
+        user = User.objects.create_user(username='pol13-status', password='test-password')
+        self.client.force_login(user)
+        self.url = release_all_url(self.location, self.visit)
+
+    def post(self):
+        return self.client.post(self.url, json.dumps({}), content_type='application/json')
+
+    def planned(self):
+        return Order.objects.filter(order_type=Order.MOVE_IN, status=Order.PLANNED).count()
+
+    def test_visit_that_is_not_in_operation_is_409(self):
+        for status in (
+            CarrierVisit.PLANNED, CarrierVisit.ANNOUNCED, CarrierVisit.ARRIVED,
+            CarrierVisit.COMPLETE, CarrierVisit.DEPARTED,
+        ):
+            CarrierVisit.objects.filter(pk=self.visit.pk).update(status=status)
+            response = self.post()
+            self.assertEqual(response.status_code, 409, (status, response.content))
+            body = response.json()
+            self.assertEqual(body['reason'], 'visit_not_in_operation')
+            self.assertEqual(body['visit_status'], status)
+            self.assertEqual(body['released_count'], 0)
+            self.assertEqual(body['order_ids'], [])
+            self.assertEqual(body['remaining_planned'], 2)
+            self.assertIn('In Operation', body['detail'])
+            self.assertEqual(self.planned(), 2)
+        self.assertFalse(IntegrationOutbox.objects.filter(schema=RELEASED_SCHEMA).exists())
+
+    def test_in_operation_visit_releases(self):
+        self.assertEqual(self.visit.status, CarrierVisit.IN_OPERATION)
+        self.assertEqual(self.post().status_code, 200)
+
+    def test_before_in_operation_there_are_no_orders_and_the_visit_is_refused(self):
         reset_scenario('import_v1')
         location = Location.objects.get(name=import_v1.LOCATION_NAME)
         visit = CarrierVisit.objects.get(name=import_v1.VISIT_NAME, location=location)
-        user = User.objects.create_user(username='pol13-early', password='test-password')
-        self.client.force_login(user)
         response = self.client.post(
             release_all_url(location, visit), json.dumps({}), content_type='application/json',
         )
-        self.assertEqual(response.status_code, 200, response.content)
-        self.assertEqual(response.json(), {'released_count': 0, 'order_ids': [], 'remaining_planned': 0})
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertEqual(response.json()['reason'], 'visit_not_in_operation')
+        self.assertEqual(response.json()['remaining_planned'], 0)
+
+
+@skipUnlessDBFeature('has_select_for_update')
+class VesselVisitReleaseAllRaceTests(TransactionTestCase):
+    """Real concurrency on PostgreSQL: two release-all calls never both report the orders.
+
+    The first call keeps its transaction open after releasing; the second one
+    must wait on the order row locks and then find nothing left to release.
+    Without the row lock both would answer the whole list.
+    """
+
+    containers = 3
+
+    def setUp(self):
+        reset_scenario('import_v1', containers=self.containers)
+        run_step('import_v1', 'visit-in-operation')
+        location = Location.objects.get(name=import_v1.LOCATION_NAME)
+        self.visit_pk = CarrierVisit.objects.get(name=import_v1.VISIT_NAME, location=location).pk
+
+    def waiting_on_a_lock(self):
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT pg_stat_clear_snapshot()')
+            cursor.execute(
+                'SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()'
+                " AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()"
+            )
+            return cursor.fetchone()[0]
+
+    def test_second_release_all_waits_and_releases_nothing(self):
+        if connection.vendor != 'postgresql':
+            self.skipTest('needs PostgreSQL row locks to interleave two transactions')
+        results, errors = {}, {}
+        first_released = threading.Event()
+
+        def first():
+            try:
+                with transaction.atomic():
+                    visit = CarrierVisit.objects.get(pk=self.visit_pk)
+                    results['first'] = release_all_planned_discharge(visit).order_ids
+                    first_released.set()
+                    # Hold the locks until the second call is blocked behind them.
+                    deadline = time.monotonic() + 10
+                    while not self.waiting_on_a_lock():
+                        if time.monotonic() > deadline:
+                            raise AssertionError('the second release never waited on a lock')
+                        time.sleep(0.05)
+            except Exception as exc:  # noqa: BLE001 - reported by the assertion below
+                errors['first'] = exc
+                first_released.set()
+            finally:
+                connections.close_all()
+
+        def second():
+            try:
+                first_released.wait(10)
+                visit = CarrierVisit.objects.get(pk=self.visit_pk)
+                results['second'] = release_all_planned_discharge(visit).order_ids
+            except Exception as exc:  # noqa: BLE001
+                errors['second'] = exc
+            finally:
+                connections.close_all()
+
+        threads = [threading.Thread(target=first), threading.Thread(target=second)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertFalse(any(thread.is_alive() for thread in threads), 'a thread hung')
+        self.assertEqual(errors, {}, errors)
+        self.assertEqual(len(results['first']), self.containers)
+        self.assertEqual(results['second'], [])
+        self.assertEqual(
+            IntegrationOutbox.objects.filter(schema=RELEASED_SCHEMA).count(), self.containers,
+        )
+        self.assertFalse(Order.objects.filter(order_type=Order.MOVE_IN, status=Order.PLANNED).exists())

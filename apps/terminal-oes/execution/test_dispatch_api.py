@@ -404,13 +404,13 @@ class GodotFailureCodeTests(DispatchNextApiTestBase):
     def test_known_code_without_detail_omits_detail(self):
         self.assertEqual(self.post(self.order.pk).status_code, 201)
         qc_cmd = self.command_for(self.qc)
-        receipt = self.result(qc_cmd, "failed", 0, **{"Command/Result/Reason": "che_busy"})
+        receipt = self.result(qc_cmd, "failed", 0, **{"Command/Result/Reason": "che_not_executable"})
         self.assertEqual(receipt.status, CommandResultReceipt.APPLIED)
         operation = self.order.operations.get(sequence=1)
-        self.assertEqual(operation.failure_reason, "che_busy")
+        self.assertEqual(operation.failure_reason, "che_not_executable")
         self.assertEqual(operation.failure_detail, "")
         failed = OutboxEvent.objects.get(payload__data__event="leg_failed")
-        self.assertEqual(failed.payload["data"]["reason"], "che_busy")
+        self.assertEqual(failed.payload["data"]["reason"], "che_not_executable")
         self.assertNotIn("detail", failed.payload["data"])
 
     def test_null_or_blank_detail_is_empty_and_left_out_of_leg_failed(self):
@@ -422,7 +422,7 @@ class GodotFailureCodeTests(DispatchNextApiTestBase):
                 self.assertEqual(self.post(order.pk).status_code, 201)
                 qc_cmd = self.command_for(self.qc)
                 receipt = self.result(qc_cmd, "failed", 0, **{
-                    "Command/Result/Reason": "che_busy", "Command/Result/Detail": value,
+                    "Command/Result/Reason": "che_not_executable", "Command/Result/Detail": value,
                 })
                 self.assertEqual(receipt.status, CommandResultReceipt.APPLIED)
                 operation = order.operations.get(sequence=1)
@@ -436,7 +436,7 @@ class GodotFailureCodeTests(DispatchNextApiTestBase):
         self.assertEqual(self.post(self.order.pk).status_code, 201)
         qc_cmd = self.command_for(self.qc)
         self.result(qc_cmd, "failed", 0, **{
-            "Command/Result/Reason": "che_busy", "Command/Result/Detail": "  crane fault \n",
+            "Command/Result/Reason": "che_not_executable", "Command/Result/Detail": "  crane fault \n",
         })
         self.assertEqual(self.order.operations.get(sequence=1).failure_detail, "crane fault")
         failed = OutboxEvent.objects.get(payload__data__event="leg_failed")
@@ -552,7 +552,7 @@ class FailedResultContainerMismatchTests(DispatchNextApiTestBase):
         self.assertEqual(self.post(self.order.pk).status_code, 201)
         qc_cmd = self.command_for(self.qc)
         self.result(qc_cmd, "failed", 0, **{
-            "Command/Result/Reason": "che_busy",
+            "Command/Result/Reason": "che_not_executable",
             "Command/Result/ContainerNumber": "TGHU0000000",
         })
         self.assertEqual(
