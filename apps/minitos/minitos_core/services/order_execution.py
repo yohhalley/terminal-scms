@@ -19,7 +19,11 @@ from minitos_core.models import (
 from minitos_core.services.layout import resolved_interface_point
 from minitos_core.services.reset_epoch import stamp as stamp_reset_epoch
 from minitos_core.services.site_sync import ensure_site_for_location
-from minitos_core.services.yard_planning import release_reserved_slot, reserved_slot_for_order
+from minitos_core.services.yard_planning import (
+    CLOSED_ORDER_STATUSES,
+    release_reserved_slot,
+    reserved_slot_for_order,
+)
 
 
 EXECUTION_EVENTS = {
@@ -498,8 +502,13 @@ def apply_execution_event(
     occurred_at = _event_time(occurred_at)
     order = Order.objects.select_for_update().get(pk=order_id)
     _check_container_identity(order, details)
+    # S-1: a replay or late ending event on an already-closed order must not
+    # release. The first event already did the right thing, and the slot may
+    # since have been reserved for another order.
     release_slot = (
-        event in SLOT_RELEASING_EVENTS and _box_position_past_quay_crane(order) is None
+        event in SLOT_RELEASING_EVENTS
+        and order.status not in CLOSED_ORDER_STATUSES
+        and _box_position_past_quay_crane(order) is None
     )
     terminal_id = order.work_queue.location_id
     leg = None
@@ -674,7 +683,8 @@ def apply_execution_event(
     # gets here before the pickup (see _check_cancel_allowed). No event gets a
     # special case: handoff_exception, leg_failed and order_failed all use the
     # same test. A relocation that lands on the planned slot leaves it occupied
-    # (release is then a no-op).
+    # (release is then a no-op). Already-closed orders are excluded above so a
+    # replay cannot clear a slot that planning has since given to someone else.
     if release_slot:
         release_reserved_slot(order)
 

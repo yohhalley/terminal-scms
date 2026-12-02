@@ -55,7 +55,9 @@ Releasing a reservation (D-047 / D-063, ``release_reserved_slot``)
     the caller releases: only while the box has not left the quay crane (see
     ``order_execution``); after the TT pickup the slot stays reserved. An
     already-dropped container keeps the slot as occupied. The helper is
-    idempotent (a second cancel is a no-op) and locks the ``Position`` with
+    idempotent (a second cancel is a no-op), does not clear ``is_reserved``
+    when another open order already ends on the slot (so a replay cannot
+    steal a re-planned reservation), and locks the ``Position`` with
     ``select_for_update``, the same way discharge planning locks the free list.
 
 How seeding works (``slot_rng``)
@@ -331,7 +333,9 @@ def release_reserved_slot(order):
     so a concurrent planning run cannot draw the slot until this transaction
     commits (or rolls back). No-op when the order has no yard destination,
     the slot is already unreserved, or the slot already holds a container
-    (the drop has happened; the slot stays occupied). Logs at INFO with the
+    (the drop has happened; the slot stays occupied), or another open
+    order already ends on the slot (a replay must not clear a reservation
+    planning has since given to someone else). Logs at INFO with the
     order id and the slot code only when the flag actually changes.
     """
     slot = reserved_slot_for_order(order)
@@ -348,6 +352,18 @@ def release_reserved_slot(order):
     if locked.container_visit_id is not None or locked.is_occupied:
         return locked
     if not locked.is_reserved:
+        return locked
+    held_by_other = (
+        Order.objects.filter(to_position__stack_position=locked)
+        .exclude(pk=order.pk)
+        .exclude(status__in=CLOSED_ORDER_STATUSES)
+        .exists()
+        or Order.objects.filter(order_legs__end_position__stack_position=locked)
+        .exclude(pk=order.pk)
+        .exclude(status__in=CLOSED_ORDER_STATUSES)
+        .exists()
+    )
+    if held_by_other:
         return locked
     locked.is_reserved = False
     locked.save(update_fields=['is_reserved'])

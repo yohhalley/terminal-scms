@@ -194,6 +194,32 @@ class SlotReleaseTests(DischargePlanningTestBase):
         self.assertEqual(order.status, Order.CANCELLED)
         self.assertIn(slot.pk, self.free_pks(slot))
 
+    def test_replayed_cancel_after_replan_does_not_clear_the_new_orders_reservation(self):
+        """S-1: a late/replayed cancel must not clear a slot re-planned for another order."""
+        order = self.orders[0]
+        slot = self.slot_for(order)
+        self.cancel(order)
+        slot.refresh_from_db()
+        self.assertFalse(slot.is_reserved)
+
+        block_slots().exclude(pk=slot.pk).update(is_reserved=True)
+        planned = plan_visit_discharge(self.visit)
+        created = [item for item in planned if item.created]
+        self.assertEqual(len(created), 1)
+        new_order = created[0].order
+        self.assertNotEqual(new_order.pk, order.pk)
+        slot.refresh_from_db()
+        self.assertEqual(new_order.to_position.stack_position.pk, slot.pk)
+        self.assertTrue(slot.is_reserved)
+
+        self.cancel(order)
+        slot.refresh_from_db()
+        new_order.refresh_from_db()
+        self.assertTrue(slot.is_reserved)
+        self.assertNotIn(new_order.status, yard_planning.CLOSED_ORDER_STATUSES)
+        self.assertIsNone(slot.container_visit_id)
+        self.assertNotIn(slot.pk, self.free_pks(slot))
+
     def test_freed_slot_is_chosen_again_and_stacking_stays_ground_first(self):
         order = self.orders[0]
         slot = self.slot_for(order)
@@ -430,6 +456,36 @@ class SlotReleaseTests(DischargePlanningTestBase):
             order.pk, 'handoff_exception',
             details={'reason': 'SIMULATOR_FAILURE', 'destination_position_id': elsewhere.pk},
         )
+        reserved.refresh_from_db()
+        elsewhere.refresh_from_db()
+        order.refresh_from_db()
+        self.assertEqual(order.status, Order.COMPLETE)
+        self.assertEqual(elsewhere.container_visit_id, order.container_number_id)
+        self.assertTrue(reserved.is_reserved)
+        self.assertIsNone(reserved.container_visit_id)
+        self.assertNotIn(reserved.pk, self.free_pks(reserved))
+
+    def test_replayed_handoff_exception_after_tt_pickup_keeps_the_planned_slot(self):
+        """S-1: a replay after the N15 relocation must not release the kept slot."""
+        order = self.orders[0]
+        reserved = self.slot_for(order)
+        self.transfer_to_tt(order)
+        elsewhere = (
+            block_slots()
+            .exclude(pk=reserved.pk)
+            .filter(is_reserved=False, container_visit__isnull=True, pile__allows_20=True)
+            .first()
+        )
+        self.assertIsNotNone(elsewhere)
+        details = {
+            'reason': 'SIMULATOR_FAILURE',
+            'destination_position_id': elsewhere.pk,
+        }
+        apply_execution_event(order.pk, 'handoff_exception', details=details)
+        reserved.refresh_from_db()
+        self.assertTrue(reserved.is_reserved)
+
+        apply_execution_event(order.pk, 'handoff_exception', details=details)
         reserved.refresh_from_db()
         elsewhere.refresh_from_db()
         order.refresh_from_db()
