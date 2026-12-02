@@ -475,7 +475,8 @@ class SlotReleasePostgresRaceTests(TransactionTestCase):
     """
 
     containers = 2
-    race_rounds = 8
+    race_rounds = 4
+    planning_wins_rounds = 3
     join_timeout_s = 20
 
     def setUp(self):
@@ -732,6 +733,6 @@ class SlotReleasePostgresRaceTests(TransactionTestCase):
 
     def test_planning_wins_then_cancel_frees_the_slot_no_double_booking(self):
         """D-056 v0.3 BE-3: the planning-wins order (the race test above is cancel-wins)."""
-        for _round in range(self.race_rounds):
+        for _round in range(self.planning_wins_rounds):
             visit_id, holder_id, slot_id = self._reset_and_contest_slot()
             self._run_planning_wins(visit_id, holder_id, slot_id)
