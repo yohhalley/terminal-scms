@@ -2,7 +2,7 @@ from django.db import models
 from django.core.validators import MaxValueValidator, MinValueValidator, RegexValidator
 from django.db.models import Q
 from django.db.models.signals import post_save
-from django.utils import timezone
+from django.utils import timezone as django_timezone
 from django.core.exceptions import ValidationError
 from datetime import timedelta
 from decimal import Decimal, ROUND_CEILING
@@ -283,7 +283,7 @@ class ContainerVisit(models.Model):
         if stored is not None and stored[0] in self.DEPARTED_STATUSES and stored[1] is not None:
             self.departed_at = stored[1]
         else:
-            self.departed_at = timezone.now()
+            self.departed_at = django_timezone.now()
 
     def get_status_display(self):
         # D-032: display-label only. The stored enum value stays Preadvised
