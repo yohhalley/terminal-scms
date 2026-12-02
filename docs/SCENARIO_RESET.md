@@ -162,7 +162,8 @@ If `simulation_stop` times out, check `make logs-runner`; as a last resort run
   and `BLOCK01-TL`, both joined to the road (TCL-010c; positions `QC01-L1.01`
   and `BLOCK01-TL.01`, `BLOCK01-TL.02`).
 - CHEs `QC01` (STS), `TT01`, `TT02` (TT), `RTG01` (RTG), all powered on,
-  available and not dispatched (spec K3); work queue `QC01-WQ`. OES marks them
+  available and not dispatched (spec K3); work queue `QC01-WQ` (D-098: it belongs
+  to crane `QC01` and vessel visit `V001`). OES marks them
   available after each CHE's DBIRTH.
 - Vessel visit `V001` (Arrived), and 1 (up to 5) pre-advised import container(s)
   owned by `QZXU` with a valid ISO 6346 check digit, all 20' (`22G1`), in vessel

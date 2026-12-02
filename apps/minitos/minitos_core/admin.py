@@ -41,7 +41,6 @@ admin.site.register(RouteNode)
 admin.site.register(RouteEdge)
 admin.site.register(RouteEdgeRequirement)
 admin.site.register(LayoutPreset)
-admin.site.register(WorkQueue)
 admin.site.register(OrderLeg)
 admin.site.register(OrderRoutePlan)
 admin.site.register(OrderLegRouteEdge)
@@ -126,6 +125,16 @@ class ContainerVisitAdmin(VesselSlotColumnMixin, admin.ModelAdmin):
     def check_digit(self, obj):
         # D-077: a wrong ISO 6346 check digit only warns, never rejects.
         return demo_display.check_digit_warning(obj.container_number_id) or ''
+
+
+@admin.register(WorkQueue)
+class WorkQueueAdmin(admin.ModelAdmin):
+    # D-098 (POL-11): one queue per crane (QC) per vessel visit.
+    list_display = ('name', 'is_active', 'crane', 'carrier_visit', 'location')
+    list_select_related = ('crane', 'carrier_visit', 'location')
+    list_filter = ('is_active', 'location')
+    search_fields = ('name', 'description', 'crane__name', 'carrier_visit__name')
+    raw_id_fields = ('crane', 'carrier_visit')
 
 
 @admin.register(Order)
