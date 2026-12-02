@@ -4,9 +4,12 @@ S2: the read-only discharge list at
 ``/terminals/<id>/vessel-visits/<visit_id>/discharge-list/``, linked from the
 vessel visit panel. S3: ISO number and vessel slot columns on the MiniTOS
 admin changelists, and the received time on the CarrierVisit changelist.
-Placeholders (board 7 card, waiting on Yael) live in ``demo_display.py`` and
-``scenarios/import_v1.py::DISCHARGE_LIST_LEAD_TIME``. QA's AC1.6 acceptance
-test comes separately.
+The display rules Yael decided on the board-7 demo-screens card (D-077,
+22 Nov 2026; see ``D077DecisionTests`` and ``D077SeedWeightTests``) live in
+``demo_display.py`` and ``scenarios/import_v1.py::DISCHARGE_LIST_LEAD_TIME``.
+POL-8 adds the UTC offset to every zone label and drops the label on a missing
+time (``test_pol8_nav_time_labels.py``). QA's AC1.6 acceptance test comes
+separately.
 """
 
 import re
@@ -159,7 +162,7 @@ class DischargeListPageTests(DemoScreenTestCase):
         self.location.save()
         html = self.client.get(list_url(self.location, self.visit)).content.decode()
         self.assertEqual(field_values(html, 'discharge-list-received'), ['2026-11-01 00:00'])
-        self.assertEqual(field_values(html, 'timezone'), ['Etc/GMT+6'] * 2)
+        self.assertEqual(field_values(html, 'timezone'), ['Etc/GMT+6 (UTC-06:00)'] * 2)
         self.assertEqual(field_values(html, 'ata'), ['2026-11-03 00:00'])
         self.assertIn('times in Etc/GMT+6', html)
         self.assertIn('Berthed', html)
@@ -327,10 +330,10 @@ class PlaceholderConstantTests(TestCase):
         location = Location(name='x', timezone='Etc/GMT+6')
         value = datetime(2026, 10, 23, 0, 0, tzinfo=UTC)
         self.assertEqual(
-            demo_display.format_local_time(value, location, with_zone=True), '2026-10-22 18:00 Etc/GMT+6',
+            demo_display.format_local_time(value, location, with_zone=True), '2026-10-22 18:00 Etc/GMT+6 (UTC-06:00)',
         )
         with mock.patch.object(demo_display, 'TIME_DISPLAY_ZONE', 'UTC'):
-            self.assertEqual(demo_display.format_local_time(value, location, with_zone=True), '2026-10-23 00:00 UTC')
+            self.assertEqual(demo_display.format_local_time(value, location, with_zone=True), '2026-10-23 00:00 UTC+00:00')
         with mock.patch.object(demo_display, 'MISSING_VALUE', 'n/a'):
             self.assertEqual(demo_display.format_vessel_slot(None), 'n/a')
 
@@ -434,9 +437,9 @@ class AdminChangelistTests(DemoScreenTestCase):
         self.location.timezone = 'Etc/GMT+6'
         self.location.save()
         html = self.client.get(reverse('admin:minitos_core_carriervisit_changelist')).content.decode()
-        self.assertIn('<td class="field-discharge_list_received">2026-11-01 00:00 Etc/GMT+6</td>', html)
+        self.assertIn('<td class="field-discharge_list_received">2026-11-01 00:00 Etc/GMT+6 (UTC-06:00)</td>', html)
         # QA review of #54, S2: ata in the same display zone and format.
-        self.assertIn('<td class="field-ata_display">2026-11-03 00:00 Etc/GMT+6</td>', html)
+        self.assertIn('<td class="field-ata_display">2026-11-03 00:00 Etc/GMT+6 (UTC-06:00)</td>', html)
         self.assertIn('Berthed (ATA)', html)
         self.assertNotIn('field-ata"', html)
 
@@ -480,7 +483,7 @@ class SeededDischargeListTests(TestCase):
         self.assertEqual(field_values(html, 'vessel-slot'), ['330682'])
         # 2026-10-25 00:00 UTC - 48 h, in the seed's terminal zone UTC (D-089).
         self.assertEqual(field_values(html, 'discharge-list-received'), ['2026-10-23 00:00'])
-        self.assertEqual(field_values(html, 'timezone'), ['UTC'] * 2)
+        self.assertEqual(field_values(html, 'timezone'), ['UTC+00:00'] * 2)
         self.assertEqual(field_values(html, 'order-status'), ['-'])
         self.assertEqual(field_values(html, 'planned-yard-slot'), ['-'])
         seeded_slot = OperationalPosition.objects.get(position_kind=OperationalPosition.VESSEL_SLOT)
@@ -541,12 +544,15 @@ class D077DecisionTests(DemoScreenTestCase):
         self.visit.save()
         s2 = self.s2()
         self.assertEqual(field_values(s2, 'discharge-list-received'), ['2026-11-01 00:00'])
-        self.assertEqual(field_values(s2, 'timezone'), ['Etc/GMT+6', 'Etc/GMT+6'])
+        self.assertEqual(field_values(s2, 'timezone'), ['Etc/GMT+6 (UTC-06:00)', 'Etc/GMT+6 (UTC-06:00)'])
         self.assertIn('times in Etc/GMT+6 (terminal local time)', s2)
         panel = self.client.get(reverse('vessel_visit_panel', args=[self.location.pk])).content.decode()
-        # ETA, ETD, Berthed, ATD and the received time each carry the zone.
-        self.assertEqual(field_values(panel, 'timezone'), ['Etc/GMT+6'] * 5)
-        self.assertIn('<b>ETA</b> 2026-11-02 23:00 <span class="zone" data-field="timezone">Etc/GMT+6</span>', panel)
+        # ETA, Berthed and the received time each carry the zone; the empty
+        # ETD and ATD show '-' with no zone (POL-8 "- UTC" fix).
+        self.assertEqual(field_values(panel, 'timezone'), ['Etc/GMT+6 (UTC-06:00)'] * 3)
+        self.assertIn('<b>ETA</b> 2026-11-02 23:00 <span class="zone" data-field="timezone">Etc/GMT+6 (UTC-06:00)</span>', panel)
+        self.assertIn('<b>ETD</b> -</div>', panel)
+        self.assertIn('<span data-field="atd">-</span></div>', panel)
         self.assertIn('times in Etc/GMT+6 (terminal local time)', panel)
 
     def test_container_number_is_one_string(self):

@@ -144,6 +144,20 @@ file preserves active commands and recent CHE state across process restart.
   - Why a lane code: Godot's RTG block check (D-011, `rtg_block_mismatch`)
     takes the block from a code that ends in `-TL` (`BLOCK01-TL` ->
     `BLOCK01`). A position code would switch the check off.
+  - **Only the RTG receiver leg uses it.** Godot runs the block check only on
+    the RTG's `execute_order_leg` (receiver). It ignores the code on the QC
+    `qc_discharge`, the TT `execute_order_leg` and the TT `assign_handoff`;
+    there it is only echoed back as `Work/TransferPositionCode` on results,
+    which OES ignores. A QC lane code (`QC01-L1`) never yields a block.
+  - **`-TL` is a contract rule, not a naming habit.** The block a lane serves
+    is the code minus a trailing `-TL`; nothing else links the lane to the
+    block. A block truck lane named any other way silently switches the RTG
+    check off (it fails open, never rejects).
+  - **Before 0051 (BL-53a).** An OES whose Site projection synced before
+    migration 0051 still holds the old lane codes (`BLOCK01.TL`, `QC01.LANE`)
+    until the next publish. OES then sends `BLOCK01.TL`, which does not end in
+    `-TL`, so the RTG block check is skipped: it fails open, with no false
+    `rtg_block_mismatch`. A new publish or `make scenario-reset` restores it.
 - **Start-up (bootstrap) CHE field `block_code` (BL-53c).** The OES simulation
   bootstrap (`scms.oes.simulation-bootstrap.v1`, fetched by Godot at session
   start) sets `equipment_state[].block_code` (String) for a CHE whose MiniTOS
