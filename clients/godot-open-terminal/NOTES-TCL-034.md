@@ -8,7 +8,10 @@
 > (default true) is back; when off, the stall clock is the backstop (D-060).
 > A no-show is reported again every period while the CHE keeps waiting
 > (D-059). `ContractVersion` is `tcl-002.4`. The values below that say
-> otherwise are historical.
+> otherwise are historical. D-056 CT-1 documents `tcl-002.5` ("Godot
+> applies D-056 skips") in `apps/terminal-oes/docs/UNS_CONTRACT.md` and
+> `contracts/sparkplug/tcl-002.5-skip.json`; Godot still publishes
+> `tcl-002.4` until GD-1.
 
 Implements the Godot side of the TCL-011 hand-off design (§6.1 to §6.3) and D-027
 (every CHE has the same failure logic; the time-out is a user parameter at
@@ -77,6 +80,19 @@ After `LegStallTimeoutS` of running sim time the leg is reported as `failed`,
 reason `SIMULATOR_FAILURE`, detail `no progress on <CHE> within N s`. The CHE
 is then idle and free, because OES treats `failed` as terminal.
 
+Under `tcl-002.5` (D-056, contract in CT-1; Godot behaviour in GD-1/GD-2), a
+stuck wait or a stall in a motion/work phase is skipped instead: the box is
+handed to the next machine as if the step had completed, every result of the
+skip carries the optional skip metrics in `UNS_CONTRACT.md` (including
+`StuckSinceMs` and the same `SkipId`), and Godot does not send
+`handoff_timed_out` or the stall `failed`. A synthetic `arrived_at_source`
+or `arrived_at_destination` must not be followed by `waiting_for_handoff`
+(E7). `SkipWait` (`W1`–`W4`, `STALL`) is informational and is not part of
+`SkipId` (E6). If the skip does not apply, today's outputs stay exactly as
+above (both switch states). `SkippedStep` is the closed list
+`tt_drive_to_source`, `qc_cycle` (QC discharge cycle, never `qc_hold`),
+`rtg_positioning`, `tt_drive_to_destination`, `rtg_drop`.
+
 The retired `SIMULATOR_RTG_NO_SHOW_TIMEOUT_ENABLED` only triggers a deprecation
 warning (louder when it is off); it is no longer allowlisted.
 
@@ -123,6 +139,12 @@ that break the margin are logged as warnings and are not rejected.
 * QA: the built-in holds are now `realistic` (QC 90 to 120 s, RTG 60 to 120 s);
   tests and CI run `fast` (2 to 5 s). The old 10 to 30 s holds are gone. Survey
   cases that assume [10, 30] need explicit hold keys.
+* D-056 skip-step: the UNS contract, schemas and goldens for `tcl-002.5`
+  (result metrics, `step_skipped`, F2 fields, `Sim/FaultInject`, E6–E8)
+  land in CT-1. Godot applies the W1–W4 and stall skips in GD-1/GD-2;
+  `CONTRACT_VERSION` stays `tcl-002.4` until then. OES and MiniTOS apply
+  the results in BE-0/BE-1/BE-2 (separate PRs). Until those land, the
+  002.4 `handoff_timed_out` / stall `failed` path above is unchanged.
 
 ## Tests
 

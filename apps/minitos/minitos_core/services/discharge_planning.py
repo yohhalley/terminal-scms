@@ -185,13 +185,18 @@ def vessel_slot_discharge_key(slot, side_alongside=DEFAULT_SIDE_ALONGSIDE):
 
 def _preferred_vessel_slot(slots):
     """One vessel slot from ``slots``, preferring a row with real stowage
-    (``_slot_bay_row_tier``); lowest pk wins a tie. Used by both the
-    discharge sort and the order origin (BL-66b S2)."""
+    (``_slot_bay_row_tier``). Used by both the discharge sort and the order
+    origin (BL-66b S2).
+
+    Among equals the lowest slot ``code`` wins (BL-66c): a readable, stable
+    rule that does not depend on insertion order. ``code`` is unique per
+    layout version; pk only breaks a tie across layout versions.
+    """
     slots = list(slots)
     if not slots:
         return None
     with_stowage = [slot for slot in slots if _slot_bay_row_tier(slot) is not None]
-    return min(with_stowage or slots, key=lambda slot: slot.pk)
+    return min(with_stowage or slots, key=lambda slot: (slot.code or '', slot.pk))
 
 
 def _vessel_slots_for_ids(layout, container_visit_ids):
@@ -201,7 +206,7 @@ def _vessel_slots_for_ids(layout, container_visit_ids):
     slots = OperationalPosition.objects.filter(
         layout_version=layout, position_kind=OperationalPosition.VESSEL_SLOT,
         logical_address__container_visit_id__in=list(container_visit_ids),
-    )
+    ).order_by('code', 'pk')
     grouped = {}
     for slot in slots:
         grouped.setdefault(_slot_address(slot).get('container_visit_id'), []).append(slot)

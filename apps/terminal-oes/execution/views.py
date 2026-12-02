@@ -6,10 +6,10 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import connection, models
-from django.http import JsonResponse
+from django.http import HttpResponseNotModified, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_GET, require_POST
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -37,6 +37,7 @@ from .serializers import (
 )
 from .scenarios import next_dispatchable_order
 from .services.dispatch import (
+    CANCEL_REFUSED_IN_TRANSIT,
     DISPATCH_EQUIPMENT_INVALID,
     DISPATCH_IN_FLIGHT_CODES,
     DISPATCH_INVALID_REQUEST,
@@ -47,6 +48,7 @@ from .services.dispatch import (
     live_leg_session_running,
     order_has_live_leg,
 )
+from .services.live_equipment import build_live_equipment_payload, if_none_match
 from .services.simulations import (
     bootstrap_document,
     claim_next_session,
@@ -135,6 +137,29 @@ def equipment_console(request):
         "site_id": site_id,
         "site_options": site_options,
     })
+
+
+@login_required
+@require_GET
+def equipment_live(request):
+    """POL-1: JSON snapshot of the CHE fleet for the equipment console poll."""
+    site_id = request.GET.get("site_id", "").strip()
+    if site_id:
+        try:
+            site_id = int(site_id)
+        except (TypeError, ValueError):
+            return JsonResponse(
+                {"error": "site_id must be a number."},
+                status=400,
+            )
+    payload, etag = build_live_equipment_payload(site_id=site_id or None)
+    if if_none_match(request, etag):
+        response = HttpResponseNotModified()
+    else:
+        response = JsonResponse(payload)
+    response["ETag"] = etag
+    response["Cache-Control"] = "private, no-cache"
+    return response
 
 
 @login_required
@@ -595,5 +620,11 @@ class EquipmentCommandViewSet(
                 notify_che=True,
             )
         except DjangoValidationError as exc:
+            if getattr(exc, "code", None) == CANCEL_REFUSED_IN_TRANSIT:
+                # D-049: same shape as the dispatch refusals (code + detail, 409).
+                return Response(
+                    {"code": CANCEL_REFUSED_IN_TRANSIT, "detail": "; ".join(exc.messages)},
+                    status=status.HTTP_409_CONFLICT,
+                )
             raise ValidationError(_service_error(exc)) from exc
         return Response(self.get_serializer(command).data)

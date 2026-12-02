@@ -273,6 +273,7 @@ class VisitStatusChangedContractTests(TestCase):
         branches = {
             branch['if']['properties']['entity_type']['const']: branch['then']['properties']
             for branch in self.schema['properties']['data']['allOf']
+            if branch.get('if', {}).get('properties', {}).get('entity_type')
         }
         carrier = [value for value, _ in CarrierVisit.STATUS_CHOICES]
         container = [value for value, _ in ContainerVisit.STATUS_CHOICES]
