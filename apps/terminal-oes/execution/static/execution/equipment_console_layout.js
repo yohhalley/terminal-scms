@@ -15,10 +15,19 @@
  *  - an STS heading faces the water (che_rails.py), so the QC boom points forward;
  *  - CHE GPS is the machine centre; a pile's latitude/longitude is the slot centre.
  *
- * The map is a local equirectangular projection (longitude scaled by cos(lat)),
- * so shapes keep their real proportions. Nothing is fetched: the drawn layer
- * works offline. The page inlines this file (the OES container serves no static
- * files); Node tests load the same file.
+ * With Map off the view is a local equirectangular projection (longitude scaled
+ * by cos(lat)), so shapes keep their real proportions. Nothing is fetched: the
+ * drawn layer works offline.
+ *
+ * POL-10 (D-096): with Map set to Street or Satellite (equipment_console_basemap.js)
+ * the same layout and live CHEs are drawn see-through over a MapLibre base map.
+ * Then the view is Web Mercator, the projection MapLibre uses, fitted to the same
+ * bounds; the map camera is set to that view, so every point lands on the same
+ * longitude/latitude in the picture and on the canvas. If the map is off, still
+ * loading or fails, the layout is drawn as before.
+ *
+ * The page inlines this file (the OES container serves no static files); Node
+ * tests load the same file.
  */
 (function (global, factory) {
     "use strict";
@@ -32,6 +41,13 @@
     const M_PER_DEG_LAT = 110574;
     const M_PER_DEG_LON = 111320;
     const PADDING_PX = 36;
+    // No layout: the CHEs alone fix the view, and the top CHE's halo and name sit above its
+    // centre (about 40 px for a gantry), so the edge needs more room than the drawn layout does.
+    const FALLBACK_PADDING_PX = 56;
+    const EARTH_CIRCUMFERENCE_M = 40075016.686;
+    const MERCATOR_MAX_LAT = 85.051129;
+    const MAPLIBRE_TILE_SIZE = 512;
+    const MAX_FIT_ZOOM = 19;
     const MIN_SPAN_M = 40;
     const HIT_RADIUS_PX = 16;
     const TWEEN_MS = 450;
@@ -305,8 +321,11 @@
         return index === -1 ? AREA_ORDER.indexOf("other") : index;
     }
 
+    // No layout, or only empty shells (rows with no usable coordinates, e.g. a block
+    // with neither outline nor piles): nothing to draw, so the console falls back
+    // to the CHE view instead of a blank canvas.
     function isEmptyLayout(layout) {
-        return !layout || Object.keys(emptyLayout()).every((key) => !layout[key] || layout[key].length === 0);
+        return !layout || layoutPoints(layout).length === 0;
     }
 
     // One pile cell: centred on the pile, sized and turned like MiniTOS yardGridGuides.
@@ -366,12 +385,15 @@
     // The terminal layout decides the view. A CHE just outside it is included;
     // one far away (bad telemetry) is not allowed to shrink the terminal to a dot.
     // Without a layout the CHEs decide, as before POL-9.
-    function computeBounds(layout, ches) {
+    // With neither, a small box around the Site's map origin (else around 0, 0).
+    function computeBounds(layout, ches, origin) {
         const chePoints = (ches || []).map(chePoint).filter(Boolean);
         const layoutBox = boxOf(layoutPoints(layout));
         if (!layoutBox) {
             const box = boxOf(chePoints);
-            return box ? { ...box, source: "equipment" } : { minLon: -0.0005, maxLon: 0.0005, minLat: -0.0005, maxLat: 0.0005, source: "empty" };
+            if (box) return { ...box, source: "equipment" };
+            const [lon, lat] = lonLat(origin) || [0, 0];
+            return { minLon: lon - 0.0005, maxLon: lon + 0.0005, minLat: lat - 0.0005, maxLat: lat + 0.0005, source: "empty" };
         }
         const centre = [(layoutBox.minLon + layoutBox.maxLon) / 2, (layoutBox.minLat + layoutBox.maxLat) / 2];
         const spanM = Math.max(
@@ -415,6 +437,62 @@
                 const mx = (x - offsetX) / scale;
                 const my = (y - offsetY) / scale;
                 return [bounds.minLon + mx / (M_PER_DEG_LON * cosine), bounds.maxLat - my / M_PER_DEG_LAT];
+            },
+        };
+    }
+
+    /* ---------- Web Mercator view (Map on) ---------- */
+
+    function mercatorX(lon) {
+        return (lon + 180) / 360;
+    }
+
+    function mercatorY(lat) {
+        const clamped = Math.min(Math.max(lat, -MERCATOR_MAX_LAT), MERCATOR_MAX_LAT);
+        const sine = Math.sin(clamped * Math.PI / 180);
+        return 0.5 - Math.log((1 + sine) / (1 - sine)) / (4 * Math.PI);
+    }
+
+    function inverseMercatorLon(x) {
+        return x * 360 - 180;
+    }
+
+    function inverseMercatorLat(y) {
+        return Math.atan(Math.sinh(Math.PI * (1 - 2 * y))) * 180 / Math.PI;
+    }
+
+    // The view that fits `bounds` into width x height CSS pixels (padding on every side),
+    // in the Web Mercator projection MapLibre draws with: the camera {center, zoom} to give
+    // the map, and project / unproject for the canvas. MapLibre's world is 512 px wide at zoom 0.
+    function mercatorProjection(bounds, width, height, padding) {
+        const pad = padding === undefined ? PADDING_PX : padding;
+        const midLat = (bounds.minLat + bounds.maxLat) / 2;
+        const metresPerUnit = EARTH_CIRCUMFERENCE_M * Math.max(Math.cos(midLat * Math.PI / 180), 0.01);
+        const left = mercatorX(bounds.minLon);
+        const right = mercatorX(bounds.maxLon);
+        const top = mercatorY(bounds.maxLat);
+        const bottom = mercatorY(bounds.minLat);
+        const spanX = Math.max(right - left, MIN_SPAN_M / metresPerUnit);
+        const spanY = Math.max(bottom - top, MIN_SPAN_M / metresPerUnit);
+        const usableW = Math.max(width - pad * 2, 1);
+        const usableH = Math.max(height - pad * 2, 1);
+        const fit = Math.log2(Math.min(usableW / spanX, usableH / spanY) / MAPLIBRE_TILE_SIZE);
+        const zoom = Math.min(Math.max(Number.isFinite(fit) ? fit : 0, 0), MAX_FIT_ZOOM);
+        const world = MAPLIBRE_TILE_SIZE * Math.pow(2, zoom);
+        const centreX = (left + right) / 2;
+        const centreY = (top + bottom) / 2;
+        const centre = [inverseMercatorLon(centreX), inverseMercatorLat(centreY)];
+        return {
+            scale: world / (EARTH_CIRCUMFERENCE_M * Math.max(Math.cos(centre[1] * Math.PI / 180), 0.01)),
+            camera: { center: centre, zoom },
+            project(point) {
+                return {
+                    x: (mercatorX(point[0]) - centreX) * world + width / 2,
+                    y: (mercatorY(point[1]) - centreY) * world + height / 2,
+                };
+            },
+            unproject(x, y) {
+                return [inverseMercatorLon(centreX + (x - width / 2) / world), inverseMercatorLat(centreY + (y - height / 2) / world)];
             },
         };
     }
@@ -536,7 +614,11 @@
         ctx.fillText(value, x, y);
     }
 
-    function drawLayout(ctx, layout, projection) {
+    // Over a base map (Map on) the fills are see-through so the streets or the
+    // satellite picture show; outlines, cells, roads and labels stay readable.
+    const OVERLAY_ALPHA = { terminal: 0.1, land: 0.12, yard: 0.3, parking: 0.3, water: 0.28, quay: 0.4, road: 0.55, other: 0.3 };
+
+    function drawLayout(ctx, layout, projection, overlay) {
         const project = projection.project;
         const metres = (value) => Math.max(value * projection.scale, 1);
 
@@ -544,7 +626,9 @@
             area.rings.forEach((ring) => {
                 tracePath(ctx, ring, project, true);
                 ctx.fillStyle = COLOURS[area.kind] || COLOURS.other;
+                if (overlay) ctx.globalAlpha = OVERLAY_ALPHA[area.kind] === undefined ? OVERLAY_ALPHA.other : OVERLAY_ALPHA[area.kind];
                 ctx.fill();
+                ctx.globalAlpha = 1;
                 ctx.strokeStyle = area.kind === "terminal" ? COLOURS.block : COLOURS.outline;
                 ctx.lineWidth = area.kind === "terminal" ? 1.5 : 1;
                 ctx.stroke();
@@ -561,6 +645,7 @@
 
         layout.roads.forEach((road) => {
             tracePath(ctx, road.points, project, false);
+            if (overlay) ctx.globalAlpha = 0.8;
             ctx.lineCap = "butt";
             ctx.lineJoin = "round";
             ctx.strokeStyle = COLOURS.roadEdge;
@@ -574,6 +659,7 @@
             ctx.lineWidth = 1;
             ctx.stroke();
             ctx.setLineDash([]);
+            ctx.globalAlpha = 1;
         });
 
         layout.transferLanes.forEach((lane) => {
@@ -589,7 +675,7 @@
         layout.blocks.forEach((block) => {
             block.cells.forEach((cell) => {
                 tracePath(ctx, cell.corners, project, true);
-                ctx.fillStyle = "rgba(255,255,255,0.55)";
+                ctx.fillStyle = overlay ? "rgba(255,255,255,0.38)" : "rgba(255,255,255,0.55)";
                 ctx.fill();
                 ctx.strokeStyle = COLOURS.cell;
                 ctx.lineWidth = 1;
@@ -764,13 +850,19 @@
         return { id: item.id, x, y, r: size * 0.6, kind, state };
     }
 
-    function drawScaleBar(ctx, projection, width, height) {
+    function drawScaleBar(ctx, projection, width, height, overlay) {
         const target = 90 / projection.scale;
         const steps = [5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000];
         const metres = steps.find((step) => step >= target) || steps[steps.length - 1];
         const px = metres * projection.scale;
         const x = width - px - 16;
         const y = height - 18;
+        if (overlay) {
+            // A pale backing, so the bar and the arrow read on a street or satellite picture.
+            ctx.fillStyle = "rgba(255,255,255,0.8)";
+            ctx.fillRect(x - 8, y - 25, px + 16, 33);
+            ctx.fillRect(width - 36, 8, 28, 40);
+        }
         ctx.strokeStyle = COLOURS.label;
         ctx.lineWidth = 2;
         ctx.beginPath();
@@ -786,30 +878,39 @@
         label(ctx, "N", width - 22, 38, { font: "700 10px system-ui, sans-serif" });
     }
 
-    function drawFallbackGrid(ctx, width, height) {
+    function drawFallbackGrid(ctx, width, height, padding) {
+        const pad = padding === undefined ? FALLBACK_PADDING_PX : padding;
         ctx.strokeStyle = "#dce3e0";
         ctx.lineWidth = 1;
         for (let i = 0; i <= 10; i += 1) {
-            const x = PADDING_PX + (width - PADDING_PX * 2) * i / 10;
-            const y = PADDING_PX + (height - PADDING_PX * 2) * i / 10;
-            ctx.beginPath(); ctx.moveTo(x, PADDING_PX); ctx.lineTo(x, height - PADDING_PX); ctx.stroke();
-            ctx.beginPath(); ctx.moveTo(PADDING_PX, y); ctx.lineTo(width - PADDING_PX, y); ctx.stroke();
+            const x = pad + (width - pad * 2) * i / 10;
+            const y = pad + (height - pad * 2) * i / 10;
+            ctx.beginPath(); ctx.moveTo(x, pad); ctx.lineTo(x, height - pad); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(width - pad, y); ctx.stroke();
         }
     }
 
-    // Draws everything; returns the CHE hit points (CSS pixels).
+    // Draws everything; returns the CHE hit points (CSS pixels), the projection used and,
+    // for the base map, the camera that matches it. scene.basemap: draw see-through over the map
+    // in Web Mercator (the caller shows the map behind the canvas).
     function drawScene(ctx, scene) {
         const { width, height } = scene;
         const layout = scene.layout || emptyLayout();
         const ches = scene.ches || [];
-        const projection = createProjection(computeBounds(layout, ches), width, height);
+        const empty = isEmptyLayout(layout);
+        const padding = empty ? FALLBACK_PADDING_PX : PADDING_PX;
+        const bounds = computeBounds(layout, ches, scene.origin);
+        const overlay = Boolean(scene.basemap);
+        const projection = overlay ? mercatorProjection(bounds, width, height, padding) : createProjection(bounds, width, height, padding);
         ctx.clearRect(0, 0, width, height);
-        ctx.fillStyle = COLOURS.background;
-        ctx.fillRect(0, 0, width, height);
-        if (isEmptyLayout(layout)) {
-            drawFallbackGrid(ctx, width, height);
+        if (!overlay) {
+            ctx.fillStyle = COLOURS.background;
+            ctx.fillRect(0, 0, width, height);
+        }
+        if (empty) {
+            if (!overlay) drawFallbackGrid(ctx, width, height, padding);
         } else {
-            drawLayout(ctx, layout, projection);
+            drawLayout(ctx, layout, projection, overlay);
             drawLayoutLabels(ctx, layout, projection);
         }
         const points = [];
@@ -820,7 +921,7 @@
             const point = drawChe(ctx, item, projection, item.id === scene.selectedId);
             if (point) points.push(point);
         });
-        drawScaleBar(ctx, projection, width, height);
+        drawScaleBar(ctx, projection, width, height, overlay);
         return { points, projection };
     }
 
@@ -860,6 +961,8 @@
         }
     }
 
+    let current = null;
+
     function createMap(win, doc, options = {}) {
         const canvas = doc.getElementById("equipment-map");
         if (!canvas || typeof canvas.getContext !== "function") return null;
@@ -867,6 +970,8 @@
         if (!ctx) return null;
         const config = readJson(doc, "equipment-live-config", {}) || {};
         const layoutData = extractLayout(readJson(doc, "equipment-layout-data", []));
+        const origin = lonLat(readJson(doc, "equipment-map-origin", null));
+        const basemapApi = options.basemap || win.EquipmentConsoleBasemap || null;
         const inspector = doc.querySelector("[data-role=\"inspector-live\"]");
         const state = {
             ches: readJson(doc, "equipment-map-data", []),
@@ -877,6 +982,7 @@
             height: 0,
             tween: null,
         };
+        let basemap = null;
         const now = options.now || (() => (win.performance && win.performance.now ? win.performance.now() : Date.now()));
         const raf = options.requestAnimationFrame || (win.requestAnimationFrame ? win.requestAnimationFrame.bind(win) : null);
         const navigate = options.navigate || ((url) => { win.location.href = url; });
@@ -894,9 +1000,31 @@
             }
             ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
             const ches = state.drawn || state.ches;
-            state.points = drawScene(ctx, { width, height, layout: layoutData, ches, selectedId: state.selectedId }).points;
+            const overlay = Boolean(basemap && basemap.overlay());
+            const scene = { width, height, layout: layoutData, ches, selectedId: state.selectedId, origin, basemap: overlay };
+            state.points = drawScene(ctx, scene).points;
             canvas.setAttribute("data-che-count", String(state.points.length));
             canvas.setAttribute("data-layout", isEmptyLayout(layoutData) ? "none" : "drawn");
+            canvas.setAttribute("data-basemap", overlay ? "on" : "off");
+            if (basemap) {
+                // The base map follows the view the canvas uses, also while it is still loading.
+                const bounds = computeBounds(layoutData, ches, origin);
+                const padding = isEmptyLayout(layoutData) ? FALLBACK_PADDING_PX : PADDING_PX;
+                basemap.sync(mercatorProjection(bounds, width, height, padding).camera, width, height);
+            }
+        }
+
+        // Map toggle (POL-10). Without the module, or without a place to put a map, only Off exists.
+        function hasGeo() {
+            const ches = state.drawn || state.ches;
+            return Boolean(origin) || !isEmptyLayout(layoutData) || (Array.isArray(ches) && ches.some((item) => chePoint(item)));
+        }
+        if (basemapApi && doc.getElementById("equipment-basemap")) {
+            try {
+                basemap = basemapApi.createController(win, doc, { hasGeo: hasGeo(), onChange: () => render() });
+            } catch (error) {
+                basemap = null;
+            }
         }
 
         function step() {
@@ -918,6 +1046,7 @@
             if (!Array.isArray(items)) return;
             const from = state.drawn || state.ches;
             state.ches = items;
+            if (basemap) basemap.setGeo(hasGeo());
             if (raf) {
                 state.tween = { from, start: now() };
                 state.drawn = interpolate(from, items, 0);
@@ -958,10 +1087,16 @@
         // POL-3: each live poll hands over fresh positions, headings and actions.
         doc.addEventListener("oes:equipment-live", (event) => update(event.detail && event.detail.items));
         render();
-        return { state, render, update, select, layout: layoutData };
+        // The saved choice of this tab (a click on a CHE reloads the page); Off on a new tab.
+        if (basemap) basemap.restore();
+        const api = { state, render, update, select, layout: layoutData, basemap, origin };
+        current = api;
+        return api;
     }
 
     return {
+        FALLBACK_PADDING_PX,
+        PADDING_PX,
         STATE_STYLE,
         classifyChe,
         cheColour,
@@ -976,7 +1111,10 @@
         interpolate,
         isEmptyLayout,
         layoutPoints,
+        mercatorProjection,
         pileCells,
         slicePolyline,
+        // The console started on this page (a hook for browser checks).
+        get current() { return current; },
     };
 }));

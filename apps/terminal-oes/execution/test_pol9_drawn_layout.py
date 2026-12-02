@@ -45,7 +45,11 @@ class DrawnLayoutConsoleTests(TestCase):
         self.enterprise = EnterpriseProjection.objects.create(
             source_id=uuid.uuid4(), code="pol9-enterprise", name="POL-9 Enterprise",
         )
-        self.site = self.make_site("pol9-terminal", 1, published_snapshot())
+        payload = published_snapshot()
+        # QC01's published position: it moves with the seed's map origin (D-096).
+        qc01 = next(che for che in payload["equipment"]["ches"] if che["name"] == "QC01")
+        self.che_position = (qc01["latitude"], qc01["longitude"])
+        self.site = self.make_site("pol9-terminal", 1, payload)
         self.qc = self.make_che(self.site, "QC01", 1, "STS")
 
     def make_site(self, code, location_id, payload):
@@ -58,7 +62,7 @@ class DrawnLayoutConsoleTests(TestCase):
         now = timezone.now()
         return EquipmentState.objects.create(
             site=site, tos_che_id=tos_id, name=name, equipment_type_code=type_code,
-            powered_on=True, is_available=True, latitude=17.9569567882103, longitude=-102.16112654646548,
+            powered_on=True, is_available=True, latitude=self.che_position[0], longitude=self.che_position[1],
             rotation=0.0, device_connected=True, data_valid=True, source_timestamp=now, last_seen_at=now,
         )
 

@@ -42,9 +42,25 @@
   .equipment-name { display: block; font-weight: 700; }
   .equipment-meta { color: var(--muted); font-size: 12px; }
   .equipment-energy { text-align: right; font-variant-numeric: tabular-nums; }
-  .map-pane { min-width: 0; padding: 14px; background: #edf1ef; }
-  .map-frame { position: relative; height: 100%; min-height: 520px; border: 1px solid #bac3c0; background: #f8faf9; overflow: hidden; }
-  #equipment-map { width: 100%; height: 100%; min-height: 520px; display: block; }
+  .map-pane { min-width: 0; padding: 14px; background: #edf1ef; display: flex; flex-direction: column; gap: 8px; }
+  /* About one screen tall, so the Map toggle under it stays in view. */
+  .map-frame { position: relative; flex: 0 0 auto; height: max(520px, calc(100vh - 190px)); border: 1px solid #bac3c0; background: #f8faf9; overflow: hidden; }
+  /* The canvas fills the frame; the optional base map (POL-10) sits behind it. */
+  #equipment-map { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; display: block; }
+  #equipment-basemap { position: absolute; inset: 0; z-index: 0; visibility: hidden; }
+  .map-legend { z-index: 2; }
+  .map-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-height: 30px; font-size: 12px; color: #34403d; }
+  .map-toolbar-label { font-weight: 650; }
+  .map-modes { display: inline-flex; border: 1px solid #aab4b1; border-radius: 4px; overflow: hidden; background: #fff; }
+  .map-modes button { margin: 0; padding: 4px 12px; font: inherit; color: inherit; background: #fff; border: 0; border-left: 1px solid #aab4b1; cursor: pointer; }
+  .map-modes button:first-child { border-left: 0; }
+  .map-modes button[aria-pressed="true"] { color: #fff; background: #147d64; }
+  .map-modes button:disabled { color: #8a9391; cursor: not-allowed; background: #f1f3f2; }
+  .map-modes button:focus-visible { outline: 2px solid #2d678c; outline-offset: -2px; }
+  .map-note { color: #5b6664; }
+  .map-attribution { margin-left: auto; color: #5b6664; }
+  .map-attribution a { color: inherit; }
+  .map-note[hidden], .map-attribution[hidden] { display: none; }
   .map-legend {
     position: absolute;
     left: 12px;
@@ -88,7 +104,7 @@
     .console-toolbar form { width: 100%; }
     .console-grid { display: block; }
     .equipment-list { border-right: 0; max-height: 330px; overflow: auto; }
-    .map-frame, #equipment-map { min-height: 390px; }
+    .map-frame { height: max(390px, calc(100vh - 190px)); }
     .inspector-body { display: block; }
   }
   /* POL-3 / POL-2: live status, action tags and the current-action block */
@@ -153,8 +169,19 @@
 
   <section class="map-pane">
     <div class="map-frame">
+      <div id="equipment-basemap" aria-hidden="true"></div>
       <canvas id="equipment-map" aria-label="Terminal layout and equipment. Click a machine to select it."></canvas>
       <div class="map-legend" data-role="map-legend"><span><i class="map-swatch" style="background:#147d64"></i>Working</span><span><i class="map-swatch" style="background:#c27712"></i>Waiting</span><span><i class="map-swatch" style="background:#4f6f8f"></i>Idle</span><span><i class="map-swatch" style="background:#c03535"></i>Failed</span><span><i class="map-swatch" style="background:#3d4544"></i>Off</span><span><i class="map-swatch" style="background:#a3aba9"></i>Stale</span></div>
+    </div>
+    <div class="map-toolbar" data-role="map-toolbar">
+      <span class="map-toolbar-label" id="map-mode-label">Map</span>
+      <div class="map-modes" role="group" aria-labelledby="map-mode-label">
+        <button type="button" data-map-mode="off" aria-pressed="true">Off</button>
+        <button type="button" data-map-mode="street" aria-pressed="false">Street</button>
+        <button type="button" data-map-mode="satellite" aria-pressed="false">Satellite</button>
+      </div>
+      <span class="map-note" data-role="map-note" role="status" hidden></span>
+      <span class="map-attribution" data-role="map-attribution" hidden></span>
     </div>
   </section>
 
@@ -221,8 +248,11 @@
 {{ live_config|json_script:"equipment-live-config" }}
 {% equipment_layout_data site_options site_id as layout_data %}
 {{ layout_data|json_script:"equipment-layout-data" }}
+{% equipment_map_origin site_options site_id as map_origin %}
+{{ map_origin|json_script:"equipment-map-origin" }}
 {% endblock %}
 {% block scripts %}
+{% equipment_console_basemap_script %}
 {% equipment_console_layout_script %}
 <script>EquipmentConsoleLayout.createMap(window, document);</script>
 {% equipment_console_live_script %}

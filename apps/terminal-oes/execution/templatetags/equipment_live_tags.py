@@ -5,6 +5,10 @@
 The OES container runs gunicorn without a static-file server, so the script
 travels inside the page instead of being a separate request that would 404.
 
+POL-10: ``equipment_map_origin`` gives the Site's map origin (D-096) and
+``equipment_console_basemap_script`` inlines ``equipment_console_basemap.js``, the optional
+Street / Satellite base map under the layout. It loads nothing until a user picks a map.
+
 POL-9: ``equipment_layout_data`` trims each Site's published layout out of
 ``SiteProjection.snapshot_payload`` (only the geometry the drawn map needs) and
 ``equipment_console_layout_script`` inlines ``equipment_console_layout.js``,
@@ -24,6 +28,7 @@ register = template.Library()
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static" / "execution"
 SCRIPT_PATH = STATIC_DIR / "equipment_console_live.js"
 LAYOUT_SCRIPT_PATH = STATIC_DIR / "equipment_console_layout.js"
+BASEMAP_SCRIPT_PATH = STATIC_DIR / "equipment_console_basemap.js"
 UTC_NAME = "UTC"
 POLL_INTERVAL_MS = 2000
 
@@ -77,6 +82,11 @@ def equipment_console_live_script():
 @register.simple_tag
 def equipment_console_layout_script():
     return mark_safe(f"<script>\n{_script_source(LAYOUT_SCRIPT_PATH)}\n</script>")
+
+
+@register.simple_tag
+def equipment_console_basemap_script():
+    return mark_safe(f"<script>\n{_script_source(BASEMAP_SCRIPT_PATH)}\n</script>")
 
 
 # ---------- POL-9: the published layout for the drawn map ----------
@@ -146,3 +156,48 @@ def equipment_layout_data(sites, site_id=""):
         if layout is not None:
             layouts.append(layout)
     return layouts
+
+
+# ---------- POL-10: the map origin for the base map ----------
+
+
+def _coordinate(value, limit):
+    """A finite number within ``limit`` (a real number, not a bool or text), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value or abs(value) > limit:
+        return None
+    return float(value)
+
+
+def site_map_origin(site):
+    """The Site's map origin as ``[longitude, latitude]`` (D-096), or None.
+
+    It is the snapshot ``location.map_origin_*``, else ``location.longitude/latitude``
+    (the MiniTOS terminal editor uses the same fallback). Only these two numbers reach the page.
+    """
+    payload = getattr(site, "snapshot_payload", None)
+    location = payload.get("location") if isinstance(payload, dict) else None
+    if not isinstance(location, dict):
+        return None
+    for lon_key, lat_key in (("map_origin_longitude", "map_origin_latitude"), ("longitude", "latitude")):
+        lon = _coordinate(location.get(lon_key), 180)
+        lat = _coordinate(location.get(lat_key), 90)
+        # 0, 0 is "never set", not a terminal in the Gulf of Guinea.
+        if lon is not None and lat is not None and (lon, lat) != (0.0, 0.0):
+            return [lon, lat]
+    return None
+
+
+@register.simple_tag
+def equipment_map_origin(sites, site_id=""):
+    """The map origin the base map is centred on when there is nothing to draw: the filtered
+    Site's, else the first listed Site that has one. None when no Site has an origin."""
+    wanted = str(site_id or "").strip()
+    for site in sites:
+        if wanted and str(site.pk) != wanted:
+            continue
+        origin = site_map_origin(site)
+        if origin is not None:
+            return origin
+    return None

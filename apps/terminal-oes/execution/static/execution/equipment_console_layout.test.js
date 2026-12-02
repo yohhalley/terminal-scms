@@ -32,12 +32,13 @@ function trimmed(snapshot) {
     };
 }
 
-const CHES = [
-    { id: 1, name: "QC01", type: "STS", latitude: 17.9569567882103, longitude: -102.16112654646548, rotation: 0, powered_on: true },
-    { id: 2, name: "TT01", type: "TT", latitude: 17.95605847292618, longitude: -102.16197641858619, rotation: 90, powered_on: true },
-    { id: 3, name: "TT02", type: "TT", latitude: 17.95605847292618, longitude: -102.16178755811492, rotation: 90, powered_on: true },
-    { id: 4, name: "RTG01", type: "RTG", latitude: 17.95637288327562, longitude: -102.16150426740802, rotation: 90, powered_on: true },
-];
+// CHE positions come from the snapshot's own CHEs (D-096: they move with the seed origin).
+const CHE_TYPE = { QC01: "STS", TT01: "TT", TT02: "TT", RTG01: "RTG" };
+const CHE_HEADING = { QC01: 0, TT01: 90, TT02: 90, RTG01: 90 };
+const CHES = SNAPSHOT.equipment.ches.map((che) => ({
+    id: che.id, name: che.name, type: CHE_TYPE[che.name], latitude: che.latitude, longitude: che.longitude,
+    rotation: CHE_HEADING[che.name], powered_on: true,
+}));
 
 /* ---------- extraction ---------- */
 
@@ -153,8 +154,8 @@ test("a CHE just outside the terminal is included; one far away is not allowed t
 test("without a layout the CHEs decide the bounds, as before POL-9", () => {
     const bounds = map.computeBounds(map.extractLayout(null), CHES);
     assert.equal(bounds.source, "equipment");
-    assert.equal(bounds.minLon, -102.16197641858619);
-    assert.equal(bounds.maxLat, 17.9569567882103);
+    assert.equal(bounds.minLon, Math.min(...CHES.map((che) => che.longitude)));
+    assert.equal(bounds.maxLat, Math.max(...CHES.map((che) => che.latitude)));
     const empty = map.computeBounds(map.extractLayout(null), []);
     assert.equal(empty.source, "empty");
 });
