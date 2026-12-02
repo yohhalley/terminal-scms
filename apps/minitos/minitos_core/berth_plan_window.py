@@ -76,6 +76,20 @@ def _parse_start(value):
         return None
 
 
+def _parse_visit_id(value):
+    """Return an int visit id, or None when the query value is not a base-10 integer.
+
+    ``str.isdigit()`` is true for some non-ASCII digits (for example the
+    superscript ``²``) that ``int()`` then rejects with ``ValueError``.
+    """
+    if value in (None, ''):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def initial_plan_window(location, visits, params, *, now=None):
     """Return ``{'start': date, 'source': str, 'focus_visit_id': int|None}``."""
     zone = terminal_zone(location)
@@ -83,9 +97,9 @@ def initial_plan_window(location, visits, params, *, now=None):
     explicit = _parse_start(params.get(SOURCE_START_PARAM))
     if explicit:
         return {'start': explicit, 'source': SOURCE_START_PARAM, 'focus_visit_id': None}
-    visit_param = params.get(SOURCE_VISIT_PARAM)
-    if visit_param and str(visit_param).isdigit():
-        chosen = next((visit for visit in visits if visit.pk == int(visit_param)), None)
+    visit_id = _parse_visit_id(params.get(SOURCE_VISIT_PARAM))
+    if visit_id is not None:
+        chosen = next((visit for visit in visits if visit.pk == visit_id), None)
         if chosen is not None and visit_plan_time(chosen) is not None:
             day = visit_plan_time(chosen).astimezone(zone).date()
             return {'start': week_start(day), 'source': SOURCE_VISIT_PARAM, 'focus_visit_id': chosen.pk}

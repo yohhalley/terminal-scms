@@ -212,6 +212,20 @@ class Pol5BerthPlanTests(TestCase):
         self.assertEqual(bad['start'], '2026-10-19')
         self.assertEqual(bad['source'], berth_plan_window.SOURCE_EARLIEST_ACTIVE)
 
+    def test_non_numeric_visit_parameter_does_not_500(self):
+        # ?visit=² used to 500: str.isdigit() is true for the superscript, then
+        # int('²') raises ValueError. Non-numeric values must fall back to the
+        # default week with HTTP 200 (Moon Unit QA on PR #83).
+        visit = self._visit()
+        for raw in ('²', 'abc', '-1'):
+            with self.subTest(visit=raw):
+                response = self._get(visit=raw)
+                self.assertEqual(response.status_code, 200)
+                window = self._window(response)
+                self.assertEqual(window['start'], '2026-10-19')
+                self.assertEqual(window['source'], berth_plan_window.SOURCE_EARLIEST_ACTIVE)
+                self.assertEqual(window['focus_visit_id'], visit.pk)
+
     def test_opening_week_uses_the_terminal_zone(self):
         self.location.timezone = 'Europe/Madrid'
         self.location.save(update_fields=['timezone'])
