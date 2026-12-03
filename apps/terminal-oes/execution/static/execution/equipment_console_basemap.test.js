@@ -478,6 +478,28 @@ test("sync moves the map camera to the canvas view, resizes it with the canvas a
     assert.equal(map.resizes, resizes + 1, "no resize when the size did not change");
 });
 
+test("D-107: the map is created on the canvas camera's bearing and follows later bearing changes", async () => {
+    const d107 = { center: [-102.16437, 17.96939], zoom: 16.37, bearing: -92.8 };
+    const page = setup();
+    page.controller.sync(d107, 900, 600);
+    page.controller.setMode("satellite");
+    await page.settleLoader();
+    const map = FakeMap.instances[0];
+    assert.deepEqual(map.options.center, d107.center);
+    assert.equal(map.options.zoom, 16.37);
+    assert.equal(map.options.bearing, -92.8, "opens turned to -92.8");
+    page.controller.sync(d107, 900, 600);
+    assert.equal(map.jumps.length, 0, "created on the view: nothing to move");
+    // Same centre and zoom but another bearing is a different view (the fitted view is north-up).
+    page.controller.sync({ ...d107, bearing: 0 }, 900, 600);
+    assert.deepEqual(map.jumps, [{ center: d107.center, zoom: 16.37, bearing: 0, pitch: 0 }]);
+    page.controller.sync(d107, 900, 600);
+    assert.equal(map.jumps[1].bearing, -92.8);
+    // A camera without a bearing (older callers) means north-up.
+    page.controller.sync({ center: d107.center, zoom: 16.37 }, 900, 600);
+    assert.equal(map.jumps[2].bearing, 0);
+});
+
 test("a map that throws when moved is dropped and the layout carries on", async () => {
     const page = setup();
     page.controller.sync(CAMERA, 900, 600);
