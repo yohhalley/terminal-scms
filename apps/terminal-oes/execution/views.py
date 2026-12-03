@@ -7,7 +7,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import connection
 from django.http import HttpResponseNotModified, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
-from django.views.decorators.http import require_GET
+from django.views.decorators.http import require_safe
 from django.utils import timezone
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
@@ -46,7 +46,12 @@ from .services.dispatch import (
     live_leg_session_running,
     order_has_live_leg,
 )
-from .services.live_equipment import build_live_equipment_payload, if_none_match
+from .services.live_equipment import (
+    build_live_equipment_payload,
+    current_action_for,
+    if_none_match,
+    prefetched_equipment_queryset,
+)
 from .services.simulations import (
     bootstrap_document,
     claim_next_session,
@@ -75,12 +80,8 @@ def health(request):
 
 @login_required
 def equipment_console(request):
-    equipment_queryset = EquipmentState.objects.select_related(
-        "site__enterprise", "simulation_session",
-    ).order_by("site__enterprise__code", "site__code", "name")
     site_id = request.GET.get("site_id", "").strip()
-    if site_id:
-        equipment_queryset = equipment_queryset.filter(site_id=site_id)
+    equipment_queryset = prefetched_equipment_queryset(site_id=site_id or None)
 
     selected_id = request.POST.get("equipment_id") or request.GET.get("equipment")
     selected = None
@@ -103,6 +104,18 @@ def equipment_console(request):
 
     stale_before = timezone.now() - timedelta(seconds=settings.EQUIPMENT_STALE_SECONDS)
     equipment = list(equipment_queryset)
+    for item in equipment:
+        item.current_action = current_action_for(item)
+    if selected is not None:
+        selected = next(
+            (item for item in equipment if item.pk == selected.pk),
+            selected,
+        )
+        if not hasattr(selected, "current_action"):
+            selected.current_action = current_action_for(selected)
+        selected_current_action = selected.current_action
+    else:
+        selected_current_action = None
     map_data = [
         {
             "id": item.pk,
@@ -119,6 +132,7 @@ def equipment_console(request):
                 or not item.data_valid
                 or item.last_seen_at < stale_before
             ),
+            "current_action": item.current_action,
         }
         for item in equipment
         if item.latitude is not None and item.longitude is not None
@@ -134,11 +148,12 @@ def equipment_console(request):
         "stale_before": stale_before,
         "site_id": site_id,
         "site_options": site_options,
+        "selected_current_action": selected_current_action,
     })
 
 
 @login_required
-@require_GET
+@require_safe
 def equipment_live(request):
     """POL-1: JSON snapshot of the CHE fleet for the equipment console poll."""
     site_id = request.GET.get("site_id", "").strip()
