@@ -35,7 +35,9 @@ FIELD_RE = r'data-field="{field}"[^>]*>(?P<value>[^<]*)<'
 
 
 def field_values(html, field):
-    return [match['value'] for match in re.finditer(FIELD_RE.format(field=field), html)]
+    # A zone label inside the field starts with demo_zone's leading space; strip it
+    # so the captured time still compares equal to the bare formatted value.
+    return [match['value'].rstrip() for match in re.finditer(FIELD_RE.format(field=field), html)]
 
 
 def make_location(name, timezone='UTC'):

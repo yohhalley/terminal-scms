@@ -258,6 +258,23 @@ placeholder switches rendered through S2, the panel and the admin, the
 ContainerVisit/Order/CarrierVisit admin changelist columns (CarrierVisit `ata`
 and received time in the same display zone), and the import_v1
 seed before and after InOperation.
+POL-4 (`test_pol4_live_refresh.py`) covers the live views the vessel visit
+panel and the discharge list poll (`vessel_visit_panel_live`,
+`vessel_visit_discharge_list_live`): the parent page's login redirect,
+capability (403; `can_manage_berth_plan` for the panel, `can_view_terminal` for
+the read-only list) and 404 scoping, GET/HEAD only, `Cache-Control: no-store`,
+the same row partial as the page, status buttons with a CSRF token that a
+CSRF-enforcing client can post, visit/container/order status and current CHE
+changes on the next poll, the visit facts fields (the zone label lives inside
+each live time field so a poll keeps it; a missing time stays a bare dash), a
+flat query count, the pages' live URL, status element and script, and the
+"Updated HH:MM:SS" stamp in the terminal zone with its UTC offset.
+`static/live_refresh.test.js` (node) covers the client: row diffing that
+ignores CSRF token values and copies the fresh token into unchanged rows, busy
+rows (focus or pressed pointer) left alone, reorders deferred while a row is
+busy, "Connection lost" on network errors, non-2xx, redirects and non-live
+responses and its recovery, pausing while the tab is hidden, and stopping on
+submit.
 D-077 (`D077DecisionTests`, `D077SeedWeightTests`) covers terminal local time
 with the zone on every displayed time, the single-string container number, the
 6-character BBRRTT slot display (3-digit bay above 99; stored code unchanged),
