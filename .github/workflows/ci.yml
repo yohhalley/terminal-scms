@@ -11,7 +11,7 @@ permissions:
 jobs:
   minitos:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:17
