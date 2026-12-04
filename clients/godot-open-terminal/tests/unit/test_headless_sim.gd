@@ -160,6 +160,7 @@ func _initialize():
 	_test_stall_skip_tt_drive_to_destination()
 	_test_stall_skip_rtg_drop()
 	_test_stall_skip_counterpart_guard_gd_n4()
+	_test_stall_skip_two_legs_same_handoff_one_tick()
 	_test_stall_skip_manual_dispatch_gap_raises_nothing()
 	_test_stall_skip_not_applicable_keeps_failed()
 	_test_stall_skip_determinism_same_seed_and_order()
@@ -3521,6 +3522,83 @@ func _test_stall_skip_counterpart_guard_gd_n4():
 	_tick(sim_c, 1)
 	_assert_stall_fallback(c, int(sim_c._clock.now_ms))
 	_free_simulator(sim_c)
+
+
+## D-056 §2 / GD-2: at most one skip per HandoffId per tick. Both legs of H2
+## stall in the same tick: the TT in its loaded drive (tt_drive_to_destination)
+## and the RTG still positioning (rtg_positioning). The TT goes first (sorted
+## CHE id) and its skip marks the HandoffId (`skipped`), so in that tick the RTG
+## is neither skipped nor failed. Its clock is still over the limit, so one tick
+## later it gets its own skip: a different SkippedStep, hence a different SkipId
+## (uuid5(Session/Id, HandoffId:SkippedStep)); never a second skip of the same
+## step and never `failed`.
+func _test_stall_skip_two_legs_same_handoff_one_tick():
+	for reversed in [false, true]:
+		var label = "Two stalls, one HandoffId%s" % (", reversed CHE order" if reversed else "")
+		var simulator = _new_chain_simulator(42, QC_LAT)
+		_assert(simulator.configure_leg_stall_timeout("60"), "%s: 60 s stall clock" % label)
+		var qc = _command(QC_ID, _qc_metrics())
+		var tt = _command(TT_ID, _tt_metrics())
+		var assign = _command(TT_ID, _assign_metrics())
+		var rtg = _command(RTG_ID, _rtg_skip_metrics())
+		_send(simulator, QC_ID, qc)
+		_send(simulator, TT_ID, tt)
+		_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 2000), "%s setup: H1 completes" % label)
+		simulator._default_speed_mps = 0.1
+		simulator._rtg_positioning_s = 900
+		_send(simulator, TT_ID, assign)
+		_send(simulator, RTG_ID, rtg)
+		_assert(_work_state(simulator, RTG_ID) == "gantry_to_bay" and _tt_phase(simulator) == "driving_to_destination", "%s setup: RTG positioning, TT driving" % label)
+		if reversed:
+			_reverse_iteration_order(simulator)
+		var stall_ms = 60000
+		_assert(_run_until(simulator, func(): return int(simulator._active_commands.get(TT_ID, {}).get("stall_running_ms", 0)) >= stall_ms - 100, 8000), "%s: the TT clock reaches the tick before the limit" % label)
+		# Put the RTG's clock on the same tick (its progress result came earlier).
+		simulator._active_commands[RTG_ID]["stall_running_ms"] = int(simulator._active_commands[TT_ID].stall_running_ms)
+		var skip_tt = HeadlessSimulator.skip_id_for(SESSION_ID, HANDOFF_ID_2, "tt_drive_to_destination")
+		var skip_rtg = HeadlessSimulator.skip_id_for(SESSION_ID, HANDOFF_ID_2, "rtg_positioning")
+		_assert(skip_tt != skip_rtg, "%s: the two steps have distinct SkipIds" % label)
+		_assert(skip_tt == SKIP_ID_H2_TT_DRIVE_TO_DESTINATION and skip_rtg == SKIP_ID_H2_RTG_POSITIONING, "%s: SkipIds are the uuid5 pins" % label)
+		var skips_before = simulator._skips_applied
+		var results_before = _results(simulator).size()
+		_tick(simulator, 1)
+		var due = int(simulator._clock.now_ms)
+		# Tick 1: exactly one skip (the TT's), the RTG untouched.
+		var first = _results(simulator).slice(results_before)
+		var first_syn = _synthetic(first)
+		_assert(simulator._skips_applied == skips_before + 1, "%s: one skip in the tick (%s)" % [label, simulator._skips_applied - skips_before])
+		_assert(not first_syn.is_empty() and first_syn.all(func(item): return str(item.m["Command/Result/SkipId"]) == skip_tt and str(item.m["Command/Result/SkippedStep"]) == "tt_drive_to_destination" and str(item.m["Command/Result/SkipWait"]) == "STALL"), "%s: every skip result of the tick is the TT's tt_drive_to_destination skip (%s)" % [label, first_syn.size()])
+		_assert(first.filter(func(item): return item.m.has("Command/Result/SkipId") and str(item.m["Command/Result/SkipId"]) == skip_rtg).is_empty(), "%s: no RTG skip result in the same tick" % label)
+		_assert(first.filter(func(item): return str(item.m["Command/Result/Event"]) == "failed").is_empty(), "%s: nothing failed in the tick" % label)
+		_assert(simulator._active_commands.has(RTG_ID) and _work_state(simulator, RTG_ID) == "gantry_to_bay" and not _command_closed(simulator, RTG_ID), "%s: the RTG is left alone: still positioning, hand-off open" % label)
+		_assert(_tt_phase(simulator) == "at_destination_waiting", "%s: the TT skip opened W3 (the RTG was not yet in W4)" % label)
+		_assert(int(simulator._active_commands[RTG_ID].stall_running_ms) >= stall_ms, "%s: the RTG clock is still over the limit" % label)
+		# Tick 2: the RTG's own skip, a different SkippedStep and SkipId.
+		var mid = _results(simulator).size()
+		_tick(simulator, 1)
+		var second = _results(simulator).slice(mid)
+		var second_syn = _synthetic(second)
+		_assert(simulator._skips_applied == skips_before + 2, "%s: the RTG skip follows one tick later (%s)" % [label, simulator._skips_applied - skips_before])
+		_assert(not second_syn.is_empty() and second_syn.all(func(item): return str(item.m["Command/Result/SkipId"]) == skip_rtg and str(item.m["Command/Result/SkippedStep"]) == "rtg_positioning" and str(item.m["Command/Result/SkippedCommandId"]) == str(rtg["Command/Id"]) and int(item.m["Sim/TimeMs"]) == due + 100), "%s: every result of tick 2 is the RTG's rtg_positioning skip, SkipId and command id" % label)
+		_assert(second.filter(func(item): return str(item.m["Command/Result/Event"]) == "failed").is_empty(), "%s: nothing failed in tick 2" % label)
+		# Whole run: one skip per step, SkipIds do not repeat across steps, state ends consistent.
+		_assert(_run_until(simulator, func(): return simulator._active_commands.is_empty(), 4000), "%s: every leg finishes" % label)
+		var all_syn = _synthetic(_results(simulator)).filter(func(item): return str(item.m["Command/Result/SkipWait"]) == "STALL" and str(item.m["Command/Result/SkipId"]) in [skip_tt, skip_rtg])
+		var steps_by_id := {}
+		for item in all_syn:
+			var sid = str(item.m["Command/Result/SkipId"])
+			if not steps_by_id.has(sid):
+				steps_by_id[sid] = {}
+			steps_by_id[sid][str(item.m["Command/Result/SkippedStep"])] = true
+		_assert(steps_by_id.size() == 2 and steps_by_id[skip_tt].keys() == ["tt_drive_to_destination"] and steps_by_id[skip_rtg].keys() == ["rtg_positioning"], "%s: each SkipId maps to exactly one SkippedStep (%s)" % [label, steps_by_id])
+		_assert(simulator._skips_applied == skips_before + 2, "%s: no further skip (%s)" % [label, simulator._skips_applied - skips_before])
+		var rtg_events = _events_of(_results(simulator), "RTG01")
+		var tt_events = _events_of(_results(simulator), "TT01")
+		_assert(not rtg_events.has("failed") and not tt_events.has("failed") and not rtg_events.has("handoff_timed_out") and not tt_events.has("handoff_timed_out"), "%s: no failed, no handoff_timed_out (%s, %s)" % [label, rtg_events, tt_events])
+		_assert(rtg_events.count("handoff_completed") == 1 and tt_events.count("handoff_completed") == 2 and rtg_events.has("container_dropped"), "%s: each hand-off completed once (%s, %s)" % [label, rtg_events, tt_events])
+		for che_id in [TT_ID, RTG_ID]:
+			_assert(bool(simulator._ches[che_id].is_available) and not bool(simulator._ches[che_id].is_dispatched), "%s: CHE %s idle, in service at the end" % [label, che_id])
+		_free_simulator(simulator)
 
 
 func _command_closed(simulator, che_id: int) -> bool:
