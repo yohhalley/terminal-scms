@@ -22,6 +22,11 @@ from minitos_core.services.status_events import current_context, queue_discharge
 from minitos_core.services.layout import resolved_interface_point
 from minitos_core.services.reset_epoch import stamp as stamp_reset_epoch
 from minitos_core.services.site_sync import ensure_site_for_location
+from minitos_core.services.yard_planning import (
+    CLOSED_ORDER_STATUSES,
+    release_reserved_slot,
+    reserved_slot_for_order,
+)
 
 
 EXECUTION_EVENTS = {
@@ -53,6 +58,17 @@ EXCEPTION_BLOCK_NAME = 'BLOCK01'
 # exception*; the visit carries the exception reason (ExceptionReason) and detail.
 NO_SHOW_ORDER_STATUS = Order.COMPLETE
 
+# D-049 (Yael, 2026-11-15): once the box is on a truck, a cancel is refused and
+# the order completes as planned. D-047's release on cancel applies only
+# before the TT pickup.
+CANCEL_REFUSED_IN_TRANSIT = 'cancel_refused_in_transit'
+
+# D-047 / D-056 v0.3 (BE-3): events that end the order before the drop and so
+# may free the reserved slot (if the box has not left the quay crane).
+SLOT_RELEASING_EVENTS = frozenset(
+    {'order_cancelled', 'handoff_exception', 'order_failed', 'leg_failed'}
+)
+
 
 def _check_container_identity(order, details):
     """QA/TL: an event naming a different container than the order is rejected."""
@@ -76,6 +92,61 @@ def _check_container_identity(order, details):
             f'does not match order container {expected_number}.',
             code='container_number_mismatch',
         )
+
+
+def _box_position_past_quay_crane(order):
+    """Where the order's box is once it has left the quay crane, else None.
+
+    D-049 / D-056 v0.3 (BE-3): the one test behind both the cancel refusal and
+    the slot release. Returns ``('carried', che)`` while the container is
+    carried by a CHE other than a quay crane (on the TT, or later on the RTG),
+    and ``('in_slot', slot)`` once it already sits in the order's planned yard
+    slot. Returns None on the vessel, on the quay crane, or with no container.
+    """
+    if not order.container_number_id:
+        return None
+    visit = (
+        ContainerVisit.objects.select_related('current_che__equipment_type')
+        .filter(pk=order.container_number_id)
+        .first()
+    )
+    if visit is None:
+        return None
+    che = visit.current_che
+    if visit.status == ContainerVisit.ON_EQUIPMENT and che is not None and not _is_quay_crane(che):
+        return ('carried', che)
+    slot = reserved_slot_for_order(order)
+    if slot is not None and slot.container_visit_id == visit.pk:
+        return ('in_slot', slot)
+    return None
+
+
+def _check_cancel_allowed(order):
+    """D-049: refuse ``order_cancelled`` once the box has left the quay crane.
+
+    Refused while the container is carried by a CHE other than a quay crane
+    (on the TT, or later on the RTG), and once it already sits in the order's
+    planned yard slot. Still allowed before the TT pickup (on the vessel or on
+    the QC); D-047 then frees the reserved slot. A repeated cancel of an
+    already cancelled order stays an idempotent no-op.
+    """
+    if order.status == Order.CANCELLED:
+        return
+    past = _box_position_past_quay_crane(order)
+    if past is None:
+        return
+    kind, where = past
+    if kind == 'carried':
+        raise ValidationError(
+            f'{CANCEL_REFUSED_IN_TRANSIT}: the container is on {where.name}; '
+            'after the TT pickup the order completes as planned (D-049).',
+            code=CANCEL_REFUSED_IN_TRANSIT,
+        )
+    raise ValidationError(
+        f'{CANCEL_REFUSED_IN_TRANSIT}: the container is already in its planned '
+        'yard slot; the order completes as planned (D-049).',
+        code=CANCEL_REFUSED_IN_TRANSIT,
+    )
 
 
 def _event_time(value=None):
@@ -542,6 +613,14 @@ def apply_execution_event(
     occurred_at = _event_time(occurred_at)
     order = Order.objects.select_for_update().get(pk=order_id)
     _check_container_identity(order, details)
+    # S-1: a replay or late ending event on an already-closed order must not
+    # release. The first event already did the right thing, and the slot may
+    # since have been reserved for another order.
+    release_slot = (
+        event in SLOT_RELEASING_EVENTS
+        and order.status not in CLOSED_ORDER_STATUSES
+        and _box_position_past_quay_crane(order) is None
+    )
     terminal_id = order.work_queue.location_id
     leg = None
     if leg_id is not None:
@@ -643,9 +722,7 @@ def apply_execution_event(
                 )
     elif event == 'leg_exception':
         # TCL-011 §8 d / S2: same relocation as handoff_exception, but the
-        # trigger is a stall with no pending hand-off. D-047's
-        # release_reserved_slot lives on #39 (stacked on #38); hook
-        # leg_exception into that release once both PRs have landed.
+        # trigger is a stall with no pending hand-off.
         if not order.container_number_id:
             raise ValidationError('leg_exception requires an order container.')
         reason = details.get('reason')
@@ -713,12 +790,26 @@ def apply_execution_event(
         order.completed_at = occurred_at
         order.save(update_fields=['status', 'completed_at'])
     elif event == 'order_cancelled':
+        _check_cancel_allowed(order)
         order.status = Order.CANCELLED
         order.completed_at = occurred_at
         order.save(update_fields=['status', 'completed_at'])
         _active_legs(order).exclude(status=OrderLeg.COMPLETE).update(status=OrderLeg.CANCELLED)
         if che:
             _set_che_execution_state(che, dispatched=False, working=False, available=True)
+
+    # D-047 / D-063, reshaped by D-056 v0.3 (BE-3): free the planned yard slot
+    # in this transaction only if the box had not left the quay crane when the
+    # event arrived (``release_slot``, read before the event moved anything).
+    # After the TT pickup the slot stays reserved: the box is on its way to it
+    # (D-049), or sits on a machine an operator decides about. A cancel only
+    # gets here before the pickup (see _check_cancel_allowed). No event gets a
+    # special case: handoff_exception, leg_failed and order_failed all use the
+    # same test. A relocation that lands on the planned slot leaves it occupied
+    # (release is then a no-op). Already-closed orders are excluded above so a
+    # replay cannot clear a slot that planning has since given to someone else.
+    if release_slot:
+        release_reserved_slot(order)
 
     order.refresh_from_db()
     return order

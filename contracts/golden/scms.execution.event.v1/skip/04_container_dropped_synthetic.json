@@ -1,0 +1,38 @@
+{
+  "payload": {
+    "data": {
+      "che_id": 21,
+      "che_name": "RTG01",
+      "container_number": "QZXU1234568",
+      "container_visit_id": 101,
+      "event": "container_dropped",
+      "leg_id": 4103,
+      "occurred_at": "2026-09-21T14:20:10+00:00",
+      "order_id": 41,
+      "position_id": 112,
+      "skip_id": "f0a77b46-6cb0-5196-96d2-009a65380131",
+      "synthetic": true
+    },
+    "enterprise": {
+      "code": "enterprise-a",
+      "id": "0a0a0a0a-0000-4000-8000-000000000001",
+      "name": "Enterprise A"
+    },
+    "event_id": "3888540c-88b1-58a5-9be2-214b072197fa",
+    "schema": "scms.execution.event.v1",
+    "site": {
+      "code": "site-a",
+      "configuration_revision": 1,
+      "id": "0b0b0b0b-0000-4000-8000-000000000002",
+      "name": "Site A",
+      "source_location_id": 1
+    },
+    "terminal": {
+      "code": "site-a",
+      "id": 1
+    }
+  },
+  "qos": 1,
+  "retain": false,
+  "topic": "scms/v2/enterprise-a/site-a/oes/orders/41/execution"
+}
