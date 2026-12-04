@@ -36,8 +36,15 @@ Supported events are `order_started`, `leg_dispatched`, `leg_started`,
 `handoff_exception`, and `leg_exception`. A drop also requires the
 destination yard `position_id`. `leg_exception` (TCL-034b) is a stall with no
 pending hand-off: MiniTOS relocates the box the same way as `handoff_exception`
-and completes the order by exception. Once D-047 (#39) lands, hook
-`leg_exception` into `release_reserved_slot` the same way as those events.
+and completes the order by exception.
+
+**Reserved yard slot (D-047 / D-063, D-056 v0.3).** `order_cancelled`,
+`handoff_exception`, `order_failed` and `leg_failed` free the order's reserved
+yard slot (`release_reserved_slot`, same transaction) only while the box has
+not left the quay crane when the event arrives, the same test that makes
+`order_cancelled` refuse with `cancel_refused_in_transit` (D-049). After the TT
+pickup the slot stays reserved. A relocation that lands on the planned slot
+leaves it occupied. `leg_exception` does not release; BE-4 retires that path.
 
 Pickup and drop operations are transactional and idempotent. Pickup removes the
 container from its static `Position`, sets the visit to `OnEquipment`, and records

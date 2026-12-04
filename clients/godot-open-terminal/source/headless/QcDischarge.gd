@@ -20,6 +20,9 @@ extends RefCounted
 ##   every period while it keeps waiting, D-059) and keeps the
 ##   container. The HandoffId is then no longer valid here (a late TT gets no
 ##   transfer). OES cancels both legs and cancel() clears the QC to idle.
+##   With tcl-002.5 the simulator skips the stuck step instead (D-056 GD-1:
+##   W1 TT no-show, W2 the rest of this cycle); the report and the cancel stay
+##   the §2.5 fallback when the skip does not apply. No code change here.
 
 const IDLE := "idle"
 const COMMANDED := "commanded"

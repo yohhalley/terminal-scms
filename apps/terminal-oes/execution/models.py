@@ -195,6 +195,9 @@ class SimulationSession(models.Model):
     # read as on (the default). The *_no_show_timeout_s values above are stored
     # as reported either way; they are not marked inactive when this is False.
     no_show_timeout_enabled = models.BooleanField(blank=True, null=True)
+    # D-056 BE-0: raw NBIRTH Contract/Version, parsed on read (services/contract_version.py).
+    # NULL = not reported (and every row from before this field): counts as tcl-002.4.
+    contract_version = models.CharField(max_length=32, blank=True, null=True)
     stale_message_count = models.PositiveIntegerField(default=0)
     last_node_birth_at = models.DateTimeField(blank=True, null=True)
     last_node_death_at = models.DateTimeField(blank=True, null=True)
@@ -327,6 +330,10 @@ class ExecutionOperation(models.Model):
     failure_reason = models.TextField(blank=True)
     # TCL-028/§3.2c: Godot Command/Result/Detail next to the failure code.
     failure_detail = models.TextField(blank=True)
+    # D-056 BE-1: the SkippedStep a simulator skip ended on this leg (closed
+    # list in execution.services.skips.SKIPPED_STEPS); blank when none. The
+    # operation still completes normally.
+    skipped_step = models.CharField(max_length=32, blank=True, default="")
     source_payload = models.JSONField(default=dict)
 
     class Meta:
@@ -545,6 +552,10 @@ class CommandResultReceipt(models.Model):
     event_seq = models.BigIntegerField(blank=True, null=True)
     sim_time_ms = models.BigIntegerField(blank=True, null=True)
     raw_metrics = models.JSONField(default=dict)
+    # D-056 BE-1 (§3.2, Archer C1): the SkipId of an *applied* skip result.
+    # Rejected and informational receipts never store it, so they cannot block
+    # or fire ``step_skipped``. Many results share one skip: not unique.
+    skip_id = models.UUIDField(blank=True, null=True, db_index=True)
     received_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -568,6 +579,14 @@ class Handoff(models.Model):
     OES is the single writer. The giver and receiver both report
     ``handoff_completed``; the first valid report transfers custody, repeats
     are idempotent and contradicting reports are flagged, never re-applied.
+
+    D-056 BE-1 (exception on transferred): a hand-off closed by a simulator
+    skip ends ``transferred`` with ``synthetic=True`` and still carries
+    ``exception_reason=SIMULATOR_FAILURE`` and the E8 ``exception_detail``
+    ("no TT within 300 s", "no progress on QC01 within 600 s"). So
+    ``exception_reason`` is not only set on ``exception`` / ``cancelled``
+    hand-offs; read ``status`` first. The tcl-002.4 path (``exception``) is
+    unchanged until BE-4.
     """
 
     PENDING = "pending"
@@ -613,6 +632,8 @@ class Handoff(models.Model):
     exception_event_ms = models.BigIntegerField(blank=True, null=True)
     exception_reason = models.CharField(max_length=40, blank=True)
     exception_detail = models.CharField(max_length=200, blank=True)
+    # D-056 BE-1: custody moved by a simulator skip (Godot ``Synthetic=true``).
+    synthetic = models.BooleanField(default=False)
     conflict_count = models.PositiveIntegerField(default=0)
     last_conflict = models.CharField(max_length=200, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)

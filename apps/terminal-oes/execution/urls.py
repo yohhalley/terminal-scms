@@ -10,6 +10,7 @@ from .views import (
     SimulationSessionViewSet,
     SiteProjectionViewSet,
     equipment_console,
+    equipment_live,
     health,
     simulation_console,
 )
@@ -34,6 +35,7 @@ urlpatterns = [
         name="login",
     ),
     path("logout/", auth_views.LogoutView.as_view(), name="logout"),
+    path("equipment/live.json", equipment_live, name="equipment-live"),
     path("equipment/", equipment_console, name="equipment-console-list"),
     path("simulations/", simulation_console, name="simulation-console"),
     path("health/", health, name="health"),
