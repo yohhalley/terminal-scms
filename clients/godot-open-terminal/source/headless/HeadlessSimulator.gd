@@ -104,13 +104,15 @@ const RUNTIME_STATE_TMP_PATH = "user://simulation_runtime_state.json.tmp"
 ## every result of the skip carries the optional skip metrics (Synthetic,
 ## SkipReason, SkipDetail, SkipWait, SkippedStep, SkipId, SkippedCommandId,
 ## StuckSinceMs; contracts/sparkplug/tcl-002.5-skip.json). OES needs its BE-0
-## version gate first (deploy order MiniTOS, then OES, then Godot). Stall
-## skips (SkipWait STALL) are GD-2; until then a motion/work stall still ends
-## with the 002.4 `failed`, which 002.5 OES keeps handling until BE-4.
+## version gate first (deploy order MiniTOS, then OES, then Godot).
+## D-056 GD-2 (v0.3 §2.2): a stall in one of the five motion/work phases is
+## skipped too (SkipWait STALL): the stuck machine finishes its step in the
+## stall tick and keeps the box; no `failed`, no box clear. The 002.4 stall
+## `failed` stays only as the §2.5 fallback (skip not applicable).
 const CONTRACT_VERSION := "tcl-002.5"
 ## D-056 skip-step (CT-1 pin, N10): closed lists, copied from
 ## contracts/sparkplug/tcl-002.5-skip.json. SkipWait is informational and is
-## not part of SkipId (E6). GD-1 emits W1 to W4; STALL is GD-2.
+## not part of SkipId (E6). GD-1 emits W1 to W4; GD-2 emits STALL.
 const SKIP_WAIT_W1 := "W1"
 const SKIP_WAIT_W2 := "W2"
 const SKIP_WAIT_W3 := "W3"
@@ -118,7 +120,7 @@ const SKIP_WAIT_W4 := "W4"
 const SKIP_WAIT_STALL := "STALL"
 const SKIP_WAITS := [SKIP_WAIT_W1, SKIP_WAIT_W2, SKIP_WAIT_W3, SKIP_WAIT_W4, SKIP_WAIT_STALL]
 ## qc_cycle is the QC discharge cycle (never qc_hold / "QC hold"). rtg_drop
-## covers the RTG post-pick cycle and the set-down (GD-2).
+## covers the RTG post-pick cycle and the set-down (GD-2 stall skip only).
 const SKIPPED_STEP_TT_DRIVE_TO_SOURCE := "tt_drive_to_source"
 const SKIPPED_STEP_QC_CYCLE := "qc_cycle"
 const SKIPPED_STEP_RTG_POSITIONING := "rtg_positioning"
@@ -1567,7 +1569,7 @@ func _try_apply_wait_skip(handoff_id: String, waiter_id: int, switch_off: bool) 
 	return true
 
 
-## W1 (and GD-2 tt_drive_to_source): the TT is at the QC lane now. Same state
+## W1 and the GD-2 tt_drive_to_source stall: the TT is at the QC lane now. Same state
 ## change as a normal arrival (HS _step_command), but arrived_at_source is not
 ## followed by waiting_for_handoff (E7): the hand-off completes in this tick.
 func _snap_tt_to_source(tt_id: int):
@@ -1585,7 +1587,7 @@ func _snap_tt_to_source(tt_id: int):
 	_publish_equipment_state(che, true)
 
 
-## W4 (and GD-2 tt_drive_to_destination): the TT is at the block lane now.
+## W4 and the GD-2 tt_drive_to_destination stall: the TT is at the block lane now.
 ## No waiting_for_handoff after the synthetic arrival (E7).
 func _snap_tt_to_destination(tt_id: int):
 	var che: Dictionary = _ches[tt_id]
@@ -1851,9 +1853,13 @@ func _in_open_handoff_wait(command: Dictionary) -> bool:
 ##   reached LegStallTimeoutS, by sorted HandoffId, giver first. The wait is
 ##   skipped when the skip applies, else the waiter's leg gets today's `failed`.
 ## - Pass 2: motion and work stalls, by sorted CHE id, skipping a HandoffId
-##   that already had a skip this tick. GD-1 keeps today's outcome here
-##   (_fail_stalled_leg: `failed` / SIMULATOR_FAILURE "no progress on <CHE>
-##   within N s", CHE idle, box cleared); GD-2 turns it into the stall skip.
+##   that already had a skip this tick. D-056 GD-2 (v0.3 §2.2): the stall is
+##   skipped (_try_apply_stall_skip, SkipWait STALL) when it applies; only
+##   when it does not (§2.5) does today's _fail_stalled_leg run (`failed` /
+##   SIMULATOR_FAILURE "no progress on <CHE> within N s", CHE idle, box
+##   cleared). GD N4: a stall skip that moves the counterpart publishes on the
+##   counterpart's live leg (or assign) id, which resets its clock, and marks
+##   the HandoffId skipped, so the counterpart cannot also fire in this pass.
 func _check_leg_stalls(step_ms: int, skipped := {}):
 	var stall_ms = _leg_stall_timeout_s * 1000
 	var counted := {}
@@ -1904,14 +1910,162 @@ func _check_leg_stalls(step_ms: int, skipped := {}):
 		# hand-off closed earlier in this tick pauses a waiting counterpart.
 		if _stall_clock_paused(command) or int(command.stall_running_ms) < stall_ms:
 			continue
+		if _try_apply_stall_skip(int(che_key), skipped):
+			continue
 		_fail_stalled_leg(int(che_key), command)
+
+
+## D-056 GD-2 (v0.3 §2.2): the one motion/work phase a stalled leg is in, as
+## its SkippedStep, or "" when the stall is not one of the five phases (for
+## example a legacy straight TT move without a hand-off phase):
+##   TT driving_to_source (Source lat/lon present)  -> tt_drive_to_source
+##   QC holding (the discharge cycle)               -> qc_cycle
+##   RTG gantry_to_bay, still positioning           -> rtg_positioning
+##   TT driving_to_destination (loaded)             -> tt_drive_to_destination
+##   RTG holding (post-pick cycle, then set-down)   -> rtg_drop
+func _stall_skipped_step(command: Dictionary) -> String:
+	if _is_qc_command(command):
+		return SKIPPED_STEP_QC_CYCLE if str(command.get("work_state", "")) == QcDischarge.HOLDING else ""
+	if _is_rtg_command(command):
+		var work_state = str(command.get("work_state", ""))
+		if work_state == RtgStack.GANTRY_TO_BAY and _clock.now_ms < int(command.get("positioned_at_ms", 0)):
+			return SKIPPED_STEP_RTG_POSITIONING
+		if work_state == RtgStack.HOLDING:
+			return SKIPPED_STEP_RTG_DROP
+		return ""
+	var phase = str(command.get("tt_phase", ""))
+	if phase == TT_DRIVING_TO_SOURCE and command.has("source_latitude") and command.has("source_longitude"):
+		return SKIPPED_STEP_TT_DRIVE_TO_SOURCE
+	if phase == TT_DRIVING_TO_DESTINATION:
+		return SKIPPED_STEP_TT_DRIVE_TO_DESTINATION
+	return ""
+
+
+## D-056 GD-2 counterpart guard (GD N4 / §2 target rule). Returns the CHE id
+## holding the opposite side of the stalled leg's HandoffId (0 when none
+## does), or -1 when that counterpart is not in a valid state for the skip:
+## its hand-off is closed, or a counterpart name does not match in either
+## direction (checked with the real pairing gates, ignore_phase, E10).
+func _stall_counterpart(che_id: int, command: Dictionary) -> int:
+	var handoff_id = str(command.get("handoff_id", ""))
+	var side = _handoff_side(command)
+	var other_id := 0
+	var ids: Array = _active_commands.keys()
+	ids.sort()
+	for other_key in ids:
+		if int(other_key) == che_id:
+			continue
+		var candidate: Dictionary = _active_commands[other_key]
+		if str(candidate.get("handoff_id", "")) == handoff_id and _handoff_side(candidate) != side:
+			other_id = int(other_key)
+			break
+	if other_id <= 0:
+		return 0
+	var other: Dictionary = _active_commands[other_id]
+	if _command_handoff_closed(other):
+		return -1
+	var qc_id := 0
+	var rtg_id := 0
+	if _is_qc_command(command):
+		qc_id = che_id
+	elif _is_qc_command(other):
+		qc_id = other_id
+	elif _is_rtg_command(command):
+		rtg_id = che_id
+	elif _is_rtg_command(other):
+		rtg_id = other_id
+	if qc_id > 0:
+		var tt_id = other_id if qc_id == che_id else che_id
+		return other_id if _ready_counterpart_for(qc_id, _active_commands[qc_id], true) == tt_id else -1
+	if rtg_id > 0:
+		var giver_id = other_id if rtg_id == che_id else che_id
+		return other_id if _ready_tt_for_rtg(rtg_id, _active_commands[rtg_id], true) == giver_id else -1
+	return -1
+
+
+## D-056 GD-2 (v0.3 §2.2, §2.4, §2.6): applies a motion/work stall skip in
+## this tick, or returns false (not applicable, §2.5: the caller keeps
+## today's `failed`). Applies when the leg is in one of the five phases, its
+## hand-off is open, the counterpart guard passes and the session id is a
+## uuid (E11). The stuck machine finishes its step and keeps the box:
+##   tt_drive_to_source      snap to the QC lane, arrived_at_source (no
+##                           waiting_for_handoff, E7); a QC already in W1 hands
+##                           over now, else W2 opens.
+##   qc_cycle                the cycle ends: the normal hand-off to a TT at the
+##                           lane, else W1 opens.
+##   rtg_positioning         positioning ends: the pick from a TT at the lane,
+##                           else W4 opens at ready-to-pick.
+##   tt_drive_to_destination snap to the block lane, arrived_at_destination (no
+##                           waiting_for_handoff); an RTG already in W4 picks
+##                           now, else W3 opens; before the H2 assign the TT
+##                           stays in the manual-dispatch gap (paused, raises
+##                           nothing).
+##   rtg_drop                container_dropped into the planned slot and
+##                           completed; the RTG is in service.
+## Every result carries the skip metrics (SkipWait STALL, the stuck leg's id,
+## StuckSinceMs = its last progress) in one checkpoint. No RNG draw.
+func _try_apply_stall_skip(che_id: int, skipped: Dictionary) -> bool:
+	if not _active_commands.has(che_id):
+		return false
+	var command: Dictionary = _active_commands[che_id]
+	var handoff_id = str(command.get("handoff_id", ""))
+	if handoff_id.is_empty() or _command_handoff_closed(command) or skipped.has(handoff_id):
+		return false
+	var step := _stall_skipped_step(command)
+	if step.is_empty():
+		return false
+	var counterpart_id := _stall_counterpart(che_id, command)
+	if counterpart_id < 0:
+		return false
+	if not is_uuid_text(_session_id):
+		push_warning("D-056: Session/Id %s is not a uuid; no stall skip (E11), today's failed instead" % _session_id)
+		return false
+	var che: Dictionary = _ches[che_id]
+	_begin_skip_batch({
+		"skip_id": skip_id_for(_session_id, handoff_id, step),
+		"wait": SKIP_WAIT_STALL,
+		"step": step,
+		"detail": "no progress on %s within %s s" % [str(che.get("name", che_id)), _leg_stall_timeout_s],
+		"skipped_command_id": str(command.command_id),
+		"stuck_since_ms": int(command.get("stall_progress_at_ms", _clock.now_ms)),
+		"handoff_id": handoff_id,
+	})
+	if step == SKIPPED_STEP_TT_DRIVE_TO_SOURCE:
+		_snap_tt_to_source(che_id)
+		if counterpart_id > 0 and _work_state_of(counterpart_id) == QcDischarge.WAITING_FOR_TT:
+			_step_qc(counterpart_id, _ches[counterpart_id], _active_commands[counterpart_id])
+	elif step == SKIPPED_STEP_QC_CYCLE:
+		command["wait_until_ms"] = _clock.now_ms
+		_step_qc(che_id, che, command)
+	elif step == SKIPPED_STEP_RTG_POSITIONING:
+		command["positioned_at_ms"] = _clock.now_ms
+		_step_rtg(che_id, che, command)
+	elif step == SKIPPED_STEP_TT_DRIVE_TO_DESTINATION:
+		_snap_tt_to_destination(che_id)
+		if counterpart_id > 0 and _work_state_of(counterpart_id) == RtgStack.WAITING_FOR_TT:
+			_step_rtg(counterpart_id, _ches[counterpart_id], _active_commands[counterpart_id])
+	elif step == SKIPPED_STEP_RTG_DROP:
+		command["wait_until_ms"] = _clock.now_ms
+		_step_rtg(che_id, che, command)
+	_skips_applied += 1
+	_end_skip_batch()
+	skipped[handoff_id] = true
+	print("HEADLESS skipped %s (STALL) on HandoffId %s: CHE %s, counterpart %s" % [step, handoff_id, che_id, counterpart_id])
+	return true
+
+
+func _work_state_of(che_id: int) -> String:
+	if not _active_commands.has(che_id):
+		return ""
+	return str(_active_commands[che_id].get("work_state", ""))
 
 
 ## Today's stall outcome, unchanged on the wire (moved verbatim from the
 ## single-loop _check_leg_stalls): `failed` ends the leg for OES (terminal
 ## like completed / cancelled), so the CHE goes idle here too and the flow
-## continues (D-017). D-056: the §2.5 switch-off fallback and, until GD-2, every
-## motion/work stall. OT-4: Carrying/ContainerVisitId 0, no internal keep.
+## continues (D-017). D-056: only the §2.5 fallback now: a switch-off wait
+## whose skip does not apply (Pass 1), and a motion/work stall whose skip does
+## not apply (Pass 2, GD-2). OT-4: Carrying/ContainerVisitId 0, no internal keep.
 func _fail_stalled_leg(che_id: int, command: Dictionary):
 	var che: Dictionary = _ches[che_id]
 	var che_name = str(che.get("name", che_id))
