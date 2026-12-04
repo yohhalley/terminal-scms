@@ -1,14 +1,15 @@
+import json
 from datetime import timedelta
 
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import connection
+from django.db import connection, models
 from django.http import HttpResponseNotModified, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
-from django.views.decorators.http import require_safe
 from django.utils import timezone
+from django.views.decorators.http import require_GET, require_POST, require_safe
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -18,7 +19,7 @@ from rest_framework.response import Response
 from .forms import EquipmentStateOverrideForm
 from .models import (
     EnterpriseProjection, EquipmentCommand, EquipmentState, ExecutionOrder,
-    SimulationSession, SiteProjection,
+    Handoff, SimulationSession, SiteProjection,
 )
 from .permissions import HasRunnerToken
 from .serializers import (
@@ -34,6 +35,7 @@ from .serializers import (
     StartSimulationSerializer,
     SiteProjectionSerializer,
 )
+from .scenarios import next_dispatchable_order
 from .services.dispatch import (
     CANCEL_REFUSED_IN_TRANSIT,
     DISPATCH_EQUIPMENT_INVALID,
@@ -223,6 +225,198 @@ def simulation_console(request):
         "sites": sites,
         "sessions": sessions,
     })
+
+
+NO_DISPATCHABLE_ORDER = "no_dispatchable_order"
+NO_DISPATCHABLE_ORDER_DETAIL = (
+    "No released or in-progress order is ready to dispatch."
+)
+
+
+def _request_payload(request):
+    """JSON body, or form/query fields. Invalid JSON returns None."""
+    content_type = request.content_type or ""
+    if "application/json" in content_type:
+        if not request.body:
+            return {}
+        try:
+            data = json.loads(request.body)
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
+    data = {}
+    data.update(request.GET.dict())
+    data.update(request.POST.dict())
+    return data
+
+
+def _optional_int(value, field):
+    if value in (None, ""):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise DjangoValidationError({field: "Must be an integer."})
+
+
+def _che_payload(equipment):
+    return {
+        "id": equipment.pk,
+        "name": equipment.name,
+        "type": equipment.equipment_type_code or "CHE",
+    }
+
+
+def dispatch_step_payload(assignment):
+    """Compact JSON for a successful session dispatch-next step."""
+    operation = assignment.operation
+    order = operation.order
+    handoff = (
+        Handoff.objects.filter(order=order)
+        .filter(models.Q(giver_operation=operation) | models.Q(receiver_operation=operation))
+        .order_by("-created_at")
+        .first()
+    )
+    assignment_ids = {assignment.pk}
+    handoff_id = None
+    if handoff is not None:
+        handoff_id = str(handoff.handoff_id)
+        for related in (handoff.giver_operation, handoff.receiver_operation):
+            related_assignment = getattr(related, "assignment", None)
+            if related_assignment is not None:
+                assignment_ids.add(related_assignment.pk)
+    # Latest command per assignment so a chained H2 does not echo the H1 DCMD.
+    latest = {}
+    for command in (
+        EquipmentCommand.objects.filter(assignment_id__in=assignment_ids)
+        .select_related("assignment__equipment")
+        .order_by("created_at")
+    ):
+        latest[command.assignment_id] = command
+    commands = list(latest.values())
+    ches = []
+    seen = set()
+    for command in commands:
+        equipment = command.assignment.equipment
+        if equipment.pk not in seen:
+            seen.add(equipment.pk)
+            ches.append(_che_payload(equipment))
+    return {
+        "dispatched": True,
+        "order_id": order.pk,
+        "tos_order_id": order.tos_order_id,
+        "container_number": order.container_number or None,
+        "status": order.status,
+        "operation_id": operation.pk,
+        "operation_sequence": operation.sequence,
+        "handoff_id": handoff_id,
+        "command_ids": [str(command.command_id) for command in commands],
+        "ches": ches,
+    }
+
+
+@login_required
+@require_POST
+def dispatch_next_step(request):
+    """POL-12 / D-101: session POST to dispatch the next step of an order.
+
+    Same ``dispatch_next_operation`` path as the token API and
+    ``scenario_step dispatch-next`` (fresh Command/Id and HandoffId, eligibility
+    gate in ``_choose``, Q18). Auth matches the equipment console (login only).
+    Optional ``site_id`` is the SiteProjection primary key (same as
+    ``?site_id=`` on the console). Optional ``order_id`` is the OES
+    ExecutionOrder primary key.
+
+    - 200 ``dispatched: true``: new DCMDs queued.
+    - 200 ``dispatched: false``, ``reason: no_dispatchable_order``: nothing ready.
+    - 200 ``dispatched: false`` with an in-flight code (``waiting_for_handoff``,
+      ``already_dispatched``, ``nothing_to_dispatch``,
+      ``earlier_operation_incomplete``): idempotent re-call while a live leg
+      is in a running session.
+    - 409 ``dispatched: false``: no equipment, no simulation, order not
+      released, or a stuck live leg (``simulation_not_running``).
+    - 400: invalid JSON or non-integer ids; or an unusable ``equipment_id``.
+    - 404: unknown ``site_id`` or ``order_id`` (or the order is not on that site).
+    - 405 / 302: non-POST / anonymous (login redirect).
+    """
+    payload = _request_payload(request)
+    if payload is None:
+        return JsonResponse(
+            {"error": "invalid_json", "detail": "Request body is not valid JSON."},
+            status=400,
+        )
+    try:
+        site_id = _optional_int(payload.get("site_id"), "site_id")
+        order_id = _optional_int(payload.get("order_id"), "order_id")
+        equipment_id = _optional_int(payload.get("equipment_id"), "equipment_id")
+    except DjangoValidationError as error:
+        return JsonResponse(
+            {"error": "invalid_request", "detail": "; ".join(error.messages)},
+            status=400,
+        )
+    if site_id is not None:
+        get_object_or_404(SiteProjection, pk=site_id)
+    if order_id is not None:
+        order = get_object_or_404(ExecutionOrder, pk=order_id)
+        if site_id is not None and order.site_id != site_id:
+            return JsonResponse(
+                {
+                    "dispatched": False,
+                    "reason": "unknown_order",
+                    "detail": "That order is not on the requested site.",
+                },
+                status=404,
+            )
+    else:
+        try:
+            order = next_dispatchable_order(site_id=site_id)
+        except DjangoValidationError:
+            return JsonResponse(
+                {
+                    "dispatched": False,
+                    "reason": NO_DISPATCHABLE_ORDER,
+                    "detail": NO_DISPATCHABLE_ORDER_DETAIL,
+                },
+            )
+    try:
+        assignment = dispatch_next_operation(order.pk, equipment_id=equipment_id)
+    except DjangoValidationError as exc:
+        code = getattr(exc, "code", None) or "dispatch_refused"
+        detail = "; ".join(exc.messages)
+        order.refresh_from_db()
+        if code in DISPATCH_IN_FLIGHT_CODES and order_has_live_leg(order):
+            if not live_leg_session_running(order):
+                return JsonResponse(
+                    {
+                        "dispatched": False,
+                        "reason": DISPATCH_SIMULATION_NOT_RUNNING,
+                        "detail": SIMULATION_NOT_RUNNING_MESSAGE,
+                    },
+                    status=409,
+                )
+            return JsonResponse(
+                {
+                    "dispatched": False,
+                    "reason": code,
+                    "detail": detail,
+                    "order_id": order.pk,
+                    "tos_order_id": order.tos_order_id,
+                    "status": order.status,
+                },
+            )
+        status_code = 400 if code == DISPATCH_EQUIPMENT_INVALID else 409
+        return JsonResponse(
+            {
+                "dispatched": False,
+                "reason": code,
+                "detail": detail,
+                "order_id": order.pk,
+                "tos_order_id": order.tos_order_id,
+                "status": order.status,
+            },
+            status=status_code,
+        )
+    return JsonResponse(dispatch_step_payload(assignment))
 
 
 class ReadOnlyModelViewSet(viewsets.ReadOnlyModelViewSet):

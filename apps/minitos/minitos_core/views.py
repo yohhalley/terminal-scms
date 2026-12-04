@@ -1,3 +1,4 @@
+import json
 import django_filters
 
 from django.db import models, transaction
@@ -58,6 +59,9 @@ from .serializers import (
     WorkQueueSerializer,
 )
 from .services.discharge_planning import DischargePlanningError
+from .services.discharge_release import (
+    ORDER_NOT_FOUND, container_number_for, release_next_planned_discharge,
+)
 from .services.vessel_slots import vessel_slots_for
 from .services import inventory
 from . import demo_display, demo_nav
@@ -451,6 +455,132 @@ def vessel_visit_transition_view(request, location_id, visit_id):
     return redirect('vessel_visit_panel', location_id=location.pk)
 
 
+def _request_payload(request):
+    """JSON body, or form/query fields. Invalid JSON returns None."""
+    content_type = request.content_type or ''
+    if 'application/json' in content_type:
+        if not request.body:
+            return {}
+        try:
+            data = json.loads(request.body)
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
+    data = {}
+    data.update(request.GET.dict())
+    data.update(request.POST.dict())
+    return data
+
+
+def _optional_int(value, field):
+    if value in (None, ''):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise DjangoValidationError({field: 'Must be an integer.'})
+
+
+def _release_next_payload(result):
+    order = result.order
+    payload = {
+        'released': result.released,
+        'remaining_planned': result.remaining_planned,
+    }
+    if result.reason:
+        payload['reason'] = result.reason
+    if result.detail:
+        payload['detail'] = result.detail
+    if order is not None:
+        payload.update({
+            'order_id': order.pk,
+            'container_number': container_number_for(order),
+            'work_queue': order.work_queue.name if order.work_queue_id else None,
+            'work_queue_id': order.work_queue_id,
+            'status': order.status,
+        })
+    return payload
+
+
+@login_required(login_url='admin:login')
+@require_POST
+def vessel_visit_release_next_view(request, location_id, visit_id):
+    """POL-12 / D-101: session POST to release the next planned discharge order.
+
+    Same selection and ``release_order`` path as ``release-discharge``. CSRF-
+    protected; gated by ``can_manage_berth_plan`` like the visit-status POST.
+
+    - 200 ``released: true``: the next (or explicit) planned order was released
+      (idempotent if that explicit order was already released).
+    - 200 ``released: false``, ``reason: no_planned_orders``: nothing left.
+    - 400: invalid JSON or non-integer ``order_id`` / ``work_queue_id``.
+    - 403: authenticated but without ``can_manage_berth_plan``.
+    - 404: unknown location, or not a vessel visit of this terminal, or the
+      optional ``order_id`` / ``work_queue_id`` is not on this visit/terminal.
+    - 409 ``visit_not_in_operation``: the visit is not In Operation (same
+      guard, status, reason, ``visit_status`` and detail wording as
+      ``release-all.json``); nothing is released.
+    - 409 ``release_refused``: ``release_order`` refused (for example no
+      active route).
+    - 405 / 302: non-POST / anonymous (login redirect).
+    """
+    location = _panel_location(request, location_id)
+    visit = get_object_or_404(
+        CarrierVisit, pk=visit_id, location=location, visit_type__in=VESSEL_VISIT_PANEL_TYPES,
+    )
+    if visit.status != CarrierVisit.IN_OPERATION:
+        remaining = Order.objects.filter(
+            order_type=Order.MOVE_IN, container_number__ib_carrier=visit,
+            status=Order.PLANNED,
+        ).count()
+        return JsonResponse(
+            {
+                'released': False,
+                'reason': 'visit_not_in_operation',
+                'visit_status': visit.status,
+                'detail': (
+                    f'Visit {visit.name} is {visit.get_status_display()}; discharge orders '
+                    'can only be released while the visit is In Operation.'
+                ),
+                'remaining_planned': remaining,
+            },
+            status=409,
+        )
+    payload = _request_payload(request)
+    if payload is None:
+        return JsonResponse({'error': 'invalid_json', 'detail': 'Request body is not valid JSON.'}, status=400)
+    try:
+        order_id = _optional_int(payload.get('order_id'), 'order_id')
+        work_queue_id = _optional_int(payload.get('work_queue_id'), 'work_queue_id')
+    except DjangoValidationError as error:
+        return JsonResponse(
+            {'error': 'invalid_request', 'detail': '; '.join(error.messages)},
+            status=400,
+        )
+    if work_queue_id is not None:
+        get_object_or_404(WorkQueue, pk=work_queue_id, location=location)
+    try:
+        result = release_next_planned_discharge(
+            visit=visit, work_queue_id=work_queue_id, order_id=order_id,
+        )
+    except DjangoValidationError as error:
+        remaining = Order.objects.filter(
+            order_type=Order.MOVE_IN, container_number__ib_carrier=visit, status=Order.PLANNED,
+        )
+        if work_queue_id is not None:
+            remaining = remaining.filter(work_queue_id=work_queue_id)
+        return JsonResponse(
+            {
+                'released': False,
+                'reason': 'release_refused',
+                'detail': '; '.join(error.messages),
+                'remaining_planned': remaining.count(),
+            },
+            status=409,
+        )
+    if result.reason == ORDER_NOT_FOUND:
+        return JsonResponse(_release_next_payload(result), status=404)
+    return JsonResponse(_release_next_payload(result))
 # POL-7 (D-099, D-100): the Inventory data for one terminal, as JSON. The page
 # itself (Flycatcher) can call services.inventory.get_terminal_inventory directly;
 # this serves the same dict for live refresh. Login, then can_view_terminal, then

@@ -44,7 +44,7 @@ from ..services import (
     sync_axis_graph, sync_berth_bollards, sync_interface_positions, sync_yard_grid,
 )
 from ..services.discharge_planning import plan_visit_discharge
-from ..services.order_execution import EXCEPTION_BLOCK_NAME, release_order
+from ..services.order_execution import EXCEPTION_BLOCK_NAME
 from ..services.routing import _endpoint_node, _shortest_path
 from ..services.site_sync import (
     DEFAULT_ENTERPRISE_CODE, DEFAULT_ENTERPRISE_NAME, _emit_site_created,
@@ -476,23 +476,28 @@ def seed(rng=None, containers=1):
 
 def release_discharge(order_id=None):
     """Step ``release-discharge``: release the next PLANNED discharge order."""
-    orders = Order.objects.filter(
-        work_queue__name=WORK_QUEUE_NAME, order_type=Order.MOVE_IN,
+    from minitos_core.services.discharge_release import (
+        NO_PLANNED_ORDERS, ORDER_NOT_FOUND, release_next_planned_discharge,
     )
-    if order_id is not None:
-        order = orders.filter(pk=order_id).first()
-        if order is None:
-            raise ValidationError(f'Order {order_id} is not an import_v1 discharge order.')
-    else:
-        order = orders.filter(status=Order.PLANNED).order_by('priority', 'pk').first()
-        if order is None:
-            if not orders.exists():
-                # TCL-010b: the seed creates no orders; planning does, at InOperation.
-                raise ValidationError(
-                    'No import_v1 discharge order yet; run the visit-in-operation step first.'
-                )
-            raise ValidationError('No PLANNED import_v1 discharge order left; run scenario-reset.')
-    return release_order(order.pk)
+
+    result = release_next_planned_discharge(
+        work_queue_name=WORK_QUEUE_NAME, order_id=order_id,
+    )
+    if result.released:
+        return result.order
+    if result.reason == ORDER_NOT_FOUND:
+        raise ValidationError(f'Order {order_id} is not an import_v1 discharge order.')
+    if result.reason == NO_PLANNED_ORDERS:
+        orders = Order.objects.filter(
+            work_queue__name=WORK_QUEUE_NAME, order_type=Order.MOVE_IN,
+        )
+        if not orders.exists():
+            # TCL-010b: the seed creates no orders; planning does, at InOperation.
+            raise ValidationError(
+                'No import_v1 discharge order yet; run the visit-in-operation step first.'
+            )
+        raise ValidationError('No PLANNED import_v1 discharge order left; run scenario-reset.')
+    raise ValidationError(result.detail or 'Release refused.')
 
 
 class VisitInOperationResult:
