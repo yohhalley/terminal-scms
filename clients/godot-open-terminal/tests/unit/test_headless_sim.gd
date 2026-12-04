@@ -2366,7 +2366,7 @@ func _checkpoint_text() -> String:
 	return FileAccess.get_file_as_string("user://simulation_runtime_state.json")
 
 
-func _ddata_count(simulator) -> int:
+func _ddata_total(simulator) -> int:
 	var count := 0
 	for call in simulator._mqtt._manager.calls:
 		if str(call[0]) == "DDATA":
@@ -2385,7 +2385,7 @@ func _test_checkpoint_writes_are_throttled():
 		_run_chain(simulator, false)
 		_assert(simulator._active_commands.is_empty(), "Checkpoint throttling: chain %s finishes" % run)
 	var results = _results(simulator).size()
-	var ddata = _ddata_count(simulator)
+	var ddata = _ddata_total(simulator)
 	var sim_seconds = int(simulator._clock.now_ms / 1000)
 	var writes = simulator.checkpoint_write_count()
 	var old_lower_bound = 3 * results + ddata
