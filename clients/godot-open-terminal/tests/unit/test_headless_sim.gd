@@ -107,6 +107,8 @@ func _initialize():
 	_test_chain_wrong_handoff_id()
 	_test_no_show_switch_default_on()
 	_test_rtg_rules_and_config()
+	_test_assign_handoff_echoes_h2_lane()
+	_test_bootstrap_block_code_drives_rtg_check()
 	# TCL-034: timing profiles, W2/W3 no-shows, leg stall clock, margins.
 	_test_hold_derived_from_cycle()
 	_test_import_spec_cycle_matches_constants()
@@ -136,6 +138,21 @@ func _initialize():
 	_test_no_show_clock_restarts_per_period()
 	_test_no_show_repeats_while_waiting()
 	_test_margins_skip_no_show_when_off()
+	# D-056 GD-1 (tcl-002.5): hand-off skip W1 to W4.
+	_test_skip_contract_pins_and_golden_ids()
+	_test_skip_w1_to_w4_switch_on()
+	_test_skip_w1_to_w4_switch_off()
+	_test_skip_tie_wait_beats_absent_stall()
+	_test_skip_determinism_same_seed_and_order()
+	_test_skip_not_applicable_names_both_directions()
+	_test_skip_not_applicable_no_counterpart_both_switch_states()
+	_test_skip_not_applicable_tt_without_source_position()
+	_test_skip_not_applicable_absent_in_other_state()
+	_test_skip_atomic_single_checkpoint()
+	_test_skip_restart_before_checkpoint_replays_identically()
+	_test_skip_restart_after_checkpoint_does_not_rerun()
+	_test_skip_none_without_timeout()
+	_test_skip_cancel_after_skip()
 	_cleanup_state_file()
 	if not _failed:
 		print("Headless simulation checks passed")
@@ -956,7 +973,7 @@ func _test_node_birth_metrics():
 		by_name[str(metric.name)] = metric
 	_assert(by_name.has("Contract/Version") and str(by_name["Contract/Version"].value) == HeadlessSimulator.CONTRACT_VERSION, "NBIRTH has Contract/Version")
 	_assert(str(by_name["Contract/Version"].value).begins_with("tcl-002."), "Contract/Version is tcl-002.<minor>")
-	_assert(HeadlessSimulator.CONTRACT_VERSION == "tcl-002.4", "TCL-034e: Contract/Version is tcl-002.4 (RtgPositioningS added, D-058)")
+	_assert(HeadlessSimulator.CONTRACT_VERSION == "tcl-002.5", "D-056 GD-1: Contract/Version is tcl-002.5 (Godot applies D-056 skips, v0.3 §3.1)")
 	_assert(by_name.has("Sim/Timing/NoShowTimeoutEnabled") and str(by_name["Sim/Timing/NoShowTimeoutEnabled"].type) == "Boolean" and by_name["Sim/Timing/NoShowTimeoutEnabled"].value == true, "NBIRTH has Sim/Timing/NoShowTimeoutEnabled (Boolean, default true)")
 	_assert(by_name.has("Sim/ScenarioId") and str(by_name["Sim/ScenarioId"].value) == "import-discharge-ci" and str(by_name["Sim/ScenarioId"].type) == "String", "NBIRTH has Sim/ScenarioId")
 	_assert(str(by_name["Sim/StartEpochMs"].type) == "Int64" and int(by_name["Sim/StartEpochMs"].value) == 1764583200000, "Sim/StartEpochMs is Int64 epoch ms")
@@ -1161,15 +1178,18 @@ func _rtg_metrics(handoff_id := HANDOFF_ID_2) -> Dictionary:
 	}
 
 
-## BE TCL-003a `queue_assign_handoff_dcmd` shape: base envelope (same
+## BE TCL-003a `queue_assign_handoff_dcmd` shape, plus BL-53c / #68
+## Command/TransferPositionCode (the H2 lane). Base envelope (same
 ## AssignmentId as the TT leg) + LegId of the giver leg, visit, number,
-## HandoffId, HandoffRole=giver, CounterpartCheId and TransferPositionId.
+## HandoffId, HandoffRole=giver, CounterpartCheId, TransferPositionId and
+## TransferPositionCode.
 func _assign_metrics(handoff_id := HANDOFF_ID_2) -> Dictionary:
 	return {
 		"Command/Type": "assign_handoff", "Command/OrderId": 41, "Command/LegId": 4102,
 		"Command/ContainerVisitId": 101, "Command/ContainerNumber": "QZXU1234568",
 		"Command/HandoffId": handoff_id, "Command/HandoffRole": "giver",
 		"Command/CounterpartCheId": RTG_ID, "Command/TransferPositionId": 900,
+		"Command/TransferPositionCode": "BLOCK01-TL",
 	}
 
 
@@ -1463,6 +1483,113 @@ func _test_rtg_rules_and_config():
 	var results = _results(simulator)
 	var gap = int(_find(results, "RTG01", "container_dropped")["Sim/TimeMs"]) - int(_find(results, "RTG01", "handoff_completed")["Sim/TimeMs"])
 	_assert(gap == 7000, "Configured RTG hold of 7 s is used (%s ms)" % gap)
+	_free_simulator(simulator)
+
+
+## S1: after assign_handoff, the TT's H2 results echo the H2 lane, not the
+## H1 lane that the TT leg originally carried.
+func _test_assign_handoff_echoes_h2_lane():
+	var simulator = _new_chain_simulator(42, QC_LAT)
+	var qc = _qc_metrics()
+	qc["Command/TransferPositionCode"] = "QC01-L1"
+	var tt = _tt_metrics()
+	tt["Command/TransferPositionCode"] = "QC01-L1"
+	_send(simulator, QC_ID, _command(QC_ID, qc))
+	_send(simulator, TT_ID, _command(TT_ID, tt))
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 3000), "S1 setup: H1 completes")
+	_assert(str(_find(_results(simulator), "TT01", "handoff_completed").get("Work/TransferPositionCode", "")) == "QC01-L1", "Before assign_handoff the TT still echoes the H1 lane")
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_destination_waiting", 3000), "S1 setup: TT waits at the block")
+	_assert(str(_find(_results(simulator), "TT01", "arrived_at_destination").get("Work/TransferPositionCode", "")) == "QC01-L1", "arrived_at_destination still echoes the H1 lane until assign_handoff")
+	_send(simulator, TT_ID, _command(TT_ID, _assign_metrics()))
+	_assert(str(simulator._active_commands[TT_ID].get("transfer_position_code", "")) == "BLOCK01-TL", "assign_handoff stores the H2 lane on the TT leg")
+	_send(simulator, RTG_ID, _command(RTG_ID, _rtg_metrics()))
+	_assert(_run_until(simulator, func(): return simulator._active_commands.is_empty(), 3000), "S1: the chain finishes")
+	var tt_h2: Dictionary = {}
+	var tt_done: Dictionary = {}
+	for item in _results(simulator):
+		if item.device != "TT01":
+			continue
+		if str(item.m["Command/Result/Event"]) == "handoff_completed":
+			tt_h2 = item.m
+		elif str(item.m["Command/Result/Event"]) == "completed":
+			tt_done = item.m
+	_assert(str(tt_h2.get("Command/Result/HandoffId", "")) == HANDOFF_ID_2, "S1 looks at the TT H2 handoff_completed")
+	_assert(str(tt_h2.get("Work/TransferPositionCode", "")) == "BLOCK01-TL", "TT H2 handoff_completed echoes the H2 lane, not QC01-L1")
+	_assert(str(tt_done.get("Work/TransferPositionCode", "")) == "BLOCK01-TL", "TT completed after H2 echoes the H2 lane")
+	_free_simulator(simulator)
+	# An assign that omits the code must not keep echoing the H1 lane.
+	simulator = _new_chain_simulator(42, QC_LAT)
+	qc = _qc_metrics()
+	qc["Command/TransferPositionCode"] = "QC01-L1"
+	tt = _tt_metrics()
+	tt["Command/TransferPositionCode"] = "QC01-L1"
+	_send(simulator, QC_ID, _command(QC_ID, qc))
+	_send(simulator, TT_ID, _command(TT_ID, tt))
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_destination_waiting", 3000), "S1 omit: TT waits at the block")
+	var bare = _assign_metrics()
+	bare.erase("Command/TransferPositionCode")
+	_send(simulator, TT_ID, _command(TT_ID, bare))
+	_assert(not simulator._active_commands[TT_ID].has("transfer_position_code"), "An assign without a lane code clears the H1 code")
+	_send(simulator, RTG_ID, _command(RTG_ID, _rtg_metrics()))
+	_assert(_run_until(simulator, func(): return simulator._active_commands.is_empty(), 3000), "S1 omit: the chain finishes")
+	tt_h2 = {}
+	for item in _results(simulator):
+		if item.device == "TT01" and str(item.m["Command/Result/Event"]) == "handoff_completed":
+			tt_h2 = item.m
+	_assert(str(tt_h2.get("Command/Result/HandoffId", "")) == HANDOFF_ID_2 and not tt_h2.has("Work/TransferPositionCode"), "H2 results omit Work/TransferPositionCode when the assign sent no lane")
+	_free_simulator(simulator)
+
+
+## S2: OES bootstrap-shaped document (simulations.py che_block_codes :45-67,
+## _equipment_snapshot / _frozen_projection :29-86, start_simulation :119,
+## bootstrap_document :239). Only a CHE whose MiniTOS current_asset is a yard
+## block gets equipment_state[].block_code (import_v1: RTG01 -> BLOCK01).
+func _oes_bootstrap_equipment_document() -> Dictionary:
+	return {
+		"schema": "scms.oes.simulation-bootstrap.v1",
+		"projection": {
+			"equipment": {
+				"types": [
+					{"id": 1, "equipment_type": "STS"},
+					{"id": 2, "equipment_type": "TT"},
+					{"id": 3, "equipment_type": "RTG"},
+				],
+				"ches": [
+					{"id": QC_ID, "name": "QC01", "equipment_type_id": 1, "latitude": QC_LAT, "longitude": QC_LON, "powered_on": true, "working": false, "is_available": true, "is_dispatched": false, "is_in_maintenance": false},
+					{"id": TT_ID, "name": "TT01", "equipment_type_id": 2, "latitude": QC_LAT, "longitude": QC_LON, "powered_on": true, "working": false, "is_available": true, "is_dispatched": false, "is_in_maintenance": false},
+					{"id": RTG_ID, "name": "RTG01", "equipment_type_id": 3, "latitude": BLOCK_LAT, "longitude": QC_LON, "powered_on": true, "working": false, "is_available": true, "is_dispatched": false, "is_in_maintenance": false},
+				],
+			},
+		},
+		"equipment_state": [
+			{"tos_che_id": QC_ID, "name": "QC01", "equipment_type_id": 1, "equipment_type_code": "STS", "powered_on": true, "working": false, "is_available": true, "is_dispatched": false, "is_in_maintenance": false, "latitude": QC_LAT, "longitude": QC_LON, "rotation": 0.0, "fuel_level": null, "energy_level": null, "speed_mps": 0.0},
+			{"tos_che_id": TT_ID, "name": "TT01", "equipment_type_id": 2, "equipment_type_code": "TT", "powered_on": true, "working": false, "is_available": true, "is_dispatched": false, "is_in_maintenance": false, "latitude": QC_LAT, "longitude": QC_LON, "rotation": 0.0, "fuel_level": null, "energy_level": null, "speed_mps": 0.0},
+			{"tos_che_id": RTG_ID, "name": "RTG01", "equipment_type_id": 3, "equipment_type_code": "RTG", "powered_on": true, "working": false, "is_available": true, "is_dispatched": false, "is_in_maintenance": false, "latitude": BLOCK_LAT, "longitude": QC_LON, "rotation": 0.0, "fuel_level": null, "energy_level": null, "speed_mps": 0.0, "block_code": "BLOCK01"},
+		],
+	}
+
+
+func _test_bootstrap_block_code_drives_rtg_check():
+	var simulator = _new_simulator(42, QC_LAT)
+	simulator._load_equipment(_oes_bootstrap_equipment_document())
+	_assert(simulator._ches.has(QC_ID) and simulator._ches.has(TT_ID) and simulator._ches.has(RTG_ID), "Bootstrap document loads QC, TT and RTG")
+	_assert(str(simulator._ches[RTG_ID].get("block_code", "")) == "BLOCK01" and str(simulator._ches[RTG_ID].get("equipment_type_code", "")) == "RTG", "RTG merges equipment_state.block_code BLOCK01")
+	_assert(not simulator._ches[QC_ID].has("block_code") and not simulator._ches[TT_ID].has("block_code"), "QC and TT have no block_code")
+	var wrong = _rtg_metrics()
+	wrong["Command/TransferPositionCode"] = "BLOCK02-TL"
+	_send(simulator, RTG_ID, _command(RTG_ID, wrong))
+	_assert(str(_last_result(simulator)["Command/Result/Reason"]) == "rtg_block_mismatch" and str(_last_result(simulator)["Command/Result/Detail"]) == "RTG does not serve block BLOCK02", "Bootstrap BLOCK01 rejects another block's lane")
+	_assert(not simulator._active_commands.has(RTG_ID), "A rejected RTG leg is not kept")
+	_send(simulator, RTG_ID, _command(RTG_ID, _rtg_metrics()))
+	_assert(simulator._active_commands.has(RTG_ID) and str(_last_result(simulator)["Command/Result/Event"]) != "failed", "Bootstrap BLOCK01 accepts BLOCK01-TL")
+	var qc = _qc_metrics()
+	qc["Command/TransferPositionCode"] = "BLOCK02-TL"
+	_send(simulator, QC_ID, _command(QC_ID, qc))
+	_assert(simulator._active_commands.has(QC_ID) and str(_last_result(simulator).get("Command/Result/Reason", "")) != "rtg_block_mismatch", "A QC is unaffected by the RTG block check")
+	var tt = _tt_metrics()
+	tt["Command/TransferPositionCode"] = "BLOCK02-TL"
+	_send(simulator, TT_ID, _command(TT_ID, tt))
+	_assert(simulator._active_commands.has(TT_ID) and str(_last_result(simulator).get("Command/Result/Reason", "")) != "rtg_block_mismatch", "A TT is unaffected by the RTG block check")
 	_free_simulator(simulator)
 
 
@@ -2228,3 +2355,680 @@ func _assert(condition: bool, message: String):
 		return
 	push_error(message)
 	_failed = true
+
+
+# --- D-056 / GD-1: hand-off skip W1 to W4 (tcl-002.5) ------------------------
+# Contract pin: contracts/sparkplug/tcl-002.5-skip.json (CT-1, PR #92). Design:
+# D-056 v0.3 §2.1, §2.4-§2.6, §3.1-§3.2. Stall skips (STALL) are GD-2.
+
+const CONTRACT_SKIP_JSON := "../../contracts/sparkplug/tcl-002.5-skip.json"
+const SKIP_METRIC_TYPES := {
+	"Command/Result/Synthetic": "Boolean",
+	"Command/Result/SkipReason": "String",
+	"Command/Result/SkipDetail": "String",
+	"Command/Result/SkipWait": "String",
+	"Command/Result/SkippedStep": "String",
+	"Command/Result/SkipId": "String",
+	"Command/Result/SkippedCommandId": "String",
+	"Command/Result/StuckSinceMs": "Int64",
+}
+## uuid5(SESSION_ID, HandoffId + ":" + SkippedStep), Python uuid.uuid5.
+const SKIP_ID_H1_TT_DRIVE_TO_SOURCE := "37ce52a8-ae88-5137-ad94-a1fcaa54739c"
+const SKIP_ID_H1_QC_CYCLE := "32abdb12-4300-5e19-9b0e-4979235d5e70"
+const SKIP_ID_H2_RTG_POSITIONING := "e9b905df-d249-5a0f-86dc-3dbff174fcca"
+const SKIP_ID_H2_TT_DRIVE_TO_DESTINATION := "6ffc73cc-835d-5402-af94-90b3af424653"
+const SKIP_ID_H2_RTG_DROP := "ca180375-ba84-5500-b420-cfa63a452d38"
+const SKIP_SLOT_ID := 5012
+const SKIP_SLOT_CODE := "BLOCK01-03-02-1"
+
+
+func _contract_skip_pin() -> Dictionary:
+	var path = ProjectSettings.globalize_path("res://").path_join(CONTRACT_SKIP_JSON).simplify_path()
+	var text = FileAccess.get_file_as_string(path)
+	var json = JSON.new()
+	if text.is_empty() or json.parse(text) != OK or not json.get_data() is Dictionary:
+		_assert(false, "D-056: contract pin %s is readable JSON" % path)
+		return {}
+	return json.get_data()
+
+
+func _tick(simulator, steps: int):
+	for _i in range(steps):
+		simulator._clock.step()
+		simulator._simulation_step(simulator._clock.step_seconds())
+
+
+func _work_state(simulator, che_id: int) -> String:
+	return str(simulator._active_commands.get(che_id, {}).get("work_state", ""))
+
+
+func _has_skip_metric(m: Dictionary) -> bool:
+	for name in SKIP_METRIC_TYPES:
+		if m.has(name):
+			return true
+	return false
+
+
+func _synthetic(results: Array) -> Array:
+	return results.filter(func(item): return item.m.has("Command/Result/Synthetic"))
+
+
+## RESULT calls that carry the synthetic flag, with the raw typed metrics.
+func _raw_synthetic(simulator) -> Array:
+	var out: Array = []
+	for call in simulator._mqtt._manager.calls:
+		if str(call[0]) != "RESULT":
+			continue
+		for metric in call[2]:
+			if str(metric.name) == "Command/Result/Synthetic":
+				out.append(call[2])
+				break
+	return out
+
+
+func _rtg_skip_metrics() -> Dictionary:
+	var metrics = _rtg_metrics()
+	metrics["Command/DestinationPositionId"] = SKIP_SLOT_ID
+	metrics["Command/DestinationPositionCode"] = SKIP_SLOT_CODE
+	return metrics
+
+
+## Builds an applicable W1..W4 skip setup (D-056 GD-1 prep §3.3): the absent
+## CHE is genuinely absent (crawling TT, 700 s QC hold, 120 s RTG positioning)
+## and the counterpart names match. Options: switch_off (D-053 off, stall 60 s),
+## tie (the absent CHE's own stall clock due in the same tick, switch off),
+## no_absent (no counterpart command), tt_no_source (TT leg without Source
+## lat/lon), reversed (reverse CHE iteration order), seed.
+func _skip_setup(wait: String, opts := {}) -> Dictionary:
+	var off = bool(opts.get("switch_off", false))
+	var tie = bool(opts.get("tie", false))
+	var no_absent = bool(opts.get("no_absent", false))
+	var run_seed = int(opts.get("seed", 13 if wait in ["W1", "W2"] else 42))
+	var n_ms = 60000 if off else 30000
+	var s := {"wait": wait, "off": off, "n_s": n_ms / 1000, "label": "%s switch %s" % [wait, "off" if off else "on"]}
+	var simulator: HeadlessSimulator
+	if wait == "W1":
+		simulator = _new_simulator(run_seed, QC_LAT - 0.0036)
+	elif wait == "W2":
+		simulator = _new_simulator(run_seed, QC_LAT)
+	else:
+		simulator = _new_chain_simulator(run_seed, QC_LAT)
+	s["sim"] = simulator
+	if off:
+		_assert(simulator.configure_no_show_timeout_enabled("false") and simulator.configure_leg_stall_timeout("60"), "Skip setup: switch off, 60 s stall clock")
+	if wait == "W1":
+		simulator._default_speed_mps = 0.1
+		if not off:
+			simulator.configure_tt_no_show_timeout("30")
+		var qc = _command(QC_ID, _qc_metrics())
+		_send(simulator, QC_ID, qc)
+		_assert(_run_until(simulator, func(): return _work_state(simulator, QC_ID) == "waiting_for_tt", 200), "W1 setup: QC waiting for the TT")
+		_tick(simulator, 1)
+		var tt_metrics = _tt_metrics()
+		if bool(opts.get("tt_no_source", false)):
+			tt_metrics.erase("Command/SourceLatitude")
+			tt_metrics.erase("Command/SourceLongitude")
+		var tt = _command(TT_ID, tt_metrics)
+		if not no_absent:
+			_send(simulator, TT_ID, tt)
+			if tie:
+				simulator._active_commands[TT_ID]["stall_running_ms"] = 100
+		s.merge({
+			"qc": str(qc["Command/Id"]), "tt": str(tt["Command/Id"]),
+			"stuck": int(simulator._active_commands[QC_ID].waiting_since_ms),
+			"waiter": QC_ID, "waiter_device": "QC01", "absent": TT_ID, "giver": QC_ID, "receiver": TT_ID,
+			"step": "tt_drive_to_source", "skip_id": SKIP_ID_H1_TT_DRIVE_TO_SOURCE, "absent_type": "TT",
+			"handoff": HANDOFF_ID, "skipped_command": str(tt["Command/Id"]),
+			"expected": [
+				["TT01", "arrived_at_source", str(tt["Command/Id"])],
+				["QC01", "handoff_completed", str(qc["Command/Id"])],
+				["QC01", "completed", str(qc["Command/Id"])],
+				["TT01", "handoff_completed", str(tt["Command/Id"])],
+			],
+		})
+	elif wait == "W2":
+		_assert(simulator.configure_qc_wait("hold", "700", "700"), "W2 setup: 700 s QC hold")
+		if not off:
+			simulator.configure_qc_no_show_timeout("30")
+		var tt = _command(TT_ID, _tt_metrics())
+		_send(simulator, TT_ID, tt)
+		_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_source_waiting", 50), "W2 setup: TT at the QC lane")
+		_tick(simulator, 1)
+		var qc = _command(QC_ID, _qc_metrics())
+		if not no_absent:
+			_send(simulator, QC_ID, qc)
+		s.merge({
+			"qc": str(qc["Command/Id"]), "tt": str(tt["Command/Id"]),
+			"stuck": int(simulator._active_commands[TT_ID].handoff_wait_since_ms),
+			"waiter": TT_ID, "waiter_device": "TT01", "absent": QC_ID, "giver": QC_ID, "receiver": TT_ID,
+			"step": "qc_cycle", "skip_id": SKIP_ID_H1_QC_CYCLE, "absent_type": "QC",
+			"handoff": HANDOFF_ID, "skipped_command": str(qc["Command/Id"]),
+			"expected": [
+				["QC01", "handoff_completed", str(qc["Command/Id"])],
+				["QC01", "completed", str(qc["Command/Id"])],
+				["TT01", "handoff_completed", str(tt["Command/Id"])],
+			],
+		})
+	elif wait == "W3":
+		simulator._rtg_positioning_s = 120
+		if not off:
+			simulator.configure_rtg_no_show_timeout("30")
+		var qc = _command(QC_ID, _qc_metrics())
+		var tt = _command(TT_ID, _tt_metrics())
+		_send(simulator, QC_ID, qc)
+		_send(simulator, TT_ID, tt)
+		_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 2000), "W3 setup: H1 completes")
+		var assign = _command(TT_ID, _assign_metrics())
+		_send(simulator, TT_ID, assign)
+		_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_destination_waiting", 2000), "W3 setup: TT waits at the block lane with H2")
+		_tick(simulator, 1)
+		var rtg = _command(RTG_ID, _rtg_skip_metrics())
+		if not no_absent:
+			_send(simulator, RTG_ID, rtg)
+			_assert(_work_state(simulator, RTG_ID) == "gantry_to_bay", "W3 setup: RTG still positioning")
+			if tie:
+				simulator._active_commands[RTG_ID]["stall_running_ms"] = 100
+		s.merge({
+			"qc": str(qc["Command/Id"]), "tt": str(tt["Command/Id"]), "assign": str(assign["Command/Id"]), "rtg": str(rtg["Command/Id"]),
+			"stuck": int(simulator._active_commands[TT_ID].handoff_wait_since_ms),
+			"waiter": TT_ID, "waiter_device": "TT01", "absent": RTG_ID, "giver": TT_ID, "receiver": RTG_ID,
+			"step": "rtg_positioning", "skip_id": SKIP_ID_H2_RTG_POSITIONING, "absent_type": "RTG",
+			"handoff": HANDOFF_ID_2, "skipped_command": str(rtg["Command/Id"]),
+			"expected": [
+				["TT01", "handoff_completed", str(assign["Command/Id"])],
+				["TT01", "completed", str(tt["Command/Id"])],
+				["RTG01", "handoff_completed", str(rtg["Command/Id"])],
+			],
+		})
+	else:
+		if not off:
+			simulator.configure_tt_no_show_timeout("30")
+		var qc = _command(QC_ID, _qc_metrics())
+		var tt = _command(TT_ID, _tt_metrics())
+		var assign = _command(TT_ID, _assign_metrics())
+		var rtg = _command(RTG_ID, _rtg_skip_metrics())
+		if not no_absent:
+			_send(simulator, QC_ID, qc)
+			_send(simulator, TT_ID, tt)
+			_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 2000), "W4 setup: H1 completes")
+			simulator._default_speed_mps = 0.1
+			_send(simulator, TT_ID, assign)
+		_send(simulator, RTG_ID, rtg)
+		_assert(_run_until(simulator, func(): return _work_state(simulator, RTG_ID) == "waiting_for_tt", 200), "W4 setup: RTG waits at the bay")
+		_tick(simulator, 1)
+		if off and not no_absent:
+			# Poke the absent TT's own stall clock (as THS :1760 pokes waits) so
+			# it is due one step after the wait, or in the same tick (tie).
+			simulator._active_commands[TT_ID]["stall_running_ms"] = 100 if tie else 0
+		s.merge({
+			"qc": str(qc["Command/Id"]), "tt": str(tt["Command/Id"]), "assign": str(assign["Command/Id"]), "rtg": str(rtg["Command/Id"]),
+			"stuck": int(simulator._active_commands[RTG_ID].ready_to_pick_at_ms),
+			"waiter": RTG_ID, "waiter_device": "RTG01", "absent": TT_ID, "giver": TT_ID, "receiver": RTG_ID,
+			"step": "tt_drive_to_destination", "skip_id": SKIP_ID_H2_TT_DRIVE_TO_DESTINATION, "absent_type": "TT",
+			"handoff": HANDOFF_ID_2, "skipped_command": str(tt["Command/Id"]),
+			"expected": [
+				["TT01", "arrived_at_destination", str(tt["Command/Id"])],
+				["TT01", "handoff_completed", str(assign["Command/Id"])],
+				["TT01", "completed", str(tt["Command/Id"])],
+				["RTG01", "handoff_completed", str(rtg["Command/Id"])],
+			],
+		})
+	s["due"] = int(s.stuck) + n_ms
+	if bool(opts.get("reversed", false)):
+		_reverse_iteration_order(simulator)
+	return s
+
+
+func _run_to_skip(s: Dictionary) -> bool:
+	var simulator = s.sim
+	var steps = maxi(0, int((int(s.due) - int(simulator._clock.now_ms)) / simulator._clock.step_ms)) + 20
+	return _run_until(simulator, func(): return not _synthetic(_results(simulator)).is_empty(), steps)
+
+
+## Comparable digest of a skip batch (D-016 determinism). Numbers are
+## normalised to int (a restored journal comes back from JSON as floats).
+func _skip_digest(simulator) -> Array:
+	var out: Array = []
+	for item in _synthetic(_results(simulator)):
+		var row: Array = [item.device]
+		var names: Array = ["Command/Result/Event", "Command/Result/CommandId", "Command/Result/Id", "Sim/TimeMs", "Sim/EventSeq"]
+		names.append_array(SKIP_METRIC_TYPES.keys())
+		for name in names:
+			var value = item.m.get(name)
+			row.append(int(value) if typeof(value) in [TYPE_INT, TYPE_FLOAT] else str(value))
+		out.append(row)
+	return out
+
+
+## The common oracle of every applicable skip (D-056 v0.3 §2.1, §2.4, §2.6,
+## §3.2, §5 invariants 1-2; GD-1 prep §3.3).
+func _assert_skip(s: Dictionary, expected_wait := ""):
+	var simulator = s.sim
+	var label = str(s.label)
+	var wait = str(s.wait) if expected_wait.is_empty() else expected_wait
+	_assert(_run_to_skip(s), "%s: the skip fires" % label)
+	var results = _results(simulator)
+	var skip = _synthetic(results)
+	var expected: Array = s.expected
+	_assert(skip.size() == expected.size(), "%s: %s results in the skip batch (E13), got %s" % [label, expected.size(), skip.size()])
+	var got: Array = []
+	for item in skip:
+		got.append([item.device, str(item.m["Command/Result/Event"]), str(item.m["Command/Result/CommandId"])])
+	_assert(got == expected, "%s: real hand-off order and command ids (§2.1): %s" % [label, got])
+	var detail = "no %s within %s s" % [s.absent_type, s.n_s]
+	var seqs: Array = []
+	for item in skip:
+		var m: Dictionary = item.m
+		_assert(m["Command/Result/Synthetic"] == true, "%s: Synthetic=true on %s" % [label, m["Command/Result/Event"]])
+		_assert(str(m.get("Command/Result/SkipReason", "")) == "SIMULATOR_FAILURE", "%s: SkipReason" % label)
+		_assert(str(m.get("Command/Result/SkipDetail", "")) == detail, "%s: SkipDetail E8 '%s' (got '%s')" % [label, detail, m.get("Command/Result/SkipDetail", "")])
+		_assert(str(m.get("Command/Result/SkipWait", "")) == wait, "%s: SkipWait %s (got %s)" % [label, wait, m.get("Command/Result/SkipWait", "")])
+		_assert(str(m.get("Command/Result/SkippedStep", "")) == str(s.step), "%s: SkippedStep %s" % [label, s.step])
+		_assert(str(m.get("Command/Result/SkipId", "")) == str(s.skip_id), "%s: SkipId %s (got %s)" % [label, s.skip_id, m.get("Command/Result/SkipId", "")])
+		_assert(str(m.get("Command/Result/SkippedCommandId", "")) == str(s.skipped_command), "%s: SkippedCommandId is the absent CHE's live leg id" % label)
+		_assert(int(m.get("Command/Result/StuckSinceMs", -1)) == int(s.stuck), "%s: StuckSinceMs = §2.6 interval start %s (got %s)" % [label, s.stuck, m.get("Command/Result/StuckSinceMs", -1)])
+		_assert(str(m.get("Command/Result/HandoffId", "")) == str(s.handoff), "%s: HandoffId on %s" % [label, m["Command/Result/Event"]])
+		_assert(int(m["Sim/TimeMs"]) == int(s.due), "%s: skip at the due tick %s (got %s)" % [label, s.due, m["Sim/TimeMs"]])
+		_assert(int(m["Event/TimeMs"]) == int(skip[0].m["Event/TimeMs"]), "%s: same Event/TimeMs on every result" % label)
+		_assert(str(m["Command/Result/Id"]) == SimRandom.result_id(SESSION_ID, int(m["Sim/EventSeq"])), "%s: Result/Id = uuid5(session:seq)" % label)
+		_assert(str(m["Command/Result/SkipId"]) != str(m["Command/Result/Id"]), "%s: SkipId never equals a Result/Id" % label)
+		seqs.append(int(m["Sim/EventSeq"]))
+	for i in range(1, seqs.size()):
+		_assert(seqs[i] == seqs[i - 1] + 1, "%s: consecutive EventSeq in the batch %s" % [label, seqs])
+	for raw in _raw_synthetic(simulator):
+		var types := {}
+		for metric in raw:
+			types[str(metric.name)] = str(metric.type)
+		for name in SKIP_METRIC_TYPES:
+			_assert(types.get(name, "") == SKIP_METRIC_TYPES[name], "%s: %s is %s (N10)" % [label, name, SKIP_METRIC_TYPES[name]])
+	# Both handoff_completed sides (§2.1, handoffs.py:229-233).
+	var handoffs = skip.filter(func(item): return str(item.m["Command/Result/Event"]) == "handoff_completed")
+	_assert(handoffs.size() == 2, "%s: both handoff_completed sides are in the batch" % label)
+	if handoffs.size() == 2:
+		_assert(handoffs[0].m["Sim/TimeMs"] == handoffs[1].m["Sim/TimeMs"] and handoffs[0].m["Event/TimeMs"] == handoffs[1].m["Event/TimeMs"], "%s: both sides share Sim/TimeMs and Event/TimeMs" % label)
+		_assert(str(handoffs[0].m["Command/Result/HandoffRole"]) == "giver" and str(handoffs[1].m["Command/Result/HandoffRole"]) == "receiver", "%s: giver first" % label)
+	for item in results:
+		var event = str(item.m["Command/Result/Event"])
+		_assert(event != "handoff_timed_out" and event != "failed", "%s: no handoff_timed_out or failed (%s %s)" % [label, item.device, event])
+		if not item.m.has("Command/Result/Synthetic"):
+			_assert(not _has_skip_metric(item.m), "%s: no skip metric on a normal result (%s %s)" % [label, item.device, event])
+		if int(item.m["Sim/TimeMs"]) == int(s.due):
+			_assert(event != "waiting_for_handoff", "%s: no waiting_for_handoff in the skip tick (E7)" % label)
+	# §5 invariants 1-2: box on one CHE; giver idle with its leg done; receiver on its live leg.
+	var giver = int(s.giver)
+	var receiver = int(s.receiver)
+	_assert(not simulator._active_commands.has(giver), "%s: giver leg done" % label)
+	_assert(bool(simulator._ches[giver].is_available) and not bool(simulator._ches[giver].is_dispatched), "%s: giver idle and available" % label)
+	_assert(simulator._active_commands.has(receiver) and bool(simulator._ches[receiver].is_dispatched), "%s: receiver dispatched on its live leg" % label)
+	var holders: Array = []
+	for che_id in simulator._active_commands:
+		if int(simulator._active_commands[che_id].get("load_container_visit_id", 0)) == 101:
+			holders.append(int(che_id))
+	_assert(holders == [receiver], "%s: the box is on the receiver only (%s)" % [label, holders])
+	if str(s.wait) in ["W1", "W2"]:
+		_assert(_tt_phase(simulator) == "driving_to_destination", "%s: TT on its way to the block" % label)
+		_assert(is_equal_approx(float(simulator._ches[TT_ID].latitude), QC_LAT), "%s: TT at the QC lane" % label)
+	else:
+		_assert(_work_state(simulator, RTG_ID) == "holding", "%s: RTG holds the box (post-pick cycle)" % label)
+		_assert(is_equal_approx(float(simulator._ches[TT_ID].latitude), BLOCK_LAT), "%s: TT at the block lane" % label)
+	_assert(simulator._skips_applied == 1, "%s: one skip applied" % label)
+
+
+## After a skip: no repeats and no second skip for 700 s (D-059), the RTG
+## drops into the planned slot (W3/W4), normal results only.
+func _assert_after_skip(s: Dictionary):
+	var simulator = s.sim
+	var label = str(s.label)
+	var skip_count = _synthetic(_results(simulator)).size()
+	simulator._default_speed_mps = 4.0
+	_tick(simulator, 7000)
+	var results = _results(simulator)
+	_assert(_synthetic(results).size() == skip_count, "%s: no second skip" % label)
+	_assert(_timeout_results(results).is_empty() and not _events_of(results, "TT01").has("failed"), "%s: no repeats and no stall after the skip" % label)
+	for command in simulator._active_commands.values():
+		_assert(not command.has("no_show_reported_at_ms"), "%s: no no-show bookkeeping after a skip" % label)
+	if str(s.wait) in ["W3", "W4"]:
+		var drop = _find(results, "RTG01", "container_dropped")
+		_assert(int(drop.get("Command/Result/PositionId", 0)) == SKIP_SLOT_ID and str(drop.get("Command/Result/PositionCode", "")) == SKIP_SLOT_CODE, "%s: RTG drops into the planned slot" % label)
+		_assert(not drop.has("Command/Result/Synthetic") and not _find(results, "RTG01", "completed").is_empty(), "%s: the drop and completed are normal results" % label)
+		_assert(simulator._active_commands.is_empty(), "%s: every leg finishes" % label)
+	else:
+		_assert(_tt_phase(simulator) == "at_destination_waiting", "%s: TT carries the box to the block lane" % label)
+
+
+func _test_skip_contract_pins_and_golden_ids():
+	var pin = _contract_skip_pin()
+	_assert(str(pin.get("contract_version", "")) == HeadlessSimulator.CONTRACT_VERSION, "D-056: CONTRACT_VERSION matches the CT-1 pin (%s)" % pin.get("contract_version", ""))
+	var metrics := {}
+	for item in pin.get("skip_only_result_metrics", []):
+		metrics[str(item.name)] = item
+	_assert(metrics.size() == SKIP_METRIC_TYPES.size(), "D-056: eight skip-only result metrics in the pin")
+	for name in SKIP_METRIC_TYPES:
+		_assert(metrics.has(name) and str(metrics[name].type) == SKIP_METRIC_TYPES[name], "D-056 N10: %s is %s in the pin" % [name, SKIP_METRIC_TYPES[name]])
+	_assert(metrics.get("Command/Result/SkipWait", {}).get("closed", []) == HeadlessSimulator.SKIP_WAITS, "D-056: SkipWait closed list = W1..W4, STALL")
+	_assert(metrics.get("Command/Result/SkippedStep", {}).get("closed", []) == HeadlessSimulator.SKIPPED_STEPS, "D-056: SkippedStep closed list matches the pin")
+	_assert(HeadlessSimulator.SKIPPED_STEPS.has("qc_cycle") and not HeadlessSimulator.SKIPPED_STEPS.has("qc_hold"), "D-056: qc_cycle, never qc_hold")
+	_assert(str(metrics.get("Command/Result/SkipReason", {}).get("value", "")) == HeadlessSimulator.SKIP_REASON, "D-056: SkipReason SIMULATOR_FAILURE")
+	# The simulator's own metric block has the same names and types.
+	var simulator = _new_simulator(1, QC_LAT)
+	simulator._skip_batch = {"skip_id": "x", "wait": "W1", "step": "tt_drive_to_source", "detail": "d", "skipped_command_id": "c", "stuck_since_ms": 5, "handoff_id": HANDOFF_ID}
+	var block := {}
+	for metric in simulator._skip_result_metrics():
+		block[str(metric.name)] = str(metric.type)
+	_assert(block == SKIP_METRIC_TYPES, "D-056: _skip_result_metrics names and types (%s)" % [block])
+	simulator._skip_batch = {}
+	_assert(simulator._skip_result_metrics().is_empty(), "D-056: no skip metrics outside a batch")
+	_free_simulator(simulator)
+	# Golden SkipId vectors from the contract (CT-1).
+	var golden: Dictionary = pin.get("golden_skip_ids", {})
+	var session = str(golden.get("session_id", ""))
+	for prefix in ["w1", "stall", "drop"]:
+		var got = HeadlessSimulator.skip_id_for(session, str(golden.get(prefix + "_handoff_id", "")), str(golden.get(prefix + "_skipped_step", "")))
+		_assert(not got.is_empty() and got == str(golden.get(prefix + "_skip_id", "-")), "D-056: golden %s SkipId %s (got %s)" % [prefix, golden.get(prefix + "_skip_id", ""), got])
+	_assert(HeadlessSimulator.skip_id_for(session, "ff1be656-c6ee-5cb2-890e-f421e99a7e8d", "tt_drive_to_source") == "c2f45251-7a79-5117-8636-80d8f81652f5", "D-056: golden W1 SkipId (literal)")
+	_assert(HeadlessSimulator.skip_id_for(session, "ff1be656-c6ee-5cb2-890e-f421e99a7e8d", "qc_cycle") == "fa62e469-c3ef-5cca-94b4-eaf211759916", "D-056: golden stall qc_cycle SkipId (literal)")
+	_assert(HeadlessSimulator.skip_id_for(session, "bb0b0b0b-0000-4000-8000-0000000000b2", "rtg_drop") == "f0a77b46-6cb0-5196-96d2-009a65380131", "D-056: golden rtg_drop SkipId (literal)")
+	# This suite's session (Python uuid.uuid5) and non-collision.
+	var uuid = RegEx.new()
+	uuid.compile("^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+	var pairs = [
+		[HANDOFF_ID, "tt_drive_to_source", SKIP_ID_H1_TT_DRIVE_TO_SOURCE],
+		[HANDOFF_ID, "qc_cycle", SKIP_ID_H1_QC_CYCLE],
+		[HANDOFF_ID_2, "rtg_positioning", SKIP_ID_H2_RTG_POSITIONING],
+		[HANDOFF_ID_2, "tt_drive_to_destination", SKIP_ID_H2_TT_DRIVE_TO_DESTINATION],
+		[HANDOFF_ID_2, "rtg_drop", SKIP_ID_H2_RTG_DROP],
+	]
+	var seen := {}
+	for pair in pairs:
+		var id = HeadlessSimulator.skip_id_for(SESSION_ID, pair[0], pair[1])
+		_assert(id == pair[2], "D-056: SkipId %s:%s = %s (got %s)" % [pair[0].substr(0, 8), pair[1], pair[2], id])
+		_assert(uuid.search(id) != null, "D-056: SkipId is a v5 uuid (%s)" % id)
+		_assert(id != HeadlessSimulator.skip_id_for("99999999-1111-4111-8111-111111111111", pair[0], pair[1]), "D-056: another session gives another SkipId")
+		seen[id] = true
+	_assert(seen.size() == pairs.size(), "D-056: distinct (HandoffId, SkippedStep) pairs give distinct SkipIds")
+	# E11: the session id is the uuid5 namespace; a non-uuid session gets no skip.
+	_assert(HeadlessSimulator.is_uuid_text(SESSION_ID) and HeadlessSimulator.is_uuid_text(session), "D-056 E11: uuid session ids are accepted")
+	for bad in ["", "not-a-uuid", "11111111-1111-4111-8111-11111111111", "1111111g-1111-4111-8111-111111111111", "11111111111141118111111111111111"]:
+		_assert(not HeadlessSimulator.is_uuid_text(bad), "D-056 E11: '%s' is not a uuid" % bad)
+	var s = _skip_setup("W1")
+	s.sim._session_id = "site-a-run-1"
+	_tick(s.sim, int((int(s.due) - int(s.sim._clock.now_ms)) / 100) + 5)
+	_assert(_synthetic(_results(s.sim)).is_empty() and _events_of(_results(s.sim), "QC01").has("handoff_timed_out"), "D-056 E11: no skip in a non-uuid session; today's handoff_timed_out")
+	_free_simulator(s.sim)
+
+
+## W1..W4, switch on: skip at the first no-show time-out (N = 30 s here).
+func _test_skip_w1_to_w4_switch_on():
+	for wait in ["W1", "W2", "W3", "W4"]:
+		var s = _skip_setup(wait)
+		_assert_skip(s)
+		_assert_after_skip(s)
+		_free_simulator(s.sim)
+
+
+## W1..W4, switch off (D-053 off, D-060): the wait is due on the waiter's leg
+## stall clock at LegStallTimeoutS (N14); SkipDetail quotes that N (E8).
+func _test_skip_w1_to_w4_switch_off():
+	for wait in ["W1", "W2", "W3", "W4"]:
+		var s = _skip_setup(wait, {"switch_off": true})
+		_assert_skip(s)
+		_assert_after_skip(s)
+		_free_simulator(s.sim)
+
+
+## N12 / E6 pairs, switch off: the wait clock and the absent CHE's own stall
+## clock fall due in the same tick. One skip (Pass 1 before Pass 2), no
+## failed, one SkipId; the SkipId is the same one a GD-2 STALL skip of that
+## step would carry (SkipWait is not in the id). Independent of CHE order.
+func _test_skip_tie_wait_beats_absent_stall():
+	for wait in ["W1", "W3", "W4"]:
+		var digests: Array = []
+		for reversed_order in [false, true]:
+			_command_counter = 800
+			var s = _skip_setup(wait, {"switch_off": true, "tie": true, "reversed": reversed_order})
+			s.label = "%s tie%s" % [wait, " reversed" if reversed_order else ""]
+			var absent: Dictionary = s.sim._active_commands[int(s.absent)]
+			var waiter: Dictionary = s.sim._active_commands[int(s.waiter)]
+			_assert(int(absent.stall_running_ms) == int(waiter.stall_running_ms), "%s: both clocks on the same count" % s.label)
+			_assert_skip(s)
+			var skip = _synthetic(_results(s.sim))
+			if not skip.is_empty():
+				var step = "tt_drive_to_source" if wait == "W1" else ("rtg_positioning" if wait == "W3" else "tt_drive_to_destination")
+				_assert(str(skip[0].m["Command/Result/SkipId"]) == HeadlessSimulator.skip_id_for(SESSION_ID, str(s.handoff), step), "%s: SkipId = uuid5(HandoffId:%s), no SkipWait in it (E6)" % [s.label, step])
+			digests.append(_skip_digest(s.sim))
+			_free_simulator(s.sim)
+		_assert(digests[0] == digests[1], "%s tie: identical results in both CHE orders" % wait)
+
+
+## D-016: the same seed gives the same skip tick, SkipId, results and ids,
+## on a rerun and with the CHE iteration order reversed.
+func _test_skip_determinism_same_seed_and_order():
+	for wait in ["W1", "W2", "W3", "W4"]:
+		var digests: Array = []
+		for run in [{}, {}, {"reversed": true}]:
+			_command_counter = 900
+			var s = _skip_setup(wait, run)
+			_assert(_run_to_skip(s), "Determinism %s: skip fires" % wait)
+			digests.append(_skip_digest(s.sim))
+			_free_simulator(s.sim)
+		_assert(not digests[0].is_empty() and digests[0] == digests[1], "Determinism %s: same seed, same skip" % wait)
+		_assert(digests[0] == digests[2], "Determinism %s: CHE order does not matter" % wait)
+
+
+## §2 rule 3 (E4): a counterpart name that does not match, on either side,
+## makes the skip not applicable: today's handoff_timed_out, nothing
+## Synthetic. A counterpart that shows up after that fallback never skips
+## and gets no transfer (the hand-off stays closed).
+func _test_skip_not_applicable_names_both_directions():
+	for wait in ["W1", "W2", "W3", "W4"]:
+		for side in ["waiter", "absent"]:
+			var s = _skip_setup(wait)
+			var simulator = s.sim
+			var label = "%s, %s names 999" % [wait, side]
+			var che_id = int(s.waiter) if side == "waiter" else int(s.absent)
+			var original = int(simulator._active_commands[che_id].counterpart_che_id)
+			simulator._active_commands[che_id]["counterpart_che_id"] = 999
+			_run_until(simulator, func(): return not _timeout_results(_results(simulator)).is_empty(), 400)
+			var reports = _timeout_results(_results(simulator))
+			_assert(reports.size() == 1 and reports[0].device == str(s.waiter_device), "%s: the waiter reports handoff_timed_out (%s)" % [label, reports.size()])
+			if reports.size() == 1:
+				_assert(int(reports[0].m["Sim/TimeMs"]) == int(s.due), "%s: at the same due tick" % label)
+			# The counterpart turns up after the fallback.
+			if simulator._active_commands.has(che_id):
+				simulator._active_commands[che_id]["counterpart_che_id"] = original
+			simulator._default_speed_mps = 4.0
+			if wait == "W2":
+				simulator._active_commands[QC_ID]["wait_until_ms"] = simulator._clock.now_ms
+			elif wait == "W3":
+				simulator._active_commands[RTG_ID]["positioned_at_ms"] = simulator._clock.now_ms
+			_tick(simulator, 1500)
+			var results = _results(simulator)
+			_assert(_synthetic(results).is_empty() and simulator._skips_applied == 0, "%s: nothing Synthetic" % label)
+			if wait in ["W1", "W4"]:
+				_assert(_tt_phase(simulator) in ["at_source_waiting", "at_destination_waiting"], "%s: the late TT did arrive (%s)" % [label, _tt_phase(simulator)])
+			var late = results.filter(func(item): return str(item.m["Command/Result/Event"]) == "handoff_completed" and str(item.m.get("Command/Result/HandoffId", "")) == str(s.handoff))
+			_assert(late.is_empty(), "%s: a late counterpart gets no transfer" % label)
+			_free_simulator(simulator)
+
+
+## §2.5 fallback with no counterpart command, both switch states: switch on
+## keeps handoff_timed_out; switch off keeps the stall `failed` with
+## Carrying/ContainerVisitId 0 and Work/State idle (OT-4). Nothing Synthetic.
+func _test_skip_not_applicable_no_counterpart_both_switch_states():
+	for wait in ["W1", "W2", "W3", "W4"]:
+		for off in [false, true]:
+			var s = _skip_setup(wait, {"no_absent": true, "switch_off": off})
+			var simulator = s.sim
+			var label = "%s no counterpart, switch %s" % [wait, "off" if off else "on"]
+			_tick(simulator, int((int(s.due) - int(simulator._clock.now_ms)) / 100) + 5)
+			var results = _results(simulator)
+			_assert(_synthetic(results).is_empty() and simulator._skips_applied == 0, "%s: nothing Synthetic" % label)
+			if not off:
+				var reports = _timeout_results(results)
+				_assert(not reports.is_empty() and reports[0].device == str(s.waiter_device) and int(reports[0].m["Sim/TimeMs"]) == int(s.due), "%s: handoff_timed_out at N" % label)
+			else:
+				var failed = _find(results, str(s.waiter_device), "failed")
+				_assert(str(failed.get("Command/Result/Reason", "")) == "SIMULATOR_FAILURE" and int(failed.get("Sim/TimeMs", 0)) == int(s.due), "%s: stall failed at LegStallTimeoutS" % label)
+				_assert(str(failed.get("Command/Result/Detail", "")).begins_with("no progress on ") and int(failed.get("Carrying/ContainerVisitId", -1)) == 0 and str(failed.get("Work/State", "")) == "idle", "%s: today's wire (OT-4)" % label)
+				_assert(not simulator._active_commands.has(int(s.waiter)), "%s: the waiter's leg ends" % label)
+			_free_simulator(simulator)
+
+
+## §2 snap positions: a TT leg with a HandoffId but no Source lat/lon has no
+## H1 phase, so W1 falls back.
+func _test_skip_not_applicable_tt_without_source_position():
+	var s = _skip_setup("W1", {"tt_no_source": true})
+	var simulator = s.sim
+	_assert(_tt_phase(simulator) == "", "No Source lat/lon: the TT leg has no H1 phase")
+	_tick(simulator, int((int(s.due) - int(simulator._clock.now_ms)) / 100) + 5)
+	var results = _results(simulator)
+	_assert(_synthetic(results).is_empty(), "No Source lat/lon: nothing Synthetic")
+	_assert(_events_of(results, "QC01").has("handoff_timed_out"), "No Source lat/lon: today's W1 handoff_timed_out")
+	_free_simulator(simulator)
+
+
+## Rule 4: the absent CHE must be in the state the skip finishes. W2 with the
+## QC not holding and W4 with the TT not driving to the block fall back.
+func _test_skip_not_applicable_absent_in_other_state():
+	for wait in ["W2", "W4"]:
+		var s = _skip_setup(wait)
+		var simulator = s.sim
+		if wait == "W2":
+			simulator._active_commands[QC_ID]["work_state"] = "commanded"
+		else:
+			simulator._active_commands[TT_ID]["tt_phase"] = ""
+		_tick(simulator, int((int(s.due) - int(simulator._clock.now_ms)) / 100) + 5)
+		var results = _results(simulator)
+		_assert(_synthetic(results).is_empty(), "%s, absent in another state: nothing Synthetic" % wait)
+		_assert(_events_of(results, str(s.waiter_device)).has("handoff_timed_out"), "%s, absent in another state: today's handoff_timed_out" % wait)
+		_free_simulator(simulator)
+
+
+## §2.4 (GD S4): one checkpoint per skip. The first write that holds a skip
+## result already holds all of them and the final EventSeq; no RESULT of the
+## batch reaches the broker before that write; the RESULTs go out together,
+## then the deferred CHE states (results before DDATA, E3).
+func _test_skip_atomic_single_checkpoint():
+	var s = _skip_setup("W4")
+	var simulator = s.sim
+	var fake = simulator._mqtt._manager
+	_run_until(simulator, func(): return int(simulator._clock.now_ms) >= int(s.due) - 100, 2000)
+	var outbox_before = simulator._result_outbox.size()
+	var seq_before = simulator._event_seq
+	var calls_before = fake.calls.size()
+	var writes: Array = []
+	simulator._checkpoint_probe = func(size, seq): writes.append([simulator._clock.now_ms, size, seq, fake.calls.size()])
+	_tick(simulator, 1)
+	simulator._checkpoint_probe = Callable()
+	var skip = _synthetic(_results(simulator))
+	_assert(skip.size() == 4, "Atomic: the W4 skip has 4 results (%s)" % skip.size())
+	var first_with_results: Array = []
+	for write in writes:
+		_assert(int(write[1]) == outbox_before or int(write[1]) == outbox_before + 4, "Atomic: no write holds part of the batch (%s)" % [write])
+		if first_with_results.is_empty() and int(write[1]) > outbox_before:
+			first_with_results = write
+	_assert(not first_with_results.is_empty() and int(first_with_results[2]) == seq_before + 4, "Atomic: the first write with results holds the final EventSeq (%s)" % [first_with_results])
+	if not first_with_results.is_empty():
+		var sent_before_write = fake.calls.slice(calls_before, int(first_with_results[3])).filter(func(call): return str(call[0]) == "RESULT")
+		_assert(sent_before_write.is_empty(), "Atomic: no RESULT went out before the checkpoint")
+	var first_result := -1
+	for i in range(calls_before, fake.calls.size()):
+		if str(fake.calls[i][0]) == "RESULT":
+			first_result = i
+			break
+	_assert(first_result >= 0 and first_result + 4 < fake.calls.size(), "Atomic: results and states published")
+	if first_result >= 0 and first_result + 4 < fake.calls.size():
+		for i in range(first_result, first_result + 4):
+			_assert(str(fake.calls[i][0]) == "RESULT", "Atomic: the 4 results go out back to back")
+		_assert(str(fake.calls[first_result + 4][0]) in ["DDATA", "DBIRTH"], "Atomic: the CHE states follow the results")
+	_free_simulator(simulator)
+
+
+func _restart_from(bytes: PackedByteArray, wait_seed: int, tt_lat: float) -> HeadlessSimulator:
+	var restarted = _new_simulator(wait_seed, tt_lat)
+	var file = FileAccess.open("user://simulation_runtime_state.json", FileAccess.WRITE)
+	file.store_buffer(bytes)
+	file.close()
+	restarted._default_speed_mps = 0.1
+	restarted.configure_tt_no_show_timeout("30")
+	restarted._load_runtime_state()
+	restarted._restore_runtime_state()
+	return restarted
+
+
+## S4, crash before the write: restoring the pre-skip checkpoint and running
+## the due tick re-runs the skip with the same Result/Ids, SkipId, order and
+## Sim/TimeMs (deterministic ids, no RNG).
+func _test_skip_restart_before_checkpoint_replays_identically():
+	var s = _skip_setup("W1")
+	var simulator = s.sim
+	_run_until(simulator, func(): return int(simulator._clock.now_ms) >= int(s.due) - 100, 2000)
+	simulator._save_runtime_state()
+	var before = FileAccess.get_file_as_bytes("user://simulation_runtime_state.json")
+	_tick(simulator, 1)
+	var original = _skip_digest(simulator)
+	_assert(original.size() == 4, "Restart before: the skip ran in the due tick")
+	_free_simulator(simulator)
+	var restarted = _restart_from(before, 13, QC_LAT - 0.0036)
+	_assert(int(restarted._clock.now_ms) == int(s.due) - 100, "Restart before: the clock is restored to the pre-skip tick")
+	_tick(restarted, 1)
+	_assert(_skip_digest(restarted) == original, "Restart before: identical skip after the restart")
+	_free_simulator(restarted)
+
+
+## S4, crash after the write: the post-skip checkpoint holds the 4 results as
+## pending; they are resent in EventSeq order with unchanged ids, and the
+## skip does not run again.
+func _test_skip_restart_after_checkpoint_does_not_rerun():
+	var s = _skip_setup("W1")
+	var simulator = s.sim
+	_assert(_run_to_skip(s), "Restart after: the skip fires")
+	var after = FileAccess.get_file_as_bytes("user://simulation_runtime_state.json")
+	var original = _skip_digest(simulator)
+	_free_simulator(simulator)
+	var restarted = _restart_from(after, 13, QC_LAT - 0.0036)
+	var pending = restarted._result_outbox.filter(func(item): return not bool(item.acked) and str(item.metrics).contains("Command/Result/Synthetic"))
+	_assert(pending.size() == 4 and pending.all(func(item): return int(item.packet_id) == 0), "Restart after: 4 skip results pending with packet id 0 (%s)" % pending.size())
+	restarted._flush_result_outbox()
+	_assert(_skip_digest(restarted) == original, "Restart after: resent in order with the same ids")
+	restarted._default_speed_mps = 4.0
+	_tick(restarted, 7000)
+	_assert(_skip_digest(restarted) == original and restarted._skips_applied == 0, "Restart after: no second skip")
+	_free_simulator(restarted)
+
+
+## No time-out, no skip: normal runs carry no skip metric, a normal arrival
+## still emits waiting_for_handoff (E7 is for synthetic arrivals only), and
+## nothing is counted as a skip (traces stay identical).
+func _test_skip_none_without_timeout():
+	var simulator = _new_chain_simulator(2024, QC_LAT - 0.0036)
+	_run_chain(simulator, true)
+	var results = _results(simulator)
+	_assert(simulator._active_commands.is_empty() and simulator._skips_applied == 0, "No time-out: the chain finishes with no skip")
+	_assert(not results.any(func(item): return _has_skip_metric(item.m)), "No time-out: no Synthetic or Skip* metric on any result")
+	var tt_events = _events_of(results, "TT01")
+	var arrived = tt_events.find("arrived_at_source")
+	_assert(arrived >= 0 and arrived + 1 < tt_events.size() and tt_events[arrived + 1] == "waiting_for_handoff", "A normal arrival still emits waiting_for_handoff (%s)" % [tt_events])
+	_free_simulator(simulator)
+	simulator = _new_simulator(1, QC_LAT - 0.0036)
+	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
+	_send(simulator, TT_ID, _command(TT_ID, _tt_metrics()))
+	_run_steps(simulator, 3000)
+	_assert(not _results(simulator).any(func(item): return _has_skip_metric(item.m)) and simulator._skips_applied == 0, "No time-out: H1 trace carries no skip metric")
+	_free_simulator(simulator)
+
+
+## OT-1 / E12 (documents today; GD-1 does not change _handle_cancel): after a
+## W1 skip a cancel of the finished QC leg is no_active_command, and a cancel
+## of the TT leg clears the box in Godot.
+func _test_skip_cancel_after_skip():
+	var s = _skip_setup("W1")
+	var simulator = s.sim
+	_assert(_run_to_skip(s), "Cancel after skip: the skip fires")
+	_send(simulator, QC_ID, _cancel(QC_ID, str(s.qc)))
+	_assert(str(_last_result(simulator).get("Command/Result/Reason", "")) == "no_active_command", "Cancel after skip: the finished QC has no active command")
+	_send(simulator, TT_ID, _cancel(TT_ID, str(s.tt)))
+	var cancelled = _find(_results(simulator), "TT01", "cancelled")
+	_assert(not cancelled.is_empty() and int(cancelled.get("Carrying/ContainerVisitId", -1)) == 0, "Cancel after skip: the TT cancel clears the box (OT-1, today)")
+	_assert(not cancelled.has("Command/Result/Synthetic"), "Cancel after skip: the cancel is not synthetic")
+	_free_simulator(simulator)

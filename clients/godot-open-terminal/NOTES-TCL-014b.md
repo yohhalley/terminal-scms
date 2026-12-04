@@ -39,8 +39,10 @@ items marked **PO** need a decision through the Tech Lead.
   plus `Command/LegId` (the giver leg), `Command/ContainerVisitId`,
   `Command/ContainerNumber`, `Command/HandoffId`, `Command/HandoffRole = giver`
   (required), `Command/CounterpartCheId` (the RTG pk) and
-  `Command/TransferPositionId`. There is no `AssignCommandId` and no
-  `TransferPositionCode`.
+  `Command/TransferPositionId` and, since BL-53c / #68,
+  `Command/TransferPositionCode` (the H2 lane, e.g. `BLOCK01-TL`). There is no
+  `AssignCommandId`. Godot copies the lane code onto the TT leg so H2 results
+  echo it as `Work/TransferPositionCode` (the H1 lane is not kept).
   - The target is the TT's active leg with that AssignmentId; a different
     AssignmentId, or a LegId / ContainerVisitId that differs from the leg's
     (when both are set), is rejected on the assign id.
@@ -81,7 +83,8 @@ items marked **PO** need a decision through the Tech Lead.
   a new RTG command with the same H2 is accepted.
 - D-011: an RTG command is rejected with "RTG does not serve block X" when the
   CHE names its block (`block_code` or `current_asset_name`) and the lane's block
-  differs. The OES bootstrap does not send either field today (see O4).
+  differs. The OES bootstrap now sends `block_code` for a yard-block CHE (see
+  O4), so the check is live on import_v1.
 - Config:
   - `SIMULATOR_RTG_WAIT_MIN_S` / `_MAX_S` and `SIMULATOR_RTG_HOLD_WAIT_MIN_S` /
     `_MAX_S`, with `SIM_*` aliases.
@@ -89,7 +92,10 @@ items marked **PO** need a decision through the Tech Lead.
   - NBIRTH `Sim/Timing/RtgHoldMinS` and `RtgHoldMaxS`.
   - The four env keys are on the simulator-runner allowlist.
 - New result metrics: `Command/Result/PositionCode` (String, for the dummy slot)
-  and `Work/TransferPositionCode` (only when a command names it; BE sends none).
+  and `Work/TransferPositionCode` (only when the command names a
+  `Command/TransferPositionCode`; OES sends the lane code on the four paired
+  DCMDs, BL-53c / #68). After `assign_handoff`, the TT's H2 results echo the
+  H2 lane, not the H1 lane.
 
 ## Assumptions
 
@@ -128,13 +134,15 @@ items marked **PO** need a decision through the Tech Lead.
   canonical.
 - O3: resolved. TCL-014a no longer emits `container_dropped` (QC giver) or
   `container_picked_up` (TT receiver) for the hand-off (A4).
-- O4 (backend): D-011 cannot be enforced, because the OES bootstrap has no RTG
-  block. MiniTOS has `Che.current_asset` (RTG01 → the first block). Adding
-  `current_asset_name` (or `block_code`) to the bootstrap CHE switches the check
-  on with no Godot change. The BE RTG leg also carries no
-  `TransferPositionCode`, so the lane-block side of the check (and the dummy
-  slot's block) falls back to the RTG's block, else `BLOCK01`. The field is
-  still read when present.
+- O4: resolved by BL-53c / #68. The OES bootstrap sends
+  `equipment_state[].block_code` for a CHE whose MiniTOS `current_asset` is a
+  yard block (import_v1: RTG01 → BLOCK01; see `che_block_codes` in
+  `apps/terminal-oes/execution/services/simulations.py`). The RTG leg and
+  `assign_handoff` carry `Command/TransferPositionCode` (the lane code, e.g.
+  `BLOCK01-TL`). The D-011 check is therefore live on import_v1: it compares
+  the RTG's `block_code` with the block of the H2 lane. The dummy slot's block
+  still comes from the lane code when present, else the RTG's block, else
+  `BLOCK01`.
 - O5: resolved by the BE interface (A5). Still to land in the contract text:
   `assign_handoff` fields, results on the assign id (`handoff_completed`
   only, or `failed`), and no ack.

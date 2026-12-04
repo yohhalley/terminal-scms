@@ -5,8 +5,9 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import connection
-from django.http import JsonResponse
+from django.http import HttpResponseNotModified, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.views.decorators.http import require_safe
 from django.utils import timezone
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
@@ -34,6 +35,7 @@ from .serializers import (
     SiteProjectionSerializer,
 )
 from .services.dispatch import (
+    CANCEL_REFUSED_IN_TRANSIT,
     DISPATCH_EQUIPMENT_INVALID,
     DISPATCH_IN_FLIGHT_CODES,
     DISPATCH_INVALID_REQUEST,
@@ -43,6 +45,12 @@ from .services.dispatch import (
     dispatch_next_operation,
     live_leg_session_running,
     order_has_live_leg,
+)
+from .services.live_equipment import (
+    build_live_equipment_payload,
+    current_action_for,
+    if_none_match,
+    prefetched_equipment_queryset,
 )
 from .services.simulations import (
     bootstrap_document,
@@ -72,12 +80,8 @@ def health(request):
 
 @login_required
 def equipment_console(request):
-    equipment_queryset = EquipmentState.objects.select_related(
-        "site__enterprise", "simulation_session",
-    ).order_by("site__enterprise__code", "site__code", "name")
     site_id = request.GET.get("site_id", "").strip()
-    if site_id:
-        equipment_queryset = equipment_queryset.filter(site_id=site_id)
+    equipment_queryset = prefetched_equipment_queryset(site_id=site_id or None)
 
     selected_id = request.POST.get("equipment_id") or request.GET.get("equipment")
     selected = None
@@ -100,6 +104,18 @@ def equipment_console(request):
 
     stale_before = timezone.now() - timedelta(seconds=settings.EQUIPMENT_STALE_SECONDS)
     equipment = list(equipment_queryset)
+    for item in equipment:
+        item.current_action = current_action_for(item)
+    if selected is not None:
+        selected = next(
+            (item for item in equipment if item.pk == selected.pk),
+            selected,
+        )
+        if not hasattr(selected, "current_action"):
+            selected.current_action = current_action_for(selected)
+        selected_current_action = selected.current_action
+    else:
+        selected_current_action = None
     map_data = [
         {
             "id": item.pk,
@@ -116,6 +132,7 @@ def equipment_console(request):
                 or not item.data_valid
                 or item.last_seen_at < stale_before
             ),
+            "current_action": item.current_action,
         }
         for item in equipment
         if item.latitude is not None and item.longitude is not None
@@ -131,7 +148,31 @@ def equipment_console(request):
         "stale_before": stale_before,
         "site_id": site_id,
         "site_options": site_options,
+        "selected_current_action": selected_current_action,
     })
+
+
+@login_required
+@require_safe
+def equipment_live(request):
+    """POL-1: JSON snapshot of the CHE fleet for the equipment console poll."""
+    site_id = request.GET.get("site_id", "").strip()
+    if site_id:
+        try:
+            site_id = int(site_id)
+        except (TypeError, ValueError):
+            return JsonResponse(
+                {"error": "site_id must be a number."},
+                status=400,
+            )
+    payload, etag = build_live_equipment_payload(site_id=site_id or None)
+    if if_none_match(request, etag):
+        response = HttpResponseNotModified()
+    else:
+        response = JsonResponse(payload)
+    response["ETag"] = etag
+    response["Cache-Control"] = "private, no-cache"
+    return response
 
 
 @login_required
@@ -400,5 +441,11 @@ class EquipmentCommandViewSet(
                 notify_che=True,
             )
         except DjangoValidationError as exc:
+            if getattr(exc, "code", None) == CANCEL_REFUSED_IN_TRANSIT:
+                # D-049: same shape as the dispatch refusals (code + detail, 409).
+                return Response(
+                    {"code": CANCEL_REFUSED_IN_TRANSIT, "detail": "; ".join(exc.messages)},
+                    status=status.HTTP_409_CONFLICT,
+                )
             raise ValidationError(_service_error(exc)) from exc
         return Response(self.get_serializer(command).data)

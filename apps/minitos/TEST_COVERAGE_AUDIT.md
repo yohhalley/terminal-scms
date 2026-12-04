@@ -258,6 +258,23 @@ placeholder switches rendered through S2, the panel and the admin, the
 ContainerVisit/Order/CarrierVisit admin changelist columns (CarrierVisit `ata`
 and received time in the same display zone), and the import_v1
 seed before and after InOperation.
+POL-4 (`test_pol4_live_refresh.py`) covers the live views the vessel visit
+panel and the discharge list poll (`vessel_visit_panel_live`,
+`vessel_visit_discharge_list_live`): the parent page's login redirect,
+capability (403; `can_manage_berth_plan` for the panel, `can_view_terminal` for
+the read-only list) and 404 scoping, GET/HEAD only, `Cache-Control: no-store`,
+the same row partial as the page, status buttons with a CSRF token that a
+CSRF-enforcing client can post, visit/container/order status and current CHE
+changes on the next poll, the visit facts fields (the zone label lives inside
+each live time field so a poll keeps it; a missing time stays a bare dash), a
+flat query count, the pages' live URL, status element and script, and the
+"Updated HH:MM:SS" stamp in the terminal zone with its UTC offset.
+`static/live_refresh.test.js` (node) covers the client: row diffing that
+ignores CSRF token values and copies the fresh token into unchanged rows, busy
+rows (focus or pressed pointer) left alone, reorders deferred while a row is
+busy, "Connection lost" on network errors, non-2xx, redirects and non-live
+responses and its recovery, pausing while the tab is hidden, and stopping on
+submit.
 D-077 (`D077DecisionTests`, `D077SeedWeightTests`) covers terminal local time
 with the zone on every displayed time, the single-string container number, the
 6-character BBRRTT slot display (3-digit bay above 99; stored code unchanged),
@@ -265,20 +282,28 @@ with the zone on every displayed time, the single-string container number, the
 top tier first, then the row nearest the quay per D-079 with the `QUAY_SIDE`
 default), the 48 h lead counted from ETA, the ISO 6346 check-digit warning on S2 and in the
 admin (entry saves with a warning, never rejects), and the seeded FCL weights.
+POL-8 (`test_pol8_nav_time_labels.py`) covers the one demo header on the
+terminal browser, vessel visit panel, discharge list and berth plan (item
+order, the active page, the muted Inventory placeholder until POL-7, muted
+terminal items without a terminal or `can_manage_berth_plan`, the Equipment
+(OES) link from `OES_CONSOLE_URL`/`OES_CONSOLE_PORT`, no broken local nav
+link), and the zone labels with the UTC offset (#54 QA N3: Europe/Madrid across
+the autumn fall-back on the panel, S2 and the admin; negative and half-hour
+offsets; unknown zone falls back to a labelled UTC) with no zone label after a
+missing time (the "- UTC" fix).
 POL-6 UI (`test_pol6_manual_etd_ui.py`, `static/manual_etd.test.js`, D-097)
 covers the vessel visit panel's ETD cell: "ETD (planned)" / "ETD (calculated)"
 per row, the muted "Calculated:" hint beside a planned ETD in the terminal zone,
 "-" with no zone for an empty ETD, and the editor markup (PATCH url from the
 `carrier-visit-detail` route, CSRF input, no `<form>` so POL-4's live refresh
-keeps polling). The panel reads `etd_is_manual` / `calculated_etd`
-defensively, so it renders on `main` before #84 merges (visit-like objects and
-a descriptor stand in for the fields); the tests that PATCH set / clear / 400
-against the real fields skip until #84 merges. The Node suite covers terminal
-wall time <-> ISO-8601 (Europe/Madrid, both DST changes, a zone with no DST,
-half-hour offsets), the labels and hint, the set / clear PATCH payloads, DRF
-error messages, and the editor flow on a fake cell (CSRF header, in-place update
-from the 200, the 400 message with the input kept, network and non-JSON errors,
-double-submit guard, delegated handlers).
+keeps polling). The cell lives in `_vessel_visit_etd.html`, included from
+POL-4's `_vessel_visit_rows.html` so the live poll renders the same editor.
+The panel reads `etd_is_manual` / `calculated_etd` defensively. The Node suite
+covers terminal wall time <-> ISO-8601 (Europe/Madrid, both DST changes, a
+zone with no DST, half-hour offsets), the labels and hint, the set / clear
+PATCH payloads, DRF error messages, and the editor flow on a fake cell (CSRF
+header, in-place update from the 200, the 400 message with the input kept,
+network and non-JSON errors, double-submit guard, delegated handlers).
 
 Not yet directly covered:
 

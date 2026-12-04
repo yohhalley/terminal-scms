@@ -250,7 +250,9 @@ class PanelOnMainTests(PanelEtdTestCase):
 
     def test_zone_labels_on_other_cells_are_unchanged(self):
         html = self.panel()
-        self.assertEqual(field_values(html, 'timezone'), ['UTC'] * 5)
+        # ETA and ETD are present; empty Berthed, ATD and received times have no
+        # zone (POL-8). UTC terminals show the offset label (UTC+00:00).
+        self.assertEqual(field_values(html, 'timezone'), ['UTC+00:00', 'UTC+00:00'])
 
 
 class PanelMadridTests(PanelEtdTestCase):

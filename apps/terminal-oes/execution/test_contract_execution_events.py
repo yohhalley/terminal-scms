@@ -102,6 +102,14 @@ def check_schema(instance, schema, path="$"):
         errors.append(f"{path}: expected const {schema['const']!r}, got {instance!r}")
     if "enum" in schema and instance not in schema["enum"]:
         errors.append(f"{path}: {instance!r} not in enum")
+    if schema.get("format") == "uuid" and isinstance(instance, str):
+        try:
+            uuid.UUID(instance)
+        except ValueError:
+            errors.append(f"{path}: {instance!r} is not a uuid")
+    if isinstance(instance, list) and "items" in schema:
+        for index, item in enumerate(instance):
+            errors.extend(check_schema(item, schema["items"], f"{path}[{index}]"))
     if isinstance(instance, dict):
         for key in schema.get("required", []):
             if key not in instance:
