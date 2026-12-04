@@ -61,7 +61,8 @@ D-033 custody (`ContainerUnit.is_in_terminal`), and queues one
 `scms.visit.status_changed.v1` event with `from_status` = `to_status` =
 `OnEquipment` and `data.milestone = "Discharged"`, `data.discharged_at_ms`
 (sim ms) and, after a skip, `data.synthetic = true` and `data.skip_id`. A
-replay or the later TT-to-RTG transfer emits nothing and never moves
+replay, a later TT-to-RTG transfer, or a later QC-to-TT transfer (the box
+handed back to the QC and landed again) emits nothing and never moves
 `discharged_at`. The first drop stamps `dwell_started_at` (D-074 E24); a
 no-show relocation (AC3.8c) stamps it there and emits no Discharged.
 
@@ -80,8 +81,14 @@ If a synthetic transfer arrives while the box is still on the vessel, it is
 auto-placed on the giver **only when the giver is a quay crane**; any other
 giver fails the event (ERROR log, inbox row FAILED). A skipped job ends
 `complete`, not by exception, in its planned slot (SME N4). A relocation of a
-skip-flagged visit already in the yard is refused (BE N13). Replays, by event
-id or by `skip_id`, write nothing.
+skip-flagged visit already in the yard is refused (BE N13). A late
+`step_skipped` on a visit already relocated keeps `exception_source =
+"relocation"`, still stamps `SIMULATOR_FAILURE` and appends the skip
+detail; a later synthetic H1 then fails because the box is already in the
+yard. Replays, by event id or by `skip_id`, write nothing. A redelivery of
+a QC-giver transfer with a *fresh* event id after the box has already moved
+on is refused (the same as a real out-of-order transfer); OES redelivers
+with the same deterministic event id, which the inbox dedupes.
 
 ## Configuration
 

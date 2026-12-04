@@ -143,6 +143,10 @@ def apply_step_skipped(order, *, terminal_id, leg, che, occurred_at, event_id, d
     reason = details.get('reason') or ExceptionReason.SIMULATOR_FAILURE
     if reason not in ExceptionReason.values:
         raise ValidationError(f'Unknown step_skipped reason {reason!r}.', code='reason_unknown')
+    # The audit row stores the event's reason, but flag_visit_for_skip always
+    # stamps SIMULATOR_FAILURE on the visit. That is correct today (the enum
+    # has one member). When ExceptionReason grows, decide whether the visit
+    # should follow the event reason or stay SIMULATOR_FAILURE.
     wait = details.get('wait')
     if wait not in SKIP_WAITS:
         raise ValidationError(f'Unknown step_skipped wait {wait!r}.', code='wait_unknown')

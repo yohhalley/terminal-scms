@@ -264,6 +264,23 @@ class DischargedMilestoneTests(SkipFixture):
         self.assertEqual(self.visit.discharged_at, sim_time(landing_ms))
         self.assertEqual(len(self.discharged_events()), 1)
 
+    def test_second_qc_to_tt_transfer_does_not_move_discharged_at(self):
+        """m-1: discharged_at is set once. QC→TT→QC→TT must not emit a second Discharged
+        or move the stamp (mutation of the ``discharged_at is None`` guard)."""
+        self.pickup(SIM_EPOCH_MS)
+        landing_ms = SIM_EPOCH_MS + 95_000
+        later_ms = landing_ms + 200_000
+        self.transfer(self.qc, self.tt, ms=landing_ms, handoff_id=self.h1)
+        self.transfer(self.tt, self.qc, ms=landing_ms + 10_000, handoff_id=uuid.uuid4())
+        self.transfer(self.qc, self.tt, ms=later_ms, handoff_id=uuid.uuid4())
+        self.visit.refresh_from_db()
+        self.assertEqual(self.visit.current_che, self.tt)
+        self.assertEqual(self.visit.status, ContainerVisit.ON_EQUIPMENT)
+        self.assertEqual(self.visit.discharged_at, sim_time(landing_ms))
+        events = self.discharged_events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]['data']['discharged_at_ms'], landing_ms)
+
     def test_status_order_preadvised_on_equipment_discharged_at_yard(self):
         """BL-37c order: OnEquipment(QC) -> Discharged -> AtYard, revisions increasing."""
         self.pickup(SIM_EPOCH_MS)
@@ -304,11 +321,15 @@ class DischargedMilestoneTests(SkipFixture):
         self.transfer(self.qc, self.tt, ms=SIM_EPOCH_MS + 400_000, handoff_id=self.h1,
                       skip_id=skip_id)
         if not SCHEMA_PATH.exists():
+            if os.environ.get('SCMS_CONTRACT_STRICT'):
+                raise AssertionError(f'{SCHEMA_PATH} is missing (strict mode)')
             self.skipTest(f'{SCHEMA_PATH} is not available (app-only Docker image)')
         schema = json.loads(SCHEMA_PATH.read_text())
-        if 'milestone' not in schema['properties']['data']['properties']:
-            # The Discharged fields land with CT-1 (#92); BE-2 merges in any order.
-            self.skipTest('visit schema predates CT-1 (#92): no data.milestone yet')
+        # #92 (CT-1) is on main: Discharged fields are required, not optional to skip.
+        self.assertIn(
+            'milestone', schema['properties']['data']['properties'],
+            'visit schema is missing data.milestone (CT-1 / #92)',
+        )
         events = self.discharged_events()
         self.assertEqual(len(events), 1)
         for event in self.visit_events():
@@ -697,12 +718,14 @@ class RelocationGuardTests(SkipFixture):
 
 
 class GoldenSkipConsumerTests(SkipFixture):
-    """CT-1 (#92) skip goldens fed into the consumer, ids rebound (skips before #92)."""
+    """CT-1 (#92) skip goldens fed into the consumer, ids rebound to this database."""
 
     def load(self, name):
         path = GOLDEN_SKIP_DIR / name
-        if not path.exists():
-            self.skipTest(f'{path} is not available (CT-1 / #92 not merged)')
+        self.assertTrue(
+            path.exists(),
+            f'{path} is required (CT-1 / #92 is on main)',
+        )
         return json.loads(path.read_text())['payload']
 
     def rebind(self, payload, mapping):
@@ -754,8 +777,11 @@ class GoldenSkipConsumerTests(SkipFixture):
 MIGRATION_NAME = 'd056_be2_skip_and_discharged'
 
 
+PREVIOUS_MIGRATION = '0053_carriervisit_etd_is_manual'
+
+
 def find_migration():
-    """The BE-2 migration by name, so the test survives a renumber (0053 -> 00NN)."""
+    """The BE-2 migration by name, so the test survives a further renumber."""
     loader = MigrationLoader(None, ignore_no_migrations=True)
     matches = [key for key in loader.disk_migrations
                if key[0] == 'minitos_core' and key[1].endswith(MIGRATION_NAME)]
@@ -784,6 +810,7 @@ class SkipMigrationReversalTests(TransactionTestCase):
 
     def test_backward_then_forward(self):
         target, parents = find_migration()
+        self.assertEqual(parents, [('minitos_core', PREVIOUS_MIGRATION)])
         executor = MigrationExecutor(connection)
         executor.migrate(parents)
         tables = connection.introspection.table_names()
