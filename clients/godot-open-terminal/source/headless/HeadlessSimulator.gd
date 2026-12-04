@@ -86,6 +86,10 @@ const DEFAULT_COMMAND_TTL_S := 600
 ## Sim time is checkpointed at least this often, so a restart loses at most this much.
 const SIM_TIME_CHECKPOINT_MS := 1000
 const RUNTIME_STATE_PATH = "user://simulation_runtime_state.json"
+## S6 checkpoint throttling: the checkpoint is written to this sibling file and
+## renamed over RUNTIME_STATE_PATH, so a crash mid-write leaves the previous
+## complete checkpoint instead of a truncated one.
+const RUNTIME_STATE_TMP_PATH = "user://simulation_runtime_state.json.tmp"
 ## NBIRTH Contract/Version (TCL-002 §3.1, S2): "tcl-002.<minor>". OES refuses an
 ## unsupported major version. tcl-002.2 (TCL-034): Sim/Timing/Profile,
 ## Qc/RtgNoShowTimeoutS, LegStallTimeoutS added, RtgNoShowTimeoutEnabled removed
@@ -162,6 +166,15 @@ var _start_epoch_ms := 0
 ## NBIRTH Sim/ScenarioId: OES bootstrap session.scenario_id, else SIMULATOR_SCENARIO_ID.
 var _scenario_id := ""
 var _last_checkpoint_sim_ms := 0
+## Checkpoint write statistics (S6; tests and the run summary, not persisted).
+var _checkpoint_writes := 0
+var _checkpoint_last_chars := 0
+var _checkpoint_chars_total := 0
+## Serialized journal fragments, re-used while the entry is unchanged (the
+## journal only grows, and re-serializing all of it on every write was the
+## O(N^2) cost). Key: result_id / command_id.
+var _outbox_json_cache := {}
+var _outcome_json_cache := {}
 ## Sim/Timing/Profile (`fast` | `realistic`); sets the hold ranges below
 ## (realistic: hold = cycle - simulated motion, D-051; SimTiming.gd).
 var _timing_profile := SimTiming.DEFAULT_PROFILE
@@ -191,10 +204,15 @@ var _command_ttl_s := DEFAULT_COMMAND_TTL_S
 ## result published gets the skip metrics (_skip_result_metrics). Keys:
 ## skip_id, wait, step, detail, skipped_command_id, stuck_since_ms, handoff_id.
 var _skip_batch := {}
-## D-056 §2.4 (GD S4): one checkpoint per skip. While > 0, _save_runtime_state
-## only marks the state dirty, _flush_result_outbox sends nothing and
-## _publish_equipment_state is deferred; _end_skip_batch writes once, then
-## flushes the results, then publishes the CHE states (results before DDATA).
+## Checkpoint batching, ONE mechanism for D-056 §2.4 (GD S4: one checkpoint per
+## skip) and S6 (throttled writes). _checkpoint_dirty is the only dirty flag: a
+## state change only marks it (_mark_checkpoint_dirty); the checkpoint is
+## written by _flush_checkpoint (before a result is published, at the end of
+## every DCMD and simulation step with pending changes, when a skip batch
+## closes) and, dirty or not, every SIM_TIME_CHECKPOINT_MS. While
+## _checkpoint_batch_depth > 0 nothing is written, _flush_result_outbox sends
+## nothing and _publish_equipment_state is deferred; _end_skip_batch flushes
+## once, then the results, then the CHE states (results before DDATA).
 var _checkpoint_batch_depth := 0
 var _checkpoint_dirty := false
 var _batch_equipment: Array = []
@@ -481,7 +499,7 @@ func _simulation_step(step_s: float):
 	var skipped := {}
 	_publish_due_handoff_timeouts(skipped)
 	_check_leg_stalls(int(round(step_s * 1000.0)), skipped)
-	if _clock.now_ms - _last_checkpoint_sim_ms >= SIM_TIME_CHECKPOINT_MS:
+	if _checkpoint_dirty or _clock.now_ms - _last_checkpoint_sim_ms >= SIM_TIME_CHECKPOINT_MS:
 		_save_runtime_state()
 
 
@@ -627,6 +645,12 @@ func _on_broker_checked(ok: bool, message: String):
 
 
 func _on_sparkplug_command(topic: String, message_type: String, device_id: String, metrics: Dictionary):
+	_handle_sparkplug_command(topic, message_type, device_id, metrics)
+	# Whatever the command changed is on disk before the next message is handled.
+	_flush_checkpoint()
+
+
+func _handle_sparkplug_command(topic: String, message_type: String, device_id: String, metrics: Dictionary):
 	if message_type == "NCMD":
 		if bool(metrics.get("Node Control/Rebirth", false)):
 			if _mqtt.publish_rebirth():
@@ -731,20 +755,20 @@ func _on_sparkplug_command(topic: String, message_type: String, device_id: Strin
 		var hold_s = _draw_qc_wait_s(che, command_key, 0, "hold")
 		var events = QcDischarge.start(command, _clock.now_ms, hold_s * 1000, _tt_no_show_timeout_s * 1000)
 		_active_commands[che_id] = command
-		_save_runtime_state()
+		_mark_checkpoint_dirty()
 		_publish_events(che_id, command, events)
 	elif rtg_leg:
 		var rtg_key = _command_seed_key(command)
 		var rtg_hold_s = _draw_rtg_wait_s(che, rtg_key, 0, "hold")
 		var rtg_events = RtgStack.start(command, rtg_hold_s * 1000, _rtg_slot(che, command, rtg_key), rtg_no_show_timeout_ms(), _rtg_positioning_s * 1000, _clock.now_ms)
 		_active_commands[che_id] = command
-		_save_runtime_state()
+		_mark_checkpoint_dirty()
 		_publish_events(che_id, command, rtg_events)
 	else:
 		if not str(command.get("handoff_id", "")).is_empty() and command.has("source_latitude"):
 			command["tt_phase"] = TT_DRIVING_TO_SOURCE
 		_active_commands[che_id] = command
-		_save_runtime_state()
+		_mark_checkpoint_dirty()
 		_publish_command_result(che_id, command_id, "acknowledged", 0, "", "", command)
 		_publish_command_result(che_id, command_id, "started", 0, "", "", command)
 	_publish_equipment_state(che, true)
@@ -767,7 +791,7 @@ func _handle_cancel(che_id: int, cancel_id: String, metrics: Dictionary):
 			and str(_command_outcomes[target_id].get("event", "")) == "cancelled"
 		):
 			_command_outcomes[cancel_id] = _command_outcomes[target_id]
-			_save_runtime_state()
+			_mark_checkpoint_dirty()
 			_replay_command_result(target_id)
 			return
 		_fail(che_id, cancel_id, REASON_NO_ACTIVE_COMMAND, "No active command to cancel")
@@ -794,7 +818,7 @@ func _handle_cancel(che_id: int, cancel_id: String, metrics: Dictionary):
 	# A redelivered cancel replays the same cancelled result instead of
 	# cancelling whatever command the CHE runs by then.
 	_command_outcomes[cancel_id] = _command_outcomes[str(command.command_id)]
-	_save_runtime_state()
+	_mark_checkpoint_dirty()
 	_publish_equipment_state(che, true)
 	print("HEADLESS cancelled %s for CHE %s (cancel %s)" % [command.command_id, che_id, cancel_id])
 
@@ -968,7 +992,7 @@ func _handle_assign_handoff(che_id: int, assign_id: String, metrics: Dictionary)
 	_active_commands[che_id] = command
 	# Silent outcome: a redelivered assign is deduplicated without a reply.
 	_command_outcomes[assign_id] = {"che_id": che_id, "event": "", "silent": true}
-	_save_runtime_state()
+	_mark_checkpoint_dirty()
 	if str(command.get("tt_phase", "")) == TT_AT_DESTINATION_WAITING:
 		_publish_command_result(che_id, str(command.command_id), "waiting_for_handoff", 0, "", "", command)
 
@@ -1041,7 +1065,7 @@ func _step_qc(che_id: int, che: Dictionary, command: Dictionary):
 		_mark_che_idle(che)
 		_ches[che_id] = che
 		_active_commands.erase(che_id)
-	_save_runtime_state()
+	_mark_checkpoint_dirty()
 	_publish_events(che_id, command, events)
 	if QcDischarge.is_finished(command):
 		_complete_tt_handoff(int(command.get("counterpart_che_id_actual", 0)), che_id)
@@ -1091,7 +1115,7 @@ func _complete_tt_handoff(tt_id: int, qc_id: int):
 	command["load_container_visit_id"] = int(command.get("container_visit_id", 0))
 	command["counterpart_che_id_actual"] = qc_id
 	_active_commands[tt_id] = command
-	_save_runtime_state()
+	_mark_checkpoint_dirty()
 	var position_id = int(command.get("transfer_position_id", 0))
 	if position_id <= 0:
 		position_id = int(command.get("source_inventory_position_id", 0))
@@ -1115,7 +1139,7 @@ func _step_rtg(che_id: int, che: Dictionary, command: Dictionary):
 		_mark_che_idle(che)
 		_ches[che_id] = che
 		_active_commands.erase(che_id)
-	_save_runtime_state()
+	_mark_checkpoint_dirty()
 	# Same fixed step, giver first (as for QC -> TT): the TT gives, then the RTG receives.
 	if RtgStack.picked_in(events):
 		_complete_tt_giver(int(command.get("counterpart_che_id_actual", 0)), che_id)
@@ -1167,7 +1191,7 @@ func _complete_tt_giver(tt_id: int, rtg_id: int):
 	_mark_che_idle(che)
 	_ches[tt_id] = che
 	_active_commands.erase(tt_id)
-	_save_runtime_state()
+	_mark_checkpoint_dirty()
 	var position_id = int(command.get("destination_inventory_position_id", 0))
 	if position_id <= 0:
 		position_id = int(command.get("destination_position_id", 0))
@@ -1223,7 +1247,7 @@ func _step_command(che_id: int, che: Dictionary, command: Dictionary, delta: flo
 			command["tt_phase"] = TT_AT_SOURCE_WAITING
 			_start_tt_wait_period(command)
 			_active_commands[che_id] = command
-			_save_runtime_state()
+			_mark_checkpoint_dirty()
 			_publish_command_result(che_id, str(command.command_id), "arrived_at_source", 0, "", "", command)
 			_publish_command_result(che_id, str(command.command_id), "waiting_for_handoff", 0, "", "", command)
 			_publish_equipment_state(che, true)
@@ -1238,7 +1262,7 @@ func _step_command(che_id: int, che: Dictionary, command: Dictionary, delta: flo
 			if _handoff_side(command) == "giver":
 				_start_tt_wait_period(command)
 			_active_commands[che_id] = command
-			_save_runtime_state()
+			_mark_checkpoint_dirty()
 			_publish_command_result(che_id, str(command.command_id), "arrived_at_destination", 0, "", "", command)
 			if _handoff_side(command) == "giver":
 				_publish_command_result(che_id, str(command.command_id), "waiting_for_handoff", 0, "", "", command)
@@ -1264,7 +1288,7 @@ func _step_command(che_id: int, che: Dictionary, command: Dictionary, delta: flo
 	if not bool(command.picked_up) and int(command.source_inventory_position_id) > 0:
 		command["picked_up"] = true
 		_active_commands[che_id] = command
-		_save_runtime_state()
+		_mark_checkpoint_dirty()
 		_publish_command_result(che_id, str(command.command_id), "container_picked_up", 0, "", "", command)
 	var speed_mps = _che_speed_mps(che)
 	var travel_m = min(speed_mps * delta, distance_m)
@@ -1556,7 +1580,7 @@ func _snap_tt_to_source(tt_id: int):
 	command["tt_phase"] = TT_AT_SOURCE_WAITING
 	_start_tt_wait_period(command)
 	_active_commands[tt_id] = command
-	_save_runtime_state()
+	_mark_checkpoint_dirty()
 	_publish_command_result(tt_id, str(command.command_id), "arrived_at_source", 0, "", "", command)
 	_publish_equipment_state(che, true)
 
@@ -1574,7 +1598,7 @@ func _snap_tt_to_destination(tt_id: int):
 	if _handoff_side(command) == "giver":
 		_start_tt_wait_period(command)
 	_active_commands[tt_id] = command
-	_save_runtime_state()
+	_mark_checkpoint_dirty()
 	_publish_command_result(tt_id, str(command.command_id), "arrived_at_destination", 0, "", "", command)
 	_publish_equipment_state(che, true)
 
@@ -1592,9 +1616,7 @@ func _end_skip_batch():
 	_checkpoint_batch_depth -= 1
 	if _checkpoint_batch_depth > 0:
 		return
-	if _checkpoint_dirty:
-		_checkpoint_dirty = false
-		_save_runtime_state()
+	_flush_checkpoint()
 	_flush_result_outbox()
 	var che_ids: Array = []
 	for che_id in _batch_equipment:
@@ -1687,7 +1709,7 @@ func _mark_handoff_closed(handoff_id: String):
 		if _is_crane_command(command):
 			command["handoff_timed_out"] = true
 		_active_commands[che_key] = command
-	_save_runtime_state()
+	_mark_checkpoint_dirty()
 
 
 ## The single no-show gate for W1 to W4 (the crane state machines run with
@@ -1756,7 +1778,7 @@ func _publish_handoff_timeout(che_id: int):
 		command["handoff_timed_out"] = true
 		command["handoff_timed_out_id"] = handoff_id
 		_active_commands[che_id] = command
-		_save_runtime_state()
+		_mark_checkpoint_dirty()
 		_publish_events(che_id, command, [{"event": "handoff_timed_out"}])
 		_publish_equipment_state(_ches[che_id], true)
 		return
@@ -1769,7 +1791,7 @@ func _publish_handoff_timeout(che_id: int):
 	var side = _handoff_side(command)
 	command["handoff_timed_out_id"] = handoff_id
 	_active_commands[che_id] = command
-	_save_runtime_state()
+	_mark_checkpoint_dirty()
 	var report = command.duplicate()
 	if side == "giver" and not str(command.get("assign_command_id", "")).is_empty():
 		report["command_id"] = str(command.assign_command_id)
@@ -1902,7 +1924,7 @@ func _fail_stalled_leg(che_id: int, command: Dictionary):
 	# (and, with no reporter, nothing repeats under D-059).
 	if not handoff_id.is_empty():
 		_mark_handoff_closed(handoff_id)
-	_save_runtime_state()
+	_mark_checkpoint_dirty()
 	var context = command.duplicate()
 	context["detail"] = "no progress on %s within %s s" % [che_name, _leg_stall_timeout_s]
 	context["work_state"] = "idle"
@@ -1926,7 +1948,7 @@ func _complete_command(che_id: int, che: Dictionary, command: Dictionary):
 	_mark_che_idle(che)
 	_ches[che_id] = che
 	_active_commands.erase(che_id)
-	_save_runtime_state()
+	_mark_checkpoint_dirty()
 	var command_id = str(command.command_id)
 	var destination_position_id = int(command.destination_inventory_position_id)
 	if destination_position_id > 0:
@@ -1963,8 +1985,9 @@ func _publish_equipment_state(che: Dictionary, _force := false):
 		return
 	_mqtt.sim_time_ms = _clock.now_ms
 	if _mqtt_connected and _mqtt.publish_che_data(che):
+		# Not a checkpoint trigger: _last_publish_ms is not persisted and the CHE
+		# state itself is covered by the SIM_TIME_CHECKPOINT_MS cadence.
 		_last_publish_ms[int(che.pk)] = _clock.now_ms
-		_save_runtime_state()
 
 
 func _publish_command_result(
@@ -2004,7 +2027,10 @@ func _publish_command_result(
 		"seq": _event_seq, "che_id": che_id, "result_id": result_id,
 		"metrics": metrics, "packet_id": 0, "acked": false,
 	})
-	_save_runtime_state()
+	# Marked dirty here; _flush_result_outbox writes the checkpoint before the
+	# result goes out (write-ahead), so one write covers this result and the
+	# state change that led to it.
+	_mark_checkpoint_dirty()
 	_flush_result_outbox()
 
 
@@ -2060,10 +2086,13 @@ func _flush_result_outbox():
 		# D-056 batch: nothing goes on the wire before the checkpoint holding it.
 		return
 	_mqtt.sim_time_ms = _clock.now_ms
-	var sent := 0
 	for item in _pending_results_in_order():
 		if int(item.get("packet_id", 0)) != 0:
 			continue
+		# Write-ahead: a result is never published before the checkpoint that
+		# holds its journal entry (and the state change behind it) is on disk.
+		# No-op when nothing changed since the last write.
+		_flush_checkpoint()
 		var che_id = int(item.get("che_id", 0))
 		var che: Dictionary = _ches.get(che_id, {"pk": che_id})
 		if not _mqtt.publish_command_result(che, item.get("metrics", [])):
@@ -2079,9 +2108,8 @@ func _flush_result_outbox():
 				if not is_same(other, item) and not bool(other.get("acked", false)) and int(other.get("packet_id", 0)) == packet_id:
 					other["packet_id"] = 0
 			item["packet_id"] = packet_id
-		sent += 1
-	if sent > 0:
-		_save_runtime_state()
+	# Packet ids are not persisted state (a restart resets them to 0) and the
+	# PUBACK bookkeeping below is picked up by the next checkpoint.
 
 
 ## Unacked journal entries sorted by Sim/EventSeq (stable for equal seq).
@@ -2104,8 +2132,11 @@ func _on_result_acknowledged(packet_id: int):
 		return
 	for item in _result_outbox:
 		if not bool(item.get("acked", false)) and int(item.get("packet_id", 0)) == packet_id:
+			# Not a checkpoint trigger of its own: the ack reaches disk with the
+			# next write (<= SIM_TIME_CHECKPOINT_MS of sim time). A restart before
+			# that resends this result with its original Result/Id, the same path
+			# every unacked entry takes after a restart.
 			item["acked"] = true
-			_save_runtime_state()
 			return
 
 
@@ -2117,13 +2148,9 @@ func _on_broker_lost():
 ## Connection lost (or process restarted): in-flight entries never got a PUBACK
 ## on that connection, so they are resent after the next connect.
 func _requeue_unacked_results():
-	var changed := false
 	for item in _result_outbox:
 		if not bool(item.get("acked", false)) and int(item.get("packet_id", 0)) != 0:
 			item["packet_id"] = 0
-			changed = true
-	if changed:
-		_save_runtime_state()
 
 
 ## A redelivered DCMD replays the recorded result with the same Result/Id and
@@ -2147,7 +2174,7 @@ func _replay_command_result(command_id: String):
 			_result_outbox.append(entry)
 		entry["acked"] = false
 		entry["packet_id"] = 0
-		_save_runtime_state()
+		_mark_checkpoint_dirty()
 		_flush_result_outbox()
 		return
 	_publish_command_result(
@@ -2223,6 +2250,24 @@ func _restore_runtime_state():
 	_persisted_runtime_state.clear()
 
 
+## A state change the checkpoint must hold (the batch primitive's dirty flag).
+func _mark_checkpoint_dirty():
+	_checkpoint_dirty = true
+
+
+## Writes the checkpoint if something changed since the last write. Inside a
+## skip batch _save_runtime_state defers (_end_skip_batch flushes on close).
+func _flush_checkpoint():
+	if _checkpoint_dirty:
+		_save_runtime_state()
+
+
+func checkpoint_write_count() -> int:
+	return _checkpoint_writes
+
+
+## Writes the checkpoint now (the periodic write; inside a skip batch it only
+## marks the state dirty). State changes use _mark_checkpoint_dirty instead.
 func _save_runtime_state():
 	if _session_id.is_empty() or _site_id.is_empty() or _configuration_revision <= 0:
 		return
@@ -2233,22 +2278,119 @@ func _save_runtime_state():
 	if _checkpoint_probe.is_valid():
 		_checkpoint_probe.call(_result_outbox.size(), _event_seq)
 	_last_checkpoint_sim_ms = _clock.now_ms
-	var file = FileAccess.open(RUNTIME_STATE_PATH, FileAccess.WRITE)
-	if file != null:
-		file.store_string(JSON.stringify({
-			"session_id": _session_id,
-			"site_id": _site_id,
-			"configuration_revision": _configuration_revision,
-			"configuration_checksum": _configuration_checksum,
-			"ches": _ches,
-			"active_commands": _active_commands,
-			"command_outcomes": _command_outcomes,
-			"result_outbox": _result_outbox,
-			"sim_time_ms": _clock.now_ms,
-			"start_epoch_ms": _start_epoch_ms,
-			"event_seq": _event_seq,
-			"run_seed": _random.run_seed,
-		}))
+	_checkpoint_dirty = false
+	var text := _runtime_state_json()
+	# Temp file + rename: a crash mid-write keeps the previous complete file.
+	var file = FileAccess.open(RUNTIME_STATE_TMP_PATH, FileAccess.WRITE)
+	if file == null:
+		file = FileAccess.open(RUNTIME_STATE_PATH, FileAccess.WRITE)
+		if file == null:
+			return
+		file.store_string(text)
+		file.close()
+	else:
+		file.store_string(text)
+		file.close()
+		var renamed = DirAccess.rename_absolute(
+			ProjectSettings.globalize_path(RUNTIME_STATE_TMP_PATH),
+			ProjectSettings.globalize_path(RUNTIME_STATE_PATH)
+		)
+		if renamed != OK:
+			var direct = FileAccess.open(RUNTIME_STATE_PATH, FileAccess.WRITE)
+			if direct != null:
+				direct.store_string(text)
+				direct.close()
+	_checkpoint_writes += 1
+	_checkpoint_last_chars = text.length()
+	_checkpoint_chars_total += _checkpoint_last_chars
+
+
+## The checkpoint document, byte-identical to JSON.stringify of the state
+## dictionary (sorted keys). The journal (command_outcomes, result_outbox) only
+## grows and is the bulk of the file: its entries are serialized once and the
+## text re-used while the entry is unchanged, so a write no longer costs a full
+## re-serialization of the whole session.
+func _runtime_state_json() -> String:
+	return "".join([
+		'{"active_commands":', JSON.stringify(_active_commands),
+		',"ches":', JSON.stringify(_ches),
+		',"command_outcomes":', _command_outcomes_json(),
+		',"configuration_checksum":', JSON.stringify(_configuration_checksum),
+		',"configuration_revision":', JSON.stringify(_configuration_revision),
+		',"event_seq":', JSON.stringify(_event_seq),
+		',"result_outbox":', _result_outbox_json(),
+		',"run_seed":', JSON.stringify(_random.run_seed),
+		',"session_id":', JSON.stringify(_session_id),
+		',"sim_time_ms":', JSON.stringify(_clock.now_ms),
+		',"site_id":', JSON.stringify(_site_id),
+		',"start_epoch_ms":', JSON.stringify(_start_epoch_ms),
+		'}',
+	])
+
+
+func _command_outcomes_json() -> String:
+	var ids: Array = _command_outcomes.keys()
+	ids.sort()
+	var parts := PackedStringArray()
+	var seen := {}
+	for command_id in ids:
+		var outcome = _command_outcomes[command_id]
+		var text := ""
+		if outcome is Dictionary and outcome.get("metrics") is Array and command_id is String:
+			# Every field but the (shared, never edited) metrics array in the key.
+			var signature := "%s|%s|%s|%s|%s|%s|%s" % [
+				outcome.size(), outcome.get("che_id"), outcome.get("event"), outcome.get("position_id"),
+				outcome.get("reason"), outcome.get("result_id"), outcome.get("silent"),
+			]
+			var cached = _outcome_json_cache.get(command_id)
+			if cached != null and cached.signature == signature and is_same(cached.metrics, outcome.metrics) and cached.metrics_size == outcome.metrics.size():
+				text = cached.text
+			else:
+				text = JSON.stringify(outcome)
+				_outcome_json_cache[command_id] = {
+					"signature": signature, "metrics": outcome.metrics, "metrics_size": outcome.metrics.size(), "text": text,
+				}
+			seen[command_id] = true
+		else:
+			text = JSON.stringify(outcome)
+		parts.append("%s:%s" % [JSON.stringify(str(command_id)), text])
+	if _outcome_json_cache.size() > seen.size():
+		for command_id in _outcome_json_cache.keys():
+			if not seen.has(command_id):
+				_outcome_json_cache.erase(command_id)
+	return "{%s}" % ",".join(parts)
+
+
+func _result_outbox_json() -> String:
+	var parts := PackedStringArray()
+	var seen := {}
+	for item in _result_outbox:
+		var result_id = item.get("result_id", "") if item is Dictionary else ""
+		if not (item is Dictionary and item.get("metrics") is Array and result_id is String and not result_id.is_empty()) or seen.has(result_id):
+			parts.append(JSON.stringify(item))
+			continue
+		var signature := "%s|%s|%s|%s|%s" % [
+			item.size(), item.get("seq"), item.get("che_id"), item.get("packet_id"), item.get("acked"),
+		]
+		var cached = _outbox_json_cache.get(result_id)
+		if cached != null and cached.signature == signature and is_same(cached.metrics, item.metrics) and cached.metrics_size == item.metrics.size():
+			parts.append(cached.text)
+		else:
+			var text := JSON.stringify(item)
+			_outbox_json_cache[result_id] = {
+				"signature": signature, "metrics": item.metrics, "metrics_size": item.metrics.size(), "text": text,
+			}
+			parts.append(text)
+		seen[result_id] = true
+	if _outbox_json_cache.size() > seen.size():
+		for result_id in _outbox_json_cache.keys():
+			if not seen.has(result_id):
+				_outbox_json_cache.erase(result_id)
+	return "[%s]" % ",".join(parts)
+
+
+func _exit_tree():
+	_flush_checkpoint()
 
 
 func _che_speed_mps(che: Dictionary) -> float:
