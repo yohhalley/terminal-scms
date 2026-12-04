@@ -1,0 +1,39 @@
+{% load demo_display_tags live_refresh_tags %}{# POL-4: the vessel visit rows, shared by the panel and its live view (vessel_visit_panel_live). #}
+<div class="visit-rows" data-live-region="visit-rows"{% live_updated_attrs location %}>
+            {% for row in rows %}
+                <div class="visit-row" data-visit="{{ row.visit.name }}" data-live-key="visit-{{ row.visit.pk }}">
+                    <div class="visit-name">
+                        <strong>{{ row.visit.name }}</strong>
+                        <span>{{ row.visit.vessel_name|default:"No vessel name" }}{% if row.visit.voyage_number %} · {{ row.visit.voyage_number }}{% endif %}{% if row.visit.planned_berth %} · {{ row.visit.planned_berth.name }}{% endif %}</span>
+                    </div>
+                    <div><span class="status" data-status="{{ row.visit.status }}">{{ row.visit.get_status_display }}</span></div>
+                    <div class="times">
+                        <div><b>ETA</b> {{ row.visit.eta|demo_time:location }}{{ row.visit.eta|demo_zone:location }}</div>
+                        <div><b>ETD</b> {{ row.visit.etd|demo_time:location }}{{ row.visit.etd|demo_zone:location }}</div>
+                    </div>
+                    <div class="times">
+                        <div><b>Berthed</b> <span data-field="ata">{{ row.visit.ata|demo_time:location }}</span>{{ row.visit.ata|demo_zone:location }}</div>
+                        <div><b>ATD</b> <span data-field="atd">{{ row.visit.atd|demo_time:location }}</span>{{ row.visit.atd|demo_zone:location }}</div>
+                    </div>
+                    <div class="cargo">
+                        <div>{{ row.visit.inbound_container_count }} inbound</div>
+                        <div>{{ row.visit.discharge_order_count }} discharge order{{ row.visit.discharge_order_count|pluralize }}</div>
+                        <div>Discharge list received <span data-field="discharge-list-received">{{ row.visit.discharge_list_received_at|demo_time:location }}</span>{{ row.visit.discharge_list_received_at|demo_zone:location }}</div>
+                        <div><a data-link="discharge-list" href="{% url 'vessel_visit_discharge_list' location.id row.visit.id %}">Discharge list ({{ row.visit.inbound_container_count }})</a></div>
+                    </div>
+                    <div class="actions">
+                        {% for next in row.next_statuses %}
+                            <form method="post" action="{% url 'vessel_visit_transition' location.id row.visit.id %}">
+                                {% csrf_token %}
+                                <input type="hidden" name="status" value="{{ next.value }}">
+                                <button type="submit" class="button primary">{{ next.label }}</button>
+                            </form>
+                        {% empty %}
+                            <span class="final">Final status</span>
+                        {% endfor %}
+                    </div>
+                </div>
+            {% empty %}
+                <div class="empty" data-live-key="empty">No vessel visits at this terminal.</div>
+            {% endfor %}
+</div>
