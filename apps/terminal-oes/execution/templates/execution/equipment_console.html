@@ -160,7 +160,7 @@
             {% elif item.working %}<span class="status-dot busy" data-role="status-dot" title="Working"></span>
             {% else %}<span class="status-dot live" data-role="status-dot" title="Online"></span>{% endif %}
           </td>
-          <td><a href="?{% if site_id %}site_id={{ site_id }}&amp;{% endif %}equipment={{ item.pk }}"><span class="equipment-name" data-role="equipment-name">{{ item.name }}</span><span class="equipment-meta">{{ item.equipment_type_code|default:"CHE" }} · {{ item.site.enterprise.code }}/{{ item.site.code }}</span></a><span data-role="action-tag" hidden></span></td>
+          <td><a href="?{% if site_id %}site_id={{ site_id }}&amp;{% endif %}equipment={{ item.pk }}"><span class="equipment-name" data-role="equipment-name">{{ item.name }}</span><span class="equipment-meta">{{ item.equipment_type_code|default:"CHE" }} · {{ item.site.enterprise.code }}/{{ item.site.code }}</span></a>{% if item.action_summary.tag %}<span class="action-tag action-{{ item.action_summary.category }}" data-role="action-tag" title="{{ item.action_summary.summary }}">{{ item.action_summary.tag }}</span>{% else %}<span data-role="action-tag" hidden></span>{% endif %}</td>
           <td class="equipment-energy" data-role="equipment-energy">{% if item.energy_level is not None %}{{ item.energy_level|floatformat:0 }}%{% elif item.fuel_level is not None %}{{ item.fuel_level|floatformat:0 }}%{% else %}—{% endif %}</td>
         </tr>
       {% endfor %}
@@ -198,9 +198,14 @@
         </div>
         <section class="current-action" data-role="current-action" aria-label="Current action">
           <h3>Current action</h3>
-          <span data-role="action-tag-detail" hidden></span>
-          <p class="action-summary" data-role="action-summary">Loading current action…</p>
-          <dl class="action-details" data-role="action-details" hidden></dl>
+          {% if selected_action_summary.tag %}<span class="action-tag action-{{ selected_action_summary.category }}" data-role="action-tag-detail" title="{{ selected_action_summary.summary }}">{{ selected_action_summary.tag }}</span>{% else %}<span data-role="action-tag-detail" hidden></span>{% endif %}
+          <p class="action-summary" data-role="action-summary">{% if selected_action_summary.summary %}{{ selected_action_summary.summary }}{% else %}No current action reported.{% endif %}</p>
+          <dl class="action-details" data-role="action-details"{% if not selected_action_details %} hidden{% endif %}>{% for entry in selected_action_details %}
+            <div>
+              <dt>{{ entry.label }}</dt>
+              <dd>{{ entry.value }}</dd>
+            </div>{% endfor %}
+          </dl>
         </section>
         <div class="facts" data-role="live-facts">
           <div class="fact"><span>Latitude</span><strong>{{ selected.latitude|default_if_none:"—"|floatformat:7 }}</strong></div>
