@@ -1614,6 +1614,7 @@ func _begin_skip_batch(context: Dictionary):
 func _end_skip_batch():
 	_skip_batch = {}
 	_checkpoint_batch_depth -= 1
+	# Redundant with the depth guards in _save_runtime_state and _flush_result_outbox; kept as defence in depth so a nested close never flushes or publishes.
 	if _checkpoint_batch_depth > 0:
 		return
 	_flush_checkpoint()
@@ -2273,6 +2274,7 @@ func _save_runtime_state():
 		return
 	if _checkpoint_batch_depth > 0:
 		# D-056 batch (GD S4): one write when the skip batch closes.
+		# Redundant: every caller already marks dirty first; kept so a direct _save_runtime_state() inside a batch still defers.
 		_checkpoint_dirty = true
 		return
 	if _checkpoint_probe.is_valid():

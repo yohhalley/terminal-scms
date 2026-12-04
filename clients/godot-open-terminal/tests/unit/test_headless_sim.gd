@@ -148,6 +148,9 @@ func _initialize():
 	_test_checkpoint_is_written_before_result_goes_out()
 	_test_checkpoint_json_matches_stringify()
 	_test_checkpoint_restart_after_throttling()
+	_test_checkpoint_flush_at_end_of_simulation_step()
+	_test_checkpoint_flush_at_end_of_dcmd()
+	_test_checkpoint_flush_on_exit_tree()
 	# D-056 GD-1 (tcl-002.5): hand-off skip W1 to W4.
 	_test_skip_contract_pins_and_golden_ids()
 	_test_skip_w1_to_w4_switch_on()
@@ -2610,6 +2613,51 @@ func _test_checkpoint_restart_after_throttling():
 	restarted._bootstrap.free()
 	restarted.free()
 	fake.free()
+	_free_simulator(simulator)
+
+
+## A pending change is written at the end of the same simulation step, even
+## inside the 1 s cadence window (not deferred to the next cadence write).
+func _test_checkpoint_flush_at_end_of_simulation_step():
+	var simulator = _new_chain_simulator(42, QC_LAT)
+	_tick(simulator, 2)
+	var base = simulator.checkpoint_write_count()
+	var last_ms = simulator._last_checkpoint_sim_ms
+	_assert(int(simulator._clock.now_ms) - int(last_ms) < 1000, "End-of-step flush: setup is inside the 1 s cadence (%s ms)" % (int(simulator._clock.now_ms) - int(last_ms)))
+	simulator._mark_checkpoint_dirty()
+	_tick(simulator, 1)
+	_assert(simulator.checkpoint_write_count() == base + 1 and not simulator._checkpoint_dirty, "End-of-step flush: a pending change is written in the same tick (%s -> %s)" % [base, simulator.checkpoint_write_count()])
+	_free_simulator(simulator)
+
+
+## A DCMD that changes state but publishes no result (silent assign_handoff)
+## is on disk when the handler returns.
+func _test_checkpoint_flush_at_end_of_dcmd():
+	var simulator = _new_chain_simulator(42, QC_LAT)
+	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
+	var tt = _command(TT_ID, _tt_metrics())
+	_send(simulator, TT_ID, tt)
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 2000), "End-of-DCMD flush: H1 done, TT driving")
+	_tick(simulator, 1)
+	var writes = simulator.checkpoint_write_count()
+	var results0 = _results(simulator).size()
+	_send(simulator, TT_ID, _command(TT_ID, _assign_metrics()))
+	_assert(_results(simulator).size() == results0, "End-of-DCMD flush: the assign is silent (no result: %s -> %s)" % [results0, _results(simulator).size()])
+	_assert(simulator.checkpoint_write_count() == writes + 1 and not simulator._checkpoint_dirty, "End-of-DCMD flush: the silent state change is written before the handler returns (%s -> %s)" % [writes, simulator.checkpoint_write_count()])
+	_free_simulator(simulator)
+
+
+## Leaving the tree writes a pending change (process exit / node freed).
+func _test_checkpoint_flush_on_exit_tree():
+	var simulator = _new_chain_simulator(42, QC_LAT)
+	_tick(simulator, 1)
+	simulator._flush_checkpoint()
+	simulator._event_seq += 7
+	simulator._mark_checkpoint_dirty()
+	var seq = simulator._event_seq
+	simulator._exit_tree()
+	var saved = JSON.parse_string(_checkpoint_text())
+	_assert(saved is Dictionary and int(saved.get("event_seq", -1)) == seq, "Exit-tree flush: the pending checkpoint is on disk (event_seq %s)" % [saved.get("event_seq") if saved is Dictionary else "n/a"])
 	_free_simulator(simulator)
 
 
