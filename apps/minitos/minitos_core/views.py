@@ -73,6 +73,7 @@ from .services import (
 
 from django.contrib.auth.models import User, Group
 from rest_framework import viewsets, permissions, generics
+from django.views.decorators.cache import never_cache
 
 
 # Landing page view
@@ -356,6 +357,46 @@ def vessel_visit_discharge_list_view(request, location_id, visit_id):
         'missing': demo_display.MISSING_VALUE,
         'weight_header': demo_display.WEIGHT_HEADER,
         'weight_note': demo_display.WEIGHT_NOTE,
+        'rows': _discharge_list_rows(visit),
+    })
+
+
+# POL-4: live rows for the vessel visit panel and the discharge list. Each page
+# polls its live URL every few seconds and swaps in the rows that changed
+# (minitos_core/static/live_refresh.js). The live views render the same row
+# partials as the pages, behind exactly the same checks as their parent page:
+# login (302 to the admin login), the same capability (403), the same 404
+# scoping. Read-only (GET/HEAD) and never cached (Cache-Control: no-store), so
+# a poll always shows the current database state.
+@never_cache
+@login_required(login_url='admin:login')
+@require_safe
+def vessel_visit_panel_live_view(request, location_id):
+    """POL-4: the panel's visit rows (status, times, cargo, status buttons with CSRF tokens)."""
+    location = _panel_location(request, location_id)
+    return render(request, '_vessel_visit_rows.html', {
+        'location': location,
+        'timezone_name': demo_display.display_timezone_name(location),
+        'missing': demo_display.MISSING_VALUE,
+        'rows': _vessel_visit_rows(location),
+    })
+
+
+@never_cache
+@login_required(login_url='admin:login')
+@require_safe
+def vessel_visit_discharge_list_live_view(request, location_id, visit_id):
+    """POL-4: the discharge list rows plus the visit facts (status, container count, times)."""
+    location = _view_location(request, location_id)
+    visit = get_object_or_404(
+        CarrierVisit.objects.select_related('planned_berth'),
+        pk=visit_id, location=location, visit_type__in=VESSEL_VISIT_PANEL_TYPES,
+    )
+    return render(request, '_discharge_list_live.html', {
+        'location': location,
+        'visit': visit,
+        'timezone_name': demo_display.display_timezone_name(location),
+        'missing': demo_display.MISSING_VALUE,
         'rows': _discharge_list_rows(visit),
     })
 
