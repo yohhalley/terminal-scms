@@ -392,6 +392,7 @@ def _seed_discharge(location, types, site_layout, rng, containers):
         carrier='Terminal Velocity Line', berth='BERTH-01', planned_berth=site_layout['berth'],
         berth_start_bollard=start_bollard, berth_end_bollard=end_bollard,
         eta=VESSEL_ETA, ata=SCENARIO_EPOCH, etd=SCENARIO_EPOCH + timedelta(hours=12),
+        etd_is_manual=True,
         discharge_list_received_at=VESSEL_ETA - DISCHARGE_LIST_LEAD_TIME,
         moves_in=containers, moves_import=containers, total_moves=containers,
         primary_equipment_type=types['STS'],

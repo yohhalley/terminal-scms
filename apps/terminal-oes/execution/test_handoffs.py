@@ -43,6 +43,18 @@ class _Rollback(Exception):
     pass
 
 
+# D-056 BE-1: OES already forwards SIMULATOR_FAULT_INJECT (TL, GD-3 hand-off);
+# Godot and the runner allowlist gain it with GD-3. Until then it is exempt from
+# the agreement checks below; once both sides read it, it is checked like any key.
+GD3_PENDING_KEYS = frozenset({"SIMULATOR_FAULT_INJECT"})
+
+
+def pending_gd3_keys(allowed, godot_keys=None):
+    if godot_keys is None:
+        return {key for key in GD3_PENDING_KEYS if key not in allowed}
+    return {key for key in GD3_PENDING_KEYS if key not in allowed or key not in godot_keys}
+
+
 class HandoffTestBase(TestCase):
     tt_ids = (11, 12)
 
@@ -927,7 +939,9 @@ class ClaimEnvironmentTests(HandoffTestBase):
         self.assertEqual(environment["SIMULATOR_START_EPOCH_MS"], str(START_EPOCH_MS))
         # Every name OES can send passes the runner's closed allowlist.
         allowed = self.runner_allowlist()
-        self.assertLessEqual(set(django_settings.SIMULATOR_SIM_SETTING_NAMES), allowed)
+        self.assertLessEqual(
+            set(django_settings.SIMULATOR_SIM_SETTING_NAMES) - pending_gd3_keys(allowed), allowed,
+        )
         self.assertLessEqual(set(environment), allowed)
 
     def test_sim_setting_names_match_what_godot_reads(self):
@@ -954,10 +968,13 @@ class ClaimEnvironmentTests(HandoffTestBase):
         per_session -= set(django_settings.SIMULATOR_SIM_SETTING_NAMES)
         tuning = godot_keys - per_session - {"SIMULATOR_SCENARIO_ID"}
         names = set(django_settings.SIMULATOR_SIM_SETTING_NAMES)
-        self.assertEqual(names, tuning, "OES SIMULATOR_SIM_SETTING_NAMES must equal Godot's tuning keys")
         allowed = self.runner_allowlist()
+        pending = pending_gd3_keys(allowed, godot_keys)
+        self.assertEqual(
+            names - pending, tuning, "OES SIMULATOR_SIM_SETTING_NAMES must equal Godot's tuning keys",
+        )
         self.assertLessEqual(godot_keys, allowed)
-        self.assertLessEqual(names, allowed)
+        self.assertLessEqual(names - pending, allowed)
         for key in (
             "SIMULATOR_RTG_WAIT_MIN_S", "SIMULATOR_RTG_WAIT_MAX_S", "SIMULATOR_RTG_HOLD_WAIT_MIN_S",
             "SIMULATOR_RTG_HOLD_WAIT_MAX_S", "SIMULATOR_TIMING_PROFILE", "SIMULATOR_QC_NO_SHOW_TIMEOUT_S",
