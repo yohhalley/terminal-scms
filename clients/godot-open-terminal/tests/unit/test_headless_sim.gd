@@ -2583,7 +2583,11 @@ func _test_fault_inject_freeze_tt_w1():
 
 
 ## Phase setup: the TT stops 20 s into its drive. Godot's own stall clock then
-## fails the leg on sim time, exactly like any other stall.
+## fires on sim time, exactly like any other stall. Without GD-2 that is the
+## 002.4 `failed`; with GD-2 (stall skip, #107) a frozen TT is eligible for the
+## STALL skip like any CHE (Tech Lead, 2 Dec): it is snapped to the QC lane
+## (tt_drive_to_source) and stays frozen. The test accepts whichever the code
+## has, so #106 and #107 can merge in either order.
 func _test_fault_inject_freeze_tt_mid_leg_stalls():
 	var failed_at: Array = []
 	for _run in range(2):
@@ -2597,18 +2601,32 @@ func _test_fault_inject_freeze_tt_mid_leg_stalls():
 			simulator._simulation_step(simulator._clock.step_seconds())
 		var before = float(simulator._ches[TT_ID].latitude)
 		_assert(before > QC_LAT - 0.0036 and simulator._clock.now_ms == 19900, "The TT drove before the freeze (lat moved, t=19.9 s)")
-		for _i in range(600):
+		for _i in range(395):
 			simulator._clock.step()
 			simulator._simulation_step(simulator._clock.step_seconds())
 		var frozen_lat = float(simulator._ches[TT_ID].latitude)
 		_assert(frozen_lat >= before and frozen_lat - before < 0.00001, "At most the 20 s step is driven, then the TT stands still (%s -> %s)" % [before, frozen_lat])
+		for _i in range(400):
+			simulator._clock.step()
+			simulator._simulation_step(simulator._clock.step_seconds())
 		var results = _results(simulator)
 		var failed = _find(results, "TT01", "failed")
-		_assert(not failed.is_empty() and str(failed["Command/Result/Reason"]) == "SIMULATOR_FAILURE", "The stall clock still fails a frozen leg")
-		_assert(int(failed["Sim/TimeMs"]) == _last_result_ms(results, "TT01", int(failed["Sim/TimeMs"])) + 60000, "The stall fires 60 s after the last progress result")
-		failed_at.append(int(failed["Sim/TimeMs"]))
+		var stall_skips = _synthetic(results)
+		if simulator.has_method("_try_apply_stall_skip"):
+			_assert(failed.is_empty() and stall_skips.size() >= 1, "A frozen leg gets the STALL skip, not `failed` (GD-2)")
+			if not stall_skips.is_empty():
+				var first: Dictionary = stall_skips[0].m
+				_assert(str(first["Command/Result/SkipWait"]) == "STALL" and str(first["Command/Result/SkippedStep"]) == "tt_drive_to_source", "STALL skip of tt_drive_to_source on the frozen TT")
+				_assert(int(first["Sim/TimeMs"]) == _last_result_ms(results, "TT01", int(first["Sim/TimeMs"])) + 60000, "The skip fires 60 s after the last progress result")
+				failed_at.append(int(first["Sim/TimeMs"]))
+			_assert(simulator._fault_frozen(TT_ID) and is_equal_approx(float(simulator._ches[TT_ID].latitude), QC_LAT), "The frozen TT was moved to the QC lane by the skip only, and stays frozen")
+		else:
+			_assert(not failed.is_empty() and str(failed["Command/Result/Reason"]) == "SIMULATOR_FAILURE", "The stall clock still fails a frozen leg")
+			_assert(stall_skips.is_empty(), "No skip without GD-2")
+			_assert(int(failed["Sim/TimeMs"]) == _last_result_ms(results, "TT01", int(failed["Sim/TimeMs"])) + 60000, "The stall fires 60 s after the last progress result")
+			failed_at.append(int(failed["Sim/TimeMs"]))
 		_free_simulator(simulator)
-	_assert(failed_at[0] == failed_at[1], "Same fault, same stall tick on a rerun")
+	_assert(failed_at.size() == 2 and failed_at[0] == failed_at[1], "Same fault, same stall tick on a rerun")
 
 
 ## W2 setup: the QC is genuinely absent (frozen): it never finishes its cycle.
