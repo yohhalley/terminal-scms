@@ -1,3 +1,4 @@
+from django import forms
 from django.contrib import admin, messages
 
 from .models import (
@@ -151,12 +152,46 @@ class OrderAdmin(VesselSlotColumnMixin, admin.ModelAdmin):
         return demo_display.format_container_number(visit.container_number_id if visit else None)
 
 
+class CarrierVisitAdminForm(forms.ModelForm):
+    """POL-6: make setting and clearing a manual ETD obvious in the admin.
+
+    Entering or changing ETD marks it as planner-set. Clearing the ETD field,
+    or unticking etd_is_manual, lets save() fall back to the calculated ETD.
+    """
+
+    class Meta:
+        model = CarrierVisit
+        fields = '__all__'
+
+    def clean(self):
+        cleaned = super().clean()
+        etd = cleaned.get('etd')
+        if etd is None:
+            cleaned['etd_is_manual'] = False
+        elif 'etd' in self.changed_data and not (
+            'etd_is_manual' in self.changed_data and not cleaned.get('etd_is_manual')
+        ):
+            cleaned['etd_is_manual'] = True
+        etd_error = CarrierVisit.manual_etd_before_eta_message(
+            cleaned.get('eta'), cleaned.get('etd'), cleaned.get('etd_is_manual'),
+        )
+        if etd_error:
+            self.add_error('etd', etd_error)
+        return cleaned
+
+
 @admin.register(CarrierVisit)
 class CarrierVisitAdmin(admin.ModelAdmin):
     # QA review of #54, S2: ata goes through the same helper and display zone
     # as the received time, so one row never mixes UTC and terminal time.
+    form = CarrierVisitAdminForm
     list_display = ('name', 'visit_type', 'status', 'vessel_name', 'ata_display', 'discharge_list_received')
     list_select_related = ('location',)
+    readonly_fields = ('calculated_etd_display',)
+
+    @admin.display(description='Calculated ETD')
+    def calculated_etd_display(self, obj):
+        return obj.calculated_etd
 
     @admin.display(description='Berthed (ATA)', ordering='ata')
     def ata_display(self, obj):

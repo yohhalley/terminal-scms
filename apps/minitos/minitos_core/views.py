@@ -3,6 +3,7 @@ import django_filters
 from django.db import models, transaction
 from django.template import loader
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.views.decorators.http import require_POST, require_safe
 from django.views.decorators.csrf import csrf_exempt
 from django.contrib import messages as django_messages
@@ -59,7 +60,7 @@ from .serializers import (
 from .services.discharge_planning import DischargePlanningError
 from .services.vessel_slots import vessel_slots_for
 from .services import crane_plan
-from . import demo_display
+from . import demo_display, demo_nav
 from .permissions import IsMESService, IsOESServiceOrAuthenticated
 from .services import (
     EXECUTION_EVENTS, accessible_terminals, apply_execution_event, create_site,
@@ -72,6 +73,7 @@ from .services import (
 
 from django.contrib.auth.models import User, Group
 from rest_framework import viewsets, permissions, generics
+from django.views.decorators.cache import never_cache
 
 
 # Landing page view
@@ -88,7 +90,13 @@ def terminal_browser_view(request):
         {'location': location, **terminal_capabilities(request.user, location)}
         for location in accessible_terminals(request.user)
     ]
-    return render(request, 'terminal_browser.html', {'terminals': terminals})
+    return render(request, 'terminal_browser.html', {
+        'terminals': terminals,
+        'demo_nav': demo_nav.demo_nav(
+            request, None, demo_nav.TERMINAL_BROWSER,
+            actions=[('Home', '/', False), ('New Terminal', reverse('terminal_editor_new'), True)],
+        ),
+    })
 
 
 # Backward-compatible view name used by older imports.
@@ -172,9 +180,14 @@ def berth_plan_view(request, location_id):
     for item, equipment_type in zip(equipment_type_data, equipment_types):
         item['fleet_count'] = equipment_type.fleet_count
         item['available_count'] = equipment_type.available_count
+    nav_actions = []
+    if capabilities['can_edit_terminal']:
+        nav_actions.append(('Edit Layout', reverse('terminal_editor', args=[location.pk]), False))
     return render(request, 'berth_plan.html', {
         'location': location,
         **capabilities,
+        'demo_nav': demo_nav.demo_nav(request, location, demo_nav.BERTH_PLAN, actions=nav_actions),
+        'timezone_label': demo_display.current_zone_label(location),
         'berths_data': BerthSegmentSerializer(berths, many=True).data,
         'services_data': CarrierServiceSerializer(services, many=True).data,
         'visits_data': CarrierVisitSerializer(visits, many=True).data,
@@ -231,6 +244,7 @@ def _vessel_visit_rows(location):
 def _render_vessel_visit_panel(request, location, *, error=None, status_code=200):
     return render(request, 'vessel_visit_panel.html', {
         'location': location,
+        'demo_nav': demo_nav.demo_nav(request, location, demo_nav.VESSEL_VISITS),
         'timezone_name': demo_display.display_timezone_name(location),
         'missing': demo_display.MISSING_VALUE,
         'rows': _vessel_visit_rows(location),
@@ -327,6 +341,7 @@ def vessel_visit_discharge_list_view(request, location_id, visit_id):
     )
     return render(request, 'vessel_visit_discharge_list.html', {
         'location': location,
+        'demo_nav': demo_nav.demo_nav(request, location, demo_nav.VESSEL_VISITS),
         'visit': visit,
         'timezone_name': demo_display.display_timezone_name(location),
         'missing': demo_display.MISSING_VALUE,
@@ -351,6 +366,45 @@ def vessel_visit_crane_plan_json(request, location_id, visit_id):
         CarrierVisit, pk=visit_id, location=location, visit_type__in=VESSEL_VISIT_PANEL_TYPES,
     )
     return JsonResponse(crane_plan.get_vessel_visit_crane_plan(visit))
+
+# POL-4: live rows for the vessel visit panel and the discharge list. Each page
+# polls its live URL every few seconds and swaps in the rows that changed
+# (minitos_core/static/live_refresh.js). The live views render the same row
+# partials as the pages, behind exactly the same checks as their parent page:
+# login (302 to the admin login), the same capability (403), the same 404
+# scoping. Read-only (GET/HEAD) and never cached (Cache-Control: no-store), so
+# a poll always shows the current database state.
+@never_cache
+@login_required(login_url='admin:login')
+@require_safe
+def vessel_visit_panel_live_view(request, location_id):
+    """POL-4: the panel's visit rows (status, times, cargo, status buttons with CSRF tokens)."""
+    location = _panel_location(request, location_id)
+    return render(request, '_vessel_visit_rows.html', {
+        'location': location,
+        'timezone_name': demo_display.display_timezone_name(location),
+        'missing': demo_display.MISSING_VALUE,
+        'rows': _vessel_visit_rows(location),
+    })
+
+
+@never_cache
+@login_required(login_url='admin:login')
+@require_safe
+def vessel_visit_discharge_list_live_view(request, location_id, visit_id):
+    """POL-4: the discharge list rows plus the visit facts (status, container count, times)."""
+    location = _view_location(request, location_id)
+    visit = get_object_or_404(
+        CarrierVisit.objects.select_related('planned_berth'),
+        pk=visit_id, location=location, visit_type__in=VESSEL_VISIT_PANEL_TYPES,
+    )
+    return render(request, '_discharge_list_live.html', {
+        'location': location,
+        'visit': visit,
+        'timezone_name': demo_display.display_timezone_name(location),
+        'missing': demo_display.MISSING_VALUE,
+        'rows': _discharge_list_rows(visit),
+    })
 
 
 @login_required(login_url='admin:login')

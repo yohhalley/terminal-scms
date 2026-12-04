@@ -113,7 +113,12 @@ file preserves active commands and recent CHE state across process restart.
   no-show switch `Sim/Timing/NoShowTimeoutEnabled` (Boolean, TCL-034e / D-053;
   env `SIMULATOR_NO_SHOW_TIMEOUT_ENABLED`, default `true`). A missing or
   non-Boolean switch is stored as NULL and read as on. The timeout values are
-  stored as reported whether the switch is on or off.
+  stored as reported whether the switch is on or off. NBIRTH also carries
+  `Sim/FaultInject` (String, D-056 GD-3, test-only): the canonical fault
+  spec, sorted by CHE name with `@seconds` always written (for example
+  `freeze:QC01@0,freeze:TT01@120`), or `""` when unset. It is refused
+  unless `SIMULATOR_TIMING_PROFILE=fast`. `Contract/Version` is not changed
+  by this key alone.
 - **Paired dispatch (T-006).** A hand-off pair shares `Command/HandoffId` and
   carries `Command/HandoffRole` (`giver`/`receiver`), `Command/CounterpartCheId`
   and `Command/TransferPositionId`. A QC giver gets `Command/Type=qc_discharge`.
@@ -230,6 +235,57 @@ file preserves active commands and recent CHE state across process restart.
   `detail` is optional free text for the consumer (the schema requires it on
   both exception events). A rejected result is stored with a reason and
   logged, never rolled back into the DDATA.
+- **Skip-step results (D-056, `Contract/Version` `tcl-002.5`).** `tcl-002.5` means
+  "Godot applies D-056 skips". Every new skip metric is optional on the
+  wire. `tcl-002.4` stays valid until BE-4; a session below 002.5 must not
+  carry any skip-only metric (the OES gate is BE-0, a separate PR). When a
+  skip applies, Godot does not send `handoff_timed_out` or the stall
+  `failed`; both stay for 002.4 and for the not-applicable fallback.
+  Optional DDATA metrics, present on **every** result of a skip (including
+  both `handoff_completed` sides), with types pinned (N10):
+
+  | Metric | Type | Values / notes |
+  | --- | --- | --- |
+  | `Command/Result/Synthetic` | Boolean | `true` on a skip |
+  | `Command/Result/SkipReason` | String | `SIMULATOR_FAILURE` |
+  | `Command/Result/SkipDetail` | String | the E8 text below |
+  | `Command/Result/SkipWait` | String | closed: `W1`, `W2`, `W3`, `W4`, `STALL`. Informational only; **not** part of `SkipId` (E6) |
+  | `Command/Result/SkippedStep` | String | closed: `tt_drive_to_source`, `qc_cycle`, `rtg_positioning`, `tt_drive_to_destination`, `rtg_drop`. `qc_cycle` is the QC discharge cycle (never `qc_hold` / "QC hold"). `rtg_drop` covers the post-pick cycle and the set-down |
+  | `Command/Result/SkipId` | String (uuid) | `uuid5(Session/Id, HandoffId + ":" + SkippedStep)` |
+  | `Command/Result/SkippedCommandId` | String (uuid) | the stuck CHE's **live leg** command id, never the TT `assign_handoff` id |
+  | `Command/Result/StuckSinceMs` | Int64 | sim ms; interval start from the D-056 §2.6 table |
+
+  `SkipId` is the same on every result of one skip and must survive a Godot
+  restart. A wait skip and a stall can share `HandoffId + SkippedStep`
+  (for example W4 and a loaded-drive stall once the H2 assign is accepted
+  mid-drive); mutual exclusion still yields one skip, and `SkipWait`
+  (`W4` vs `STALL`) depends on which was due first, which is why it is
+  not in the id.
+  Command ids follow the D-056 §2.1 table: at H2 the TT giver
+  `handoff_completed` goes on the `assign_handoff` id, the TT `completed`
+  on the leg id, and any TT stall result on the live leg id. A synthetic
+  `arrived_at_source` or `arrived_at_destination` **must not** be followed
+  by `waiting_for_handoff` (E7); a normal arrival still emits it.
+  **SkipDetail (E8):** switch on, wait skip: `"no <ABSENT_TYPE> within
+  <N> s"` (N = that type's no-show timeout); switch off, wait skip: the
+  same shape with N = `LegStallTimeoutS` (the clock that fired); motion
+  or work stall, and the switch-off fallback: `"no progress on <CHE>
+  within <LegStallTimeoutS> s"`.
+  OES derives one `step_skipped` execution event from the first **applied**
+  result of a new `SkipId` (informational receipts do not store `skip_id`
+  and never emit it). The event id is `derived_id("step_skipped", skip_id)`.
+  The payload includes `reason`, `detail`, `wait`, `skipped_step`,
+  `skip_id`, optional `handoff_id`, optional from/to CHE, `container_visit_id`,
+  `container_number`, `stuck_since_ms` (integer, sim ms) and
+  `affected_che_ids` (array of integer TOS CHE ids, both parties of a
+  hand-off wait per §2.6). Optional `synthetic` and `skip_id` are also
+  allowed on `container_transferred`, `container_dropped` and
+  `leg_completed`. MiniTOS may emit a Discharged milestone
+  (`scms.visit.status_changed.v1`, still v1) at a QC→TT landing without
+  changing the visit status (it stays `OnEquipment`), with optional
+  `synthetic` and `skip_id` when the landing was a skip, plus
+  `discharged_at_ms`. See `contracts/README.md` and
+  `contracts/sparkplug/tcl-002.5-skip.json`.
 - **RTG positioning (TCL-034e, D-058, `Contract/Version` `tcl-002.4`).** Godot publishes NBIRTH
   `Sim/Timing/RtgPositioningS` (`Int64`, whole seconds of sim time). There
   is no env key; the value comes from the timing profile only: `realistic`
@@ -250,7 +306,9 @@ file preserves active commands and recent CHE state across process restart.
 - **Known gap: `Sim/EventSeq` ordering.** OES stores `Sim/EventSeq` on each
   result receipt but does not reorder or detect out-of-order results; it
   relies on QoS 1 per-topic ordering from one publisher. Follow-up story
-  (TL review S-5).
+  (TL review S-5). For a synthetic `container_transferred` whose box is
+  not yet on the giver, MiniTOS auto-places **only when the giver is a
+  quay crane** (BE-2); any other giver fails the inbox row loudly.
 - **One consumer.** Exactly one OES process consumes the Sparkplug topics for
   a site (fixed client id, persistent session). Two consumers would apply
   results concurrently; receipts are idempotent but ordering is not.

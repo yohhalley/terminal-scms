@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/yohhalley/terminal-scms/contracts/schemas/scms.execution.event.v1.schema.json",
   "title": "scms.execution.event.v1 (OES -> MiniTOS business execution event)",
-  "description": "Envelope as decided in the TCL-002 backend review section 2.7 and vault decision T-006. Topic: scms/v2/{enterprise}/{site}/oes/orders/{order_id}/execution, QoS 1, not retained. 'terminal' is required because the MiniTOS consumer (minitos_core/services/integration_events.py apply_execution_message) reads payload['terminal']['id']. correlation_id, causation_id and source_sim_time_ms (review S7) are optional until agreed. TCL-003a: container_transferred (T-006 CHE-to-CHE custody change) requires data.handoff_id, from_che_id and to_che_id, because MiniTOS order_execution.apply_execution_event rejects it without from_che_id/to_che_id; handoff_exception (T-007/D-013) requires data.handoff_id, reason and detail. TCL-034b: leg_exception (TCL-011 §8 d / S2, a SIMULATOR_FAILURE stall with no pending hand-off) requires data.reason and data.detail; it must not carry handoff_id. MiniTOS relocates the box the same way as handoff_exception and rejects a missing or unknown reason with the same codes. D-017: reason is a closed, extensible list, today only SIMULATOR_FAILURE (OES HandoffExceptionReason, MiniTOS ExceptionReason; MiniTOS rejects a missing reason as reason_required and any other code, including the superseded NO_TT_TIMEOUT, as reason_unknown). detail is free text that OES always sends ('no <QC|TT|RTG> within <N> s'); MiniTOS accepts it missing. data.reason on other events stays a free string. D-015 (TCL-003a 4fef656): both hand-off events always carry from_che_name/to_che_name, so they are required there; che_name is optional (sent next to che_id only when the CHE has a name). Other hand-off fields are optional and nullable where the producer may send null. QA M2: reset_epoch is an optional top-level string (additive, still v1). OES sends it only after make scenario-reset stored a reset epoch; it is the run generation marker both services got from the same reset. MiniTOS ignores (logs, no inbox row, no state change) an execution event whose reset_epoch differs from its own stored epoch, or is missing while one is stored; with no stored epoch every event is accepted as before.",
+  "description": "Envelope as decided in the TCL-002 backend review section 2.7 and vault decision T-006. Topic: scms/v2/{enterprise}/{site}/oes/orders/{order_id}/execution, QoS 1, not retained. 'terminal' is required because the MiniTOS consumer (minitos_core/services/integration_events.py apply_execution_message) reads payload['terminal']['id']. correlation_id, causation_id and source_sim_time_ms (review S7) are optional until agreed. TCL-003a: container_transferred (T-006 CHE-to-CHE custody change) requires data.handoff_id, from_che_id and to_che_id, because MiniTOS order_execution.apply_execution_event rejects it without from_che_id/to_che_id; handoff_exception (T-007/D-013) requires data.handoff_id, reason and detail. TCL-034b: leg_exception (TCL-011 §8 d / S2, a SIMULATOR_FAILURE stall with no pending hand-off) requires data.reason and data.detail; it must not carry handoff_id. MiniTOS relocates the box the same way as handoff_exception and rejects a missing or unknown reason with the same codes. D-017: reason is a closed, extensible list, today only SIMULATOR_FAILURE (OES HandoffExceptionReason, MiniTOS ExceptionReason; MiniTOS rejects a missing reason as reason_required and any other code, including the superseded NO_TT_TIMEOUT, as reason_unknown). detail is free text that OES always sends ('no <QC|TT|RTG> within <N> s'); MiniTOS accepts it missing. data.reason on other events stays a free string. D-015 (TCL-003a 4fef656): both hand-off events always carry from_che_name/to_che_name, so they are required there; che_name is optional (sent next to che_id only when the CHE has a name). Other hand-off fields are optional and nullable where the producer may send null. QA M2: reset_epoch is an optional top-level string (additive, still v1). OES sends it only after make scenario-reset stored a reset epoch; it is the run generation marker both services got from the same reset. MiniTOS ignores (logs, no inbox row, no state change) an execution event whose reset_epoch differs from its own stored epoch, or is missing while one is stored; with no stored epoch every event is accepted as before. D-056 CT-1 (tcl-002.5): step_skipped is added to the event enum (still v1: enum widening and optional fields are allowed because producer and consumer ship together; deploy MiniTOS, then OES, then Godot). step_skipped carries reason (D-017 SIMULATOR_FAILURE), detail (E8 text), wait (closed: W1, W2, W3, W4, STALL; informational, not part of SkipId), skipped_step (closed: tt_drive_to_source, qc_cycle, rtg_positioning, tt_drive_to_destination, rtg_drop — qc_cycle is 'QC discharge cycle', never qc_hold), skip_id (uuid), optional handoff_id, optional from/to CHE ids and names, container_visit_id, container_number, stuck_since_ms (integer sim ms, F2) and affected_che_ids (array of integer TOS CHE ids, F2). container_transferred, container_dropped and leg_completed may carry optional synthetic (boolean) and skip_id. The 002.4 goldens handoff/03_handoff_exception_simulator_failure and failure/05_leg_exception_simulator_failure stay until BE-4.",
   "type": "object",
   "required": [
     "schema",
@@ -104,7 +104,8 @@
             "order_cancelled",
             "container_transferred",
             "handoff_exception",
-            "leg_exception"
+            "leg_exception",
+            "step_skipped"
           ]
         },
         "order_id": {
@@ -185,6 +186,48 @@
         "detail": {
           "type": "string",
           "description": "D-017: free-text trigger next to the reason code, e.g. 'no TT within 300 s'."
+        },
+        "synthetic": {
+          "type": "boolean",
+          "description": "D-056: true when this event was produced from a simulator skip. Optional on container_transferred, container_dropped and leg_completed."
+        },
+        "skip_id": {
+          "type": "string",
+          "format": "uuid",
+          "description": "D-056: SkipId shared by every result of one skip (uuid5(Session/Id, HandoffId + ':' + SkippedStep)). Optional on container_transferred, container_dropped and leg_completed; required on step_skipped."
+        },
+        "wait": {
+          "type": "string",
+          "enum": [
+            "W1",
+            "W2",
+            "W3",
+            "W4",
+            "STALL"
+          ],
+          "description": "D-056: SkipWait. Informational only; not part of SkipId (E6)."
+        },
+        "skipped_step": {
+          "type": "string",
+          "enum": [
+            "tt_drive_to_source",
+            "qc_cycle",
+            "rtg_positioning",
+            "tt_drive_to_destination",
+            "rtg_drop"
+          ],
+          "description": "D-056: closed SkippedStep list (N10). qc_cycle is the QC discharge cycle (never qc_hold). rtg_drop covers the post-pick cycle and the set-down."
+        },
+        "stuck_since_ms": {
+          "type": "integer",
+          "description": "D-056 F2: sim ms at the start of the stuck interval (§2.6). Required on step_skipped."
+        },
+        "affected_che_ids": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "description": "D-056 F2: TOS CHE ids of the machines in the skipped step (§2.6; both parties of a hand-off wait). Required on step_skipped."
         }
       }
     }
@@ -276,6 +319,74 @@
                 "enum": [
                   "SIMULATOR_FAILURE"
                 ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "data": {
+            "properties": {
+              "event": {
+                "const": "step_skipped"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "required": [
+              "reason",
+              "detail",
+              "wait",
+              "skipped_step",
+              "skip_id",
+              "stuck_since_ms",
+              "affected_che_ids",
+              "container_visit_id",
+              "container_number"
+            ],
+            "properties": {
+              "reason": {
+                "enum": [
+                  "SIMULATOR_FAILURE"
+                ]
+              },
+              "wait": {
+                "enum": [
+                  "W1",
+                  "W2",
+                  "W3",
+                  "W4",
+                  "STALL"
+                ]
+              },
+              "skipped_step": {
+                "enum": [
+                  "tt_drive_to_source",
+                  "qc_cycle",
+                  "rtg_positioning",
+                  "tt_drive_to_destination",
+                  "rtg_drop"
+                ]
+              },
+              "skip_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "stuck_since_ms": {
+                "type": "integer"
+              },
+              "affected_che_ids": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
               }
             }
           }

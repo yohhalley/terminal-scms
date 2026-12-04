@@ -207,8 +207,17 @@ def _check_container(handoff, metrics):
         ))
 
 
-def apply_handoff_completed(command, metrics, *, result_id, event_ms):
-    """Apply one side's ``handoff_completed``. Returns ``True`` when it transferred custody."""
+def apply_handoff_completed(command, metrics, *, result_id, event_ms, skip=None):
+    """Apply one side's ``handoff_completed``. Returns ``True`` when it transferred custody.
+
+    D-056 BE-1: ``skip`` is the resolved ``SkipResult`` of a synthetic report.
+    The transfer then marks the hand-off ``synthetic`` with
+    ``exception_reason=SIMULATOR_FAILURE`` and the E8 detail (exception on
+    transferred, §2.4), and ``container_transferred`` carries ``synthetic`` and
+    ``skip_id``. Its ``event_id`` stays ``derived_id("container_transferred",
+    handoff_id)``: one transfer per hand-off, synthetic or not, so a replay of
+    either path keeps the same identity (QA #92 S-2).
+    """
     handoff = _load_handoff(command, metrics)
     role = _role_for(handoff, command, metrics)
     if handoff.status != Handoff.PENDING and handoff.status != Handoff.TRANSFERRED:
@@ -235,8 +244,15 @@ def apply_handoff_completed(command, metrics, *, result_id, event_ms):
 
     handoff.status = Handoff.TRANSFERRED
     handoff.transferred_event_ms = int(event_ms) if event_ms is not None else None
-    handoff.save(update_fields=[field, "status", "transferred_event_ms", "updated_at"])
+    update_fields = [field, "status", "transferred_event_ms", "updated_at"]
+    if skip is not None:
+        handoff.synthetic = True
+        handoff.exception_reason = skip.reason
+        handoff.exception_detail = skip.detail[:200]
+        update_fields += ["synthetic", "exception_reason", "exception_detail"]
+    handoff.save(update_fields=update_fields)
     order = handoff.order
+    flags = skip.flags() if skip is not None else {}
     outgoing = queue_execution_event(
         order,
         "container_transferred",
@@ -253,6 +269,7 @@ def apply_handoff_completed(command, metrics, *, result_id, event_ms):
             "container_visit_id": handoff.container_visit_id,
             "container_number": handoff.container_number or None,
             "transfer_position_id": handoff.transfer_position_id,
+            **flags,
         },
         occurred_at=event_time(event_ms),
         event_id=derived_id("container_transferred", handoff.handoff_id),
