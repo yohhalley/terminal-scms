@@ -10,6 +10,26 @@ from .models import (
     SimulationSession,
     SiteProjection,
 )
+from .services.dispatch import failure_category, failure_label
+
+
+class FailureClassificationMixin(serializers.Serializer):
+    """POL-13 / D-103(1): additive, read-only failure classification.
+
+    ``failure_reason`` stays the raw code; ``failure_category`` is
+    ``dispatch_rejected`` (premature DCMD: ``che_busy`` /
+    ``handoff_already_active``), ``equipment_failure`` (any other reason) or
+    null, and ``failure_label`` is the operator wording.
+    """
+
+    failure_category = serializers.SerializerMethodField()
+    failure_label = serializers.SerializerMethodField()
+
+    def get_failure_category(self, obj):
+        return failure_category(obj.failure_reason)
+
+    def get_failure_label(self, obj):
+        return failure_label(obj.failure_reason)
 
 
 class EnterpriseProjectionSerializer(serializers.ModelSerializer):
@@ -79,7 +99,7 @@ class DispatchAssignmentSerializer(serializers.ModelSerializer):
         fields = "__all__"
 
 
-class ExecutionOperationSerializer(serializers.ModelSerializer):
+class ExecutionOperationSerializer(FailureClassificationMixin, serializers.ModelSerializer):
     assignment = DispatchAssignmentSerializer(read_only=True)
 
     class Meta:
@@ -87,7 +107,7 @@ class ExecutionOperationSerializer(serializers.ModelSerializer):
         fields = "__all__"
 
 
-class ExecutionOrderSerializer(serializers.ModelSerializer):
+class ExecutionOrderSerializer(FailureClassificationMixin, serializers.ModelSerializer):
     operations = ExecutionOperationSerializer(many=True, read_only=True)
 
     class Meta:
