@@ -130,10 +130,28 @@ environment are allowlisted explicitly (see `ALLOWED_ENVIRONMENT`):
 `SIMULATOR_RTG_NO_SHOW_TIMEOUT_S` (300 s each), `SIMULATOR_LEG_STALL_TIMEOUT_S`
 (600 s), `SIMULATOR_NO_SHOW_TIMEOUT_ENABLED` (TCL-034e, D-053: one on/off
 switch for every no-show, default true), `SIMULATOR_COMMAND_TTL_S` and `SIMULATOR_SCENARIO_ID` (NBIRTH `Sim/ScenarioId`;
-the OES bootstrap `session.scenario_id` wins when present).
+the OES bootstrap `session.scenario_id` wins when present) and
+`SIMULATOR_FAULT_INJECT` (D-056 GD-3, test-only; see below).
 `SIMULATOR_RTG_NO_SHOW_TIMEOUT_ENABLED` is retired (TCL-034; the global
 `SIMULATOR_NO_SHOW_TIMEOUT_ENABLED` replaces it) and is rejected. `test_runner.py` checks that this allowlist and the
 keys the Godot sources read match both ways.
+
+`SIMULATOR_FAULT_INJECT` makes one CHE genuinely absent or stuck so QA can drive
+the no-show and stall paths end to end. It is **refused unless
+`SIMULATOR_TIMING_PROFILE=fast`**: the runner raises `ValueError` before
+anything starts when the value is non-blank and the claim has no `fast`
+profile (the Godot default is `realistic`, so a missing profile is refused),
+and the simulator refuses it again on its own (exit 2) if it is started
+another way. Blank or unset means no fault and no behaviour change. Syntax
+(validated by the simulator, not the runner):
+`freeze:<CHE name>[@<sim seconds>]`, several entries separated by commas, for
+example `freeze:TT01@120,freeze:QC01`. A frozen CHE does not move, work, pair
+or publish telemetry from that sim second on (default 0); it still receives
+and acknowledges its commands, and the simulator's own stall and no-show
+clocks keep running. NBIRTH carries the canonical text as `Sim/FaultInject`
+(String, empty when unset). `Contract/Version` is unchanged by this key. Never
+set it on the demo or testing server. OES forwards it when set, through
+`SIMULATOR_SIM_SETTING_NAMES` in the claim environment.
 
 `SIMULATOR_DEVICE_ID_MODE` defaults to `name` in the simulator (device id =
 MiniTOS `Che.name`, e.g. `QC01`, as the contract and OES expect); set it to

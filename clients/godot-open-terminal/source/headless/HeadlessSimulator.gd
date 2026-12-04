@@ -8,6 +8,7 @@ const SimRandom = preload("res://source/headless/SimRandom.gd")
 const QcDischarge = preload("res://source/headless/QcDischarge.gd")
 const RtgStack = preload("res://source/headless/RtgStack.gd")
 const SimTiming = preload("res://source/headless/SimTiming.gd")
+const FaultInject = preload("res://source/headless/FaultInject.gd")
 const COMMAND_EXECUTE_ORDER_LEG := "execute_order_leg"
 const COMMAND_QC_DISCHARGE := "qc_discharge"
 const COMMAND_CANCEL := "cancel"
@@ -110,6 +111,8 @@ const RUNTIME_STATE_TMP_PATH = "user://simulation_runtime_state.json.tmp"
 ## stall tick and keeps the box; no `failed`, no box clear. The 002.4 stall
 ## `failed` stays only as the §2.5 fallback (skip not applicable).
 const CONTRACT_VERSION := "tcl-002.5"
+## D-056 GD-3: NBIRTH Sim/FaultInject (String, empty when unset, test-only) is
+## optional and does not bump the version (tcl-002.5 is already on main from #105).
 ## D-056 skip-step (CT-1 pin, N10): closed lists, copied from
 ## contracts/sparkplug/tcl-002.5-skip.json. SkipWait is informational and is
 ## not part of SkipId (E6). GD-1 emits W1 to W4; GD-2 emits STALL.
@@ -202,6 +205,12 @@ var _leg_stall_timeout_s := DEFAULT_LEG_STALL_TIMEOUT_S
 ## handoff_timed_out; waits still open and are reported (waiting_for_handoff).
 var _no_show_timeout_enabled := DEFAULT_NO_SHOW_TIMEOUT_ENABLED
 var _command_ttl_s := DEFAULT_COMMAND_TTL_S
+## D-056 GD-3: test-only fault injection (SIMULATOR_FAULT_INJECT, FaultInject.gd).
+## Fast profile only; empty = no fault and no behaviour change. NBIRTH
+## Sim/FaultInject carries the canonical text (empty when unset).
+var _fault_inject: Array = []
+var _fault_inject_text := ""
+var _fault_inject_error := ""
 ## D-056 GD-1: the skip being applied ({} outside a skip). While set, every
 ## result published gets the skip metrics (_skip_result_metrics). Keys:
 ## skip_id, wait, step, detail, skipped_command_id, stuck_since_ms, handoff_id.
@@ -235,6 +244,12 @@ func _ready():
 		return
 	_default_speed_mps = max(float(_env("SIMULATOR_DEFAULT_SPEED_MPS", "4.0")), 0.1)
 	_configure_simulation()
+	var fault_error = _configure_fault_inject_from_env()
+	if not fault_error.is_empty():
+		# A refused fault must never run as a silent normal run (D-056 GD-3).
+		push_error(fault_error)
+		get_tree().quit(2)
+		return
 	_load_runtime_state()
 	add_child(_bootstrap)
 	add_child(_mqtt)
@@ -326,6 +341,49 @@ func configure_timing_profile(text: String) -> bool:
 	_rtg_wait_s["hold"] = SimTiming.hold_range(name, "rtg")
 	_rtg_positioning_s = SimTiming.rtg_positioning_s(name)
 	return true
+
+
+## D-056 GD-3: applies SIMULATOR_FAULT_INJECT (or the local SIM_ alias) after the
+## timing profile. Returns "" when applied or unset, else the refusal text.
+func _configure_fault_inject_from_env() -> String:
+	var text = _env_any(["SIMULATOR_FAULT_INJECT", "SIM_FAULT_INJECT"], "")
+	if configure_fault_inject(text):
+		return ""
+	return "Refused SIMULATOR_FAULT_INJECT '%s': %s" % [text, _fault_inject_error]
+
+
+## Sets the fault list from the spec text (syntax: FaultInject.gd). Blank clears
+## it. A refused or invalid spec applies nothing (any earlier fault is cleared)
+## and returns false; fault injection needs the fast timing profile.
+func configure_fault_inject(text: String) -> bool:
+	var parsed = FaultInject.parse(text, _timing_profile)
+	_fault_inject = parsed.entries
+	_fault_inject_text = str(parsed.canonical)
+	_fault_inject_error = str(parsed.error)
+	if not bool(parsed.ok):
+		push_warning("SIMULATOR_FAULT_INJECT refused: %s" % _fault_inject_error)
+		return false
+	return true
+
+
+## D-056 GD-3 x skips (Tech Lead, 2 Dec): a frozen CHE is eligible for W1 to W4
+## and stall skips. Freeze stops the CHE's own progress, so on its own it never
+## becomes "ready" for a counterpart (normal pairing in _simulation_step). A
+## skip is the simulator's synthetic completion, not the CHE's own progress:
+## the applicability check (`ignore_phase`) and the pairing inside a skip batch
+## (_skip_batch set) therefore see a frozen CHE like any other, and the skip
+## may snap or finish it. The CHE stays frozen afterwards (it does not run again).
+func _frozen_blocks_pairing(che_id, ignore_phase: bool) -> bool:
+	if ignore_phase or not _skip_batch.is_empty():
+		return false
+	return _fault_frozen(che_id)
+
+
+## True while a freeze fault holds this CHE (sim time, so reruns agree).
+func _fault_frozen(che_id) -> bool:
+	if _fault_inject.is_empty() or not _ches.has(che_id):
+		return false
+	return FaultInject.is_frozen(_fault_inject, str(_ches[che_id].get("name", "")), _clock.now_ms)
 
 
 ## Margin rule of TCL-011 §8(g) for the current values ([] = ok).
@@ -483,6 +541,8 @@ func _process(delta: float):
 ## hand-off chance: giver first (TCL-011 rev 2, S1).
 func _simulation_step(step_s: float):
 	for che_id in _ches.keys():
+		if _fault_frozen(che_id):
+			continue
 		var che: Dictionary = _ches[che_id]
 		if _active_commands.has(che_id):
 			if not _is_crane_command(_active_commands[che_id]):
@@ -491,10 +551,10 @@ func _simulation_step(step_s: float):
 			_consume_idle_energy(che, step_s)
 			_publish_when_due(che)
 	for che_id in _ches.keys():
-		if _active_commands.has(che_id) and _is_qc_command(_active_commands[che_id]):
+		if _active_commands.has(che_id) and _is_qc_command(_active_commands[che_id]) and not _fault_frozen(che_id):
 			_step_qc(int(che_id), _ches[che_id], _active_commands[che_id])
 	for che_id in _ches.keys():
-		if _active_commands.has(che_id) and _is_rtg_command(_active_commands[che_id]):
+		if _active_commands.has(che_id) and _is_rtg_command(_active_commands[che_id]) and not _fault_frozen(che_id):
 			_step_rtg(int(che_id), _ches[che_id], _active_commands[che_id])
 	# D-056: at most one skip per HandoffId per tick, across the switch-on
 	# no-show pass and both stall passes (local, never persisted).
@@ -578,6 +638,7 @@ func node_birth_metrics() -> Array:
 		{"name": "Sim/Timing/LegStallTimeoutS", "type": "Int64", "value": _leg_stall_timeout_s},
 		{"name": "Sim/Timing/NoShowTimeoutEnabled", "type": "Boolean", "value": _no_show_timeout_enabled},
 		{"name": "Sim/Timing/CommandTtlS", "type": "Int64", "value": _command_ttl_s},
+		{"name": "Sim/FaultInject", "type": "String", "value": _fault_inject_text},
 	]
 
 
@@ -1090,7 +1151,7 @@ func _ready_counterpart_for(qc_id: int, qc_command: Dictionary, ignore_phase := 
 		var other_id = int(other_key)
 		if other_id == qc_id or (expected_id > 0 and other_id != expected_id):
 			continue
-		if not _active_commands.has(other_id):
+		if not _active_commands.has(other_id) or _frozen_blocks_pairing(other_id, ignore_phase):
 			continue
 		var other: Dictionary = _active_commands[other_id]
 		if str(other.get("handoff_id", "")) != handoff_id:
@@ -1164,7 +1225,7 @@ func _ready_tt_for_rtg(rtg_id: int, rtg_command: Dictionary, ignore_phase := fal
 		var other_id = int(other_key)
 		if other_id == rtg_id or (expected_id > 0 and other_id != expected_id):
 			continue
-		if not _active_commands.has(other_id):
+		if not _active_commands.has(other_id) or _frozen_blocks_pairing(other_id, ignore_phase):
 			continue
 		var other: Dictionary = _active_commands[other_id]
 		if str(other.get("handoff_id", "")) != handoff_id or _handoff_side(other) != "giver":
