@@ -19,7 +19,8 @@ from django.urls import include, path
 from rest_framework.urlpatterns import format_suffix_patterns
 from minitos_core.views import (
     berth_plan_view, che_editor_view, landing_page, terminal_browser_view,
-    terminal_editor_view, vessel_visit_discharge_list_view, vessel_visit_panel_view,
+    terminal_editor_view, vessel_visit_discharge_list_live_view, vessel_visit_discharge_list_view,
+    vessel_visit_panel_live_view, vessel_visit_panel_view,
     vessel_visit_release_next_view, vessel_visit_transition_view,
 )
 
@@ -46,6 +47,15 @@ urlpatterns = [
     path(
         'terminals/<int:location_id>/vessel-visits/<int:visit_id>/release-next.json',
         vessel_visit_release_next_view, name='vessel_visit_release_next',
+    ),
+    # POL-4: live rows polled by the panel and the discharge list.
+    path(
+        'terminals/<int:location_id>/vessel-visits/live/',
+        vessel_visit_panel_live_view, name='vessel_visit_panel_live',
+    ),
+    path(
+        'terminals/<int:location_id>/vessel-visits/<int:visit_id>/discharge-list/live/',
+        vessel_visit_discharge_list_live_view, name='vessel_visit_discharge_list_live',
     ),
     path('api_auth/', include('rest_framework.urls')),
     path('minitos_core/', include('minitos_core.urls')),
