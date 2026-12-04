@@ -111,6 +111,18 @@ class BasemapConsoleTests(TestCase):
         self.assertLess(html.index("global.EquipmentConsoleBasemap = basemap"), html.index("global.EquipmentConsoleLayout = layout"))
         self.assertLess(html.index('id="equipment-map-origin"'), html.index("EquipmentConsoleLayout.createMap("))
 
+    def test_d107_default_view_is_in_the_inlined_script_and_the_origin_stays_d096(self):
+        html = self.console()
+        # D-107 (Yael, 2 Dec): [lon, lat] [-102.16437, 17.96939], zoom 16.37, bearing -92.8 (her note labelled
+        # the two coordinates the other way round). It is a constant of the inlined layout script ...
+        self.assertRegex(
+            html,
+            r"DEFAULT_VIEW = Object\.freeze\(\{ center: Object\.freeze\(\[-102\.16437, 17\.96939\]\), zoom: 16\.37, bearing: -92\.8 \}\)",
+        )
+        # ... and not a server setting: the seed map origin is still the D-096 point, the page carries nothing else.
+        self.assertEqual(json_script(html, "equipment-map-origin"), D096_ORIGIN)
+        self.assertNotIn("default_zoom", html)
+
     def test_page_has_no_banned_strings(self):
         html = self.console(equipment=self.qc.pk)
         for forbidden in ("MS" + "CU", "Mexico" + "_City", "Mexico" + " City"):
