@@ -38,7 +38,7 @@ import logging
 import random
 
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import models, transaction
 
 from minitos_core.models import (
     CarrierVisit,
@@ -310,7 +310,9 @@ def _work_queue(visit):
     """
     own = WorkQueue.objects.filter(carrier_visit=visit)
     if own.exists():
-        queue = own.filter(is_active=True).order_by('crane__name', 'name').first()
+        queue = own.filter(is_active=True).order_by(
+            models.F('crane__name').asc(nulls_last=True), 'name',
+        ).first()
         if queue is None:
             _fail(visit, CODE_NO_WORK_QUEUE, f'no active work queue for {visit.name}')
         return queue

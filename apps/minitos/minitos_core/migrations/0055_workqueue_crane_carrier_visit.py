@@ -7,7 +7,7 @@ import django.db.models.deletion
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('minitos_core', '0052_carriervisit_discharge_list_received_at'),
+        ('minitos_core', '0053_carriervisit_etd_is_manual'),
     ]
 
     operations = [
