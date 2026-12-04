@@ -69,6 +69,7 @@ from .services import (
     generate_service_visits, plan_order_route, publish_layout, release_order,
     sync_road_junctions, terminal_capabilities, validate_layout,
 )
+from . import inventory_page  # POL-7 UI
 
 ##################################################################
 
@@ -480,6 +481,25 @@ def terminal_inventory_json(request, location_id):
         return JsonResponse({'error': f'{page_text!r} is not a valid page number.'}, status=400)
     search = request.GET.get('q', request.GET.get('search', ''))
     return JsonResponse(inventory.get_terminal_inventory(location, tab=tab, search=search, page=page))
+
+
+# POL-7 UI (D-099, D-100): the Inventory page. Same gate as inventory.json
+# (login, then can_view_terminal, 404 for a non-terminal location). Rendered from
+# the same service call so it works on first paint and with JS off; hand-edited
+# query strings fall back (unknown tab -> in_terminal, bad page -> 1) instead of
+# the JSON endpoint's 400. static/inventory_page.js keeps it live.
+@login_required(login_url='admin:login')
+@require_safe
+def terminal_inventory_view(request, location_id):
+    """GET /terminals/<id>/inventory/?tab=in_terminal|inbound|departed&q=<number>&page=<n>"""
+    location = _view_location(request, location_id)
+    tab = inventory_page.parse_tab(request.GET.get('tab'))
+    page = inventory_page.parse_page(request.GET.get('page'))
+    search = request.GET.get('q', request.GET.get('search', ''))
+    data = inventory.get_terminal_inventory(location, tab=tab, search=search, page=page)
+    context = inventory_page.page_context(data, location)
+    context['demo_nav'] = demo_nav.demo_nav(request, location, demo_nav.INVENTORY)
+    return render(request, 'terminal_inventory.html', context)
 
 
 def _location_time_data(location):
