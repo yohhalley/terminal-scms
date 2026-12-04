@@ -777,7 +777,7 @@ class GoldenSkipConsumerTests(SkipFixture):
 MIGRATION_NAME = 'd056_be2_skip_and_discharged'
 
 
-PREVIOUS_MIGRATION = '0053_carriervisit_etd_is_manual'
+PREVIOUS_MIGRATION = '0054_inventory_departed_at'
 
 
 def find_migration():

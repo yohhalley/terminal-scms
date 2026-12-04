@@ -3,9 +3,9 @@
 # dwell_started_at (D-074 E24), exception_source (BE N13 relocation guard),
 # Order.skipped_by_simulator (SME N4) and the ExecutionSkip audit table (one row
 # per SkipId). Additive and nullable/defaulted only, so it reverses cleanly.
-# Renumbered 0056 after #84 landed as 0053_carriervisit_etd_is_manual. Agreed
-# plan: #89 = 0054, #95 = 0055, #102 = 0056, each depending on 0053 until the
-# earlier ones merge. Tests find this migration by name, not by number.
+# Numbered 0056. After #89 landed as 0054_inventory_departed_at, this migration
+# depends on 0054. #95 stays held as 0055 until #102 merges. Tests find this
+# migration by name, not by number.
 
 from django.db import migrations, models
 import django.db.models.deletion
@@ -14,7 +14,7 @@ import django.db.models.deletion
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('minitos_core', '0053_carriervisit_etd_is_manual'),
+        ('minitos_core', '0054_inventory_departed_at'),
     ]
 
     operations = [
