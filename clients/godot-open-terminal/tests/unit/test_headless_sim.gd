@@ -163,6 +163,18 @@ func _initialize():
 	_test_skip_restart_after_checkpoint_does_not_rerun()
 	_test_skip_none_without_timeout()
 	_test_skip_cancel_after_skip()
+	# D-056 GD-2: stall skip, five phases (v0.3 §2.2).
+	_test_stall_skip_tt_drive_to_source()
+	_test_stall_skip_qc_cycle()
+	_test_stall_skip_rtg_positioning()
+	_test_stall_skip_tt_drive_to_destination()
+	_test_stall_skip_rtg_drop()
+	_test_stall_skip_counterpart_guard_gd_n4()
+	_test_stall_skip_two_legs_same_handoff_one_tick()
+	_test_stall_skip_manual_dispatch_gap_raises_nothing()
+	_test_stall_skip_not_applicable_keeps_failed()
+	_test_stall_skip_determinism_same_seed_and_order()
+	_test_stall_skip_restart_before_checkpoint_replays_identically()
 	_cleanup_state_file()
 	if not _failed:
 		print("Headless simulation checks passed")
@@ -2028,8 +2040,13 @@ func _waiting_h1_simulator(tt_timeout_s := "30", qc_timeout_s := "30") -> Headle
 	return simulator
 
 
-## TCL-011 §8(d): a live leg without progress for LegStallTimeoutS -> failed.
-## Here the TT crawls (0.1 m/s) so it is still driving when the clock expires.
+## TCL-011 §8(d): a live leg without progress for LegStallTimeoutS stalls.
+## Here the TT crawls (0.1 m/s) so it is still driving when the clock expires:
+## it starts at the QC lane, so H1 completes and the stall is in the loaded
+## drive before the H2 assign. D-056 GD-2 (§2.2): the stall is skipped
+## (tt_drive_to_source/destination are motion phases): the TT snaps to the
+## block lane with the box, no `failed`, no box clear; it then waits in the
+## manual-dispatch gap. GD-2 rewrite (was: failed, CHE idle, box cleared).
 func _test_leg_stall_clock():
 	var simulator = _new_chain_simulator(42, QC_LAT)
 	_assert(simulator.configure_leg_stall_timeout("60"), "Short test-only stall clock")
@@ -2039,16 +2056,22 @@ func _test_leg_stall_clock():
 	_send(simulator, TT_ID, tt)
 	_run_steps(simulator, 700)
 	var results = _results(simulator)
-	var failed = _find(results, "TT01", "failed")
-	_assert(not failed.is_empty(), "Stall: the TT leg is reported failed")
-	_assert(str(failed.get("Command/Result/Reason", "")) == "SIMULATOR_FAILURE", "Stall reason is SIMULATOR_FAILURE")
-	_assert(str(failed.get("Command/Result/Detail", "")) == "no progress on TT01 within 60 s", "Stall detail names the CHE and N (%s)" % failed.get("Command/Result/Detail", ""))
-	_assert(str(failed.get("Command/Result/CommandId", "")) == str(tt["Command/Id"]), "Stall is reported on the leg")
-	_assert(str(failed.get("Work/State", "")) == "idle" and int(failed.get("Carrying/ContainerVisitId", -1)) == 0, "Stalled CHE goes idle")
-	_assert(not simulator._active_commands.has(TT_ID) and bool(simulator._ches[TT_ID].is_available), "The CHE is free again (flow continues)")
-	_assert(_events_of(results, "TT01").count("failed") == 1, "Stall fires once")
-	_send(simulator, TT_ID, _command(TT_ID, _tt_metrics()))
-	_assert(simulator._active_commands.has(TT_ID), "The TT accepts a new leg after the stall")
+	var skip = _synthetic(results)
+	_assert(skip.size() == 1 and str(skip[0].m["Command/Result/Event"]) == "arrived_at_destination", "Stall: one synthetic arrived_at_destination (%s)" % skip.size())
+	_assert(not _events_of(results, "TT01").has("failed"), "Stall: no failed under tcl-002.5 (skip applies)")
+	if skip.size() == 1:
+		var m: Dictionary = skip[0].m
+		var at = int(m["Sim/TimeMs"])
+		_assert(str(m["Command/Result/CommandId"]) == str(tt["Command/Id"]) and str(m["Command/Result/SkippedCommandId"]) == str(tt["Command/Id"]), "Stall skip is reported on the leg")
+		_assert(str(m["Command/Result/SkipWait"]) == "STALL" and str(m["Command/Result/SkippedStep"]) == "tt_drive_to_destination", "Stall skip: STALL / tt_drive_to_destination")
+		_assert(str(m["Command/Result/SkipReason"]) == "SIMULATOR_FAILURE", "Stall skip reason is SIMULATOR_FAILURE")
+		_assert(str(m["Command/Result/SkipDetail"]) == "no progress on TT01 within 60 s", "Stall detail names the CHE and N (%s)" % m["Command/Result/SkipDetail"])
+		_assert(at == _last_result_ms(results, "TT01", at) + 60000 and int(m["Command/Result/StuckSinceMs"]) == at - 60000, "Stall fires 60 s after the last progress; StuckSinceMs is that progress")
+		_assert(str(m["Command/Result/SkipId"]) == SKIP_ID_H1_TT_DRIVE_TO_DESTINATION, "Before the H2 assign the stall SkipId uses H1")
+		_assert(int(m.get("Carrying/ContainerVisitId", -1)) == 101, "The synthetic arrival still carries the box")
+	_assert(simulator._active_commands.has(TT_ID) and bool(simulator._ches[TT_ID].is_dispatched), "The TT stays on its live leg (no failed, flow continues)")
+	_assert(_tt_phase(simulator) == "at_destination_waiting" and int(simulator._active_commands[TT_ID].load_container_visit_id) == 101, "The TT waits at the block lane with the box")
+	_assert(skip.size() == 1 and simulator._skips_applied == 1, "Stall fires once")
 	_free_simulator(simulator)
 
 
@@ -2086,7 +2109,11 @@ func _test_stall_paused_in_manual_dispatch_wait():
 		_free_simulator(simulator)
 
 
-## B1: a real stall while moving still fails after 600 s (default clock).
+## B1: a real stall while moving still fires after 600 s (default clock).
+## D-056 GD-2 (§2.2, tt_drive_to_source): it is skipped, not failed: the TT
+## (no QC command) snaps to the QC lane, arrived_at_source without
+## waiting_for_handoff, and W2 opens with its own clock; with no QC at all
+## that wait later takes today's §2.5 report. GD-2 rewrite (was: failed).
 func _test_stall_fires_while_moving():
 	var simulator = _new_simulator(5, QC_LAT - 0.0036)
 	simulator._default_speed_mps = 0.1
@@ -2094,24 +2121,44 @@ func _test_stall_fires_while_moving():
 	_send(simulator, TT_ID, tt)
 	_run_steps(simulator, 6200)
 	var results = _results(simulator)
-	var failed = _find(results, "TT01", "failed")
-	_assert(not failed.is_empty() and str(failed.get("Command/Result/Reason", "")) == "SIMULATOR_FAILURE", "Moving stall: failed + SIMULATOR_FAILURE")
-	var at = int(failed.get("Sim/TimeMs", 0))
-	_assert(at == _last_result_ms(results, "TT01", at) + 600000, "Moving stall fires 600 s after the last progress result")
-	_assert(str(failed.get("Command/Result/Detail", "")) == "no progress on TT01 within 600 s", "Detail quotes 600 s")
+	var skip = _synthetic(results)
+	_assert(skip.size() == 1 and str(skip[0].m["Command/Result/Event"]) == "arrived_at_source", "Moving stall: one synthetic arrived_at_source (%s)" % skip.size())
+	_assert(not _events_of(results, "TT01").has("failed") and not _events_of(results, "TT01").has("waiting_for_handoff"), "Moving stall: no failed, no waiting_for_handoff (E7)")
+	if skip.size() == 1:
+		var at = int(skip[0].m["Sim/TimeMs"])
+		_assert(at == _last_result_ms(results, "TT01", at) + 600000, "Moving stall fires 600 s after the last progress result")
+		_assert(str(skip[0].m["Command/Result/SkipDetail"]) == "no progress on TT01 within 600 s", "Detail quotes 600 s")
+		_assert(str(skip[0].m["Command/Result/SkippedStep"]) == "tt_drive_to_source" and str(skip[0].m["Command/Result/SkipId"]) == SKIP_ID_H1_TT_DRIVE_TO_SOURCE, "Moving stall: tt_drive_to_source on H1")
+		_assert(is_equal_approx(float(simulator._ches[TT_ID].latitude), QC_LAT) and _tt_phase(simulator) == "at_source_waiting", "Moving stall: the TT is at the QC lane")
+		_assert(int(simulator._active_commands[TT_ID].handoff_wait_since_ms) == at, "Moving stall: W2 opens at the skip tick")
+		_run_until(simulator, func(): return not _timeout_results(_results(simulator)).is_empty(), 4000)
+		var report = _timeout_results(_results(simulator))
+		_assert(report.size() == 1 and int(report[0].m["Sim/TimeMs"]) == at + 300000 and not report[0].m.has("Command/Result/Synthetic"), "Moving stall: no QC command, the new W2 reports at 300 s (§2.5)")
 	_free_simulator(simulator)
 
 
-## B1: a real stall while working (a crane hold longer than the clock) fails.
+## B1: a real stall while working (a crane hold longer than the clock) fires.
+## D-056 GD-2 (§2.2, qc_cycle): the cycle ends at the stall instead of a
+## `failed`; with no TT command the QC keeps the box and W1 opens with its
+## own clock, later today's §2.5 report. GD-2 rewrite (was: failed).
 func _test_stall_fires_while_working():
 	var simulator = _new_simulator(5, QC_LAT - 0.0036)
 	_assert(simulator.configure_qc_wait("hold", "700", "700"), "Test-only 700 s QC hold")
 	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
 	_run_steps(simulator, 6200)
 	var results = _results(simulator)
-	var failed = _find(results, "QC01", "failed")
-	_assert(not failed.is_empty() and str(failed.get("Command/Result/Reason", "")) == "SIMULATOR_FAILURE", "Working stall: the holding QC fails")
-	_assert(int(failed["Sim/TimeMs"]) == int(_find(results, "QC01", "container_picked_up")["Sim/TimeMs"]) + 600000, "Working stall fires 600 s into the hold")
+	var skip = _synthetic(results)
+	_assert(skip.size() == 1 and str(skip[0].m["Command/Result/Event"]) == "waiting_for_handoff", "Working stall: the cycle ends, W1 opens (%s)" % skip.size())
+	_assert(not _events_of(results, "QC01").has("failed"), "Working stall: the holding QC does not fail")
+	if skip.size() == 1:
+		var at = int(skip[0].m["Sim/TimeMs"])
+		_assert(at == int(_find(results, "QC01", "container_picked_up")["Sim/TimeMs"]) + 600000, "Working stall fires 600 s into the hold")
+		_assert(str(skip[0].m["Command/Result/SkippedStep"]) == "qc_cycle" and str(skip[0].m["Command/Result/SkipId"]) == SKIP_ID_H1_QC_CYCLE, "Working stall: qc_cycle on H1")
+		_assert(_work_state(simulator, QC_ID) == "waiting_for_tt" and int(simulator._active_commands[QC_ID].waiting_since_ms) == at, "Working stall: W1 opens at the skip tick")
+		_assert(int(simulator._active_commands[QC_ID].load_container_visit_id) == 101, "Working stall: the QC keeps the box")
+		_run_until(simulator, func(): return not _timeout_results(_results(simulator)).is_empty(), 4000)
+		var report = _timeout_results(_results(simulator))
+		_assert(report.size() == 1 and int(report[0].m["Sim/TimeMs"]) == at + 300000 and not report[0].m.has("Command/Result/Synthetic"), "Working stall: no TT command, the new W1 reports at 300 s (§2.5)")
 	_free_simulator(simulator)
 
 
@@ -2175,32 +2222,49 @@ func _test_no_show_paths_do_not_stall():
 	_free_simulator(simulator)
 
 
-## A stall on one side of an open hand-off closes it locally so the other
-## side's no-show cannot later publish a second handoff_timed_out. Example:
-## the TT stalls while driving to the block with H2 assigned; the RTG is
-## already in W4 and must stay silent after its clock falls due.
+## A stall on one side of an open hand-off settles it once: the TT stalls
+## while driving to the block with H2 assigned mid-drive; the RTG is already
+## in W4. D-056 GD-2 (§2.2 tt_drive_to_destination, E6): the stall is skipped
+## and pairs in the same tick (TT arrived_at_destination, TT giver on the
+## assign id, TT completed, RTG receiver), with the same SkipId a W4 skip would
+## carry (SkipWait STALL, not part of the id). The RTG's W4 clock never
+## reports; the RTG drops normally. GD-2 rewrite (was: TT failed, H2 closed).
 func _test_stall_closes_pending_handoff():
 	var simulator = _new_chain_simulator(42, QC_LAT)
 	_assert(simulator.configure_leg_stall_timeout("60") and simulator.configure_tt_no_show_timeout("120"), "Short stall, longer W4")
 	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
-	_send(simulator, TT_ID, _command(TT_ID, _tt_metrics()))
+	var tt = _command(TT_ID, _tt_metrics())
+	_send(simulator, TT_ID, tt)
 	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 2000), "Stall-closes setup: H1 completes")
 	simulator._default_speed_mps = 0.1
-	_send(simulator, TT_ID, _command(TT_ID, _assign_metrics()))
-	_send(simulator, RTG_ID, _command(RTG_ID, _rtg_metrics()))
+	var assign = _command(TT_ID, _assign_metrics())
+	var rtg = _command(RTG_ID, _rtg_metrics())
+	_send(simulator, TT_ID, assign)
+	_send(simulator, RTG_ID, rtg)
 	_assert(_run_until(simulator, func(): return str(simulator._active_commands.get(RTG_ID, {}).get("work_state", "")) == "waiting_for_tt", 200), "Stall-closes setup: RTG waiting for the TT")
 	_assert(_tt_phase(simulator) == "driving_to_destination", "Stall-closes setup: TT still driving to the block")
 	var wait_since = int(simulator._active_commands[RTG_ID].get("waiting_since_ms", 0))
-	_assert(_run_until(simulator, func(): return not _find(_results(simulator), "TT01", "failed").is_empty(), 2000), "TT stall must fire while driving with H2 assigned")
-	var failed = _find(_results(simulator), "TT01", "failed")
-	_assert(str(failed.get("Command/Result/Reason", "")) == "SIMULATOR_FAILURE", "Stall-closes: TT failed with SIMULATOR_FAILURE")
-	_assert(not simulator._active_commands.has(TT_ID) and simulator._active_commands.has(RTG_ID), "Stall-closes: TT leg erased, RTG still waiting")
-	_assert(str(simulator._active_commands[RTG_ID].get("handoff_timed_out_id", "")) == HANDOFF_ID_2 and bool(simulator._active_commands[RTG_ID].get("handoff_timed_out", false)), "Stall-closes: H2 is closed locally on the RTG")
+	_assert(_run_until(simulator, func(): return not _synthetic(_results(simulator)).is_empty(), 2000), "TT stall must fire while driving with H2 assigned")
+	var skip = _synthetic(_results(simulator))
+	var got: Array = []
+	for item in skip:
+		got.append([item.device, str(item.m["Command/Result/Event"]), str(item.m["Command/Result/CommandId"])])
+	_assert(got == [
+		["TT01", "arrived_at_destination", str(tt["Command/Id"])],
+		["TT01", "handoff_completed", str(assign["Command/Id"])],
+		["TT01", "completed", str(tt["Command/Id"])],
+		["RTG01", "handoff_completed", str(rtg["Command/Id"])],
+	], "Stall-closes: the stall skip pairs in the same tick (%s)" % [got])
+	for item in skip:
+		_assert(str(item.m["Command/Result/SkipWait"]) == "STALL" and str(item.m["Command/Result/SkipId"]) == SKIP_ID_H2_TT_DRIVE_TO_DESTINATION, "Stall-closes: STALL with the W4 SkipId (E6)")
+	_assert(not _events_of(_results(simulator), "TT01").has("failed"), "Stall-closes: no TT failed")
+	_assert(not simulator._active_commands.has(TT_ID) and _work_state(simulator, RTG_ID) == "holding", "Stall-closes: TT leg done, RTG holds the box")
 	_assert(_events_of(_results(simulator), "RTG01").count("handoff_timed_out") == 0 and _events_of(_results(simulator), "TT01").count("handoff_timed_out") == 0, "Stall-closes: no handoff_timed_out at the stall")
 	_run_until(simulator, func(): return int(simulator._clock.now_ms) >= wait_since + 120000, 2000)
 	_run_steps(simulator, 20)
 	_assert(_events_of(_results(simulator), "RTG01").count("handoff_timed_out") == 0, "Stall-closes: RTG no-show stays silent after its clock falls due")
 	_assert(_timeout_results(_results(simulator)).is_empty(), "Stall-closes: no handoff_timed_out for H2 at all")
+	_assert(simulator._active_commands.is_empty() and not _find(_results(simulator), "RTG01", "container_dropped").has("Command/Result/Synthetic"), "Stall-closes: the RTG drops normally")
 	_free_simulator(simulator)
 
 
@@ -2622,7 +2686,7 @@ func _assert(condition: bool, message: String):
 
 # --- D-056 / GD-1: hand-off skip W1 to W4 (tcl-002.5) ------------------------
 # Contract pin: contracts/sparkplug/tcl-002.5-skip.json (CT-1, PR #92). Design:
-# D-056 v0.3 §2.1, §2.4-§2.6, §3.1-§3.2. Stall skips (STALL) are GD-2.
+# D-056 v0.3 §2.1, §2.4-§2.6, §3.1-§3.2. Stall skips (STALL): GD-2, below.
 
 const CONTRACT_SKIP_JSON := "../../contracts/sparkplug/tcl-002.5-skip.json"
 const SKIP_METRIC_TYPES := {
@@ -3041,8 +3105,9 @@ func _test_skip_w1_to_w4_switch_off():
 
 ## N12 / E6 pairs, switch off: the wait clock and the absent CHE's own stall
 ## clock fall due in the same tick. One skip (Pass 1 before Pass 2), no
-## failed, one SkipId; the SkipId is the same one a GD-2 STALL skip of that
-## step would carry (SkipWait is not in the id). Independent of CHE order.
+## failed, no STALL skip, one SkipId; the SkipId is the same one the GD-2
+## STALL skip of that step carries (SkipWait is not in the id, E6).
+## Independent of CHE order.
 func _test_skip_tie_wait_beats_absent_stall():
 	for wait in ["W1", "W3", "W4"]:
 		var digests: Array = []
@@ -3295,3 +3360,637 @@ func _test_skip_cancel_after_skip():
 	_assert(not cancelled.is_empty() and int(cancelled.get("Carrying/ContainerVisitId", -1)) == 0, "Cancel after skip: the TT cancel clears the box (OT-1, today)")
 	_assert(not cancelled.has("Command/Result/Synthetic"), "Cancel after skip: the cancel is not synthetic")
 	_free_simulator(simulator)
+
+
+# --- D-056 / GD-2: stall skip, five phases (tcl-002.5) ------------------------
+# Design: D-056 v0.3 §2.2 (phases), §2.4 (one checkpoint, E8 detail), §2.5
+# (fallback keeps today's `failed`), §2.6 (StuckSinceMs = last progress), §3.2
+# (SkipId, SkipWait STALL informational, E6). GD-1 prep §2.3 (GD N4).
+
+const GOLDEN_SESSION_ID := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+const GOLDEN_STALL_HANDOFF_ID := "ff1be656-c6ee-5cb2-890e-f421e99a7e8d"
+const GOLDEN_DROP_HANDOFF_ID := "bb0b0b0b-0000-4000-8000-0000000000b2"
+## uuid5(SESSION_ID, HANDOFF_ID + ":tt_drive_to_destination"), Python uuid.uuid5:
+## the loaded drive before the H2 assign still carries H1 (§3.2).
+const SKIP_ID_H1_TT_DRIVE_TO_DESTINATION := "d52f9043-d29e-527d-96a2-9013ff074230"
+const STALL_STEPS := ["tt_drive_to_source", "qc_cycle", "rtg_positioning", "tt_drive_to_destination", "rtg_drop"]
+
+
+## Builds a stall in one of the five phases with the counterpart (if any) in
+## the open wait that the skip ends. LegStallTimeoutS is 60 s; every no-show
+## stays at its 300 s default, so only the stall clock can be due. Options:
+## switch_off (D-053 off), alone (no counterpart command: the next wait opens
+## instead), golden (contract golden session/HandoffId, qc_cycle and rtg_drop),
+## reversed (reverse CHE iteration order), seed.
+func _stall_setup(step: String, opts := {}) -> Dictionary:
+	var off = bool(opts.get("switch_off", false))
+	var alone = bool(opts.get("alone", false))
+	var simulator: HeadlessSimulator
+	var s := {"step": step, "stall_s": 60, "session": SESSION_ID, "label": "STALL %s%s%s" % [step, " alone" if alone else "", " switch off" if off else ""]}
+	if step == "tt_drive_to_source":
+		simulator = _new_simulator(int(opts.get("seed", 13)), QC_LAT - 0.0036)
+	elif step == "qc_cycle":
+		simulator = _new_simulator(int(opts.get("seed", 13)), QC_LAT)
+	else:
+		simulator = _new_chain_simulator(int(opts.get("seed", 42)), QC_LAT)
+	s["sim"] = simulator
+	_assert(simulator.configure_leg_stall_timeout("60"), "%s: 60 s stall clock" % s.label)
+	if off:
+		_assert(simulator.configure_no_show_timeout_enabled("false"), "%s: switch off" % s.label)
+	var qc = _command(QC_ID, _qc_metrics())
+	var tt = _command(TT_ID, _tt_metrics())
+	var assign = _command(TT_ID, _assign_metrics())
+	var rtg = _command(RTG_ID, _rtg_skip_metrics())
+	s.merge({"qc": str(qc["Command/Id"]), "tt": str(tt["Command/Id"]), "assign": str(assign["Command/Id"]), "rtg": str(rtg["Command/Id"])})
+	if step == "tt_drive_to_source":
+		# W1 open: the QC waits for a TT that crawls (0.1 m/s) to the QC lane.
+		simulator._default_speed_mps = 0.1
+		if not alone:
+			_send(simulator, QC_ID, qc)
+			_assert(_run_until(simulator, func(): return _work_state(simulator, QC_ID) == "waiting_for_tt", 200), "%s setup: QC in W1" % s.label)
+		_send(simulator, TT_ID, tt)
+		s.merge({"stuck": TT_ID, "device": "TT01", "handoff": HANDOFF_ID, "skip_id": SKIP_ID_H1_TT_DRIVE_TO_SOURCE, "skipped_command": s.tt})
+		s["expected"] = [["TT01", "arrived_at_source", s.tt]] if alone else [
+			["TT01", "arrived_at_source", s.tt],
+			["QC01", "handoff_completed", s.qc],
+			["QC01", "completed", s.qc],
+			["TT01", "handoff_completed", s.tt],
+		]
+	elif step == "qc_cycle":
+		# W2 open: the TT waits at the QC lane; the QC cycle (700 s) outlasts the clock.
+		_assert(simulator.configure_qc_wait("hold", "700", "700"), "%s setup: 700 s QC hold" % s.label)
+		if not alone:
+			_send(simulator, TT_ID, tt)
+			_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_source_waiting", 50), "%s setup: TT in W2" % s.label)
+			_tick(simulator, 1)
+		_send(simulator, QC_ID, qc)
+		s.merge({"stuck": QC_ID, "device": "QC01", "handoff": HANDOFF_ID, "skip_id": SKIP_ID_H1_QC_CYCLE, "skipped_command": s.qc})
+		s["expected"] = [["QC01", "waiting_for_handoff", s.qc]] if alone else [
+			["QC01", "handoff_completed", s.qc],
+			["QC01", "completed", s.qc],
+			["TT01", "handoff_completed", s.tt],
+		]
+	elif step == "rtg_positioning":
+		# W3 open: the TT waits at the block lane with H2; RTG positioning is 900 s.
+		simulator._rtg_positioning_s = 900
+		if not alone:
+			_send(simulator, QC_ID, qc)
+			_send(simulator, TT_ID, tt)
+			_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 2000), "%s setup: H1 completes" % s.label)
+			_send(simulator, TT_ID, assign)
+			_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_destination_waiting", 2000), "%s setup: TT in W3" % s.label)
+			_tick(simulator, 1)
+		_send(simulator, RTG_ID, rtg)
+		_assert(_work_state(simulator, RTG_ID) == "gantry_to_bay", "%s setup: RTG positioning" % s.label)
+		s.merge({"stuck": RTG_ID, "device": "RTG01", "handoff": HANDOFF_ID_2, "skip_id": SKIP_ID_H2_RTG_POSITIONING, "skipped_command": s.rtg})
+		s["expected"] = [["RTG01", "waiting_for_handoff", s.rtg]] if alone else [
+			["TT01", "handoff_completed", s.assign],
+			["TT01", "completed", s.tt],
+			["RTG01", "handoff_completed", s.rtg],
+		]
+	elif step == "tt_drive_to_destination":
+		# W4 open: H2 assigned mid-drive, the RTG waits at the bay, the loaded TT crawls.
+		_send(simulator, QC_ID, qc)
+		_send(simulator, TT_ID, tt)
+		_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 2000), "%s setup: H1 completes" % s.label)
+		simulator._default_speed_mps = 0.1
+		_send(simulator, TT_ID, assign)
+		if not alone:
+			_send(simulator, RTG_ID, rtg)
+			_assert(_run_until(simulator, func(): return _work_state(simulator, RTG_ID) == "waiting_for_tt", 200), "%s setup: RTG in W4" % s.label)
+		s.merge({"stuck": TT_ID, "device": "TT01", "handoff": HANDOFF_ID_2, "skip_id": SKIP_ID_H2_TT_DRIVE_TO_DESTINATION, "skipped_command": s.tt})
+		s["expected"] = [["TT01", "arrived_at_destination", s.tt]] if alone else [
+			["TT01", "arrived_at_destination", s.tt],
+			["TT01", "handoff_completed", s.assign],
+			["TT01", "completed", s.tt],
+			["RTG01", "handoff_completed", s.rtg],
+		]
+	else:
+		# Post-pick cycle: the RTG holds the box for 700 s, longer than the clock.
+		_assert(simulator.configure_rtg_wait("hold", "700", "700"), "%s setup: 700 s RTG hold" % s.label)
+		_send(simulator, QC_ID, qc)
+		_send(simulator, TT_ID, tt)
+		_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 2000), "%s setup: H1 completes" % s.label)
+		_send(simulator, TT_ID, assign)
+		_send(simulator, RTG_ID, rtg)
+		_assert(_run_until(simulator, func(): return _work_state(simulator, RTG_ID) == "holding", 2000), "%s setup: RTG picked and holds" % s.label)
+		s.merge({"stuck": RTG_ID, "device": "RTG01", "handoff": HANDOFF_ID_2, "skip_id": SKIP_ID_H2_RTG_DROP, "skipped_command": s.rtg})
+		s["expected"] = [["RTG01", "container_dropped", s.rtg], ["RTG01", "completed", s.rtg]]
+	if bool(opts.get("golden", false)):
+		# Contract golden vectors (CT-1): same formula end to end in the simulator.
+		simulator._session_id = GOLDEN_SESSION_ID
+		var golden_handoff = GOLDEN_STALL_HANDOFF_ID if step == "qc_cycle" else GOLDEN_DROP_HANDOFF_ID
+		for che_id in simulator._active_commands:
+			if str(simulator._active_commands[che_id].get("handoff_id", "")) == str(s.handoff):
+				simulator._active_commands[che_id]["handoff_id"] = golden_handoff
+		s["session"] = GOLDEN_SESSION_ID
+		s["handoff"] = golden_handoff
+		s["skip_id"] = "fa62e469-c3ef-5cca-94b4-eaf211759916" if step == "qc_cycle" else "f0a77b46-6cb0-5196-96d2-009a65380131"
+		s.label += " golden"
+	if bool(opts.get("reversed", false)):
+		_reverse_iteration_order(simulator)
+	return s
+
+
+## Runs to the tick before the stall is due (the leg's clock one step short).
+func _stall_run_to_due(s: Dictionary) -> bool:
+	var simulator = s.sim
+	var stall_ms = int(s.stall_s) * 1000
+	var stuck = int(s.stuck)
+	return _run_until(simulator, func(): return int(simulator._active_commands.get(stuck, {}).get("stall_running_ms", 0)) >= stall_ms - 100, 8000)
+
+
+## Fires the stall tick with the checkpoint probe on and checks §2.4 (GD S4):
+## no write holds part of the batch, the first write with results holds the
+## final EventSeq, no RESULT reaches the broker before it, the results go out
+## back to back, then the deferred CHE states (results before DDATA, E3).
+func _stall_fire(s: Dictionary) -> bool:
+	var simulator = s.sim
+	var label = str(s.label)
+	if not _stall_run_to_due(s):
+		_assert(false, "%s: the stall clock reaches the tick before LegStallTimeoutS" % label)
+		return false
+	var stuck_command: Dictionary = simulator._active_commands[int(s.stuck)]
+	s["stuck_since"] = int(stuck_command.stall_progress_at_ms)
+	var fake = simulator._mqtt._manager
+	var outbox_before = simulator._result_outbox.size()
+	var seq_before = simulator._event_seq
+	var calls_before = fake.calls.size()
+	var n = (s.expected as Array).size()
+	var writes: Array = []
+	simulator._checkpoint_probe = func(size, seq): writes.append([size, seq, fake.calls.size()])
+	_tick(simulator, 1)
+	simulator._checkpoint_probe = Callable()
+	s["due"] = int(simulator._clock.now_ms)
+	var first_with_results: Array = []
+	for write in writes:
+		_assert(int(write[0]) == outbox_before or int(write[0]) == outbox_before + n, "%s atomic: no write holds part of the batch (%s)" % [label, write])
+		if first_with_results.is_empty() and int(write[0]) > outbox_before:
+			first_with_results = write
+	_assert(not first_with_results.is_empty() and int(first_with_results[1]) == seq_before + n, "%s atomic: one checkpoint holds every result and the final EventSeq (%s)" % [label, first_with_results])
+	if not first_with_results.is_empty():
+		var early = fake.calls.slice(calls_before, int(first_with_results[2])).filter(func(call): return str(call[0]) == "RESULT")
+		_assert(early.is_empty(), "%s atomic: no RESULT went out before the checkpoint" % label)
+	var first_result := -1
+	for i in range(calls_before, fake.calls.size()):
+		if str(fake.calls[i][0]) == "RESULT":
+			first_result = i
+			break
+	_assert(first_result >= 0 and first_result + n < fake.calls.size(), "%s atomic: results and CHE states published" % label)
+	if first_result >= 0 and first_result + n < fake.calls.size():
+		for i in range(first_result, first_result + n):
+			_assert(str(fake.calls[i][0]) == "RESULT", "%s atomic: the %s results go out back to back" % [label, n])
+		_assert(str(fake.calls[first_result + n][0]) in ["DDATA", "DBIRTH"], "%s atomic: the CHE states follow the results" % label)
+	return true
+
+
+## The common oracle of a stall skip (v0.3 §2.2, §2.4, §2.6, §3.2, N10): the
+## expected results in order on the expected command ids, every one Synthetic
+## with all eight skip metrics (pinned types), SkipWait STALL, the E8 stall
+## detail, SkipId = uuid5(Session/Id, HandoffId:SkippedStep), the stuck leg's
+## id, StuckSinceMs = its last progress = due - LegStallTimeoutS, one tick,
+## consecutive EventSeq; no `failed`, no handoff_timed_out, no skip metric on
+## any other result, no waiting_for_handoff after a synthetic arrival (E7).
+func _assert_stall_skip(s: Dictionary):
+	var simulator = s.sim
+	var label = str(s.label)
+	var results = _results(simulator)
+	var skip = _synthetic(results)
+	var got: Array = []
+	for item in skip:
+		got.append([item.device, str(item.m["Command/Result/Event"]), str(item.m["Command/Result/CommandId"])])
+	_assert(got == s.expected, "%s: results and command ids %s (got %s)" % [label, s.expected, got])
+	var detail = "no progress on %s within %s s" % [s.device, s.stall_s]
+	var stall_ms = int(s.stall_s) * 1000
+	_assert(int(s.stuck_since) == int(s.due) - stall_ms, "%s: the stall fires LegStallTimeoutS after the last progress (%s, %s)" % [label, s.stuck_since, s.due])
+	_assert(int(s.stuck_since) == _last_result_ms(results, str(s.device), int(s.due)), "%s: StuckSinceMs is the stuck CHE's last progress result (§2.6)" % label)
+	var skip_id = HeadlessSimulator.skip_id_for(str(s.session), str(s.handoff), str(s.step))
+	_assert(skip_id == str(s.skip_id), "%s: pinned SkipId %s = uuid5(Session/Id, HandoffId:%s) (got %s)" % [label, s.skip_id, s.step, skip_id])
+	var seqs: Array = []
+	for item in skip:
+		var m: Dictionary = item.m
+		var event = str(m["Command/Result/Event"])
+		_assert(m["Command/Result/Synthetic"] == true, "%s: Synthetic=true on %s" % [label, event])
+		_assert(str(m.get("Command/Result/SkipReason", "")) == "SIMULATOR_FAILURE", "%s: SkipReason on %s" % [label, event])
+		_assert(str(m.get("Command/Result/SkipDetail", "")) == detail, "%s: SkipDetail E8 '%s' (got '%s')" % [label, detail, m.get("Command/Result/SkipDetail", "")])
+		_assert(str(m.get("Command/Result/SkipWait", "")) == "STALL", "%s: SkipWait STALL (got %s)" % [label, m.get("Command/Result/SkipWait", "")])
+		_assert(str(m.get("Command/Result/SkippedStep", "")) == str(s.step), "%s: SkippedStep %s" % [label, s.step])
+		_assert(str(m.get("Command/Result/SkipId", "")) == str(s.skip_id), "%s: SkipId %s on %s (got %s)" % [label, s.skip_id, event, m.get("Command/Result/SkipId", "")])
+		_assert(str(m.get("Command/Result/SkippedCommandId", "")) == str(s.skipped_command), "%s: SkippedCommandId is the stuck leg id" % label)
+		_assert(int(m.get("Command/Result/StuckSinceMs", -1)) == int(s.stuck_since), "%s: StuckSinceMs %s (got %s)" % [label, s.stuck_since, m.get("Command/Result/StuckSinceMs", -1)])
+		_assert(str(m.get("Command/Result/HandoffId", "")) == str(s.handoff), "%s: HandoffId on %s" % [label, event])
+		_assert(int(m["Sim/TimeMs"]) == int(s.due) and int(m["Event/TimeMs"]) == int(skip[0].m["Event/TimeMs"]), "%s: one tick, one Event/TimeMs" % label)
+		_assert(str(m["Command/Result/Id"]) == SimRandom.result_id(str(s.session), int(m["Sim/EventSeq"])), "%s: Result/Id = uuid5(session:seq)" % label)
+		seqs.append(int(m["Sim/EventSeq"]))
+	for i in range(1, seqs.size()):
+		_assert(seqs[i] == seqs[i - 1] + 1, "%s: consecutive EventSeq %s" % [label, seqs])
+	for raw in _raw_synthetic(simulator):
+		var types := {}
+		for metric in raw:
+			types[str(metric.name)] = str(metric.type)
+		for name in SKIP_METRIC_TYPES:
+			_assert(types.get(name, "") == SKIP_METRIC_TYPES[name], "%s: %s is %s (N10)" % [label, name, SKIP_METRIC_TYPES[name]])
+	var handoffs = skip.filter(func(item): return str(item.m["Command/Result/Event"]) == "handoff_completed")
+	if handoffs.size() == 2:
+		_assert(str(handoffs[0].m["Command/Result/HandoffRole"]) == "giver" and str(handoffs[1].m["Command/Result/HandoffRole"]) == "receiver", "%s: giver first" % label)
+	var synthetic_arrival = skip.any(func(item): return str(item.m["Command/Result/Event"]).begins_with("arrived_at_"))
+	for item in results:
+		var event = str(item.m["Command/Result/Event"])
+		_assert(event != "failed" and event != "handoff_timed_out", "%s: no failed or handoff_timed_out (%s %s)" % [label, item.device, event])
+		if not item.m.has("Command/Result/Synthetic"):
+			_assert(not _has_skip_metric(item.m), "%s: no skip metric on a normal result (%s %s)" % [label, item.device, event])
+		if synthetic_arrival and int(item.m["Sim/TimeMs"]) == int(s.due) and item.device == "TT01":
+			_assert(event != "waiting_for_handoff", "%s: no waiting_for_handoff after the synthetic arrival (E7)" % label)
+	_assert(simulator._skips_applied == 1, "%s: one skip applied (%s)" % [label, simulator._skips_applied])
+
+
+## The box is on exactly `holder` (or on no CHE when holder is 0).
+func _assert_box_on(s: Dictionary, holder: int):
+	var simulator = s.sim
+	var holders: Array = []
+	for che_id in simulator._active_commands:
+		if int(simulator._active_commands[che_id].get("load_container_visit_id", 0)) == 101:
+			holders.append(int(che_id))
+	_assert(holders == ([holder] if holder > 0 else []), "%s: box on %s only, not cleared (%s)" % [s.label, holder, holders])
+
+
+func _assert_idle_done(s: Dictionary, che_id: int):
+	var simulator = s.sim
+	_assert(not simulator._active_commands.has(che_id), "%s: CHE %s leg done" % [s.label, che_id])
+	_assert(bool(simulator._ches[che_id].is_available) and not bool(simulator._ches[che_id].is_dispatched), "%s: CHE %s idle, in service" % [s.label, che_id])
+
+
+## Phase 1 (§2.2 row 1): TT empty drive, a QC already in W1. The TT snaps to
+## the QC lane (arrived_at_source, no waiting_for_handoff) and the QC hands
+## over in the same tick: the TT holds the box on its way to the block.
+func _test_stall_skip_tt_drive_to_source():
+	var s = _stall_setup("tt_drive_to_source")
+	if _stall_fire(s):
+		_assert_stall_skip(s)
+		var simulator = s.sim
+		_assert(_tt_phase(simulator) == "driving_to_destination" and is_equal_approx(float(simulator._ches[TT_ID].latitude), QC_LAT), "%s: TT at the QC lane, now on its way to the block" % s.label)
+		_assert(bool(simulator._active_commands[TT_ID].picked_up) and bool(simulator._ches[TT_ID].is_dispatched), "%s: TT on its live leg" % s.label)
+		_assert_box_on(s, TT_ID)
+		_assert_idle_done(s, QC_ID)
+		_assert(int(simulator._active_commands[TT_ID].stall_running_ms) == 0, "%s: the TT clock restarts after the skip" % s.label)
+	_free_simulator(s.sim)
+
+
+## Phase 2 (§2.2 row 3): QC discharge cycle, a TT already in W2. The cycle
+## ends and the normal hand-off runs; golden session/HandoffId give the CT-1
+## golden stall SkipId end to end.
+func _test_stall_skip_qc_cycle():
+	for golden in [false, true]:
+		var s = _stall_setup("qc_cycle", {"golden": golden})
+		if _stall_fire(s):
+			_assert_stall_skip(s)
+			var simulator = s.sim
+			_assert(int(s.due) - int(s.stuck_since) == 60000 and int(s.due) < int(s.stuck_since) + 700000, "%s: skipped before the 700 s cycle ends" % s.label)
+			_assert(_tt_phase(simulator) == "driving_to_destination", "%s: TT on its way to the block with the box" % s.label)
+			_assert_box_on(s, TT_ID)
+			_assert_idle_done(s, QC_ID)
+		_free_simulator(s.sim)
+
+
+## Phase 3 (§2.2 row 4): RTG positioning, a TT already in W3 at the block
+## lane. Positioning ends and the RTG picks in the same tick (TT giver on the
+## assign id, TT completed on the leg id, RTG receiver); the RTG then drops
+## into the planned slot with normal results.
+func _test_stall_skip_rtg_positioning():
+	var s = _stall_setup("rtg_positioning")
+	if _stall_fire(s):
+		_assert_stall_skip(s)
+		var simulator = s.sim
+		_assert(_work_state(simulator, RTG_ID) == "holding" and int(simulator._active_commands[RTG_ID].ready_to_pick_at_ms) == int(s.due), "%s: positioning ended at the skip, RTG holds the box" % s.label)
+		_assert_box_on(s, RTG_ID)
+		_assert_idle_done(s, TT_ID)
+		_run_until(simulator, func(): return simulator._active_commands.is_empty(), 2000)
+		var drop = _find(_results(simulator), "RTG01", "container_dropped")
+		_assert(int(drop.get("Command/Result/PositionId", 0)) == SKIP_SLOT_ID and not drop.has("Command/Result/Synthetic"), "%s: normal drop into the planned slot" % s.label)
+		_assert(simulator._skips_applied == 1 and _synthetic(_results(simulator)).size() == 3, "%s: no second skip" % s.label)
+	_free_simulator(s.sim)
+	# No TT at the lane yet: positioning ends and W4 opens at ready-to-pick
+	# (fresh clock); with no TT command at all that wait later takes today's
+	# §2.5 path (handoff_timed_out, not Synthetic) at the TT no-show time-out.
+	s = _stall_setup("rtg_positioning", {"alone": true})
+	if _stall_fire(s):
+		_assert_stall_skip(s)
+		var simulator = s.sim
+		var rtg: Dictionary = simulator._active_commands[RTG_ID]
+		_assert(str(rtg.work_state) == "waiting_for_tt" and int(rtg.ready_to_pick_at_ms) == int(s.due) and int(rtg.waiting_since_ms) == int(s.due), "%s: W4 opens at the skip tick" % s.label)
+		_run_until(simulator, func(): return not _timeout_results(_results(simulator)).is_empty(), 4000)
+		var report = _timeout_results(_results(simulator))
+		_assert(report.size() == 1 and int(report[0].m["Sim/TimeMs"]) == int(s.due) + 300000 and not report[0].m.has("Command/Result/Synthetic"), "%s: the new W4 has its own 300 s clock, §2.5 fallback" % s.label)
+	_free_simulator(s.sim)
+
+
+## Phase 4 (§2.2 row 2): TT loaded drive with H2 assigned mid-drive. Without
+## an RTG at the bay the TT snaps to the block lane (arrived_at_destination,
+## no waiting_for_handoff) and W3 opens with a fresh clock, ending in today's
+## §2.5 report when no RTG command exists. With the RTG in W4: see
+## _test_stall_closes_pending_handoff (pairs in the same tick).
+func _test_stall_skip_tt_drive_to_destination():
+	var s = _stall_setup("tt_drive_to_destination")
+	if _stall_fire(s):
+		_assert_stall_skip(s)
+		_assert_box_on(s, RTG_ID)
+		_assert_idle_done(s, TT_ID)
+		_assert(is_equal_approx(float(s.sim._ches[TT_ID].latitude), BLOCK_LAT), "%s: TT snapped to the block lane" % s.label)
+	_free_simulator(s.sim)
+	s = _stall_setup("tt_drive_to_destination", {"alone": true})
+	if _stall_fire(s):
+		_assert_stall_skip(s)
+		var simulator = s.sim
+		var tt: Dictionary = simulator._active_commands[TT_ID]
+		_assert(str(tt.tt_phase) == "at_destination_waiting" and int(tt.handoff_wait_since_ms) == int(s.due), "%s: W3 opens at the skip tick" % s.label)
+		_assert(is_equal_approx(float(simulator._ches[TT_ID].latitude), BLOCK_LAT), "%s: TT at the block lane" % s.label)
+		_assert_box_on(s, TT_ID)
+		_run_until(simulator, func(): return not _timeout_results(_results(simulator)).is_empty(), 4000)
+		var report = _timeout_results(_results(simulator))
+		_assert(report.size() == 1 and int(report[0].m["Sim/TimeMs"]) == int(s.due) + 300000, "%s: the new W3 has its own 300 s clock" % s.label)
+		_assert(report.size() == 1 and str(report[0].m["Command/Result/CommandId"]) == str(s.assign) and not report[0].m.has("Command/Result/Synthetic"), "%s: §2.5 fallback report on the assign id" % s.label)
+	_free_simulator(s.sim)
+
+
+## Phase 5 (§2.2 row 5): RTG post-pick cycle and set-down. The RTG drops into
+## the planned slot now (container_dropped, completed) and is in service.
+## Golden session/HandoffId give the CT-1 golden drop SkipId end to end.
+func _test_stall_skip_rtg_drop():
+	for golden in [false, true]:
+		var s = _stall_setup("rtg_drop", {"golden": golden})
+		if _stall_fire(s):
+			_assert_stall_skip(s)
+			var simulator = s.sim
+			var drop = _find(_results(simulator), "RTG01", "container_dropped")
+			_assert(int(drop.get("Command/Result/PositionId", 0)) == SKIP_SLOT_ID and str(drop.get("Command/Result/PositionCode", "")) == SKIP_SLOT_CODE, "%s: dropped into the planned slot" % s.label)
+			_assert(str(drop.get("Work/State", "")) == "depositing_to_stack", "%s: the drop reports depositing_to_stack" % s.label)
+			_assert_idle_done(s, RTG_ID)
+			_assert(simulator._active_commands.is_empty(), "%s: every leg finished" % s.label)
+		_free_simulator(s.sim)
+
+
+## GD N4 (GD-1 prep §2.3): a stall skip that moves the counterpart publishes on
+## its live leg, which restarts its clock, and marks the HandoffId, so the
+## counterpart cannot also fire in this pass or one tick later, in either
+## switch state. Then the guard proper: a counterpart that names another CHE
+## (either direction) or a hand-off already closed makes the stall skip not
+## applicable, and today's §2.5 `failed` stays.
+func _test_stall_skip_counterpart_guard_gd_n4():
+	for off in [false, true]:
+		var s = _stall_setup("tt_drive_to_destination", {"switch_off": off})
+		var simulator = s.sim
+		var stall_ms = int(s.stall_s) * 1000
+		if not _stall_run_to_due(s):
+			_assert(false, "%s N4: reaches the due tick" % s.label)
+			_free_simulator(simulator)
+			continue
+		# The RTG's own clock one step from due (switch off it is counted in its
+		# open W4; switch on it is paused there), so only the reset keeps it quiet.
+		simulator._active_commands[RTG_ID]["stall_running_ms"] = stall_ms - 200 if off else stall_ms * 3
+		s["stuck_since"] = int(simulator._active_commands[TT_ID].stall_progress_at_ms)
+		_tick(simulator, 1)
+		s["due"] = int(simulator._clock.now_ms)
+		_assert_stall_skip(s)
+		var rtg: Dictionary = simulator._active_commands.get(RTG_ID, {})
+		_assert(int(rtg.get("stall_running_ms", -1)) == 0 and int(rtg.get("stall_progress_at_ms", -1)) == int(s.due), "%s N4: the skip results restarted the counterpart's clock" % s.label)
+		_tick(simulator, 2)
+		_assert(_synthetic(_results(simulator)).size() == 4 and simulator._skips_applied == 1, "%s N4: the counterpart does not fire in the same pass or the next tick" % s.label)
+		_run_until(simulator, func(): return simulator._active_commands.is_empty(), 2000)
+		var events = _events_of(_results(simulator), "RTG01")
+		_assert(not events.has("failed") and events.has("container_dropped") and simulator._skips_applied == 1, "%s N4: the RTG finishes normally (%s)" % [s.label, events])
+		_free_simulator(simulator)
+	# Counterpart named wrong, either side, at H1 (QC in W1) and H2 (RTG in W4).
+	for step in ["tt_drive_to_source", "tt_drive_to_destination"]:
+		for side in ["counterpart", "stuck"]:
+			var s = _stall_setup(step)
+			var simulator = s.sim
+			var other = QC_ID if step == "tt_drive_to_source" else RTG_ID
+			simulator._active_commands[other if side == "counterpart" else TT_ID]["counterpart_che_id"] = 999
+			s.label = "%s, %s names 999" % [s.label, side]
+			_stall_run_to_due(s)
+			_tick(simulator, 1)
+			_assert_stall_fallback(s, int(simulator._clock.now_ms))
+			_assert(simulator._active_commands.has(other) and _command_closed(simulator, other), "%s: the counterpart is left alone, its hand-off closed (one outcome per HandoffId)" % s.label)
+			_free_simulator(simulator)
+	# Hand-off already closed by a §2.5 W1 report (QC names 999, 30 s TT no-show):
+	# the TT's later empty-drive stall is not skipped.
+	var c = _stall_setup("tt_drive_to_source")
+	var sim_c = c.sim
+	sim_c._active_commands[QC_ID]["counterpart_che_id"] = 999
+	sim_c._active_commands[QC_ID]["tt_no_show_timeout_ms"] = 30000
+	c.label += ", hand-off closed"
+	_assert(_run_until(sim_c, func(): return not _timeout_results(_results(sim_c)).is_empty(), 600), "%s: W1 fallback report first" % c.label)
+	_assert(_command_closed(sim_c, TT_ID), "%s: H1 closed on the TT" % c.label)
+	_stall_run_to_due(c)
+	_tick(sim_c, 1)
+	_assert_stall_fallback(c, int(sim_c._clock.now_ms))
+	_free_simulator(sim_c)
+
+
+## D-056 §2 / GD-2: at most one skip per HandoffId per tick. Both legs of H2
+## stall in the same tick: the TT in its loaded drive (tt_drive_to_destination)
+## and the RTG still positioning (rtg_positioning). The TT goes first (sorted
+## CHE id) and its skip marks the HandoffId (`skipped`), so in that tick the RTG
+## is neither skipped nor failed. Its clock is still over the limit, so one tick
+## later it gets its own skip: a different SkippedStep, hence a different SkipId
+## (uuid5(Session/Id, HandoffId:SkippedStep)); never a second skip of the same
+## step and never `failed`.
+func _test_stall_skip_two_legs_same_handoff_one_tick():
+	for reversed in [false, true]:
+		var label = "Two stalls, one HandoffId%s" % (", reversed CHE order" if reversed else "")
+		var simulator = _new_chain_simulator(42, QC_LAT)
+		_assert(simulator.configure_leg_stall_timeout("60"), "%s: 60 s stall clock" % label)
+		var qc = _command(QC_ID, _qc_metrics())
+		var tt = _command(TT_ID, _tt_metrics())
+		var assign = _command(TT_ID, _assign_metrics())
+		var rtg = _command(RTG_ID, _rtg_skip_metrics())
+		_send(simulator, QC_ID, qc)
+		_send(simulator, TT_ID, tt)
+		_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 2000), "%s setup: H1 completes" % label)
+		simulator._default_speed_mps = 0.1
+		simulator._rtg_positioning_s = 900
+		_send(simulator, TT_ID, assign)
+		_send(simulator, RTG_ID, rtg)
+		_assert(_work_state(simulator, RTG_ID) == "gantry_to_bay" and _tt_phase(simulator) == "driving_to_destination", "%s setup: RTG positioning, TT driving" % label)
+		if reversed:
+			_reverse_iteration_order(simulator)
+		var stall_ms = 60000
+		_assert(_run_until(simulator, func(): return int(simulator._active_commands.get(TT_ID, {}).get("stall_running_ms", 0)) >= stall_ms - 100, 8000), "%s: the TT clock reaches the tick before the limit" % label)
+		# Put the RTG's clock on the same tick (its progress result came earlier).
+		simulator._active_commands[RTG_ID]["stall_running_ms"] = int(simulator._active_commands[TT_ID].stall_running_ms)
+		var skip_tt = HeadlessSimulator.skip_id_for(SESSION_ID, HANDOFF_ID_2, "tt_drive_to_destination")
+		var skip_rtg = HeadlessSimulator.skip_id_for(SESSION_ID, HANDOFF_ID_2, "rtg_positioning")
+		_assert(skip_tt != skip_rtg, "%s: the two steps have distinct SkipIds" % label)
+		_assert(skip_tt == SKIP_ID_H2_TT_DRIVE_TO_DESTINATION and skip_rtg == SKIP_ID_H2_RTG_POSITIONING, "%s: SkipIds are the uuid5 pins" % label)
+		var skips_before = simulator._skips_applied
+		var results_before = _results(simulator).size()
+		_tick(simulator, 1)
+		var due = int(simulator._clock.now_ms)
+		# Tick 1: exactly one skip (the TT's), the RTG untouched.
+		var first = _results(simulator).slice(results_before)
+		var first_syn = _synthetic(first)
+		_assert(simulator._skips_applied == skips_before + 1, "%s: one skip in the tick (%s)" % [label, simulator._skips_applied - skips_before])
+		_assert(not first_syn.is_empty() and first_syn.all(func(item): return str(item.m["Command/Result/SkipId"]) == skip_tt and str(item.m["Command/Result/SkippedStep"]) == "tt_drive_to_destination" and str(item.m["Command/Result/SkipWait"]) == "STALL"), "%s: every skip result of the tick is the TT's tt_drive_to_destination skip (%s)" % [label, first_syn.size()])
+		_assert(first.filter(func(item): return item.m.has("Command/Result/SkipId") and str(item.m["Command/Result/SkipId"]) == skip_rtg).is_empty(), "%s: no RTG skip result in the same tick" % label)
+		_assert(first.filter(func(item): return str(item.m["Command/Result/Event"]) == "failed").is_empty(), "%s: nothing failed in the tick" % label)
+		_assert(simulator._active_commands.has(RTG_ID) and _work_state(simulator, RTG_ID) == "gantry_to_bay" and not _command_closed(simulator, RTG_ID), "%s: the RTG is left alone: still positioning, hand-off open" % label)
+		_assert(_tt_phase(simulator) == "at_destination_waiting", "%s: the TT skip opened W3 (the RTG was not yet in W4)" % label)
+		_assert(int(simulator._active_commands[RTG_ID].stall_running_ms) >= stall_ms, "%s: the RTG clock is still over the limit" % label)
+		# Tick 2: the RTG's own skip, a different SkippedStep and SkipId.
+		var mid = _results(simulator).size()
+		_tick(simulator, 1)
+		var second = _results(simulator).slice(mid)
+		var second_syn = _synthetic(second)
+		_assert(simulator._skips_applied == skips_before + 2, "%s: the RTG skip follows one tick later (%s)" % [label, simulator._skips_applied - skips_before])
+		_assert(not second_syn.is_empty() and second_syn.all(func(item): return str(item.m["Command/Result/SkipId"]) == skip_rtg and str(item.m["Command/Result/SkippedStep"]) == "rtg_positioning" and str(item.m["Command/Result/SkippedCommandId"]) == str(rtg["Command/Id"]) and int(item.m["Sim/TimeMs"]) == due + 100), "%s: every result of tick 2 is the RTG's rtg_positioning skip, SkipId and command id" % label)
+		_assert(second.filter(func(item): return str(item.m["Command/Result/Event"]) == "failed").is_empty(), "%s: nothing failed in tick 2" % label)
+		# Whole run: one skip per step, SkipIds do not repeat across steps, state ends consistent.
+		_assert(_run_until(simulator, func(): return simulator._active_commands.is_empty(), 4000), "%s: every leg finishes" % label)
+		var all_syn = _synthetic(_results(simulator)).filter(func(item): return str(item.m["Command/Result/SkipWait"]) == "STALL" and str(item.m["Command/Result/SkipId"]) in [skip_tt, skip_rtg])
+		var steps_by_id := {}
+		for item in all_syn:
+			var sid = str(item.m["Command/Result/SkipId"])
+			if not steps_by_id.has(sid):
+				steps_by_id[sid] = {}
+			steps_by_id[sid][str(item.m["Command/Result/SkippedStep"])] = true
+		_assert(steps_by_id.size() == 2 and steps_by_id[skip_tt].keys() == ["tt_drive_to_destination"] and steps_by_id[skip_rtg].keys() == ["rtg_positioning"], "%s: each SkipId maps to exactly one SkippedStep (%s)" % [label, steps_by_id])
+		_assert(simulator._skips_applied == skips_before + 2, "%s: no further skip (%s)" % [label, simulator._skips_applied - skips_before])
+		var rtg_events = _events_of(_results(simulator), "RTG01")
+		var tt_events = _events_of(_results(simulator), "TT01")
+		_assert(not rtg_events.has("failed") and not tt_events.has("failed") and not rtg_events.has("handoff_timed_out") and not tt_events.has("handoff_timed_out"), "%s: no failed, no handoff_timed_out (%s, %s)" % [label, rtg_events, tt_events])
+		_assert(rtg_events.count("handoff_completed") == 1 and tt_events.count("handoff_completed") == 2 and rtg_events.has("container_dropped"), "%s: each hand-off completed once (%s, %s)" % [label, rtg_events, tt_events])
+		for che_id in [TT_ID, RTG_ID]:
+			_assert(bool(simulator._ches[che_id].is_available) and not bool(simulator._ches[che_id].is_dispatched), "%s: CHE %s idle, in service at the end" % [label, che_id])
+		_free_simulator(simulator)
+
+
+func _command_closed(simulator, che_id: int) -> bool:
+	return simulator._command_handoff_closed(simulator._active_commands.get(che_id, {}))
+
+
+## §2.5: the stalled leg gets today's outputs exactly: `failed` /
+## SIMULATOR_FAILURE "no progress on <CHE> within N s", Work/State idle,
+## Carrying/ContainerVisitId 0, leg erased, CHE free; nothing Synthetic.
+func _assert_stall_fallback(s: Dictionary, at_ms: int):
+	var simulator = s.sim
+	var results = _results(simulator)
+	var failed = _find(results, str(s.device), "failed")
+	_assert(str(failed.get("Command/Result/Reason", "")) == "SIMULATOR_FAILURE" and int(failed.get("Sim/TimeMs", -1)) == at_ms, "%s: today's stall failed at the due tick" % s.label)
+	_assert(str(failed.get("Command/Result/Detail", "")) == "no progress on %s within %s s" % [s.device, s.stall_s], "%s: today's detail" % s.label)
+	_assert(str(failed.get("Work/State", "")) == "idle" and int(failed.get("Carrying/ContainerVisitId", -1)) == 0, "%s: today's wire, box cleared (OT-4)" % s.label)
+	_assert(not simulator._active_commands.has(int(s.stuck)) and bool(simulator._ches[int(s.stuck)].is_available), "%s: the leg ends, CHE free" % s.label)
+	_assert(_synthetic(results).is_empty() and simulator._skips_applied == 0, "%s: nothing Synthetic" % s.label)
+
+
+## The manual-dispatch gap raises nothing (§2.2 row 2): a loaded-drive stall
+## before the H2 assign snaps the TT to the block lane on H1 (SkipId
+## H1:tt_drive_to_destination); the TT then waits on OES, paused, for
+## 10 x LegStallTimeoutS without any result, in both switch states; the late
+## dispatch #2 completes H2 normally (no skip metric).
+func _test_stall_skip_manual_dispatch_gap_raises_nothing():
+	for off in [false, true]:
+		var simulator = _new_chain_simulator(42, QC_LAT)
+		var label = "Manual-dispatch gap, switch %s" % ("off" if off else "on")
+		_assert(simulator.configure_leg_stall_timeout("60"), "%s: 60 s stall clock" % label)
+		if off:
+			simulator.configure_no_show_timeout_enabled("false")
+		var qc = _command(QC_ID, _qc_metrics())
+		var tt = _command(TT_ID, _tt_metrics())
+		_send(simulator, QC_ID, qc)
+		_send(simulator, TT_ID, tt)
+		_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 2000), "%s: H1 completes" % label)
+		simulator._default_speed_mps = 0.1
+		var s := {"sim": simulator, "label": label, "step": "tt_drive_to_destination", "stall_s": 60, "session": SESSION_ID,
+			"stuck": TT_ID, "device": "TT01", "handoff": HANDOFF_ID, "skip_id": SKIP_ID_H1_TT_DRIVE_TO_DESTINATION,
+			"skipped_command": str(tt["Command/Id"]), "expected": [["TT01", "arrived_at_destination", str(tt["Command/Id"])]]}
+		if not _stall_fire(s):
+			_free_simulator(simulator)
+			continue
+		_assert_stall_skip(s)
+		var command: Dictionary = simulator._active_commands[TT_ID]
+		_assert(str(command.tt_phase) == "at_destination_waiting" and not command.has("handoff_wait_since_ms"), "%s: at the block lane, no wait opened before the assign" % label)
+		_assert_box_on(s, TT_ID)
+		var count = _results(simulator).size()
+		_tick(simulator, 6000)
+		_assert(_results(simulator).size() == count, "%s: 600 s in the gap raise nothing (%s new results)" % [label, _results(simulator).size() - count])
+		_assert(int(simulator._active_commands[TT_ID].stall_running_ms) == 0 and simulator._skips_applied == 1, "%s: the clock stays paused, no second skip" % label)
+		simulator._default_speed_mps = 4.0
+		_send(simulator, TT_ID, _command(TT_ID, _assign_metrics()))
+		_send(simulator, RTG_ID, _command(RTG_ID, _rtg_metrics()))
+		_assert(_run_until(simulator, func(): return simulator._active_commands.is_empty(), 3000), "%s: dispatch #2 completes H2" % label)
+		var later = _results(simulator).slice(count)
+		_assert(not later.any(func(item): return _has_skip_metric(item.m)) and _find(later, "TT01", "waiting_for_handoff").size() > 0, "%s: H2 is a normal hand-off (W3 opens with waiting_for_handoff on the assign)" % label)
+		_free_simulator(simulator)
+
+
+## §2.5 pins for stalls: a stall outside the five phases (a TT leg without a
+## hand-off phase, with or without a HandoffId) and a stall in a session whose
+## id is not a uuid (E11) keep today's `failed` and clear the box.
+func _test_stall_skip_not_applicable_keeps_failed():
+	for variant in ["no_handoff", "no_source"]:
+		var simulator = _new_simulator(5, QC_LAT - 0.0036)
+		_assert(simulator.configure_leg_stall_timeout("60"), "Legacy stall: 60 s clock")
+		simulator._default_speed_mps = 0.1
+		var metrics = _tt_metrics()
+		metrics.erase("Command/SourceLatitude")
+		metrics.erase("Command/SourceLongitude")
+		if variant == "no_handoff":
+			metrics.erase("Command/HandoffId")
+		var tt = _command(TT_ID, metrics)
+		_send(simulator, TT_ID, tt)
+		_assert(_tt_phase(simulator) == "", "Legacy %s: no hand-off phase" % variant)
+		var s := {"sim": simulator, "label": "Legacy straight move (%s)" % variant, "stuck": TT_ID, "device": "TT01", "stall_s": 60}
+		var stall_ms = 60000
+		_run_until(simulator, func(): return int(simulator._active_commands.get(TT_ID, {}).get("stall_running_ms", 0)) >= stall_ms - 100, 8000)
+		_tick(simulator, 1)
+		_assert_stall_fallback(s, int(simulator._clock.now_ms))
+		_free_simulator(simulator)
+	for step in STALL_STEPS:
+		var s = _stall_setup(step)
+		s.sim._session_id = "site-a-run-1"
+		s.label += ", non-uuid session"
+		_stall_run_to_due(s)
+		_tick(s.sim, 1)
+		_assert_stall_fallback(s, int(s.sim._clock.now_ms))
+		_free_simulator(s.sim)
+
+
+## D-016: the same seed gives the same stall tick, SkipId, results and ids on
+## a rerun and with the CHE iteration order reversed, for all five phases.
+func _test_stall_skip_determinism_same_seed_and_order():
+	for step in STALL_STEPS:
+		var digests: Array = []
+		for run in [{}, {}, {"reversed": true}]:
+			_command_counter = 950
+			var s = _stall_setup(step, run)
+			_stall_fire(s)
+			digests.append(_skip_digest(s.sim))
+			_free_simulator(s.sim)
+		_assert(not digests[0].is_empty() and digests[0] == digests[1], "Stall determinism %s: same seed, same skip" % step)
+		_assert(digests[0] == digests[2], "Stall determinism %s: CHE order does not matter" % step)
+
+
+## §2.4 (GD S4), crash before the write: restoring the pre-stall checkpoint and
+## running the due tick re-runs the stall skip with the same Result/Ids,
+## SkipId and order.
+func _test_stall_skip_restart_before_checkpoint_replays_identically():
+	var s = _stall_setup("tt_drive_to_source")
+	var simulator = s.sim
+	_stall_run_to_due(s)
+	simulator._save_runtime_state()
+	var before = FileAccess.get_file_as_bytes("user://simulation_runtime_state.json")
+	_tick(simulator, 1)
+	var original = _skip_digest(simulator)
+	_assert(original.size() == 4, "Stall restart: the skip ran in the due tick")
+	_free_simulator(simulator)
+	var restarted = _new_simulator(13, QC_LAT - 0.0036)
+	var file = FileAccess.open("user://simulation_runtime_state.json", FileAccess.WRITE)
+	file.store_buffer(before)
+	file.close()
+	restarted._default_speed_mps = 0.1
+	restarted.configure_leg_stall_timeout("60")
+	restarted._load_runtime_state()
+	restarted._restore_runtime_state()
+	_tick(restarted, 1)
+	_assert(_skip_digest(restarted) == original, "Stall restart: identical skip after the restart")
+	_free_simulator(restarted)
