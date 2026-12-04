@@ -2,6 +2,7 @@ from django.db import models
 from django.core.validators import MaxValueValidator, MinValueValidator, RegexValidator
 from django.db.models import Q
 from django.db.models.signals import post_save
+from django.utils import timezone as django_timezone
 from django.core.exceptions import ValidationError
 from datetime import timedelta, timezone
 from decimal import Decimal, ROUND_CEILING
@@ -263,6 +264,51 @@ class ContainerVisit(models.Model):
         help_text='Yard dwell start (first drop by a CHE), simulation time. Set once.',
     )
     last_updated = models.DateTimeField(auto_now=True)
+    # POL-7 / D-099: when the container left the terminal. Stamped by save() on the change
+    # into Departed or Completed (not last_updated, which moves on every save); cleared when the
+    # visit goes back to any other status. See DEPARTED_STATUSES.
+    departed_at = models.DateTimeField(
+        null=True, blank=True,
+        help_text='Set when the status becomes Departed or Completed; blank otherwise.',
+    )
+
+    # D-100: the statuses that count as having left the terminal.
+    DEPARTED_STATUSES = (DEPARTED, COMPLETED)
+
+    class Meta:
+        indexes = [
+            # POL-7 inventory: per terminal, per status group, newest departure first.
+            models.Index(fields=['location', 'status', 'departed_at'], name='cv_loc_status_departed_idx'),
+        ]
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        if update_fields is None or 'status' in update_fields:
+            self._stamp_departed_at()
+            if update_fields is not None and 'departed_at' not in update_fields:
+                kwargs['update_fields'] = [*update_fields, 'departed_at']
+        super().save(*args, **kwargs)
+
+    def _stamp_departed_at(self):
+        """POL-7: keep ``departed_at`` in step with ``status``.
+
+        Departed/Completed: stamp now on the change into the group; a re-save, or
+        Departed -> Completed, keeps the stored time (it never drifts like
+        ``last_updated``), and a time set explicitly by the caller is kept. Any
+        other status: clear it, so a later return to Departed stamps afresh.
+        """
+        if self.status not in self.DEPARTED_STATUSES:
+            self.departed_at = None
+            return
+        if self.departed_at is not None:
+            return
+        stored = None
+        if not self._state.adding and self.pk is not None:
+            stored = type(self).objects.filter(pk=self.pk).values_list('status', 'departed_at').first()
+        if stored is not None and stored[0] in self.DEPARTED_STATUSES and stored[1] is not None:
+            self.departed_at = stored[1]
+        else:
+            self.departed_at = django_timezone.now()
 
     def get_status_display(self):
         # D-032: display-label only. The stored enum value stays Preadvised
@@ -336,6 +382,12 @@ class Location(models.Model):
         default='UTC',
         validators=[validate_iana_timezone],
         help_text='IANA timezone used for local terminal operations',
+    )
+    # D-099: how many days back the Inventory view's Departed tab reaches. A per-terminal setting.
+    departed_window_days = models.PositiveIntegerField(
+        default=10,
+        validators=[MinValueValidator(1), MaxValueValidator(3650)],
+        help_text='Inventory view: the Departed tab shows containers that left in the last N days (1-3650).',
     )
 
     def __str__(self):

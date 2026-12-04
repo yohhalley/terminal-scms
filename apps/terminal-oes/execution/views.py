@@ -47,6 +47,8 @@ from .services.dispatch import (
     order_has_live_leg,
 )
 from .services.live_equipment import (
+    action_details_for,
+    action_summary_for,
     build_live_equipment_payload,
     current_action_for,
     if_none_match,
@@ -106,6 +108,7 @@ def equipment_console(request):
     equipment = list(equipment_queryset)
     for item in equipment:
         item.current_action = current_action_for(item)
+        item.action_summary = action_summary_for(item.current_action)
     if selected is not None:
         selected = next(
             (item for item in equipment if item.pk == selected.pk),
@@ -113,9 +116,16 @@ def equipment_console(request):
         )
         if not hasattr(selected, "current_action"):
             selected.current_action = current_action_for(selected)
+            selected.action_summary = action_summary_for(selected.current_action)
         selected_current_action = selected.current_action
+        selected_action_summary = selected.action_summary
+        selected_action_details = action_details_for(
+            selected_current_action, selected.site,
+        )
     else:
         selected_current_action = None
+        selected_action_summary = action_summary_for(None)
+        selected_action_details = []
     map_data = [
         {
             "id": item.pk,
@@ -133,6 +143,10 @@ def equipment_console(request):
                 or item.last_seen_at < stale_before
             ),
             "current_action": item.current_action,
+            "action_tag": item.action_summary["tag"],
+            "action_category": (
+                item.action_summary["category"] if item.action_summary["tag"] else ""
+            ),
         }
         for item in equipment
         if item.latitude is not None and item.longitude is not None
@@ -149,6 +163,8 @@ def equipment_console(request):
         "site_id": site_id,
         "site_options": site_options,
         "selected_current_action": selected_current_action,
+        "selected_action_summary": selected_action_summary,
+        "selected_action_details": selected_action_details,
     })
 
 

@@ -78,7 +78,8 @@ holding, picking, dropping), restarts on every progress result, and is
 
 After `LegStallTimeoutS` of running sim time the leg is reported as `failed`,
 reason `SIMULATOR_FAILURE`, detail `no progress on <CHE> within N s`. The CHE
-is then idle and free, because OES treats `failed` as terminal.
+is then idle and free, because OES treats `failed` as terminal. (Under
+`tcl-002.5` this is the §2.5 fallback only; see GD-2 below.)
 
 Under `tcl-002.5` (D-056, contract in CT-1; Godot behaviour in GD-1/GD-2), a
 stuck wait or a stall in a motion/work phase is skipped instead: the box is
@@ -117,8 +118,35 @@ and the session id is a uuid (E11); otherwise today's outputs stay
 checkpoint: all results are journaled in one write before any goes on the
 wire, then the CHE states follow. One skip per HandoffId per tick; the
 switch-off waits are checked before motion/work stalls (sorted HandoffIds,
-giver first, then sorted CHE ids). **GD-2** turns the motion/work stall
-`failed` into the stall skip (`SkipWait` `STALL`, the five phases).
+giver first, then sorted CHE ids).
+
+**GD-2 (done): stall skips in the five motion/work phases** (v0.3 §2.2).
+When a leg's stall clock reaches `LegStallTimeoutS` in a motion or work
+phase and the skip applies, the stuck machine finishes its step in that
+tick and keeps the box; Godot sends no `failed` and clears nothing. Every
+result is `Synthetic=true` with `SkipWait` `STALL`, `SkipDetail`
+`no progress on <CHE> within <LegStallTimeoutS> s`, `SkippedCommandId` the
+stuck leg and `StuckSinceMs` its last progress (`stall_progress_at_ms`, §2.6):
+
+| Phase (`SkippedStep`) | Skip | Then |
+| --- | --- | --- |
+| TT empty drive (`tt_drive_to_source`) | snap to the QC lane, `arrived_at_source` (no `waiting_for_handoff`) | a QC already in W1 hands over in the same tick; else W2 opens (fresh clock) |
+| QC discharge cycle (`qc_cycle`) | the cycle ends | hand-off to a TT at the lane in the same tick; else W1 opens (`waiting_for_handoff`) |
+| RTG positioning (`rtg_positioning`) | positioning ends | pick from a TT at the lane (TT giver on the assign id, TT `completed`, RTG receiver); else W4 opens at ready-to-pick |
+| TT loaded drive (`tt_drive_to_destination`) | snap to the block lane, `arrived_at_destination` (no `waiting_for_handoff`) | an RTG already in W4 picks in the same tick; else W3 opens; before the H2 assign the TT waits in the manual-dispatch gap (paused, raises nothing; SkipId on H1) |
+| RTG post-pick cycle and set-down (`rtg_drop`) | `container_dropped` (planned slot), `completed` | RTG in service |
+
+The stall skip applies when the leg holds an open HandoffId, is in one of
+those phases (Source lat/lon present for the empty drive), the session id is
+a uuid (E11), and the counterpart guard passes: a command holding the
+opposite side of the HandoffId must have its hand-off open and match the
+counterpart names in both directions (the pairing gates with
+`ignore_phase`). Otherwise (§2.5) today's `failed` / `SIMULATOR_FAILURE`
+stays exactly, `Carrying/ContainerVisitId = 0`, CHE idle (also for a legacy
+straight TT move without a hand-off phase). GD N4: a skip that moves the
+counterpart publishes on the counterpart's live leg or assign id, which
+restarts its stall clock, and marks the HandoffId for the tick, so the
+counterpart cannot fire in the same pass.
 
 The retired `SIMULATOR_RTG_NO_SHOW_TIMEOUT_ENABLED` only triggers a deprecation
 warning (louder when it is off); it is no longer allowlisted.
@@ -169,7 +197,7 @@ that break the margin are logged as warnings and are not rejected.
 * D-056 skip-step: the UNS contract, schemas and goldens for `tcl-002.5`
   (result metrics, `step_skipped`, F2 fields, `Sim/FaultInject`, E6–E8)
   land in CT-1. Godot applies the W1–W4 skips since GD-1
-  (`CONTRACT_VERSION` `tcl-002.5`) and the stall skips in GD-2. OES and MiniTOS apply
+  (`CONTRACT_VERSION` `tcl-002.5`) and the five stall skips since GD-2. OES and MiniTOS apply
   the results in BE-0/BE-1/BE-2 (separate PRs). Until those land, the
   002.4 `handoff_timed_out` / stall `failed` path above is unchanged.
 

@@ -273,8 +273,10 @@ flat query count, the pages' live URL, status element and script, and the
 ignores CSRF token values and copies the fresh token into unchanged rows, busy
 rows (focus or pressed pointer) left alone, reorders deferred while a row is
 busy, "Connection lost" on network errors, non-2xx, redirects and non-live
-responses and its recovery, pausing while the tab is hidden, and stopping on
-submit.
+responses and its recovery, pausing while the tab is hidden, stopping on
+submit, and `applyFields` leaving each time field's own nested timezone label
+intact when DST offsets differ (copied as `innerHTML`, so a newly filled time
+keeps its `span.zone`).
 D-077 (`D077DecisionTests`, `D077SeedWeightTests`) covers terminal local time
 with the zone on every displayed time, the single-string container number, the
 6-character BBRRTT slot display (3-digit bay above 99; stored code unchanged),
@@ -282,6 +284,15 @@ with the zone on every displayed time, the single-string container number, the
 top tier first, then the row nearest the quay per D-079 with the `QUAY_SIDE`
 default), the 48 h lead counted from ETA, the ISO 6346 check-digit warning on S2 and in the
 admin (entry saves with a warning, never rejects), and the seeded FCL weights.
+POL-5 (`test_pol5_berth_plan.py`, `static/berth_plan_helpers.test.js`) covers the
+berth plan opening on the week of the earliest visit not yet Departed (the
+seeded-like V001 on 25 Oct 2026 00:00 UTC with a 3-minute ETD and bollards 3–8
+on BERTH-01, Complete still counts, Departed and empty plans fall back to
+today, `?start=` / `?visit=` override the default week, the terminal zone and
+the UTC fallback), the "Go to visit" list (berth, time, Departed mark), and
+the client helpers that pick that week and grow a 3-minute visit block to a
+readable height while leaving multi-hour visits to scale and keeping the real
+ETA/ETD in the tooltip.
 POL-8 (`test_pol8_nav_time_labels.py`) covers the one demo header on the
 terminal browser, vessel visit panel, discharge list and berth plan (item
 order, the active page, the muted Inventory placeholder until POL-7, muted

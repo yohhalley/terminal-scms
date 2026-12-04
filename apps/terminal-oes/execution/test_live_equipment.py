@@ -24,6 +24,7 @@ from .models import (
     SiteProjection,
 )
 from .services.dispatch import dispatch_next_operation
+from .services.live_equipment import action_details_for, action_summary_for
 from .test_handoffs import CONTAINER, HandoffTestBase, TT_TYPE
 
 
@@ -728,6 +729,7 @@ class LiveEquipmentWordingTests(HandoffTestBase):
 CONSOLE_CONTEXT_KEYS = (
     "equipment", "selected", "form", "map_data", "stale_before",
     "site_id", "site_options", "selected_current_action",
+    "selected_action_summary", "selected_action_details",
 )
 
 
@@ -761,15 +763,34 @@ class EquipmentConsoleCurrentActionTests(HandoffTestBase):
         selected_action = response.context["selected_current_action"]
         if selected is None:
             self.assertIsNone(selected_action)
+            self.assertEqual(response.context["selected_action_summary"], action_summary_for(None))
+            self.assertEqual(response.context["selected_action_details"], [])
         else:
             self.assertEqual(selected_action, selected.current_action)
             self.assertEqual(selected_action, live_actions[selected.pk])
-        map_by_id = {entry["id"]: entry["current_action"] for entry in response.context["map_data"]}
+            self.assertEqual(
+                response.context["selected_action_summary"],
+                action_summary_for(selected.current_action),
+            )
+            self.assertEqual(
+                response.context["selected_action_details"],
+                action_details_for(selected.current_action, selected.site),
+            )
+        map_by_id = {entry["id"]: entry for entry in response.context["map_data"]}
         for item in equipment:
+            summary = item.action_summary
+            self.assertEqual(summary, action_summary_for(item.current_action), item.name)
             if item.latitude is None or item.longitude is None:
                 self.assertNotIn(item.pk, map_by_id)
             else:
-                self.assertEqual(map_by_id[item.pk], live_actions[item.pk], item.name)
+                entry = map_by_id[item.pk]
+                self.assertEqual(entry["current_action"], live_actions[item.pk], item.name)
+                self.assertEqual(entry["action_tag"], summary["tag"], item.name)
+                self.assertEqual(
+                    entry["action_category"],
+                    summary["category"] if summary["tag"] else "",
+                    item.name,
+                )
 
     def test_console_context_matches_live_json_when_idle(self):
         response = self.console()
@@ -843,7 +864,37 @@ class EquipmentConsoleCurrentActionTests(HandoffTestBase):
         self.assertGreaterEqual(len(active), 10)
         self.assertEqual(len(grown_ctx.captured_queries), baseline)
 
+    def test_console_html_shows_assigned_action_after_dispatch(self):
+        dispatch_next_operation(self.order.pk)
+        tt = self.chosen_tt()
+        response = self.console(equipment=tt.pk)
+        html = response.content.decode()
+        action = response.context["selected_current_action"]
+        summary = response.context["selected_action_summary"]
+        self.assertTrue(summary["tag"])
+        self.assertIn(
+            f'<span class="action-tag action-{summary["category"]}" data-role="action-tag-detail" title="{summary["summary"]}">{summary["tag"]}</span>',
+            html,
+        )
+        self.assertIn(
+            f'<p class="action-summary" data-role="action-summary">{summary["summary"]}</p>',
+            html,
+        )
+        self.assertNotIn("Loading current action…", html)
+        self.assertNotIn("Running", html[html.index('data-role="current-action"'):html.index('data-role="live-facts"')])
+        if action["tag"] == "Waiting":
+            self.assertIn("action-wait", html)
+        details = response.context["selected_action_details"]
+        if details:
+            self.assertIn('data-role="action-details">', html)
+            for entry in details:
+                self.assertIn(f"<dt>{entry['label']}</dt>", html)
+                self.assertIn(f"<dd>{entry['value']}</dd>", html)
+        else:
+            self.assertRegex(html, r'<dl class="action-details" data-role="action-details" hidden>')
+
     def _add_assigned_truck(self, che_id, name, order_id):
+
         che = self.che(che_id, name, TT_TYPE, "TT")
         order = ExecutionOrder.objects.create(
             tos_order_id=order_id, site=self.site, released_at=timezone.now(),

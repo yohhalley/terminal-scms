@@ -174,6 +174,10 @@ def ingest_released_order(topic, payload):
                     "processed_at": timezone.now(),
                 },
             )
+            # POL-13: with auto mode on, dispatch the new order after commit.
+            from execution.services.auto_dispatch import schedule_auto_dispatch
+
+            schedule_auto_dispatch(site.pk)
             return order
     except Exception as exc:
         _record_failure(event_id, topic, payload, exc)
