@@ -742,7 +742,12 @@ class WorkQueueSerializer(serializers.ModelSerializer):
     
     class Meta:
         model = WorkQueue
-        fields = ['name', 'is_active', 'description', 'current_user','orders']
+        fields = [
+            'name', 'is_active', 'description', 'current_user', 'orders',
+            # D-098 (POL-11): read-only here; the link is set in the admin or the seed.
+            'crane', 'carrier_visit',
+        ]
+        read_only_fields = ['crane', 'carrier_visit']
 
 class UserSerializer(serializers.ModelSerializer):
     work_queue = serializers.PrimaryKeyRelatedField(many=False, queryset=WorkQueue.objects.all())
