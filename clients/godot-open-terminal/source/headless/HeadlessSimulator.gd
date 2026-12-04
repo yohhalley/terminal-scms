@@ -106,7 +106,7 @@ const RUNTIME_STATE_PATH = "user://simulation_runtime_state.json"
 ## with the 002.4 `failed`, which 002.5 OES keeps handling until BE-4.
 const CONTRACT_VERSION := "tcl-002.5"
 ## D-056 GD-3: NBIRTH Sim/FaultInject (String, empty when unset, test-only) is
-## optional and does not bump the version (tcl-002.5 belongs to GD-1).
+## optional and does not bump the version (tcl-002.5 is already on main from #105).
 ## D-056 skip-step (CT-1 pin, N10): closed lists, copied from
 ## contracts/sparkplug/tcl-002.5-skip.json. SkipWait is informational and is
 ## not part of SkipId (E6). GD-1 emits W1 to W4; STALL is GD-2.

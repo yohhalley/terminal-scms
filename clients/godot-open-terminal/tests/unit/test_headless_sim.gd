@@ -166,6 +166,7 @@ func _initialize():
 	_test_fault_inject_freeze_rtg_w3()
 	_test_fault_inject_frozen_che_is_skipped_w1_to_w4()
 	_test_fault_inject_frozen_che_skip_is_not_applicable_keeps_no_show()
+	_test_fault_inject_normal_pairing_excludes_frozen_che()
 	_cleanup_state_file()
 	if not _failed:
 		print("Headless simulation checks passed")
@@ -2737,6 +2738,100 @@ func _test_fault_inject_frozen_che_skip_is_not_applicable_keeps_no_show():
 	_assert(reports.size() >= 2 and reports[0].device == "QC01" and int(reports[0].m["Sim/TimeMs"]) == int(s.due), "The QC reports handoff_timed_out at the no-show time and repeats (D-059)")
 	_assert(_events_of(results, "TT01") == ["acknowledged", "started"], "The frozen TT stays where it was")
 	_free_simulator(simulator)
+
+
+## D-056 GD-3 / S-1 (QA, 4 Dec): normal pairing, outside a skip batch, must
+## still exclude a frozen CHE (Tech Lead: freeze stops the CHE's own progress;
+## only a skip may complete it). Covers both lookup helpers: QC
+## `_ready_counterpart_for` and RTG `_ready_tt_for_rtg`. The counterpart (the
+## TT) is already at the lane and then frozen, so the crane's own cycle ending
+## is the thing that would hand off if the exclusion were dropped. A control
+## without the freeze completes the transfer in the same window. No-show clocks
+## are left at 300 s so a skip cannot fire here.
+func _test_fault_inject_normal_pairing_excludes_frozen_che():
+	# QC lookup: TT is already at_source_waiting when it freezes; the QC hold
+	# then ends. Neither side hands off; the QC enters waiting_for_tt.
+	_command_counter = 900
+	var simulator = _new_simulator(7, QC_LAT)
+	simulator.configure_timing_profile("fast")
+	_assert(simulator.configure_qc_wait("hold", "20", "20"), "QC hold 20 s")
+	simulator.configure_tt_no_show_timeout("300")
+	simulator.configure_qc_no_show_timeout("300")
+	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
+	_send(simulator, TT_ID, _command(TT_ID, _tt_metrics()))
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_source_waiting", 50), "QC path: TT at the QC lane")
+	_assert(_work_state(simulator, QC_ID) == "holding", "QC path: QC still holding when the TT arrives")
+	_assert(simulator.configure_fault_inject("freeze:TT01") and simulator._fault_frozen(TT_ID), "QC path: TT frozen at the lane")
+	_assert(simulator._ready_counterpart_for(QC_ID, simulator._active_commands[QC_ID], false) == 0, "QC lookup (normal pairing) does not see the frozen TT")
+	_assert(simulator._ready_counterpart_for(QC_ID, simulator._active_commands[QC_ID], true) == TT_ID, "QC skip-applicability lookup still sees the frozen TT")
+	var hold_end = int(simulator._active_commands[QC_ID].wait_until_ms)
+	_tick(simulator, maxi(1, int((hold_end + 2000 - int(simulator._clock.now_ms)) / simulator._clock.step_ms)))
+	var results = _results(simulator)
+	_assert(_find(results, "QC01", "handoff_completed").is_empty() and _find(results, "TT01", "handoff_completed").is_empty(), "QC path: no transfer to the frozen TT")
+	_assert(_tt_phase(simulator) == "at_source_waiting" and _work_state(simulator, QC_ID) == "waiting_for_tt", "QC path: TT stays at the lane, QC enters waiting_for_tt")
+	_assert(simulator._skips_applied == 0 and _synthetic(results).is_empty(), "QC path: no skip in this window")
+	_assert(simulator._fault_frozen(TT_ID), "QC path: still frozen after the hold")
+	_assert(simulator._active_commands.has(QC_ID) and simulator._ready_counterpart_for(QC_ID, simulator._active_commands[QC_ID], false) == 0, "QC path: still excluded after the hold")
+	_free_simulator(simulator)
+	# Control: the same setup without the freeze hands off when the hold ends.
+	_command_counter = 900
+	var control = _new_simulator(7, QC_LAT)
+	control.configure_timing_profile("fast")
+	_assert(control.configure_qc_wait("hold", "20", "20"), "QC control: 20 s hold")
+	control.configure_tt_no_show_timeout("300")
+	control.configure_qc_no_show_timeout("300")
+	_send(control, QC_ID, _command(QC_ID, _qc_metrics()))
+	_send(control, TT_ID, _command(TT_ID, _tt_metrics()))
+	_assert(_run_until(control, func(): return not _find(_results(control), "QC01", "handoff_completed").is_empty(), 400), "QC control: the hand-off completes when the hold ends")
+	_assert(control._skips_applied == 0 and _tt_phase(control) == "driving_to_destination", "QC control: no skip, TT has the box")
+	_free_simulator(control)
+
+	# RTG lookup: TT is already at_destination_waiting when it freezes; the RTG
+	# then finishes positioning. It must open W4, not pick from the frozen TT.
+	_command_counter = 910
+	simulator = _new_chain_simulator(42, QC_LAT)
+	simulator.configure_timing_profile("fast")
+	simulator._rtg_positioning_s = 120
+	simulator.configure_tt_no_show_timeout("300")
+	simulator.configure_rtg_no_show_timeout("300")
+	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
+	_send(simulator, TT_ID, _command(TT_ID, _tt_metrics()))
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 3000), "RTG path: H1 completes")
+	_send(simulator, TT_ID, _command(TT_ID, _assign_metrics()))
+	_send(simulator, RTG_ID, _command(RTG_ID, _rtg_skip_metrics()))
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_destination_waiting", 2000), "RTG path: TT at the block lane")
+	_assert(_work_state(simulator, RTG_ID) == "gantry_to_bay", "RTG path: RTG still positioning")
+	_assert(simulator.configure_fault_inject("freeze:TT01") and simulator._fault_frozen(TT_ID), "RTG path: TT frozen at the lane")
+	_assert(simulator._ready_tt_for_rtg(RTG_ID, simulator._active_commands[RTG_ID], false) == 0, "RTG lookup (normal pairing) does not see the frozen TT")
+	_assert(simulator._ready_tt_for_rtg(RTG_ID, simulator._active_commands[RTG_ID], true) == TT_ID, "RTG skip-applicability lookup still sees the frozen TT")
+	var positioned_at = int(simulator._active_commands[RTG_ID].positioned_at_ms)
+	_tick(simulator, maxi(1, int((positioned_at + 2000 - int(simulator._clock.now_ms)) / simulator._clock.step_ms)))
+	results = _results(simulator)
+	var h2 = results.filter(func(item): return str(item.m.get("Command/Result/HandoffId", "")) == HANDOFF_ID_2)
+	_assert(_find(h2, "RTG01", "handoff_completed").is_empty() and _find(h2, "TT01", "handoff_completed").is_empty() and _find(results, "TT01", "completed").is_empty(), "RTG path: no H2 transfer from the frozen TT")
+	_assert(_tt_phase(simulator) == "at_destination_waiting" and _work_state(simulator, RTG_ID) == "waiting_for_tt", "RTG path: TT stays at the lane, RTG opens W4")
+	_assert(simulator._skips_applied == 0 and _synthetic(results).is_empty(), "RTG path: no skip in this window")
+	_assert(simulator._fault_frozen(TT_ID), "RTG path: still frozen after positioning")
+	_assert(simulator._active_commands.has(RTG_ID) and simulator._ready_tt_for_rtg(RTG_ID, simulator._active_commands[RTG_ID], false) == 0, "RTG path: still excluded after positioning")
+	_free_simulator(simulator)
+	# Control: the same setup without the freeze picks when positioning ends.
+	_command_counter = 910
+	control = _new_chain_simulator(42, QC_LAT)
+	control.configure_timing_profile("fast")
+	control._rtg_positioning_s = 120
+	control.configure_tt_no_show_timeout("300")
+	control.configure_rtg_no_show_timeout("300")
+	_send(control, QC_ID, _command(QC_ID, _qc_metrics()))
+	_send(control, TT_ID, _command(TT_ID, _tt_metrics()))
+	_assert(_run_until(control, func(): return _tt_phase(control) == "driving_to_destination", 3000), "RTG control: H1 completes")
+	_send(control, TT_ID, _command(TT_ID, _assign_metrics()))
+	_send(control, RTG_ID, _command(RTG_ID, _rtg_skip_metrics()))
+	_assert(_run_until(control, func(): return _tt_phase(control) == "at_destination_waiting", 2000), "RTG control: TT at the block lane")
+	var control_at = int(control._active_commands[RTG_ID].positioned_at_ms)
+	_tick(control, maxi(1, int((control_at + 2000 - int(control._clock.now_ms)) / control._clock.step_ms)))
+	_assert(not _find(_results(control), "RTG01", "handoff_completed").is_empty() and not _find(_results(control), "TT01", "completed").is_empty(), "RTG control: the pick happens when positioning ends")
+	_assert(control._skips_applied == 0 and _work_state(control, RTG_ID) == "holding", "RTG control: no skip, RTG holds the box")
+	_free_simulator(control)
 
 
 func _assert(condition: bool, message: String):

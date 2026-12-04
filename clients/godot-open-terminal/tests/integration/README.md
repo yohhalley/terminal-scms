@@ -93,7 +93,7 @@ profile only**; the simulator exits 2 and the runner raises otherwise) is
 publishing telemetry from that sim second (default 0), while its commands are
 still acknowledged and the stall and no-show clocks keep running. NBIRTH
 `Sim/FaultInject` (String) echoes it, empty when unset; `Contract/Version`
-stays `tcl-002.4`. See `NOTES-TCL-014a.md` and `NOTES-TCL-014b.md` for open
+stays `tcl-002.5`. See `NOTES-TCL-014a.md` and `NOTES-TCL-014b.md` for open
 points.
 
 ## Rail movement checks
