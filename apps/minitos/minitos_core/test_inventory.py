@@ -173,7 +173,7 @@ class DepartedAtStampTests(InventoryTestCase):
     def test_migration_backfill_uses_last_updated(self):
         import importlib
         from django.apps import apps
-        migration = importlib.import_module('minitos_core.migrations.0053_inventory_departed_at')
+        migration = importlib.import_module('minitos_core.migrations.0054_inventory_departed_at')
         gone = self.make_visit(ContainerVisit.DEPARTED)
         yard = self.make_visit(ContainerVisit.AT_YARD)
         ContainerVisit.objects.filter(pk=gone.pk).update(departed_at=None, last_updated=NOW)
