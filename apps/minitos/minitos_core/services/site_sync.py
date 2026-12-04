@@ -176,6 +176,11 @@ def build_execution_snapshot(site, layout, revision):
     for row in policy_rows:
         row['allowed_che_type_ids'] = policy_types[row['id']]
 
+    location_row = _rows(domain.Location.objects.filter(pk=site.location_id))[0]
+    # POL-7: the Inventory departed window is a MiniTOS-only view setting; OES does not
+    # need it, so the published snapshot (and its contract) stay as they were.
+    location_row.pop('departed_window_days', None)
+
     return {
         'schema': SNAPSHOT_SCHEMA,
         'generated_at': timezone.now().isoformat(),
@@ -193,7 +198,7 @@ def build_execution_snapshot(site, layout, revision):
             'configuration_revision': revision,
             'simulation_enabled': site.simulation_enabled,
         },
-        'location': _rows(domain.Location.objects.filter(pk=site.location_id))[0],
+        'location': location_row,
         'layout': {
             'version': _rows(domain.LayoutVersion.objects.filter(pk=layout.pk))[0],
             'access_policies': policy_rows,

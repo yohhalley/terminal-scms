@@ -33,8 +33,10 @@ extends RefCounted
 ##   every period while the RTG keeps waiting, D-059) and the HandoffId
 ##   is no longer valid here (a late TT gets no transfer). OES cancels.
 ##   With tcl-002.5 the simulator skips the stuck step instead (D-056 GD-1:
-##   W3 ends positioning, W4 TT no-show); the report and the cancel stay the
-##   §2.5 fallback when the skip does not apply. No code change here.
+##   W3 ends positioning, W4 TT no-show; GD-2: a stall ends positioning,
+##   rtg_positioning, or the post-pick hold with the set-down, rtg_drop); the
+##   report, the stall `failed` and the cancel stay the §2.5 fallback when the
+##   skip does not apply. No code change here.
 
 const IDLE := "idle"
 const GANTRY_TO_BAY := "gantry_to_bay"
