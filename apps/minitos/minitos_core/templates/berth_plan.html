@@ -145,7 +145,7 @@
             <div class="controls">
                 <div class="field"><label for="horizonStart">Plan starts</label><input id="horizonStart" type="date"></div>
                 <div class="field"><label for="horizonDays">Days shown</label><select id="horizonDays"><option>7</option><option>14</option><option>21</option><option>28</option></select></div>
-                <button id="refreshPlan" type="button">Refresh</button>
+                <button id="refreshPlan" type="button" data-berth-segments-url="{% url 'minitos_core:berth-segment-list' location.id %}">Refresh</button>
                 <div class="legend"><span><i class="swatch preview"></i>Service schedule</span><span><i class="swatch"></i>Generated visit</span></div>
                 <span class="timezone" data-field="timezone" title="Terminal time zone; the offset is the one in force now">{{ timezone_label }}</span>
                 <span class="status" id="status"></span>
@@ -162,6 +162,7 @@
     {{ equipment_types_data|json_script:"equipment-types-data" }}
     <script>
         const locationId = {{ location.id }};
+        const berthSegmentsUrl = document.getElementById('refreshPlan').dataset.berthSegmentsUrl;
         const terminalTimezone = '{{ location.timezone|escapejs }}';
         let berths = JSON.parse(document.getElementById('berths-data').textContent);
         let services = JSON.parse(document.getElementById('services-data').textContent);
@@ -490,7 +491,7 @@
             const [serviceResponse, visitResponse, berthResponse] = await Promise.all([
                 fetch(`/minitos_core/carrier-services/?location=${locationId}`),
                 fetch(`/minitos_core/locations/${locationId}/carrier-visits/`),
-                fetch(`/minitos_core/locations/${locationId}/berths/`)
+                fetch(berthSegmentsUrl)
             ]);
             const serviceData = await serviceResponse.json(), visitData = await visitResponse.json(), berthData = await berthResponse.json();
             services = serviceData.results || serviceData; visits = visitData.results || visitData; berths = berthData.results || berthData;
