@@ -106,6 +106,7 @@ test("no hint for a calculated ETD, or when nothing can be calculated", () => {
     assert.equal(calculated.canClear, false);
     const noCalc = etd.viewModel({ etd: "2026-10-25T12:00:00Z", etd_is_manual: true, calculated_etd: null }, { zone: "UTC" });
     assert.equal(noCalc.showHint, false);
+    assert.equal(noCalc.canClear, false);
     assert.equal(noCalc.label, "ETD (planned)");
 });
 
@@ -199,6 +200,7 @@ class El {
     }
     getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; }
     setAttribute(name, value) { this.attrs[name] = String(value); }
+    removeAttribute(name) { delete this.attrs[name]; }
     focus() { this.focused = true; }
 }
 
@@ -394,4 +396,25 @@ test("the document handlers route clicks and keys to the cell (delegated, so rep
     listeners.keydown(other);
     assert.equal(other.prevented, undefined);
     listeners.click({ target: { closest: () => null } });
+});
+
+test("Use calculated stays hidden when nothing can be calculated, even if the ETD is planned", () => {
+    const vm = etd.viewModel({ etd: "2026-10-25T12:00:00Z", etd_is_manual: true, calculated_etd: null }, { zone: "UTC" });
+    assert.equal(vm.canClear, false);
+    const cell = makeCell({ manual: true });
+    etd.applyRecord(cell, { etd: "2026-10-25T12:00:00Z", etd_is_manual: true, calculated_etd: null });
+    assert.equal(cell.parts['[data-etd-action="clear"]'].hidden, true);
+    etd.applyRecord(cell, { etd: "2026-10-25T12:00:00Z", etd_is_manual: true, calculated_etd: "2026-10-24T22:03:00Z" });
+    assert.equal(cell.parts['[data-etd-action="clear"]'].hidden, false);
+});
+
+test("an open editor sets data-live-hold on the visit row, and Cancel clears it", () => {
+    const row = new El();
+    const cell = makeCell();
+    cell.closest = (selector) => selector === ".visit-row" ? row : null;
+    assert.equal(row.getAttribute("data-live-hold"), null);
+    etd.openEditor(cell);
+    assert.equal(row.getAttribute("data-live-hold"), "true");
+    etd.closeEditor(cell);
+    assert.equal(row.getAttribute("data-live-hold"), null);
 });

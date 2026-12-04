@@ -304,6 +304,9 @@ zone with no DST, half-hour offsets), the labels and hint, the set / clear
 PATCH payloads, DRF error messages, and the editor flow on a fake cell (CSRF
 header, in-place update from the 200, the 400 message with the input kept,
 network and non-JSON errors, double-submit guard, delegated handlers).
+"Use calculated" is hidden when `calculated_etd` is null (QA #88 S-2). An
+open editor sets `data-live-hold` on the visit row so POL-4's live poll
+does not replace it after focus leaves (QA #88 S-1).
 
 Not yet directly covered:
 

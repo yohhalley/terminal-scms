@@ -186,7 +186,7 @@
             hintZoneLabel: calculated === null ? "" : zoneLabel(calculated, zone, opts.withOffset),
             inputValue: etd === null ? "" : isoToWall(etd, zone),
             iso: etd === null ? "" : new Date(Date.parse(etd)).toISOString().replace(/\.\d{3}Z$/, "Z"),
-            canClear: manual,
+            canClear: manual && calculated !== null,
         };
     }
 
@@ -296,6 +296,17 @@
         c.error.hidden = true;
     }
 
+    function visitRow(cell) {
+        return cell && cell.closest ? cell.closest(".visit-row") : null;
+    }
+
+    function setLiveHold(cell, hold) {
+        const row = visitRow(cell);
+        if (!row) return;
+        if (hold) row.setAttribute("data-live-hold", "true");
+        else if (row.removeAttribute) row.removeAttribute("data-live-hold");
+    }
+
     function openEditor(cell) {
         const c = controls(cell);
         c.input.value = cell.getAttribute("data-etd-input") || "";
@@ -303,6 +314,7 @@
         c.editor.hidden = false;
         c.edit.hidden = true;
         c.edit.setAttribute("aria-expanded", "true");
+        setLiveHold(cell, true);
         if (c.input.focus) c.input.focus();
     }
 
@@ -312,6 +324,7 @@
         c.editor.hidden = true;
         c.edit.hidden = false;
         c.edit.setAttribute("aria-expanded", "false");
+        setLiveHold(cell, false);
         if (c.edit.focus) c.edit.focus();
     }
 

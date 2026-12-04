@@ -62,6 +62,8 @@ def etd_state(visit, location):
         'label': etd_label(manual),
         'calculated': calculated,
         'show_hint': manual and calculated is not None,
+        # Hide "Use calculated" when nothing can be calculated (QA #88 S-2).
+        'can_clear': manual and calculated is not None,
         'zone_name': zone_name,
         'zone_offset': hasattr(demo_display, 'zone_label'),
         'zone_label': _zone_label(etd, location),

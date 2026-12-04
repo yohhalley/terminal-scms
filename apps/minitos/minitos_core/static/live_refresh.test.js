@@ -28,6 +28,8 @@ class FakeElement {
     }
     get outerHTML() { return this.html; }
     getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null; }
+    setAttribute(name, value) { this.attributes[name] = String(value); }
+    removeAttribute(name) { delete this.attributes[name]; }
     hasAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name); }
     querySelectorAll(selector) {
         const found = [];
@@ -288,5 +290,21 @@ test("the focused row is busy, and so is the one under a pressed pointer", () =>
     fixture.listeners.pointerdown({ target: button });
     assert.equal(fixture.controller.isBusy(target), true);
     fixture.listeners.pointerup();
+    assert.equal(fixture.controller.isBusy(target), false);
+});
+
+test("a row with data-live-hold is busy even without focus, so it is not replaced", () => {
+    const fixture = controllerFixture(async () => okResponse(null));
+    const target = fixture.pageRegion.children[0];
+    fixture.doc.activeElement = fixture.doc.body;
+    assert.equal(fixture.controller.isBusy(target), false);
+    target.setAttribute("data-live-hold", "true");
+    assert.equal(fixture.controller.isBusy(target), true);
+    const current = fixture.pageRegion;
+    const fresh = region(row("visit-1", "InOperation"), row("visit-2", "Arrived"));
+    // Use the controller's isBusy: the held row stays even though the server HTML differs.
+    live.reconcile(current, fresh, (node) => fixture.controller.isBusy(node));
+    assert.equal(current.children[0], target, "held row kept as is");
+    target.removeAttribute("data-live-hold");
     assert.equal(fixture.controller.isBusy(target), false);
 });

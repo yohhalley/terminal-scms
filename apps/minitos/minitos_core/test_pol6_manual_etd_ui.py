@@ -95,6 +95,7 @@ class EtdStateTests(TestCase):
         self.assertEqual(state['label'], 'ETD (calculated)')
         self.assertIsNone(state['calculated'])
         self.assertFalse(state['show_hint'])
+        self.assertFalse(state['can_clear'])
 
     def test_planned_with_a_calculated_etd_shows_the_hint(self):
         visit = SimpleNamespace(pk=1, etd=ETD, etd_is_manual=True, calculated_etd=CALCULATED_ETD)
@@ -102,18 +103,21 @@ class EtdStateTests(TestCase):
         self.assertTrue(state['manual'])
         self.assertEqual(state['label'], 'ETD (planned)')
         self.assertTrue(state['show_hint'])
+        self.assertTrue(state['can_clear'])
 
     def test_planned_without_a_calculated_etd_has_no_hint(self):
         visit = SimpleNamespace(pk=1, etd=ETD, etd_is_manual=True, calculated_etd=None)
         state = manual_etd_ui.etd_state(visit, self.location)
         self.assertEqual(state['label'], 'ETD (planned)')
         self.assertFalse(state['show_hint'])
+        self.assertFalse(state['can_clear'])
 
     def test_calculated_never_shows_a_hint(self):
         visit = SimpleNamespace(pk=1, etd=ETD, etd_is_manual=False, calculated_etd=CALCULATED_ETD)
         state = manual_etd_ui.etd_state(visit, self.location)
         self.assertEqual(state['label'], 'ETD (calculated)')
         self.assertFalse(state['show_hint'])
+        self.assertFalse(state['can_clear'])
 
     def test_input_and_iso_follow_the_terminal_zone(self):
         madrid = make_location('POL-6 Madrid', timezone='Europe/Madrid')
@@ -254,6 +258,22 @@ class PanelOnMainTests(PanelEtdTestCase):
         # zone (POL-8). UTC terminals show the offset label (UTC+00:00).
         self.assertEqual(field_values(html, 'timezone'), ['UTC+00:00', 'UTC+00:00'])
 
+    def test_the_live_view_renders_the_same_etd_cell_without_a_hold(self):
+        # Server HTML never holds the row; manual_etd.js sets data-live-hold only
+        # while the editor is open, so a poll does not replace a dirty editor.
+        page = self.panel()
+        live = self.client.get(reverse('vessel_visit_panel_live', args=[self.location.pk])).content.decode()
+        self.assertIn('data-etd-cell', live)
+        self.assertIn('data-etd-action="edit"', live)
+        self.assertIn('Use calculated', live)
+        self.assertNotIn('data-live-hold', live)
+        self.assertNotIn('data-live-hold', page)
+        strip = lambda html: re.sub(r'(value|data-live-updated)="[^"]*"', '', html)
+        region = re.search(r'<div class="visit-rows".*?\n</div>', live, re.DOTALL)[0]
+        self.assertIn(strip(region), strip(page))
+        cell_prefix = etd_cell(page, CALCULATED_NAME).split('<input type="hidden" name="csrfmiddlewaretoken"')[0]
+        self.assertIn(cell_prefix, live)
+
 
 class PanelMadridTests(PanelEtdTestCase):
     timezone = 'Europe/Madrid'
@@ -330,6 +350,19 @@ class PartialRenderTests(TestCase):
         self.assertIn('ETD (planned)', html)
         self.assertIn('Calculated: <span data-field="etd-calculated">2026-10-25 00:03</span>', html)
         self.assertIn('data-etd-action="clear">Use calculated</button>', html)
+        self.assertTrue(manual_etd_ui.etd_state(visit, location)['can_clear'])
+
+    def test_use_calculated_is_hidden_when_nothing_can_be_calculated(self):
+        location = make_location('POL-6 No Calculated')
+        visit = SimpleNamespace(pk=6, etd=ETD, etd_is_manual=True, calculated_etd=None)
+        html = render_to_string('_vessel_visit_etd.html', {
+            'row': {'visit': visit, 'etd': manual_etd_ui.etd_state(visit, location)},
+            'location': location, 'missing': '-', 'timezone_name': 'UTC',
+        })
+        self.assertIn('ETD (planned)', html)
+        self.assertNotIn('Calculated:', html)
+        self.assertFalse(manual_etd_ui.etd_state(visit, location)['can_clear'])
+        self.assertRegex(html, r'data-etd-action="clear" hidden>Use calculated</button>')
 
 
 class StaticAssetTests(TestCase):
@@ -343,6 +376,13 @@ class StaticAssetTests(TestCase):
             text = (STATIC_DIR / name).read_text()
             self.assertNotRegex(text, r'https?://', name)
             self.assertNotIn('@import', text, name)
+
+    def test_the_editor_holds_the_visit_row_for_live_refresh(self):
+        etd_js = (STATIC_DIR / 'manual_etd.js').read_text()
+        live_js = (STATIC_DIR / 'live_refresh.js').read_text()
+        self.assertIn('data-live-hold', etd_js)
+        self.assertIn('setLiveHold', etd_js)
+        self.assertIn('data-live-hold', live_js)
 
 
 @skipUnless(HAS_MANUAL_ETD_FIELDS, 'needs PR #84 (etd_is_manual, calculated_etd)')

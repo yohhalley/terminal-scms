@@ -10,7 +10,7 @@
                                 <div class="etd-buttons">
                                     <button type="button" class="button primary" data-etd-action="save">Save</button>
                                     <button type="button" class="button" data-etd-action="cancel">Cancel</button>
-                                    <button type="button" class="button" data-etd-action="clear"{% if not etd.manual %} hidden{% endif %}>Use calculated</button>
+                                    <button type="button" class="button" data-etd-action="clear"{% if not etd.can_clear %} hidden{% endif %}>Use calculated</button>
                                 </div>
                                 <div class="etd-error" role="alert" data-etd-error hidden></div>
                                 {% csrf_token %}
