@@ -13,7 +13,8 @@ from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
-from minitos_core import inventory_page
+from minitos_core import demo_nav, inventory_page
+from minitos_core.test_pol8_nav_time_labels import NAV_RE, nav_items
 from minitos_core.models import CarrierVisit, ContainerUnit, ContainerVisit, ISOType, Location
 from minitos_core.test_inventory import InventoryTestCase, make_location
 
@@ -55,6 +56,20 @@ class AccessTests(InventoryPageTestCase):
         for method in ('post', 'put', 'patch', 'delete'):
             with self.subTest(method=method):
                 self.assertEqual(getattr(self.client, method)(self.url).status_code, 405)
+
+
+class NavTests(InventoryPageTestCase):
+    def test_shared_demo_nav_has_one_inventory_link_and_marks_it_current(self):
+        html = self.get().content.decode()
+        items = nav_items(html)
+        inventory = items[demo_nav.INVENTORY]
+        self.assertEqual(inventory['tag'], 'a')
+        self.assertIn('active', inventory['classes'])
+        self.assertIn('aria-current="page"', inventory['attrs'])
+        self.assertIn(f'href="{self.url}"', inventory['attrs'])
+        self.assertEqual(html.count('data-nav="inventory"'), 1)
+        self.assertNotIn('class="topbar"', html)
+        self.assertNotIn('Coming soon', html)
 
 
 class TabTests(InventoryPageTestCase):
@@ -272,8 +287,13 @@ class LiveHooksTests(InventoryPageTestCase):
 
     def test_no_external_resources(self):
         html = self.get().content.decode()
-        self.assertNotIn('http://', html)
-        self.assertNotIn('https://', html)
+        # The shared #80 header's Equipment (OES) item is an off-site console
+        # link; the inventory page itself must not load anything off-origin.
+        header = NAV_RE.search(html)
+        self.assertIsNotNone(header)
+        body = html[:header.start()] + html[header.end():]
+        self.assertNotIn('http://', body)
+        self.assertNotIn('https://', body)
 
     def test_user_text_is_escaped(self):
         html = self.get({'q': '<b>x</b>'}).content.decode()

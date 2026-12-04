@@ -497,7 +497,9 @@ def terminal_inventory_view(request, location_id):
     page = inventory_page.parse_page(request.GET.get('page'))
     search = request.GET.get('q', request.GET.get('search', ''))
     data = inventory.get_terminal_inventory(location, tab=tab, search=search, page=page)
-    return render(request, 'terminal_inventory.html', inventory_page.page_context(data, location))
+    context = inventory_page.page_context(data, location)
+    context['demo_nav'] = demo_nav.demo_nav(request, location, demo_nav.INVENTORY)
+    return render(request, 'terminal_inventory.html', context)
 
 
 def _location_time_data(location):
