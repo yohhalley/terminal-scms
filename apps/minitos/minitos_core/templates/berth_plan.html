@@ -150,7 +150,7 @@
                 <div class="field"><label for="horizonStart">Plan starts</label><input id="horizonStart" type="date"></div>
                 <div class="field"><label for="horizonDays">Days shown</label><select id="horizonDays"><option>7</option><option>14</option><option>21</option><option>28</option></select></div>
                 <div class="field goto-visit"><label for="gotoVisit">Go to visit</label><select id="gotoVisit" data-field="goto-visit"><option value="">Choose a visit…</option>{% for option in goto_visits %}<option value="{{ option.id }}" data-week-start="{{ option.week_start }}"{% if option.id == plan_window.focus_visit_id %} selected{% endif %}>{{ option.label }}</option>{% endfor %}</select></div>
-                <button id="refreshPlan" type="button">Refresh</button>
+                <button id="refreshPlan" type="button" data-berth-segments-url="{% url 'minitos_core:berth-segment-list' location.id %}">Refresh</button>
                 <div class="legend"><span><i class="swatch preview"></i>Service schedule</span><span><i class="swatch"></i>Generated visit</span></div>
                 <span class="timezone" data-field="timezone" title="Terminal time zone; the offset is the one in force now">{{ timezone_label }}</span>
                 <span class="status" id="status"></span>
