@@ -1,0 +1,19 @@
+{% load demo_display_tags %}{# POL-6 (D-097): one visit's ETD cell: value, "ETD (planned)" / "ETD (calculated)" label, calculated hint and the inline editor (static/manual_etd.js). No <form>: a submit would stop POL-4's live refresh. #}
+{% with etd=row.etd %}
+                        <div class="etd-cell" data-etd-cell data-etd-url="{{ etd.api_url }}" data-etd-zone="{{ etd.zone_name }}" data-etd-offset="{{ etd.zone_offset|yesno:'true,false' }}" data-etd-missing="{{ missing }}" data-etd-manual="{{ etd.manual|yesno:'true,false' }}" data-etd-input="{{ etd.input_value }}" data-etd-iso="{{ etd.iso }}">
+                            <div data-etd-line><b>ETD</b> {{ row.visit.etd|demo_time:location }}{% if row.visit.etd %} <span class="zone" data-field="timezone">{{ etd.zone_label }}</span>{% endif %}</div>
+                            <div class="etd-meta"><span class="etd-label{% if etd.manual %} is-planned{% endif %}" data-etd-label data-field="etd-label">{{ etd.label }}</span></div>
+                            <div class="etd-hint" data-etd-hint{% if not etd.show_hint %} hidden{% endif %}>{% if etd.show_hint %}Calculated: <span data-field="etd-calculated">{{ etd.calculated|demo_time:location }}</span> <span class="zone" data-field="etd-calculated-zone">{{ etd.calculated_zone_label }}</span>{% endif %}</div>
+                            <button type="button" class="etd-edit" data-etd-action="edit" aria-expanded="false">Edit ETD</button>
+                            <div class="etd-editor" data-etd-editor hidden>
+                                <label class="etd-field">New ETD, {{ etd.zone_name }} time<input type="datetime-local" step="60" data-etd-input value="{{ etd.input_value }}"></label>
+                                <div class="etd-buttons">
+                                    <button type="button" class="button primary" data-etd-action="save">Save</button>
+                                    <button type="button" class="button" data-etd-action="cancel">Cancel</button>
+                                    <button type="button" class="button" data-etd-action="clear"{% if not etd.can_clear %} hidden{% endif %}>Use calculated</button>
+                                </div>
+                                <div class="etd-error" role="alert" data-etd-error hidden></div>
+                                {% csrf_token %}
+                            </div>
+                        </div>
+{% endwith %}

@@ -59,8 +59,8 @@ from .serializers import (
 )
 from .services.discharge_planning import DischargePlanningError
 from .services.vessel_slots import vessel_slots_for
+from . import demo_display, demo_nav, manual_etd_ui
 from .services import inventory
-from . import demo_display, demo_nav
 from .permissions import IsMESService, IsOESServiceOrAuthenticated
 from . import berth_plan_window
 from .services import (
@@ -250,6 +250,7 @@ def _vessel_visit_rows(location):
     for visit in visits:
         rows.append({
             'visit': visit,
+            'etd': manual_etd_ui.etd_state(visit, location),
             'next_statuses': [
                 {'value': value, 'label': labels.get(value, value)}
                 for value in CarrierVisit.allowed_next_statuses(visit.status)
