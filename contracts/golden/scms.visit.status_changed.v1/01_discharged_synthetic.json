@@ -1,0 +1,55 @@
+{
+  "payload": {
+    "schema": "scms.visit.status_changed.v1",
+    "event_id": "73b0c44d-0274-5a7e-8031-c5e6dd912bdd",
+    "occurred_at": "2026-09-21T14:13:40+00:00",
+    "enterprise": {
+      "code": "enterprise-a",
+      "id": "0a0a0a0a-0000-4000-8000-000000000001",
+      "name": "Enterprise A"
+    },
+    "site": {
+      "code": "site-a",
+      "id": "0b0b0b0b-0000-4000-8000-000000000002",
+      "name": "Site A",
+      "source_location_id": 1
+    },
+    "terminal": {
+      "code": "site-a",
+      "id": 1
+    },
+    "aggregate": {
+      "type": "container_visit",
+      "id": 101,
+      "revision": 3
+    },
+    "correlation_id": "contract-run-1",
+    "causation_id": "677288a0-7d5e-58e4-833a-9c74f0323520",
+    "data": {
+      "entity_type": "container_visit",
+      "entity_id": 101,
+      "entity_code": "QZXU1234568",
+      "from_status": "OnEquipment",
+      "to_status": "OnEquipment",
+      "sim_time_ms": 813000,
+      "source": "oes.execution",
+      "milestone": "Discharged",
+      "synthetic": true,
+      "skip_id": "c2f45251-7a79-5117-8636-80d8f81652f5",
+      "discharged_at_ms": 813000,
+      "container_visit": {
+        "container_number": "QZXU1234568",
+        "category": "I",
+        "ib_carrier": {
+          "id": 1,
+          "name": "V001",
+          "visit_type": "Vessel"
+        },
+        "ob_carrier": null
+      }
+    }
+  },
+  "qos": 1,
+  "retain": false,
+  "topic": "scms/v2/enterprise-a/site-a/tos/container-visits/101/status-changed"
+}

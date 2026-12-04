@@ -39,7 +39,7 @@ D-059 (Y4) and D-060 (Y5). Backend points are labelled A1 to A4.
 
 * One **global** switch covers W1 to W4 (D-055 confirmed one switch, not one per CHE type).
 * Accepted values: `true/false`, `1/0`, `yes/no` and `on/off`, case-insensitive. Anything else keeps the current value and logs a warning. The profile does not set the switch.
-* `Contract/Version` was **`tcl-002.3`** for this switch, and is now **`tcl-002.4`** (D-058, D-059).
+* `Contract/Version` was **`tcl-002.3`** for this switch, then **`tcl-002.4`** (D-058, D-059), and is **`tcl-002.5`** since D-056 GD-1 (hand-off skips).
 * The switch is checked in `_no_show_due_for`. That is the only path that publishes `handoff_timed_out`, because the crane state machines run with `emit_no_show = false`.
 * When the switch is **off**:
   * no CHE ever publishes `handoff_timed_out`;
@@ -84,7 +84,7 @@ Yael: "Report again every 5 minutes while it keeps waiting."
 * The hand-off stays closed locally: a late counterpart still gets no transfer. The counterpart never reports.
 * Gated by the D-053 switch. Each repeat has its own `Command/Result/Id`, on the same command id (the TT's H2 reports stay on the assign id).
 * State lives in the command (`no_show_reported_at_ms`, `no_show_repeat_ms`, `no_show_report_count`, `no_show_phase`), so it survives a restart.
-* `Contract/Version` `tcl-002.4`.
+* `Contract/Version` `tcl-002.4` (now `tcl-002.5`, D-056 GD-1). Under 002.5 an applicable wait is skipped instead and never repeats; the repeats stay for the not-applicable fallback.
 * OES today (no change made here): a repeat on an `exception` or `cancelled` hand-off is logged as an "idempotent no-op" and stored as an INFORMATIONAL receipt. It raises no second `handoff_exception` (that event also has a derived id per hand-off), and it sends no second cancel or block routing. If the first report never reached OES (the hand-off is still `pending`), the repeat raises the exception. A repeat after `transferred` would be rejected and flagged, but Godot does not send one.
 
 ## D-060: with the switch off, the stall clock is the backstop
@@ -107,7 +107,7 @@ Yael: "With the switch off, the 10-minute stuck-job check still ends the job as 
 * `_test_configurable_qc_waits` defaults.
 * `_test_no_show_switch_default_on`, which replaces `_test_rtg_no_show_always_on`.
 * `_test_retired_rtg_key_only_warns`.
-* `_test_node_birth_metrics`: checks `tcl-002.4` and the Boolean field.
+* `_test_node_birth_metrics`: checks the contract version (`tcl-002.5` since D-056 GD-1) and the Boolean field.
 * `_test_tt_waits_for_qc_no_show_w2` and `_test_receiver_due_first_giver_not_yet`: count the D-059 repeats.
 * The profile test: RTG 30 s hold + 30 s positioning, NBIRTH `RtgPositioningS`.
 

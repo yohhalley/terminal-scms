@@ -258,6 +258,25 @@ placeholder switches rendered through S2, the panel and the admin, the
 ContainerVisit/Order/CarrierVisit admin changelist columns (CarrierVisit `ata`
 and received time in the same display zone), and the import_v1
 seed before and after InOperation.
+POL-4 (`test_pol4_live_refresh.py`) covers the live views the vessel visit
+panel and the discharge list poll (`vessel_visit_panel_live`,
+`vessel_visit_discharge_list_live`): the parent page's login redirect,
+capability (403; `can_manage_berth_plan` for the panel, `can_view_terminal` for
+the read-only list) and 404 scoping, GET/HEAD only, `Cache-Control: no-store`,
+the same row partial as the page, status buttons with a CSRF token that a
+CSRF-enforcing client can post, visit/container/order status and current CHE
+changes on the next poll, the visit facts fields (the zone label lives inside
+each live time field so a poll keeps it; a missing time stays a bare dash), a
+flat query count, the pages' live URL, status element and script, and the
+"Updated HH:MM:SS" stamp in the terminal zone with its UTC offset.
+`static/live_refresh.test.js` (node) covers the client: row diffing that
+ignores CSRF token values and copies the fresh token into unchanged rows, busy
+rows (focus or pressed pointer) left alone, reorders deferred while a row is
+busy, "Connection lost" on network errors, non-2xx, redirects and non-live
+responses and its recovery, pausing while the tab is hidden, stopping on
+submit, and `applyFields` leaving each time field's own nested timezone label
+intact when DST offsets differ (copied as `innerHTML`, so a newly filled time
+keeps its `span.zone`).
 D-077 (`D077DecisionTests`, `D077SeedWeightTests`) covers terminal local time
 with the zone on every displayed time, the single-string container number, the
 6-character BBRRTT slot display (3-digit bay above 99; stored code unchanged),
@@ -265,6 +284,24 @@ with the zone on every displayed time, the single-string container number, the
 top tier first, then the row nearest the quay per D-079 with the `QUAY_SIDE`
 default), the 48 h lead counted from ETA, the ISO 6346 check-digit warning on S2 and in the
 admin (entry saves with a warning, never rejects), and the seeded FCL weights.
+POL-5 (`test_pol5_berth_plan.py`, `static/berth_plan_helpers.test.js`) covers the
+berth plan opening on the week of the earliest visit not yet Departed (the
+seeded-like V001 on 25 Oct 2026 00:00 UTC with a 3-minute ETD and bollards 3–8
+on BERTH-01, Complete still counts, Departed and empty plans fall back to
+today, `?start=` / `?visit=` override the default week, the terminal zone and
+the UTC fallback), the "Go to visit" list (berth, time, Departed mark), and
+the client helpers that pick that week and grow a 3-minute visit block to a
+readable height while leaving multi-hour visits to scale and keeping the real
+ETA/ETD in the tooltip.
+POL-8 (`test_pol8_nav_time_labels.py`) covers the one demo header on the
+terminal browser, vessel visit panel, discharge list and berth plan (item
+order, the active page, the muted Inventory placeholder until POL-7, muted
+terminal items without a terminal or `can_manage_berth_plan`, the Equipment
+(OES) link from `OES_CONSOLE_URL`/`OES_CONSOLE_PORT`, no broken local nav
+link), and the zone labels with the UTC offset (#54 QA N3: Europe/Madrid across
+the autumn fall-back on the panel, S2 and the admin; negative and half-hour
+offsets; unknown zone falls back to a labelled UTC) with no zone label after a
+missing time (the "- UTC" fix).
 
 Not yet directly covered:
 
