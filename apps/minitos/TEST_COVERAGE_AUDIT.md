@@ -273,8 +273,10 @@ flat query count, the pages' live URL, status element and script, and the
 ignores CSRF token values and copies the fresh token into unchanged rows, busy
 rows (focus or pressed pointer) left alone, reorders deferred while a row is
 busy, "Connection lost" on network errors, non-2xx, redirects and non-live
-responses and its recovery, pausing while the tab is hidden, and stopping on
-submit.
+responses and its recovery, pausing while the tab is hidden, stopping on
+submit, and `applyFields` leaving each time field's own nested timezone label
+intact when DST offsets differ (copied as `innerHTML`, so a newly filled time
+keeps its `span.zone`).
 D-077 (`D077DecisionTests`, `D077SeedWeightTests`) covers terminal local time
 with the zone on every displayed time, the single-string container number, the
 6-character BBRRTT slot display (3-digit bay above 99; stored code unchanged),
