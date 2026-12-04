@@ -24,6 +24,7 @@ from .services.contract_version import (
     UNSUPPORTED_VERSION_REASON,
     effective_version,
     parse_contract_version,
+    skip_only_metrics_in,
     supports_skip_results,
 )
 from .services.sparkplug_runtime import process_sparkplug_message
@@ -232,8 +233,17 @@ class SkipMetricGateTests(VersionGateTestBase):
         self.assertEqual(receipt.reason, UNSUPPORTED_VERSION_REASON)
 
     def assert_not_gated(self, receipt):
+        """The version gate let the result through.
+
+        D-056 BE-1: from 002.5 a result with skip metrics goes on to the skip
+        validation (``execution.services.skips``), which rejects a partial skip
+        result as ``skip_metrics_invalid``; that is not the version gate. A
+        result without skip metrics must still apply.
+        """
         self.assertNotEqual(receipt.reason, UNSUPPORTED_VERSION_REASON)
-        self.assertNotEqual(receipt.status, CommandResultReceipt.REJECTED)
+        if receipt.status == CommandResultReceipt.REJECTED:
+            self.assertEqual(receipt.reason, "skip_metrics_invalid")
+            self.assertTrue(skip_only_metrics_in(receipt.raw_metrics))
 
     def test_every_skip_only_metric_is_gated_below_002_5(self):
         command = self.first_command()

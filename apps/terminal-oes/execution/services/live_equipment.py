@@ -35,11 +35,6 @@ ACTIVE_ASSIGNMENT_STATES = frozenset({
     DispatchAssignment.ACCEPTED,
     DispatchAssignment.EXECUTING,
 })
-FINISHED_ASSIGNMENT_STATES = frozenset({
-    DispatchAssignment.COMPLETE,
-    DispatchAssignment.FAILED,
-    DispatchAssignment.CANCELLED,
-})
 WAIT_RECEIPT_EVENTS = frozenset({
     "waiting_for_handoff",
     "arrived_at_destination",
@@ -111,7 +106,7 @@ def build_live_equipment_payload(site_id=None, *, now=None):
     """
     now = now or timezone.now()
     stale_before = now - timedelta(seconds=settings.EQUIPMENT_STALE_SECONDS)
-    queryset = _equipment_queryset(site_id)
+    queryset = prefetched_equipment_queryset(site_id)
     equipment = [
         _serialize_equipment(item, now=now, stale_before=stale_before)
         for item in queryset
@@ -124,7 +119,8 @@ def build_live_equipment_payload(site_id=None, *, now=None):
     return payload, etag
 
 
-def _equipment_queryset(site_id=None):
+def prefetched_equipment_queryset(site_id=None):
+    """CHE queryset with assignment/handoff prefetches for live.json and the console."""
     receipts = CommandResultReceipt.objects.filter(
         event__in=WAIT_RECEIPT_EVENTS,
         status__in=ACCEPTED_RECEIPT_STATES,
