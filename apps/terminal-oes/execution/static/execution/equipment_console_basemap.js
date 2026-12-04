@@ -8,8 +8,9 @@
  * Esri World Imagery raster for Satellite, MapLibre GL 4.7.1 from unpkg. The map
  * is only a picture behind the canvas: the console draws the layout and the live
  * CHEs itself and fits its own view to the Site (equipment_console_layout.js,
- * mercatorProjection), and this module moves the map camera to that same view, so
- * both always line up.
+ * mercatorProjection / mapViewProjection), and this module moves the map camera
+ * (centre, zoom and bearing: D-107 opens a Lazaro Cardenas Site turned to -92.8) to that
+ * same view, so both always line up.
  *
  * Offline first:
  *  - Off is the default. Opening the console makes no external request.
@@ -164,7 +165,8 @@
         return a && b
             && Math.abs(a.center[0] - b.center[0]) < 1e-9
             && Math.abs(a.center[1] - b.center[1]) < 1e-9
-            && Math.abs(a.zoom - b.zoom) < 1e-6;
+            && Math.abs(a.zoom - b.zoom) < 1e-6
+            && Math.abs((a.bearing || 0) - (b.bearing || 0)) < 1e-6;
     }
 
     function readStored(win) {
@@ -337,13 +339,14 @@
         }
 
         function createMap(lib, forToken) {
-            const start = camera || { center: [0, 0], zoom: 2 };
+            const start = camera || { center: [0, 0], zoom: 2, bearing: 0 };
             try {
                 map = new lib.Map({
                     container,
                     style: basemapStyle(state.mode),
                     center: start.center,
                     zoom: start.zoom,
+                    bearing: start.bearing || 0,
                     interactive: false,
                     attributionControl: false,
                     fadeDuration: 0,
@@ -354,7 +357,7 @@
                 return;
             }
             mapStyleMode = state.mode;
-            mapCamera = camera ? { center: camera.center.slice(), zoom: camera.zoom } : null;
+            mapCamera = camera ? { center: camera.center.slice(), zoom: camera.zoom, bearing: camera.bearing || 0 } : null;
             watch(map);
         }
 
@@ -381,8 +384,8 @@
             if (!map || !camera || !size) return;
             try {
                 if (force || !sameCamera(mapCamera, camera)) {
-                    map.jumpTo({ center: camera.center, zoom: camera.zoom, bearing: 0, pitch: 0 });
-                    mapCamera = { center: camera.center.slice(), zoom: camera.zoom };
+                    map.jumpTo({ center: camera.center, zoom: camera.zoom, bearing: camera.bearing || 0, pitch: 0 });
+                    mapCamera = { center: camera.center.slice(), zoom: camera.zoom, bearing: camera.bearing || 0 };
                 }
             } catch (error) {
                 /* a map that cannot move is dropped, the layout carries on */
