@@ -98,7 +98,38 @@ const RUNTIME_STATE_TMP_PATH = "user://simulation_runtime_state.json.tmp"
 ## tcl-002.4 (TCL-034e, D-058): Sim/Timing/RtgPositioningS (Int64) added;
 ## D-059: the waiter repeats handoff_timed_out every time-out period while it
 ## keeps waiting (was: at most one report per HandoffId).
-const CONTRACT_VERSION := "tcl-002.4"
+## tcl-002.5 (D-056 GD-1, v0.3 §3.1): "Godot applies D-056 skips". A stuck
+## hand-off wait (W1 to W4) is skipped instead of reported: the absent machine
+## is made to arrive and the real hand-off helpers run in the same tick, and
+## every result of the skip carries the optional skip metrics (Synthetic,
+## SkipReason, SkipDetail, SkipWait, SkippedStep, SkipId, SkippedCommandId,
+## StuckSinceMs; contracts/sparkplug/tcl-002.5-skip.json). OES needs its BE-0
+## version gate first (deploy order MiniTOS, then OES, then Godot). Stall
+## skips (SkipWait STALL) are GD-2; until then a motion/work stall still ends
+## with the 002.4 `failed`, which 002.5 OES keeps handling until BE-4.
+const CONTRACT_VERSION := "tcl-002.5"
+## D-056 skip-step (CT-1 pin, N10): closed lists, copied from
+## contracts/sparkplug/tcl-002.5-skip.json. SkipWait is informational and is
+## not part of SkipId (E6). GD-1 emits W1 to W4; STALL is GD-2.
+const SKIP_WAIT_W1 := "W1"
+const SKIP_WAIT_W2 := "W2"
+const SKIP_WAIT_W3 := "W3"
+const SKIP_WAIT_W4 := "W4"
+const SKIP_WAIT_STALL := "STALL"
+const SKIP_WAITS := [SKIP_WAIT_W1, SKIP_WAIT_W2, SKIP_WAIT_W3, SKIP_WAIT_W4, SKIP_WAIT_STALL]
+## qc_cycle is the QC discharge cycle (never qc_hold / "QC hold"). rtg_drop
+## covers the RTG post-pick cycle and the set-down (GD-2).
+const SKIPPED_STEP_TT_DRIVE_TO_SOURCE := "tt_drive_to_source"
+const SKIPPED_STEP_QC_CYCLE := "qc_cycle"
+const SKIPPED_STEP_RTG_POSITIONING := "rtg_positioning"
+const SKIPPED_STEP_TT_DRIVE_TO_DESTINATION := "tt_drive_to_destination"
+const SKIPPED_STEP_RTG_DROP := "rtg_drop"
+const SKIPPED_STEPS := [
+	SKIPPED_STEP_TT_DRIVE_TO_SOURCE, SKIPPED_STEP_QC_CYCLE, SKIPPED_STEP_RTG_POSITIONING,
+	SKIPPED_STEP_TT_DRIVE_TO_DESTINATION, SKIPPED_STEP_RTG_DROP,
+]
+## Command/Result/SkipReason: the same code as the stall `failed`.
+const SKIP_REASON := REASON_SIMULATOR_FAILURE
 
 var _bootstrap := OESBootstrapClient.new()
 var _mqtt := MQTTNodeClient.new()
@@ -135,12 +166,7 @@ var _start_epoch_ms := 0
 ## NBIRTH Sim/ScenarioId: OES bootstrap session.scenario_id, else SIMULATOR_SCENARIO_ID.
 var _scenario_id := ""
 var _last_checkpoint_sim_ms := 0
-## Checkpoint throttling (S6). State changes only mark the checkpoint dirty
-## (_mark_runtime_state_dirty); it is written (_flush_runtime_state) before a
-## result is published, at the end of every DCMD and simulation step with
-## pending changes, and at the SIM_TIME_CHECKPOINT_MS cadence. See
-## _save_runtime_state for the write itself.
-var _runtime_state_dirty := false
+## Checkpoint write statistics (S6; tests and the run summary, not persisted).
 var _checkpoint_writes := 0
 var _checkpoint_last_chars := 0
 var _checkpoint_chars_total := 0
@@ -174,6 +200,26 @@ var _leg_stall_timeout_s := DEFAULT_LEG_STALL_TIMEOUT_S
 ## handoff_timed_out; waits still open and are reported (waiting_for_handoff).
 var _no_show_timeout_enabled := DEFAULT_NO_SHOW_TIMEOUT_ENABLED
 var _command_ttl_s := DEFAULT_COMMAND_TTL_S
+## D-056 GD-1: the skip being applied ({} outside a skip). While set, every
+## result published gets the skip metrics (_skip_result_metrics). Keys:
+## skip_id, wait, step, detail, skipped_command_id, stuck_since_ms, handoff_id.
+var _skip_batch := {}
+## Checkpoint batching, ONE mechanism for D-056 §2.4 (GD S4: one checkpoint per
+## skip) and S6 (throttled writes). _checkpoint_dirty is the only dirty flag: a
+## state change only marks it (_mark_checkpoint_dirty); the checkpoint is
+## written by _flush_checkpoint (before a result is published, at the end of
+## every DCMD and simulation step with pending changes, when a skip batch
+## closes) and, dirty or not, every SIM_TIME_CHECKPOINT_MS. While
+## _checkpoint_batch_depth > 0 nothing is written, _flush_result_outbox sends
+## nothing and _publish_equipment_state is deferred; _end_skip_batch flushes
+## once, then the results, then the CHE states (results before DDATA).
+var _checkpoint_batch_depth := 0
+var _checkpoint_dirty := false
+var _batch_equipment: Array = []
+## Skips applied in this process (run summary and tests; not persisted).
+var _skips_applied := 0
+## TEST SEAM ONLY: called with (outbox size, event seq) on every real write.
+var _checkpoint_probe := Callable()
 
 
 func _ready():
@@ -448,9 +494,12 @@ func _simulation_step(step_s: float):
 	for che_id in _ches.keys():
 		if _active_commands.has(che_id) and _is_rtg_command(_active_commands[che_id]):
 			_step_rtg(int(che_id), _ches[che_id], _active_commands[che_id])
-	_publish_due_handoff_timeouts()
-	_check_leg_stalls(int(round(step_s * 1000.0)))
-	if _runtime_state_dirty or _clock.now_ms - _last_checkpoint_sim_ms >= SIM_TIME_CHECKPOINT_MS:
+	# D-056: at most one skip per HandoffId per tick, across the switch-on
+	# no-show pass and both stall passes (local, never persisted).
+	var skipped := {}
+	_publish_due_handoff_timeouts(skipped)
+	_check_leg_stalls(int(round(step_s * 1000.0)), skipped)
+	if _checkpoint_dirty or _clock.now_ms - _last_checkpoint_sim_ms >= SIM_TIME_CHECKPOINT_MS:
 		_save_runtime_state()
 
 
@@ -598,7 +647,7 @@ func _on_broker_checked(ok: bool, message: String):
 func _on_sparkplug_command(topic: String, message_type: String, device_id: String, metrics: Dictionary):
 	_handle_sparkplug_command(topic, message_type, device_id, metrics)
 	# Whatever the command changed is on disk before the next message is handled.
-	_flush_runtime_state()
+	_flush_checkpoint()
 
 
 func _handle_sparkplug_command(topic: String, message_type: String, device_id: String, metrics: Dictionary):
@@ -706,20 +755,20 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 		var hold_s = _draw_qc_wait_s(che, command_key, 0, "hold")
 		var events = QcDischarge.start(command, _clock.now_ms, hold_s * 1000, _tt_no_show_timeout_s * 1000)
 		_active_commands[che_id] = command
-		_mark_runtime_state_dirty()
+		_mark_checkpoint_dirty()
 		_publish_events(che_id, command, events)
 	elif rtg_leg:
 		var rtg_key = _command_seed_key(command)
 		var rtg_hold_s = _draw_rtg_wait_s(che, rtg_key, 0, "hold")
 		var rtg_events = RtgStack.start(command, rtg_hold_s * 1000, _rtg_slot(che, command, rtg_key), rtg_no_show_timeout_ms(), _rtg_positioning_s * 1000, _clock.now_ms)
 		_active_commands[che_id] = command
-		_mark_runtime_state_dirty()
+		_mark_checkpoint_dirty()
 		_publish_events(che_id, command, rtg_events)
 	else:
 		if not str(command.get("handoff_id", "")).is_empty() and command.has("source_latitude"):
 			command["tt_phase"] = TT_DRIVING_TO_SOURCE
 		_active_commands[che_id] = command
-		_mark_runtime_state_dirty()
+		_mark_checkpoint_dirty()
 		_publish_command_result(che_id, command_id, "acknowledged", 0, "", "", command)
 		_publish_command_result(che_id, command_id, "started", 0, "", "", command)
 	_publish_equipment_state(che, true)
@@ -742,7 +791,7 @@ func _handle_cancel(che_id: int, cancel_id: String, metrics: Dictionary):
 			and str(_command_outcomes[target_id].get("event", "")) == "cancelled"
 		):
 			_command_outcomes[cancel_id] = _command_outcomes[target_id]
-			_mark_runtime_state_dirty()
+			_mark_checkpoint_dirty()
 			_replay_command_result(target_id)
 			return
 		_fail(che_id, cancel_id, REASON_NO_ACTIVE_COMMAND, "No active command to cancel")
@@ -769,7 +818,7 @@ func _handle_cancel(che_id: int, cancel_id: String, metrics: Dictionary):
 	# A redelivered cancel replays the same cancelled result instead of
 	# cancelling whatever command the CHE runs by then.
 	_command_outcomes[cancel_id] = _command_outcomes[str(command.command_id)]
-	_mark_runtime_state_dirty()
+	_mark_checkpoint_dirty()
 	_publish_equipment_state(che, true)
 	print("HEADLESS cancelled %s for CHE %s (cancel %s)" % [command.command_id, che_id, cancel_id])
 
@@ -943,7 +992,7 @@ func _handle_assign_handoff(che_id: int, assign_id: String, metrics: Dictionary)
 	_active_commands[che_id] = command
 	# Silent outcome: a redelivered assign is deduplicated without a reply.
 	_command_outcomes[assign_id] = {"che_id": che_id, "event": "", "silent": true}
-	_mark_runtime_state_dirty()
+	_mark_checkpoint_dirty()
 	if str(command.get("tt_phase", "")) == TT_AT_DESTINATION_WAITING:
 		_publish_command_result(che_id, str(command.command_id), "waiting_for_handoff", 0, "", "", command)
 
@@ -1016,7 +1065,7 @@ func _step_qc(che_id: int, che: Dictionary, command: Dictionary):
 		_mark_che_idle(che)
 		_ches[che_id] = che
 		_active_commands.erase(che_id)
-	_mark_runtime_state_dirty()
+	_mark_checkpoint_dirty()
 	_publish_events(che_id, command, events)
 	if QcDischarge.is_finished(command):
 		_complete_tt_handoff(int(command.get("counterpart_che_id_actual", 0)), che_id)
@@ -1028,7 +1077,9 @@ func _step_qc(che_id: int, che: Dictionary, command: Dictionary):
 ## carries the same HandoffId, it is waiting at its source (the transfer point)
 ## and, where either side names a counterpart, the names match. Pairing is by
 ## HandoffId only, never by container id.
-func _ready_counterpart_for(qc_id: int, qc_command: Dictionary) -> int:
+## D-056: `ignore_phase` skips only the TT phase test, so the skip applicability
+## check (_skip_target_for) reuses the exact pairing rules (E10).
+func _ready_counterpart_for(qc_id: int, qc_command: Dictionary, ignore_phase := false) -> int:
 	var handoff_id = str(qc_command.get("handoff_id", ""))
 	if handoff_id.is_empty():
 		return 0
@@ -1042,7 +1093,7 @@ func _ready_counterpart_for(qc_id: int, qc_command: Dictionary) -> int:
 		var other: Dictionary = _active_commands[other_id]
 		if str(other.get("handoff_id", "")) != handoff_id:
 			continue
-		if str(other.get("tt_phase", "")) != TT_AT_SOURCE_WAITING:
+		if not ignore_phase and str(other.get("tt_phase", "")) != TT_AT_SOURCE_WAITING:
 			continue
 		if str(other.get("handoff_timed_out_id", "")) == handoff_id:
 			continue
@@ -1064,7 +1115,7 @@ func _complete_tt_handoff(tt_id: int, qc_id: int):
 	command["load_container_visit_id"] = int(command.get("container_visit_id", 0))
 	command["counterpart_che_id_actual"] = qc_id
 	_active_commands[tt_id] = command
-	_mark_runtime_state_dirty()
+	_mark_checkpoint_dirty()
 	var position_id = int(command.get("transfer_position_id", 0))
 	if position_id <= 0:
 		position_id = int(command.get("source_inventory_position_id", 0))
@@ -1088,7 +1139,7 @@ func _step_rtg(che_id: int, che: Dictionary, command: Dictionary):
 		_mark_che_idle(che)
 		_ches[che_id] = che
 		_active_commands.erase(che_id)
-	_mark_runtime_state_dirty()
+	_mark_checkpoint_dirty()
 	# Same fixed step, giver first (as for QC -> TT): the TT gives, then the RTG receives.
 	if RtgStack.picked_in(events):
 		_complete_tt_giver(int(command.get("counterpart_che_id_actual", 0)), che_id)
@@ -1101,7 +1152,8 @@ func _step_rtg(che_id: int, che: Dictionary, command: Dictionary):
 ## A TT is ready to give to this RTG when its active leg holds the same HandoffId
 ## as giver, it waits at its destination (the block lane) and, where either side
 ## names a counterpart, the names match. Pairing is by HandoffId only (T-006).
-func _ready_tt_for_rtg(rtg_id: int, rtg_command: Dictionary) -> int:
+## D-056: `ignore_phase` as for _ready_counterpart_for.
+func _ready_tt_for_rtg(rtg_id: int, rtg_command: Dictionary, ignore_phase := false) -> int:
 	var handoff_id = str(rtg_command.get("handoff_id", ""))
 	if handoff_id.is_empty():
 		return 0
@@ -1115,7 +1167,7 @@ func _ready_tt_for_rtg(rtg_id: int, rtg_command: Dictionary) -> int:
 		var other: Dictionary = _active_commands[other_id]
 		if str(other.get("handoff_id", "")) != handoff_id or _handoff_side(other) != "giver":
 			continue
-		if str(other.get("tt_phase", "")) != TT_AT_DESTINATION_WAITING:
+		if not ignore_phase and str(other.get("tt_phase", "")) != TT_AT_DESTINATION_WAITING:
 			continue
 		if str(other.get("handoff_timed_out_id", "")) == handoff_id:
 			continue
@@ -1139,7 +1191,7 @@ func _complete_tt_giver(tt_id: int, rtg_id: int):
 	_mark_che_idle(che)
 	_ches[tt_id] = che
 	_active_commands.erase(tt_id)
-	_mark_runtime_state_dirty()
+	_mark_checkpoint_dirty()
 	var position_id = int(command.get("destination_inventory_position_id", 0))
 	if position_id <= 0:
 		position_id = int(command.get("destination_position_id", 0))
@@ -1195,7 +1247,7 @@ func _step_command(che_id: int, che: Dictionary, command: Dictionary, delta: flo
 			command["tt_phase"] = TT_AT_SOURCE_WAITING
 			_start_tt_wait_period(command)
 			_active_commands[che_id] = command
-			_mark_runtime_state_dirty()
+			_mark_checkpoint_dirty()
 			_publish_command_result(che_id, str(command.command_id), "arrived_at_source", 0, "", "", command)
 			_publish_command_result(che_id, str(command.command_id), "waiting_for_handoff", 0, "", "", command)
 			_publish_equipment_state(che, true)
@@ -1210,7 +1262,7 @@ func _step_command(che_id: int, che: Dictionary, command: Dictionary, delta: flo
 			if _handoff_side(command) == "giver":
 				_start_tt_wait_period(command)
 			_active_commands[che_id] = command
-			_mark_runtime_state_dirty()
+			_mark_checkpoint_dirty()
 			_publish_command_result(che_id, str(command.command_id), "arrived_at_destination", 0, "", "", command)
 			if _handoff_side(command) == "giver":
 				_publish_command_result(che_id, str(command.command_id), "waiting_for_handoff", 0, "", "", command)
@@ -1236,7 +1288,7 @@ func _step_command(che_id: int, che: Dictionary, command: Dictionary, delta: flo
 	if not bool(command.picked_up) and int(command.source_inventory_position_id) > 0:
 		command["picked_up"] = true
 		_active_commands[che_id] = command
-		_mark_runtime_state_dirty()
+		_mark_checkpoint_dirty()
 		_publish_command_result(che_id, str(command.command_id), "container_picked_up", 0, "", "", command)
 	var speed_mps = _che_speed_mps(che)
 	var travel_m = min(speed_mps * delta, distance_m)
@@ -1288,7 +1340,9 @@ func _drive_towards(che_id: int, che: Dictionary, target_latitude: float, target
 ## this does not invent OES behaviour. Timeouts run after movement and crane
 ## steps so a counterpart that became ready in this tick can still complete
 ## the transfer (if both CHEs are at the lane, the hand-off happens).
-func _publish_due_handoff_timeouts():
+## D-056 (tcl-002.5): a due wait goes through _on_wait_due, which skips the
+## stuck step when the skip applies and otherwise keeps today's report.
+func _publish_due_handoff_timeouts(skipped := {}):
 	var sides_by_id := {}
 	for che_key in _active_commands.keys():
 		var che_id = int(che_key)
@@ -1305,13 +1359,291 @@ func _publish_due_handoff_timeouts():
 		var sides: Dictionary = sides_by_id[handoff_id]
 		var giver_id = int(sides.get("giver", 0))
 		var receiver_id = int(sides.get("receiver", 0))
+		if skipped.has(str(handoff_id)):
+			continue
 		if giver_id > 0 and _no_show_due_for(giver_id):
-			_publish_handoff_timeout(giver_id)
-			_mark_handoff_closed(str(handoff_id))
+			_on_wait_due(str(handoff_id), giver_id, skipped)
 		elif receiver_id > 0 and _no_show_due_for(receiver_id):
-			_publish_handoff_timeout(receiver_id)
-			_mark_handoff_closed(str(handoff_id))
+			_on_wait_due(str(handoff_id), receiver_id, skipped)
+	# Only a fallback reporter has no_show_reported_at_ms, so a skip never repeats.
 	_publish_due_repeat_timeouts()
+
+
+## D-056: the single decision point for a due switch-on wait. Skip when it
+## applies (§2.1); otherwise today's lines exactly (§2.5 fallback, switch on):
+## handoff_timed_out, close the hand-off locally, D-059 repeats.
+func _on_wait_due(handoff_id: String, waiter_id: int, skipped: Dictionary):
+	if _try_apply_wait_skip(handoff_id, waiter_id, false):
+		skipped[handoff_id] = true
+		return
+	_publish_handoff_timeout(waiter_id)
+	_mark_handoff_closed(handoff_id)
+
+
+## D-056: a wait due on the waiter's leg stall clock (switch off, D-060, N14).
+## Skip when it applies; otherwise today's stall `failed` (§2.5 fallback,
+## switch off: Carrying/ContainerVisitId 0 on the wire, no internal keep).
+func _on_stall_wait_due(handoff_id: String, waiter_id: int, skipped: Dictionary):
+	if _try_apply_wait_skip(handoff_id, waiter_id, true):
+		skipped[handoff_id] = true
+		return
+	if _active_commands.has(waiter_id):
+		_fail_stalled_leg(waiter_id, _active_commands[waiter_id])
+
+
+## D-056 §2 teleport target (S3, N9, E4). Returns {} (not applicable, §2.5)
+## unless all hold: the waiter's hand-off is open; a command holds the
+## opposite side of that HandoffId (at most one can, _handoff_side_taken); the
+## counterpart names match in both directions, checked with the real pairing
+## gate (ignore_phase, E10); and the absent CHE is in the one state the skip
+## knows how to finish, with every snap position present:
+##   W1 QC giver waiting_for_tt      <- TT driving_to_source (Source lat/lon)
+##   W2 TT receiver at the QC lane   <- QC holding (the rest of the cycle)
+##   W3 TT giver at the block lane   <- RTG gantry_to_bay, still positioning
+##   W4 RTG receiver waiting_for_tt  <- TT giver driving_to_destination
+func _skip_target_for(waiter_id: int) -> Dictionary:
+	if not _active_commands.has(waiter_id):
+		return {}
+	var waiter: Dictionary = _active_commands[waiter_id]
+	var handoff_id = str(waiter.get("handoff_id", ""))
+	if handoff_id.is_empty() or _command_handoff_closed(waiter):
+		return {}
+	var side = _handoff_side(waiter)
+	var absent_id := 0
+	for other_key in _active_commands.keys():
+		if int(other_key) == waiter_id:
+			continue
+		var other: Dictionary = _active_commands[other_key]
+		if str(other.get("handoff_id", "")) == handoff_id and _handoff_side(other) != side:
+			absent_id = int(other_key)
+			break
+	if absent_id <= 0:
+		return {}
+	var absent: Dictionary = _active_commands[absent_id]
+	if _command_handoff_closed(absent):
+		return {}
+	var target := {"handoff_id": handoff_id, "waiter_id": waiter_id, "absent_id": absent_id}
+	if _is_qc_command(waiter):
+		if side != "giver" or str(waiter.get("work_state", "")) != QcDischarge.WAITING_FOR_TT:
+			return {}
+		if _is_crane_command(absent) or str(absent.get("tt_phase", "")) != TT_DRIVING_TO_SOURCE:
+			return {}
+		if not absent.has("source_latitude") or not absent.has("source_longitude"):
+			return {}
+		if _ready_counterpart_for(waiter_id, waiter, true) != absent_id:
+			return {}
+		target["wait"] = SKIP_WAIT_W1
+		target["step"] = SKIPPED_STEP_TT_DRIVE_TO_SOURCE
+		target["skipped_command_id"] = str(absent.command_id)
+		target["stuck_since_ms"] = int(waiter.get("waiting_since_ms", 0))
+		target["absent_type"] = "TT"
+		return target
+	if _is_rtg_command(waiter):
+		if str(waiter.get("work_state", "")) != RtgStack.WAITING_FOR_TT:
+			return {}
+		if _is_crane_command(absent) or _handoff_side(absent) != "giver":
+			return {}
+		if str(absent.get("tt_phase", "")) != TT_DRIVING_TO_DESTINATION:
+			return {}
+		if _ready_tt_for_rtg(waiter_id, waiter, true) != absent_id:
+			return {}
+		target["wait"] = SKIP_WAIT_W4
+		target["step"] = SKIPPED_STEP_TT_DRIVE_TO_DESTINATION
+		target["skipped_command_id"] = str(absent.command_id)
+		var ready_at = int(waiter.get("ready_to_pick_at_ms", -1))
+		target["stuck_since_ms"] = ready_at if ready_at >= 0 else int(waiter.get("waiting_since_ms", 0))
+		target["absent_type"] = "TT"
+		return target
+	# The waiter is a TT at a lane with its wait open.
+	if not waiter.has("handoff_wait_since_ms"):
+		return {}
+	var phase = str(waiter.get("tt_phase", ""))
+	if phase == TT_AT_SOURCE_WAITING and side == "receiver":
+		if not _is_qc_command(absent) or str(absent.get("work_state", "")) != QcDischarge.HOLDING:
+			return {}
+		if _ready_counterpart_for(absent_id, absent, true) != waiter_id:
+			return {}
+		target["wait"] = SKIP_WAIT_W2
+		target["step"] = SKIPPED_STEP_QC_CYCLE
+		target["absent_type"] = "QC"
+	elif phase == TT_AT_DESTINATION_WAITING and side == "giver":
+		if not _is_rtg_command(absent) or str(absent.get("work_state", "")) != RtgStack.GANTRY_TO_BAY:
+			return {}
+		if _clock.now_ms >= int(absent.get("positioned_at_ms", 0)):
+			return {}
+		if _ready_tt_for_rtg(absent_id, absent, true) != waiter_id:
+			return {}
+		target["wait"] = SKIP_WAIT_W3
+		target["step"] = SKIPPED_STEP_RTG_POSITIONING
+		target["absent_type"] = "RTG"
+	else:
+		return {}
+	target["skipped_command_id"] = str(absent.command_id)
+	target["stuck_since_ms"] = int(waiter.handoff_wait_since_ms)
+	return target
+
+
+## Command/Result/SkipId = uuid5(Session/Id, HandoffId + ":" + SkippedStep)
+## (v0.3 §3.2). SkipWait is not part of it (E6). Pure, so every result of one
+## skip, and a rerun after a restart, gets the same id. The session id is the
+## uuid namespace; OES session ids are uuids (E11, see is_uuid_text).
+static func skip_id_for(session_id: String, handoff_id: String, skipped_step: String) -> String:
+	return SimRandom.uuid5(session_id, "%s:%s" % [handoff_id, skipped_step])
+
+
+## E11: a canonical 8-4-4-4-12 hex uuid. SkipId hex-decodes Session/Id as its
+## uuid5 namespace, so a skip is not applied in a session whose id is not one
+## (today's outputs stand instead of a meaningless SkipId).
+static func is_uuid_text(text: String) -> bool:
+	var parts = text.split("-")
+	if parts.size() != 5 or text.length() != 36:
+		return false
+	for i in range(5):
+		if parts[i].length() != [8, 4, 4, 4, 12][i]:
+			return false
+	for c in text.replace("-", ""):
+		if not c in "0123456789abcdefABCDEF":
+			return false
+	return true
+
+
+## D-056 §2.4 SkipDetail (E8). Switch on: "no <ABSENT_TYPE> within <N> s" with
+## N the no-show time-out that fired. Switch off: the same shape with N =
+## LegStallTimeoutS (the waiter's stall clock fired).
+func _wait_skip_detail(target: Dictionary, waiter: Dictionary, switch_off: bool) -> String:
+	var n_s = _leg_stall_timeout_s if switch_off else int(_no_show_period_ms(waiter) / 1000)
+	return "no %s within %d s" % [str(target.absent_type), n_s]
+
+
+## D-056 GD-1: applies a W1 to W4 skip in this tick, or returns false (not
+## applicable; the caller keeps today's outputs). The skip is the existing
+## hand-off run early: the absent CHE arrives (W1/W4 snap, no
+## waiting_for_handoff, E7) or finishes its timer (W2 QC cycle, W3 RTG
+## positioning), then the real _step_qc / _step_rtg pairing produces the
+## real result order (§2.1). No RNG draw. One exit path between begin and end.
+func _try_apply_wait_skip(handoff_id: String, waiter_id: int, switch_off: bool) -> bool:
+	var target := _skip_target_for(waiter_id)
+	if target.is_empty() or str(target.handoff_id) != handoff_id:
+		return false
+	if not is_uuid_text(_session_id):
+		push_warning("D-056: Session/Id %s is not a uuid; no skip (E11), today's outputs instead" % _session_id)
+		return false
+	var waiter: Dictionary = _active_commands[waiter_id]
+	var absent_id = int(target.absent_id)
+	var wait = str(target.wait)
+	var step = str(target.step)
+	_begin_skip_batch({
+		"skip_id": skip_id_for(_session_id, handoff_id, step),
+		"wait": wait,
+		"step": step,
+		"detail": _wait_skip_detail(target, waiter, switch_off),
+		"skipped_command_id": str(target.skipped_command_id),
+		"stuck_since_ms": int(target.stuck_since_ms),
+		"handoff_id": handoff_id,
+	})
+	var giver_id := 0
+	if wait == SKIP_WAIT_W1:
+		_snap_tt_to_source(absent_id)
+		_step_qc(waiter_id, _ches[waiter_id], _active_commands[waiter_id])
+		giver_id = waiter_id
+	elif wait == SKIP_WAIT_W2:
+		_active_commands[absent_id]["wait_until_ms"] = _clock.now_ms
+		_step_qc(absent_id, _ches[absent_id], _active_commands[absent_id])
+		giver_id = absent_id
+	elif wait == SKIP_WAIT_W3:
+		_active_commands[absent_id]["positioned_at_ms"] = _clock.now_ms
+		_step_rtg(absent_id, _ches[absent_id], _active_commands[absent_id])
+		giver_id = waiter_id
+	elif wait == SKIP_WAIT_W4:
+		_snap_tt_to_destination(absent_id)
+		_step_rtg(waiter_id, _ches[waiter_id], _active_commands[waiter_id])
+		giver_id = absent_id
+	_skips_applied += 1
+	_end_skip_batch()
+	if _active_commands.has(giver_id):
+		# Unreachable while _skip_target_for shares the pairing gates (E10).
+		push_error("D-056 skip %s on HandoffId %s did not finish the giver leg (CHE %s)" % [wait, handoff_id, giver_id])
+	print("HEADLESS skipped %s (%s) on HandoffId %s: waiter CHE %s, absent CHE %s" % [step, wait, handoff_id, waiter_id, absent_id])
+	return true
+
+
+## W1 (and GD-2 tt_drive_to_source): the TT is at the QC lane now. Same state
+## change as a normal arrival (HS _step_command), but arrived_at_source is not
+## followed by waiting_for_handoff (E7): the hand-off completes in this tick.
+func _snap_tt_to_source(tt_id: int):
+	var che: Dictionary = _ches[tt_id]
+	var command: Dictionary = _active_commands[tt_id]
+	che["latitude"] = float(command.source_latitude)
+	che["longitude"] = float(command.source_longitude)
+	che["speed_mps"] = 0.0
+	_ches[tt_id] = che
+	command["tt_phase"] = TT_AT_SOURCE_WAITING
+	_start_tt_wait_period(command)
+	_active_commands[tt_id] = command
+	_mark_checkpoint_dirty()
+	_publish_command_result(tt_id, str(command.command_id), "arrived_at_source", 0, "", "", command)
+	_publish_equipment_state(che, true)
+
+
+## W4 (and GD-2 tt_drive_to_destination): the TT is at the block lane now.
+## No waiting_for_handoff after the synthetic arrival (E7).
+func _snap_tt_to_destination(tt_id: int):
+	var che: Dictionary = _ches[tt_id]
+	var command: Dictionary = _active_commands[tt_id]
+	che["latitude"] = float(command.destination_latitude)
+	che["longitude"] = float(command.destination_longitude)
+	che["speed_mps"] = 0.0
+	_ches[tt_id] = che
+	command["tt_phase"] = TT_AT_DESTINATION_WAITING
+	if _handoff_side(command) == "giver":
+		_start_tt_wait_period(command)
+	_active_commands[tt_id] = command
+	_mark_checkpoint_dirty()
+	_publish_command_result(tt_id, str(command.command_id), "arrived_at_destination", 0, "", "", command)
+	_publish_equipment_state(che, true)
+
+
+func _begin_skip_batch(context: Dictionary):
+	_skip_batch = context
+	_checkpoint_batch_depth += 1
+
+
+## Closes the batch: write #1 holds the CHEs, every result and the event seq;
+## the results go on the wire only after it (no result is sent before the
+## checkpoint that contains it), then the deferred CHE states, sorted.
+func _end_skip_batch():
+	_skip_batch = {}
+	_checkpoint_batch_depth -= 1
+	if _checkpoint_batch_depth > 0:
+		return
+	_flush_checkpoint()
+	_flush_result_outbox()
+	var che_ids: Array = []
+	for che_id in _batch_equipment:
+		if not che_ids.has(che_id):
+			che_ids.append(che_id)
+	che_ids.sort()
+	_batch_equipment.clear()
+	for che_id in che_ids:
+		if _ches.has(che_id):
+			_publish_equipment_state(_ches[che_id], true)
+
+
+## D-056 §3.2 result metrics (N10 types), on every result inside a skip batch
+## and on no other result.
+func _skip_result_metrics() -> Array:
+	if _skip_batch.is_empty():
+		return []
+	return [
+		{"name": "Command/Result/Synthetic", "type": "Boolean", "value": true},
+		{"name": "Command/Result/SkipReason", "type": "String", "value": SKIP_REASON},
+		{"name": "Command/Result/SkipDetail", "type": "String", "value": str(_skip_batch.detail)},
+		{"name": "Command/Result/SkipWait", "type": "String", "value": str(_skip_batch.wait)},
+		{"name": "Command/Result/SkippedStep", "type": "String", "value": str(_skip_batch.step)},
+		{"name": "Command/Result/SkipId", "type": "String", "value": str(_skip_batch.skip_id)},
+		{"name": "Command/Result/SkippedCommandId", "type": "String", "value": str(_skip_batch.skipped_command_id)},
+		{"name": "Command/Result/StuckSinceMs", "type": "Int64", "value": int(_skip_batch.stuck_since_ms)},
+	]
 
 
 ## D-059: "Report again every 5 minutes while it keeps waiting." The CHE that
@@ -1377,7 +1709,7 @@ func _mark_handoff_closed(handoff_id: String):
 		if _is_crane_command(command):
 			command["handoff_timed_out"] = true
 		_active_commands[che_key] = command
-	_mark_runtime_state_dirty()
+	_mark_checkpoint_dirty()
 
 
 ## The single no-show gate for W1 to W4 (the crane state machines run with
@@ -1446,7 +1778,7 @@ func _publish_handoff_timeout(che_id: int):
 		command["handoff_timed_out"] = true
 		command["handoff_timed_out_id"] = handoff_id
 		_active_commands[che_id] = command
-		_mark_runtime_state_dirty()
+		_mark_checkpoint_dirty()
 		_publish_events(che_id, command, [{"event": "handoff_timed_out"}])
 		_publish_equipment_state(_ches[che_id], true)
 		return
@@ -1459,7 +1791,7 @@ func _publish_handoff_timeout(che_id: int):
 	var side = _handoff_side(command)
 	command["handoff_timed_out_id"] = handoff_id
 	_active_commands[che_id] = command
-	_mark_runtime_state_dirty()
+	_mark_checkpoint_dirty()
 	var report = command.duplicate()
 	if side == "giver" and not str(command.get("assign_command_id", "")).is_empty():
 		report["command_id"] = str(command.assign_command_id)
@@ -1512,15 +1844,20 @@ func _in_open_handoff_wait(command: Dictionary) -> bool:
 ## TCL-011 §8(d), rev 2 (B1): per-leg stall clock on sim time. It measures
 ## unexplained silence only: it advances only while the leg is in a motion or
 ## work state, is paused in STALL_PAUSED_STATES, and restarts on every progress
-## result. After Sim/Timing/LegStallTimeoutS of running time the leg gets
-## `failed` with Reason SIMULATOR_FAILURE and Detail "no progress on <CHE>
-## within N s". `failed` ends the leg for OES (terminal like completed /
-## cancelled), so the CHE goes idle here too and the flow continues (D-017).
-## OES's SIMULATOR_FAILURE branch is BE work (TCL-011 rev 2, rev 9.4).
-func _check_leg_stalls(step_ms: int):
+## result. A leg fires only in the tick in which it was counted (E9).
+## D-056 (v0.3 §2 precedence, GD S2/N14) splits today's single loop:
+## - Pass 0 counts every clock exactly as before.
+## - Pass 1 (switch off only, D-060): open hand-off waits whose leg clock
+##   reached LegStallTimeoutS, by sorted HandoffId, giver first. The wait is
+##   skipped when the skip applies, else the waiter's leg gets today's `failed`.
+## - Pass 2: motion and work stalls, by sorted CHE id, skipping a HandoffId
+##   that already had a skip this tick. GD-1 keeps today's outcome here
+##   (_fail_stalled_leg: `failed` / SIMULATOR_FAILURE "no progress on <CHE>
+##   within N s", CHE idle, box cleared); GD-2 turns it into the stall skip.
+func _check_leg_stalls(step_ms: int, skipped := {}):
 	var stall_ms = _leg_stall_timeout_s * 1000
+	var counted := {}
 	for che_key in _active_commands.keys():
-		var che_id = int(che_key)
 		var command: Dictionary = _active_commands[che_key]
 		if not command.has("stall_running_ms"):
 			command["stall_running_ms"] = 0
@@ -1529,27 +1866,72 @@ func _check_leg_stalls(step_ms: int):
 		if _stall_clock_paused(command) or int(command.get("stall_progress_at_ms", -1)) == _clock.now_ms:
 			continue
 		command["stall_running_ms"] = int(command.stall_running_ms) + step_ms
-		if int(command.stall_running_ms) < stall_ms:
+		counted[che_key] = true
+	if not _no_show_timeout_enabled:
+		var due := {}
+		for che_key in counted:
+			if not _active_commands.has(che_key):
+				continue
+			var command: Dictionary = _active_commands[che_key]
+			if int(command.stall_running_ms) < stall_ms or not _in_open_handoff_wait(command):
+				continue
+			var handoff_id = str(command.handoff_id)
+			if not due.has(handoff_id):
+				due[handoff_id] = {}
+			due[handoff_id][_handoff_side(command)] = int(che_key)
+		var handoff_ids: Array = due.keys()
+		handoff_ids.sort()
+		for handoff_id in handoff_ids:
+			if skipped.has(handoff_id):
+				continue
+			var sides: Dictionary = due[handoff_id]
+			var waiter_id = int(sides.get("giver", 0))
+			if waiter_id <= 0 or not _active_commands.has(waiter_id):
+				waiter_id = int(sides.get("receiver", 0))
+			if waiter_id > 0 and _active_commands.has(waiter_id):
+				_on_stall_wait_due(str(handoff_id), waiter_id, skipped)
+	var che_ids: Array = _active_commands.keys()
+	che_ids.sort()
+	for che_key in che_ids:
+		# E1: an earlier pass can have finished (erased) another CHE's leg.
+		if not _active_commands.has(che_key) or not counted.has(che_key):
 			continue
-		var che: Dictionary = _ches[che_id]
-		var che_name = str(che.get("name", che_id))
+		var command: Dictionary = _active_commands[che_key]
 		var handoff_id = str(command.get("handoff_id", ""))
-		_mark_che_idle(che)
-		_ches[che_id] = che
-		_active_commands.erase(che_key)
-		# One outcome per HandoffId: a stall must close the hand-off so the
-		# counterpart's no-show clock cannot later publish handoff_timed_out
-		# (and, with no reporter, nothing repeats under D-059).
-		if not handoff_id.is_empty():
-			_mark_handoff_closed(handoff_id)
-		_mark_runtime_state_dirty()
-		var context = command.duplicate()
-		context["detail"] = "no progress on %s within %s s" % [che_name, _leg_stall_timeout_s]
-		context["work_state"] = "idle"
-		context["load_container_visit_id"] = 0
-		_publish_command_result(che_id, str(command.command_id), "failed", 0, REASON_SIMULATOR_FAILURE, "", context)
-		_publish_equipment_state(che, true)
-		print("HEADLESS leg %s on CHE %s stalled (%s s)" % [command.command_id, che_id, _leg_stall_timeout_s])
+		if not handoff_id.is_empty() and skipped.has(handoff_id):
+			continue
+		# Re-checked here as today's single loop did at this leg's turn: a
+		# hand-off closed earlier in this tick pauses a waiting counterpart.
+		if _stall_clock_paused(command) or int(command.stall_running_ms) < stall_ms:
+			continue
+		_fail_stalled_leg(int(che_key), command)
+
+
+## Today's stall outcome, unchanged on the wire (moved verbatim from the
+## single-loop _check_leg_stalls): `failed` ends the leg for OES (terminal
+## like completed / cancelled), so the CHE goes idle here too and the flow
+## continues (D-017). D-056: the §2.5 switch-off fallback and, until GD-2, every
+## motion/work stall. OT-4: Carrying/ContainerVisitId 0, no internal keep.
+func _fail_stalled_leg(che_id: int, command: Dictionary):
+	var che: Dictionary = _ches[che_id]
+	var che_name = str(che.get("name", che_id))
+	var handoff_id = str(command.get("handoff_id", ""))
+	_mark_che_idle(che)
+	_ches[che_id] = che
+	_active_commands.erase(che_id)
+	# One outcome per HandoffId: a stall must close the hand-off so the
+	# counterpart's no-show clock cannot later publish handoff_timed_out
+	# (and, with no reporter, nothing repeats under D-059).
+	if not handoff_id.is_empty():
+		_mark_handoff_closed(handoff_id)
+	_mark_checkpoint_dirty()
+	var context = command.duplicate()
+	context["detail"] = "no progress on %s within %s s" % [che_name, _leg_stall_timeout_s]
+	context["work_state"] = "idle"
+	context["load_container_visit_id"] = 0
+	_publish_command_result(che_id, str(command.command_id), "failed", 0, REASON_SIMULATOR_FAILURE, "", context)
+	_publish_equipment_state(che, true)
+	print("HEADLESS leg %s on CHE %s stalled (%s s)" % [command.command_id, che_id, _leg_stall_timeout_s])
 
 
 func _mark_che_idle(che: Dictionary):
@@ -1566,7 +1948,7 @@ func _complete_command(che_id: int, che: Dictionary, command: Dictionary):
 	_mark_che_idle(che)
 	_ches[che_id] = che
 	_active_commands.erase(che_id)
-	_mark_runtime_state_dirty()
+	_mark_checkpoint_dirty()
 	var command_id = str(command.command_id)
 	var destination_position_id = int(command.destination_inventory_position_id)
 	if destination_position_id > 0:
@@ -1597,6 +1979,10 @@ func _publish_when_due(che: Dictionary):
 
 
 func _publish_equipment_state(che: Dictionary, _force := false):
+	if _checkpoint_batch_depth > 0:
+		# D-056 batch (E3): keep today's wire order, results before CHE state.
+		_batch_equipment.append(int(che.pk))
+		return
 	_mqtt.sim_time_ms = _clock.now_ms
 	if _mqtt_connected and _mqtt.publish_che_data(che):
 		# Not a checkpoint trigger: _last_publish_ms is not persisted and the CHE
@@ -1626,6 +2012,9 @@ func _publish_command_result(
 	if not reason.is_empty():
 		metrics.append({"name": "Command/Result/Reason", "type": "String", "value": reason})
 	metrics.append_array(_result_context_metrics(context))
+	# D-056: skip metrics on every result of a skip, independent of the
+	# context (E2); nothing on any other result.
+	metrics.append_array(_skip_result_metrics())
 	metrics.append({"name": "Session/Id", "type": "String", "value": _session_id})
 	metrics.append({"name": "Sim/TimeMs", "type": "Int64", "value": _clock.now_ms})
 	metrics.append({"name": "Event/TimeMs", "type": "Int64", "value": _start_epoch_ms + _clock.now_ms})
@@ -1641,7 +2030,7 @@ func _publish_command_result(
 	# Marked dirty here; _flush_result_outbox writes the checkpoint before the
 	# result goes out (write-ahead), so one write covers this result and the
 	# state change that led to it.
-	_mark_runtime_state_dirty()
+	_mark_checkpoint_dirty()
 	_flush_result_outbox()
 
 
@@ -1693,7 +2082,8 @@ func _result_context_metrics(context: Dictionary) -> Array:
 ## Sim/EventSeq order. Nothing is removed here: an entry stays pending until its
 ## PUBACK (_on_result_acknowledged). Stops at the first failed publish.
 func _flush_result_outbox():
-	if not _mqtt_connected:
+	if not _mqtt_connected or _checkpoint_batch_depth > 0:
+		# D-056 batch: nothing goes on the wire before the checkpoint holding it.
 		return
 	_mqtt.sim_time_ms = _clock.now_ms
 	for item in _pending_results_in_order():
@@ -1702,7 +2092,7 @@ func _flush_result_outbox():
 		# Write-ahead: a result is never published before the checkpoint that
 		# holds its journal entry (and the state change behind it) is on disk.
 		# No-op when nothing changed since the last write.
-		_flush_runtime_state()
+		_flush_checkpoint()
 		var che_id = int(item.get("che_id", 0))
 		var che: Dictionary = _ches.get(che_id, {"pk": che_id})
 		if not _mqtt.publish_command_result(che, item.get("metrics", [])):
@@ -1784,7 +2174,7 @@ func _replay_command_result(command_id: String):
 			_result_outbox.append(entry)
 		entry["acked"] = false
 		entry["packet_id"] = 0
-		_mark_runtime_state_dirty()
+		_mark_checkpoint_dirty()
 		_flush_result_outbox()
 		return
 	_publish_command_result(
@@ -1860,15 +2250,15 @@ func _restore_runtime_state():
 	_persisted_runtime_state.clear()
 
 
-## A state change the checkpoint must hold: written by _flush_runtime_state
-## (before the next result is published, at the end of the DCMD or step).
-func _mark_runtime_state_dirty():
-	_runtime_state_dirty = true
+## A state change the checkpoint must hold (the batch primitive's dirty flag).
+func _mark_checkpoint_dirty():
+	_checkpoint_dirty = true
 
 
-## Writes the checkpoint if something changed since the last write.
-func _flush_runtime_state():
-	if _runtime_state_dirty:
+## Writes the checkpoint if something changed since the last write. Inside a
+## skip batch _save_runtime_state defers (_end_skip_batch flushes on close).
+func _flush_checkpoint():
+	if _checkpoint_dirty:
 		_save_runtime_state()
 
 
@@ -1876,12 +2266,19 @@ func checkpoint_write_count() -> int:
 	return _checkpoint_writes
 
 
-## Writes the checkpoint now (explicit flush; also the periodic write).
+## Writes the checkpoint now (the periodic write; inside a skip batch it only
+## marks the state dirty). State changes use _mark_checkpoint_dirty instead.
 func _save_runtime_state():
 	if _session_id.is_empty() or _site_id.is_empty() or _configuration_revision <= 0:
 		return
+	if _checkpoint_batch_depth > 0:
+		# D-056 batch (GD S4): one write when the skip batch closes.
+		_checkpoint_dirty = true
+		return
+	if _checkpoint_probe.is_valid():
+		_checkpoint_probe.call(_result_outbox.size(), _event_seq)
 	_last_checkpoint_sim_ms = _clock.now_ms
-	_runtime_state_dirty = false
+	_checkpoint_dirty = false
 	var text := _runtime_state_json()
 	# Temp file + rename: a crash mid-write keeps the previous complete file.
 	var file = FileAccess.open(RUNTIME_STATE_TMP_PATH, FileAccess.WRITE)
@@ -1993,7 +2390,7 @@ func _result_outbox_json() -> String:
 
 
 func _exit_tree():
-	_flush_runtime_state()
+	_flush_checkpoint()
 
 
 func _che_speed_mps(che: Dictionary) -> float:

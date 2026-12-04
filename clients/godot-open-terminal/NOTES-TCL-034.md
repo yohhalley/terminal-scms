@@ -7,11 +7,11 @@
 > `SIMULATOR_NO_SHOW_TIMEOUT_ENABLED` / `Sim/Timing/NoShowTimeoutEnabled`
 > (default true) is back; when off, the stall clock is the backstop (D-060).
 > A no-show is reported again every period while the CHE keeps waiting
-> (D-059). `ContractVersion` is `tcl-002.4`. The values below that say
-> otherwise are historical. D-056 CT-1 documents `tcl-002.5` ("Godot
-> applies D-056 skips") in `apps/terminal-oes/docs/UNS_CONTRACT.md` and
-> `contracts/sparkplug/tcl-002.5-skip.json`; Godot still publishes
-> `tcl-002.4` until GD-1.
+> (D-059). `ContractVersion` is `tcl-002.5` since D-056 GD-1 ("Godot
+> applies D-056 skips", documented by CT-1 in
+> `apps/terminal-oes/docs/UNS_CONTRACT.md` and
+> `contracts/sparkplug/tcl-002.5-skip.json`). The values below that say
+> otherwise are historical.
 
 Implements the Godot side of the TCL-011 hand-off design (§6.1 to §6.3) and D-027
 (every CHE has the same failure logic; the time-out is a user parameter at
@@ -93,6 +93,33 @@ above (both switch states). `SkippedStep` is the closed list
 `tt_drive_to_source`, `qc_cycle` (QC discharge cycle, never `qc_hold`),
 `rtg_positioning`, `tt_drive_to_destination`, `rtg_drop`.
 
+**GD-1 (done): hand-off wait skips W1–W4.** When a wait falls due (switch on:
+the absent type's no-show time-out; switch off: the waiter's leg stall clock
+at `LegStallTimeoutS`, D-060) and the skip applies, Godot makes the absent
+machine arrive or finish (W1 TT snap to the QC lane, W2 the rest of the QC
+discharge cycle, W3 the RTG positioning timer, W4 TT snap to the block lane)
+and runs the normal pairing in the same tick. Results, in order, all
+`Synthetic=true` with one `SkipId`:
+
+| Wait | Results | `SkippedStep` | `SkippedCommandId` | `StuckSinceMs` |
+| --- | --- | --- | --- | --- |
+| W1 | TT `arrived_at_source`, QC `handoff_completed` (giver), QC `completed`, TT `handoff_completed` (receiver) | `tt_drive_to_source` | TT leg | QC `waiting_since_ms` |
+| W2 | QC `handoff_completed` (giver), QC `completed`, TT `handoff_completed` (receiver) | `qc_cycle` | QC leg | TT `handoff_wait_since_ms` |
+| W3 | TT `handoff_completed` (giver, assign id), TT `completed` (leg id), RTG `handoff_completed` (receiver) | `rtg_positioning` | RTG leg | TT `handoff_wait_since_ms` |
+| W4 | TT `arrived_at_destination`, then as W3 | `tt_drive_to_destination` | TT leg | RTG `ready_to_pick_at_ms` |
+
+`SkipDetail` is `no <TT|QC|RTG> within <N> s` (N = the no-show time-out, or
+`LegStallTimeoutS` with the switch off). The skip applies only when the
+opposite side of the HandoffId is held, both counterpart names match (the
+pairing gates with `ignore_phase`), the absent machine is in the state above
+and the session id is a uuid (E11); otherwise today's outputs stay
+(`handoff_timed_out` + repeats, or the stall `failed`). A skip is one
+checkpoint: all results are journaled in one write before any goes on the
+wire, then the CHE states follow. One skip per HandoffId per tick; the
+switch-off waits are checked before motion/work stalls (sorted HandoffIds,
+giver first, then sorted CHE ids). **GD-2** turns the motion/work stall
+`failed` into the stall skip (`SkipWait` `STALL`, the five phases).
+
 The retired `SIMULATOR_RTG_NO_SHOW_TIMEOUT_ENABLED` only triggers a deprecation
 warning (louder when it is off); it is no longer allowlisted.
 
@@ -141,8 +168,8 @@ that break the margin are logged as warnings and are not rejected.
   cases that assume [10, 30] need explicit hold keys.
 * D-056 skip-step: the UNS contract, schemas and goldens for `tcl-002.5`
   (result metrics, `step_skipped`, F2 fields, `Sim/FaultInject`, E6–E8)
-  land in CT-1. Godot applies the W1–W4 and stall skips in GD-1/GD-2;
-  `CONTRACT_VERSION` stays `tcl-002.4` until then. OES and MiniTOS apply
+  land in CT-1. Godot applies the W1–W4 skips since GD-1
+  (`CONTRACT_VERSION` `tcl-002.5`) and the stall skips in GD-2. OES and MiniTOS apply
   the results in BE-0/BE-1/BE-2 (separate PRs). Until those land, the
   002.4 `handoff_timed_out` / stall `failed` path above is unchanged.
 
