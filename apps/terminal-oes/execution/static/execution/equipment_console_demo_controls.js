@@ -295,7 +295,7 @@
         function setButtons() {
             if (toggle) {
                 toggle.disabled = busy || enabled === null;
-                toggle.setAttribute("aria-pressed", enabled ? "true" : "false");
+                toggle.setAttribute("data-dc-on", enabled ? "true" : "false");
                 toggle.textContent = enabled ? "Stop auto-dispatch" : "Run scenario (auto-dispatch)";
             }
             if (nextButton) nextButton.disabled = busy;

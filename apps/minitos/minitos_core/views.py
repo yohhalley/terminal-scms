@@ -63,19 +63,24 @@ from .services.discharge_release import (
     ORDER_NOT_FOUND, container_number_for, release_next_planned_discharge,
 )
 from .services.vessel_slots import vessel_slots_for
-from . import demo_display, demo_nav
+from .services import crane_plan
+from . import demo_display, demo_nav, manual_etd_ui
+from .services import inventory
 from .permissions import IsMESService, IsOESServiceOrAuthenticated
+from . import berth_plan_window
 from .services import (
     EXECUTION_EVENTS, accessible_terminals, apply_execution_event, create_site,
     current_layout, ensure_site_for_location,
     generate_service_visits, plan_order_route, publish_layout, release_order,
     sync_road_junctions, terminal_capabilities, validate_layout,
 )
+from . import inventory_page  # POL-7 UI
 
 ##################################################################
 
 from django.contrib.auth.models import User, Group
 from rest_framework import viewsets, permissions, generics
+from django.views.decorators.cache import never_cache
 
 
 # Landing page view
@@ -197,7 +202,23 @@ def berth_plan_view(request, location_id):
         'pods_data': list(POD.objects.order_by('name').values('id', 'name', 'uncode')),
         'iso_types_data': list(ISOType.objects.order_by('iso_type').values('id', 'iso_type', 'length', 'height')),
         'equipment_types_data': equipment_type_data,
+        **_berth_plan_window_context(request, location, visits),
     })
+
+
+# POL-5: the berth plan opens on the week of the earliest visit not yet
+# Departed (or ?start= / ?visit=), and lists every visit in "Go to visit".
+def _berth_plan_window_context(request, location, visits):
+    visits = list(visits)
+    window = berth_plan_window.initial_plan_window(location, visits, request.GET)
+    return {
+        'plan_window': {
+            'start': window['start'].isoformat(),
+            'source': window['source'],
+            'focus_visit_id': window['focus_visit_id'],
+        },
+        'goto_visits': berth_plan_window.goto_visit_options(location, visits),
+    }
 
 
 # TCL-009 (#4): vessel-visit admin panel.
@@ -235,6 +256,7 @@ def _vessel_visit_rows(location):
     for visit in visits:
         rows.append({
             'visit': visit,
+            'etd': manual_etd_ui.etd_state(visit, location),
             'next_statuses': [
                 {'value': value, 'label': labels.get(value, value)}
                 for value in CarrierVisit.allowed_next_statuses(visit.status)
@@ -291,7 +313,7 @@ def _discharge_list_rows(visit):
         .prefetch_related(models.Prefetch(
             'container_visit',
             queryset=Order.objects.filter(order_type=Order.MOVE_IN)
-            .select_related('to_position').order_by('-pk'),
+            .select_related('to_position', 'work_queue__crane').order_by('-pk'),
             to_attr='discharge_orders',
         ))
         .order_by(models.F('container_number_id').asc(nulls_last=True), 'pk')
@@ -315,6 +337,12 @@ def _discharge_list_rows(visit):
             'current_che': container_visit.current_che.name if container_visit.current_che_id else demo_display.MISSING_VALUE,
             'order_status': order.get_status_display() if order else demo_display.MISSING_VALUE,
             'planned_yard_slot': order.to_position.code if order and order.to_position_id else demo_display.MISSING_VALUE,
+            # POL-11 (D-098): the job's work queue and that queue's crane.
+            'queue': order.work_queue.name if order and order.work_queue_id else demo_display.MISSING_VALUE,
+            'crane': (
+                order.work_queue.crane.name
+                if order and order.work_queue_id and order.work_queue.crane_id else demo_display.MISSING_VALUE
+            ),
         })
     # D-077: stowage order (deck before hold, top tier first); the query's
     # container-number order breaks ties (sorted() is stable).
@@ -343,6 +371,62 @@ def vessel_visit_discharge_list_view(request, location_id, visit_id):
         'missing': demo_display.MISSING_VALUE,
         'weight_header': demo_display.WEIGHT_HEADER,
         'weight_note': demo_display.WEIGHT_NOTE,
+        'rows': _discharge_list_rows(visit),
+        'crane_plan': crane_plan.get_vessel_visit_crane_plan(visit),
+    })
+
+
+# POL-11 (D-098): the Crane plan of one vessel visit, as JSON (the same dict as
+# the ``crane_plan`` template variable of the discharge list). Same gate as the
+# discharge list: login (anonymous requests redirect to the admin login), then
+# can_view_terminal (403), then 404 for another terminal's or a non-vessel visit
+# or a non-terminal location; GET/HEAD only (405).
+@login_required(login_url='admin:login')
+@require_safe
+def vessel_visit_crane_plan_json(request, location_id, visit_id):
+    """GET /terminals/<location_id>/vessel-visits/<visit_id>/crane-plan.json"""
+    location = _view_location(request, location_id)
+    visit = get_object_or_404(
+        CarrierVisit, pk=visit_id, location=location, visit_type__in=VESSEL_VISIT_PANEL_TYPES,
+    )
+    return JsonResponse(crane_plan.get_vessel_visit_crane_plan(visit))
+
+# POL-4: live rows for the vessel visit panel and the discharge list. Each page
+# polls its live URL every few seconds and swaps in the rows that changed
+# (minitos_core/static/live_refresh.js). The live views render the same row
+# partials as the pages, behind exactly the same checks as their parent page:
+# login (302 to the admin login), the same capability (403), the same 404
+# scoping. Read-only (GET/HEAD) and never cached (Cache-Control: no-store), so
+# a poll always shows the current database state.
+@never_cache
+@login_required(login_url='admin:login')
+@require_safe
+def vessel_visit_panel_live_view(request, location_id):
+    """POL-4: the panel's visit rows (status, times, cargo, status buttons with CSRF tokens)."""
+    location = _panel_location(request, location_id)
+    return render(request, '_vessel_visit_rows.html', {
+        'location': location,
+        'timezone_name': demo_display.display_timezone_name(location),
+        'missing': demo_display.MISSING_VALUE,
+        'rows': _vessel_visit_rows(location),
+    })
+
+
+@never_cache
+@login_required(login_url='admin:login')
+@require_safe
+def vessel_visit_discharge_list_live_view(request, location_id, visit_id):
+    """POL-4: the discharge list rows plus the visit facts (status, container count, times)."""
+    location = _view_location(request, location_id)
+    visit = get_object_or_404(
+        CarrierVisit.objects.select_related('planned_berth'),
+        pk=visit_id, location=location, visit_type__in=VESSEL_VISIT_PANEL_TYPES,
+    )
+    return render(request, '_discharge_list_live.html', {
+        'location': location,
+        'visit': visit,
+        'timezone_name': demo_display.display_timezone_name(location),
+        'missing': demo_display.MISSING_VALUE,
         'rows': _discharge_list_rows(visit),
     })
 
@@ -418,7 +502,7 @@ def _optional_int(value, field):
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise DjangoValidationError({field: 'Must be an integer.'})
 
 
@@ -458,13 +542,35 @@ def vessel_visit_release_next_view(request, location_id, visit_id):
     - 403: authenticated but without ``can_manage_berth_plan``.
     - 404: unknown location, or not a vessel visit of this terminal, or the
       optional ``order_id`` / ``work_queue_id`` is not on this visit/terminal.
-    - 409: ``release_order`` refused (for example no active route).
+    - 409 ``visit_not_in_operation``: the visit is not In Operation (same
+      guard, status, reason, ``visit_status`` and detail wording as
+      ``release-all.json``); nothing is released.
+    - 409 ``release_refused``: ``release_order`` refused (for example no
+      active route).
     - 405 / 302: non-POST / anonymous (login redirect).
     """
     location = _panel_location(request, location_id)
     visit = get_object_or_404(
         CarrierVisit, pk=visit_id, location=location, visit_type__in=VESSEL_VISIT_PANEL_TYPES,
     )
+    if visit.status != CarrierVisit.IN_OPERATION:
+        remaining = Order.objects.filter(
+            order_type=Order.MOVE_IN, container_number__ib_carrier=visit,
+            status=Order.PLANNED,
+        ).count()
+        return JsonResponse(
+            {
+                'released': False,
+                'reason': 'visit_not_in_operation',
+                'visit_status': visit.status,
+                'detail': (
+                    f'Visit {visit.name} is {visit.get_status_display()}; discharge orders '
+                    'can only be released while the visit is In Operation.'
+                ),
+                'remaining_planned': remaining,
+            },
+            status=409,
+        )
     payload = _request_payload(request)
     if payload is None:
         return JsonResponse({'error': 'invalid_json', 'detail': 'Request body is not valid JSON.'}, status=400)
@@ -500,6 +606,54 @@ def vessel_visit_release_next_view(request, location_id, visit_id):
     if result.reason == ORDER_NOT_FOUND:
         return JsonResponse(_release_next_payload(result), status=404)
     return JsonResponse(_release_next_payload(result))
+# POL-7 (D-099, D-100): the Inventory data for one terminal, as JSON. The page
+# itself (Flycatcher) can call services.inventory.get_terminal_inventory directly;
+# this serves the same dict for live refresh. Login, then can_view_terminal, then
+# 404 for a non-terminal location. Anonymous requests redirect to the admin login.
+@login_required(login_url='admin:login')
+@require_safe
+def terminal_inventory_json(request, location_id):
+    """GET /terminals/<id>/inventory.json?tab=in_terminal|inbound|departed&q=<number>&page=<n>
+
+    - ``tab``: default ``in_terminal``; any other value than the three tabs is a 400.
+    - ``q`` (alias ``search``): case-insensitive part of a container number.
+    - ``page``: 1-based, 50 rows a page; not a positive integer is a 400, past the
+      last page returns the last page.
+    """
+    location = _view_location(request, location_id)
+    tab = request.GET.get('tab') or inventory.DEFAULT_TAB
+    if tab not in inventory.TAB_STATUSES:
+        return JsonResponse(
+            {'error': f'{tab!r} is not an inventory tab.', 'valid_tabs': list(inventory.TABS)}, status=400,
+        )
+    page_text = request.GET.get('page', '1')
+    try:
+        page = int(page_text)
+        if page < 1:
+            raise ValueError
+    except ValueError:
+        return JsonResponse({'error': f'{page_text!r} is not a valid page number.'}, status=400)
+    search = request.GET.get('q', request.GET.get('search', ''))
+    return JsonResponse(inventory.get_terminal_inventory(location, tab=tab, search=search, page=page))
+
+
+# POL-7 UI (D-099, D-100): the Inventory page. Same gate as inventory.json
+# (login, then can_view_terminal, 404 for a non-terminal location). Rendered from
+# the same service call so it works on first paint and with JS off; hand-edited
+# query strings fall back (unknown tab -> in_terminal, bad page -> 1) instead of
+# the JSON endpoint's 400. static/inventory_page.js keeps it live.
+@login_required(login_url='admin:login')
+@require_safe
+def terminal_inventory_view(request, location_id):
+    """GET /terminals/<id>/inventory/?tab=in_terminal|inbound|departed&q=<number>&page=<n>"""
+    location = _view_location(request, location_id)
+    tab = inventory_page.parse_tab(request.GET.get('tab'))
+    page = inventory_page.parse_page(request.GET.get('page'))
+    search = request.GET.get('q', request.GET.get('search', ''))
+    data = inventory.get_terminal_inventory(location, tab=tab, search=search, page=page)
+    context = inventory_page.page_context(data, location)
+    context['demo_nav'] = demo_nav.demo_nav(request, location, demo_nav.INVENTORY)
+    return render(request, 'terminal_inventory.html', context)
 
 
 def _location_time_data(location):

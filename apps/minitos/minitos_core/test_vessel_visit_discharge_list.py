@@ -35,7 +35,9 @@ FIELD_RE = r'data-field="{field}"[^>]*>(?P<value>[^<]*)<'
 
 
 def field_values(html, field):
-    return [match['value'] for match in re.finditer(FIELD_RE.format(field=field), html)]
+    # A zone label inside the field starts with demo_zone's leading space; strip it
+    # so the captured time still compares equal to the bare formatted value.
+    return [match['value'].rstrip() for match in re.finditer(FIELD_RE.format(field=field), html)]
 
 
 def make_location(name, timezone='UTC'):
@@ -548,7 +550,7 @@ class D077DecisionTests(DemoScreenTestCase):
         self.assertIn('times in Etc/GMT+6 (terminal local time)', s2)
         panel = self.client.get(reverse('vessel_visit_panel', args=[self.location.pk])).content.decode()
         # ETA, Berthed and the received time each carry the zone; the empty
-        # ETD and ATD show '-' with no zone (POL-8 "- UTC" fix).
+        # ETD and ATD show '-' with no zone (POL-8 "- UTC" fix; POL-6 ETD cell).
         self.assertEqual(field_values(panel, 'timezone'), ['Etc/GMT+6 (UTC-06:00)'] * 3)
         self.assertIn('<b>ETA</b> 2026-11-02 23:00 <span class="zone" data-field="timezone">Etc/GMT+6 (UTC-06:00)</span>', panel)
         self.assertIn('<b>ETD</b> -</div>', panel)

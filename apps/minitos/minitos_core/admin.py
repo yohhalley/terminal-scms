@@ -1,3 +1,4 @@
+from django import forms
 from django.contrib import admin, messages
 
 from .models import (
@@ -41,7 +42,6 @@ admin.site.register(RouteNode)
 admin.site.register(RouteEdge)
 admin.site.register(RouteEdgeRequirement)
 admin.site.register(LayoutPreset)
-admin.site.register(WorkQueue)
 admin.site.register(OrderLeg)
 admin.site.register(OrderRoutePlan)
 admin.site.register(OrderLegRouteEdge)
@@ -107,7 +107,7 @@ class ContainerVisitAdmin(VesselSlotColumnMixin, admin.ModelAdmin):
     # label without changing STATUS_CHOICES or adding a migration.
     list_display = (
         '__str__', 'container_number_display', 'check_digit', 'vessel_slot', 'status_display', 'category',
-        'ib_carrier',
+        'ib_carrier', 'departed_at',
     )
     list_select_related = ('container_number', 'ib_carrier')
 
@@ -128,6 +128,16 @@ class ContainerVisitAdmin(VesselSlotColumnMixin, admin.ModelAdmin):
         return demo_display.check_digit_warning(obj.container_number_id) or ''
 
 
+@admin.register(WorkQueue)
+class WorkQueueAdmin(admin.ModelAdmin):
+    # D-098 (POL-11): one queue per crane (QC) per vessel visit.
+    list_display = ('name', 'is_active', 'crane', 'carrier_visit', 'location')
+    list_select_related = ('crane', 'carrier_visit', 'location')
+    list_filter = ('is_active', 'location')
+    search_fields = ('name', 'description', 'crane__name', 'carrier_visit__name')
+    raw_id_fields = ('crane', 'carrier_visit')
+
+
 @admin.register(Order)
 class OrderAdmin(VesselSlotColumnMixin, admin.ModelAdmin):
     list_display = ('__str__', 'order_type', 'status', 'container_number_display', 'vessel_slot', 'work_queue')
@@ -142,12 +152,46 @@ class OrderAdmin(VesselSlotColumnMixin, admin.ModelAdmin):
         return demo_display.format_container_number(visit.container_number_id if visit else None)
 
 
+class CarrierVisitAdminForm(forms.ModelForm):
+    """POL-6: make setting and clearing a manual ETD obvious in the admin.
+
+    Entering or changing ETD marks it as planner-set. Clearing the ETD field,
+    or unticking etd_is_manual, lets save() fall back to the calculated ETD.
+    """
+
+    class Meta:
+        model = CarrierVisit
+        fields = '__all__'
+
+    def clean(self):
+        cleaned = super().clean()
+        etd = cleaned.get('etd')
+        if etd is None:
+            cleaned['etd_is_manual'] = False
+        elif 'etd' in self.changed_data and not (
+            'etd_is_manual' in self.changed_data and not cleaned.get('etd_is_manual')
+        ):
+            cleaned['etd_is_manual'] = True
+        etd_error = CarrierVisit.manual_etd_before_eta_message(
+            cleaned.get('eta'), cleaned.get('etd'), cleaned.get('etd_is_manual'),
+        )
+        if etd_error:
+            self.add_error('etd', etd_error)
+        return cleaned
+
+
 @admin.register(CarrierVisit)
 class CarrierVisitAdmin(admin.ModelAdmin):
     # QA review of #54, S2: ata goes through the same helper and display zone
     # as the received time, so one row never mixes UTC and terminal time.
+    form = CarrierVisitAdminForm
     list_display = ('name', 'visit_type', 'status', 'vessel_name', 'ata_display', 'discharge_list_received')
     list_select_related = ('location',)
+    readonly_fields = ('calculated_etd_display',)
+
+    @admin.display(description='Calculated ETD')
+    def calculated_etd_display(self, obj):
+        return obj.calculated_etd
 
     @admin.display(description='Berthed (ATA)', ordering='ata')
     def ata_display(self, obj):

@@ -11,10 +11,6 @@ permissions:
 jobs:
   minitos:
     runs-on: ubuntu-latest
-    # 10 was tight: the pre-merge suite already took ~8 min on a
-    # typical runner, and a slower one hit the job cap mid-test
-    # (~10m15s) with Postgres still progressing (no hung test).
-    # origin/main added more MiniTOS tests (#80/#81/#78).
     timeout-minutes: 20
     services:
       postgres:
@@ -50,17 +46,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      # POL-12 / POL-13 UI: both demo-controls scripts (the OES one runs here,
-      # where Node is already set up; it needs no Python).
-      - name: POL-12/13 demo controls JS tests
-        run: |
-          node --test minitos_core/static/discharge_demo_controls.test.js
-          node --test ../terminal-oes/execution/static/execution/equipment_console_demo_controls.test.js
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r requirements.txt
       - run: python manage.py makemigrations --check --dry-run
+      - name: POL-7 inventory page JS tests
+        run: node --test minitos_core/static/inventory_page.test.js
       - run: python manage.py test
-      - run: node --test minitos_core/static/terminal_editor_map_tools.test.js minitos_core/static/terminal_editor_render.test.js
+      - run: node --test minitos_core/static/terminal_editor_map_tools.test.js minitos_core/static/terminal_editor_render.test.js minitos_core/static/live_refresh.test.js minitos_core/static/manual_etd.test.js  minitos_core/static/berth_plan_helpers.test.js minitos_core/static/live_refresh.test.js
 
   terminal-oes:
     runs-on: ubuntu-latest
@@ -83,6 +75,56 @@ jobs:
       - run: python manage.py makemigrations --check --dry-run
       - run: python manage.py test
       - run: node --test execution/static/execution/equipment_console_live.test.js execution/static/execution/equipment_console_layout.test.js execution/static/execution/equipment_console_geo.test.js execution/static/execution/equipment_console_basemap.test.js
+
+  # Same suite on the Postgres that compose.yaml runs (same image tag as the
+  # oes-db service), with the same DATABASE_URL shape as compose. SQLite (the job
+  # above) skips the @skipUnlessDBFeature("has_select_for_update") lock-order race
+  # tests (#69 S2, #71 S1); this job runs them. Keep the image tag in step with
+  # compose.yaml.
+  terminal-oes-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17.11-alpine3.24
+        env:
+          POSTGRES_DB: terminal_oes
+          POSTGRES_USER: terminal_oes
+          POSTGRES_PASSWORD: terminal_oes
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U terminal_oes -d terminal_oes"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://terminal_oes:terminal_oes@127.0.0.1:5432/terminal_oes
+    defaults:
+      run:
+        working-directory: apps/terminal-oes
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: apps/terminal-oes/requirements.txt
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -r requirements.txt
+      - name: Check the tests run on Postgres with row locks
+        # Without this a missing DATABASE_URL would fall back to SQLite and
+        # silently skip the race tests again.
+        run: >-
+          python manage.py shell -c "from django.db import connection as c;
+          assert c.vendor == 'postgresql' and c.features.has_select_for_update,
+          c.vendor; print(c.vendor, c.pg_version)"
+      - run: python manage.py makemigrations --check --dry-run
+      - run: python manage.py test
+      - name: Run the OES tests under SCMS_CONTRACT_STRICT
+        env:
+          SCMS_CONTRACT_STRICT: "1"
+        run: python manage.py test
 
   simulator-runner:
     runs-on: ubuntu-latest

@@ -208,8 +208,14 @@ test("the CHEs sit at the same spot relative to the layout over the map as witho
     const layout = layoutModule.extractLayout(SNAPSHOT);
     const off = layoutModule.drawScene(new FakeContext(), { width: 900, height: 600, layout, ches: CHES, selectedId: null }).points;
     const on = layoutModule.drawScene(new FakeContext(), { width: 900, height: 600, layout, ches: CHES, selectedId: null, basemap: true }).points;
-    off.forEach((point) => {
-        const other = on.find((item) => item.id === point.id);
+    assert.equal(off.length, 4);
+    assert.equal(on.length, 4);
+    // Away from Lazaro Cardenas the view over the map is the fitted north-up one (D-107 applies only near it).
+    const far = CHES.map((item) => ({ ...item, longitude: item.longitude + 40 }));
+    const farOff = layoutModule.drawScene(new FakeContext(), { width: 900, height: 600, layout: layoutModule.extractLayout(null), ches: far, selectedId: null }).points;
+    const farOn = layoutModule.drawScene(new FakeContext(), { width: 900, height: 600, layout: layoutModule.extractLayout(null), ches: far, selectedId: null, basemap: true }).points;
+    farOff.forEach((point) => {
+        const other = farOn.find((item) => item.id === point.id);
         assert.ok(Math.hypot(point.x - other.x, point.y - other.y) < 4, `CHE ${point.id} moves less than 4 px between Off and Map`);
     });
 });
@@ -380,7 +386,8 @@ test("the console starts with Map off: it draws opaque and the base map only get
     assert.equal(last.width, 900);
     assert.equal(last.height, 600);
     const bounds = layoutModule.computeBounds(layoutModule.extractLayout([trimmed(SNAPSHOT)]), CHES, D096_ORIGIN);
-    assert.deepEqual(last.camera, layoutModule.mercatorProjection(bounds, 900, 600, layoutModule.PADDING_PX).camera);
+    assert.deepEqual(last.camera, layoutModule.mapViewProjection(bounds, 900, 600, layoutModule.PADDING_PX).camera);
+    assert.deepEqual(last.camera, { center: [-102.16437, 17.96939], zoom: 16.37, bearing: -92.8 }, "D-107: the map is told to open on Yael's default view");
 });
 
 test("when the map is ready the canvas switches to the Mercator view over it, and back when it is dropped", () => {
@@ -391,7 +398,7 @@ test("when the map is ready the canvas switches to the Mercator view over it, an
     api.log.onChange({ mode: "street", status: "ready", overlay: true });
     assert.equal(page.canvas.attrs["data-basemap"], "on");
     const bounds = layoutModule.computeBounds(layoutModule.extractLayout([trimmed(SNAPSHOT)]), CHES, D096_ORIGIN);
-    const projection = layoutModule.mercatorProjection(bounds, 900, 600, layoutModule.PADDING_PX);
+    const projection = layoutModule.mapViewProjection(bounds, 900, 600, layoutModule.PADDING_PX);
     page.handle.state.points.forEach((point) => {
         const che = CHES.find((item) => item.id === point.id);
         const expected = projection.project([che.longitude, che.latitude]);
@@ -411,8 +418,12 @@ test("resizing the console redraws, re-fits and tells the map the new size and v
     const after = api.log.syncs[api.log.syncs.length - 1];
     assert.equal(after.width, 500);
     assert.equal(after.height, 640);
-    assert.notEqual(after.camera.zoom, before.camera.zoom);
-    assert.deepEqual(after.camera.center, before.camera.center, "the centre of the terminal does not move");
+    assert.deepEqual(after.camera, before.camera, "D-107: the default view does not change with the canvas size");
+    // A canvas so small that the default view would leave the terminal off it falls back to the fitted view.
+    page.resize({ width: 220, height: 200 });
+    const tiny = api.log.syncs[api.log.syncs.length - 1];
+    assert.equal(tiny.camera.bearing, 0);
+    assert.notEqual(tiny.camera.zoom, 16.37);
 });
 
 test("live polls keep drawing the CHEs on top, aligned with the map view; CHE moves do not move the view", () => {
@@ -426,7 +437,7 @@ test("live polls keep drawing the CHEs on top, aligned with the map view; CHE mo
     const final = api.log.syncs[api.log.syncs.length - 1];
     assert.deepEqual(final.camera, camera, "the layout decides the view, so the map does not jitter");
     const bounds = layoutModule.computeBounds(layoutModule.extractLayout([trimmed(SNAPSHOT)]), moved, D096_ORIGIN);
-    const projection = layoutModule.mercatorProjection(bounds, 900, 600, layoutModule.PADDING_PX);
+    const projection = layoutModule.mapViewProjection(bounds, 900, 600, layoutModule.PADDING_PX);
     const point = page.handle.state.points.find((item) => item.id === 2);
     const expected = projection.project([moved[1].longitude, moved[1].latitude]);
     assert.ok(Math.abs(point.x - expected.x) < 1e-6 && Math.abs(point.y - expected.y) < 1e-6);
@@ -443,7 +454,9 @@ test("a site with no origin, no layout and no CHE position has no map; one with 
     assert.equal(originOnly.log.created[0].hasGeo, true);
     assert.equal(page.canvas.attrs["data-layout"], "none");
     const last = originOnly.log.syncs[originOnly.log.syncs.length - 1];
+    // The origin alone is 380 m from the D-107 centre: off a 900 x 600 canvas turned to -92.8, so the view is fitted to it.
     assert.ok(metres(last.camera.center, D096_ORIGIN) < 0.5, "centred on the origin");
+    assert.equal(last.camera.bearing, 0);
     const junkOrigin = fakeBasemapApi();
     fakePage({ basemapApi: junkOrigin, layout: [], ches: [], origin: ["x", 5] });
     assert.equal(junkOrigin.log.created[0].hasGeo, false);
@@ -526,4 +539,161 @@ test("end to end with the real controller: Off makes no request, Street asks the
     buttons[0].listeners.click();
     assert.equal(handle.basemap.state.status, "off");
     assert.equal(note.hidden, true);
+});
+
+/* ---------- D-107: the default view over the map ---------- */
+
+const D107 = { center: [-102.16437, 17.96939], zoom: 16.37, bearing: -92.8 };
+
+// MapLibre at pitch 0 with a bearing, written from MapLibre's own transform (angle = -bearing,
+// world = 512 * 2^zoom px), apart from the layout module: a point `bearing` degrees from the
+// centre is straight up the screen.
+function mapLibreRotated(camera, width, height, [lon, lat]) {
+    const world = 512 * Math.pow(2, camera.zoom);
+    const centre = reference(camera.center[0], camera.center[1]);
+    const point = reference(lon, lat);
+    const dx = (point[0] - centre[0]) * world;
+    const dy = (point[1] - centre[1]) * world;
+    const angle = (-camera.bearing * Math.PI) / 180;
+    return {
+        x: width / 2 + dx * Math.cos(angle) - dy * Math.sin(angle),
+        y: height / 2 + dx * Math.sin(angle) + dy * Math.cos(angle),
+    };
+}
+
+// A point `metresAway` from `from` in compass direction `degrees` (flat Earth, fine at this size).
+function compassOffset(from, degrees, metresAway) {
+    const radians = degrees * Math.PI / 180;
+    const east = Math.sin(radians) * metresAway;
+    const north = Math.cos(radians) * metresAway;
+    return [from[0] + east / (111320 * Math.cos(from[1] * Math.PI / 180)), from[1] + north / 110574];
+}
+
+test("D-107 default view constants: [-102.16437, 17.96939], zoom 16.37, bearing -92.8", () => {
+    assert.deepEqual({ center: [...layoutModule.DEFAULT_VIEW.center], zoom: layoutModule.DEFAULT_VIEW.zoom, bearing: layoutModule.DEFAULT_VIEW.bearing }, D107);
+    assert.ok(Object.isFrozen(layoutModule.DEFAULT_VIEW), "nobody edits the default at run time");
+    // Longitude first: Lazaro Cardenas is near 102 W, 18 N (the labels in Yael's note are swapped).
+    assert.ok(layoutModule.DEFAULT_VIEW.center[0] < -100 && layoutModule.DEFAULT_VIEW.center[1] > 17 && layoutModule.DEFAULT_VIEW.center[1] < 19);
+    assert.deepEqual(layoutModule.viewProjection(layoutModule.DEFAULT_VIEW, 900, 600).camera, D107);
+    // It is about 380 m from the D-096 map origin, i.e. on the seed terminal.
+    assert.ok(metres(D107.center, D096_ORIGIN) > 300 && metres(D107.center, D096_ORIGIN) < 450);
+});
+
+test("the rotated view puts every point where MapLibre does for bearing -92.8 (well under 0.01 px)", () => {
+    const points = [D107.center, D096_ORIGIN, [-102.16395, 17.97077], [-102.1677, 17.9681], [-102.1658, 17.9694], [-102.1631, 17.9703]];
+    for (const [width, height] of [[900, 600], [1500, 760], [670, 708], [321, 480]]) {
+        const projection = layoutModule.viewProjection(D107, width, height);
+        const centre = projection.project(D107.center);
+        assert.ok(Math.abs(centre.x - width / 2) < 1e-9 && Math.abs(centre.y - height / 2) < 1e-9, "the camera centre is the middle of the canvas");
+        for (const point of points) {
+            const ours = projection.project(point);
+            const theirs = mapLibreRotated(D107, width, height, point);
+            assert.ok(Math.hypot(ours.x - theirs.x, ours.y - theirs.y) < 0.01, `${point} on ${width}x${height}: ${ours.x},${ours.y} vs ${theirs.x},${theirs.y}`);
+        }
+    }
+});
+
+test("bearing -92.8 turns the map: west is (almost) up and north is to the right", () => {
+    const projection = layoutModule.viewProjection(D107, 900, 600);
+    const centre = projection.project(D107.center);
+    const west = projection.project(compassOffset(D107.center, 270, 100));
+    const north = projection.project(compassOffset(D107.center, 0, 100));
+    assert.ok(west.y < centre.y && Math.abs(west.x - centre.x) < Math.abs(west.y - centre.y) * 0.1, "west is up the screen");
+    assert.ok(north.x > centre.x && Math.abs(north.y - centre.y) < Math.abs(north.x - centre.x) * 0.1, "north is to the right");
+    // The compass direction 267.2 deg (= 360 - 92.8) is exactly straight up.
+    const up = projection.project(compassOffset(D107.center, 267.2, 100));
+    assert.ok(Math.abs(up.x - centre.x) < 0.2 && up.y < centre.y, `straight up, x off by ${up.x - centre.x}`);
+});
+
+test("viewProjection project and unproject are inverses under rotation (round trip)", () => {
+    const projection = layoutModule.viewProjection(D107, 777, 513);
+    for (const [x, y] of [[0, 0], [777, 513], [388.5, 256.5], [100, 450], [700, 30]]) {
+        const [lon, lat] = projection.unproject(x, y);
+        const back = projection.project([lon, lat]);
+        assert.ok(Math.abs(back.x - x) < 1e-6 && Math.abs(back.y - y) < 1e-6, `${x},${y} -> ${back.x},${back.y}`);
+    }
+    const middle = projection.unproject(777 / 2, 513 / 2);
+    assert.ok(Math.abs(middle[0] - D107.center[0]) < 1e-9 && Math.abs(middle[1] - D107.center[1]) < 1e-9);
+    // The scale (px per ground metre) is the Mercator scale in every direction: rotation does not stretch.
+    const a = projection.project(D107.center);
+    for (const direction of [0, 33, 90, 267.2]) {
+        const b = projection.project(compassOffset(D107.center, direction, 200));
+        assert.ok(Math.abs(Math.hypot(b.x - a.x, b.y - a.y) / 200 - projection.scale) / projection.scale < 0.01, `direction ${direction}`);
+    }
+});
+
+test("over the map a Site at Lazaro Cardenas gets the D-107 view; a Site elsewhere gets the fitted north-up view", () => {
+    const layout = layoutModule.extractLayout(SNAPSHOT);
+    const bounds = layoutModule.computeBounds(layout, CHES, D096_ORIGIN);
+    const near = layoutModule.mapViewProjection(bounds, 900, 600, layoutModule.PADDING_PX);
+    assert.deepEqual(near.camera, D107);
+    assert.equal(near.bearing, -92.8);
+    // A Site on the other side of the world: the fitted view, bearing 0, and it is on the canvas.
+    const farBounds = { minLon: 10, maxLon: 10.004, minLat: 50, maxLat: 50.003 };
+    const far = layoutModule.mapViewProjection(farBounds, 900, 600, layoutModule.PADDING_PX);
+    assert.equal(far.camera.bearing, 0);
+    assert.equal(far.bearing, 0);
+    assert.deepEqual(far.camera, layoutModule.mercatorProjection(farBounds, 900, 600, layoutModule.PADDING_PX).camera);
+    const spot = far.project([10.002, 50.0015]);
+    assert.ok(spot.x > 0 && spot.x < 900 && spot.y > 0 && spot.y < 600, "the Site is on the canvas");
+    // 10 km from the default view (in Lazaro Cardenas, but off the canvas): fitted too.
+    const tenKm = { minLon: -102.07, maxLon: -102.066, minLat: 17.968, maxLat: 17.971 };
+    assert.equal(layoutModule.mapViewProjection(tenKm, 900, 600, layoutModule.PADDING_PX).camera.bearing, 0);
+});
+
+test("drawScene over the map uses D-107 for the layout, the CHEs and the hit points; Map off stays north-up and fitted", () => {
+    const layout = layoutModule.extractLayout(SNAPSHOT);
+    const scene = layoutModule.drawScene(new FakeContext(), { width: 900, height: 600, layout, ches: CHES, selectedId: null, origin: D096_ORIGIN, basemap: true });
+    assert.deepEqual(scene.projection.camera, D107);
+    CHES.forEach((che) => {
+        const point = scene.points.find((item) => item.id === che.id);
+        const expected = mapLibreRotated(D107, 900, 600, [che.longitude, che.latitude]);
+        assert.ok(Math.hypot(point.x - expected.x, point.y - expected.y) < 0.01, `CHE ${che.name} at MapLibre's spot`);
+    });
+    // The drawn layout is traced through the same projection: the terminal's SW corner (the origin) is where MapLibre puts it.
+    const ctx = new FakeContext();
+    layoutModule.drawScene(ctx, { width: 900, height: 600, layout, ches: [], selectedId: null, origin: D096_ORIGIN, basemap: true });
+    const corner = mapLibreRotated(D107, 900, 600, D096_ORIGIN);
+    assert.ok(ctx.calls.some((call) => (call[0] === "moveTo" || call[0] === "lineTo")
+        && Math.hypot(call[1][0] - corner.x, call[1][1] - corner.y) < 0.01), "a drawn vertex lands on the projected map origin");
+    const off = layoutModule.drawScene(new FakeContext(), { width: 900, height: 600, layout, ches: CHES, selectedId: null, origin: D096_ORIGIN });
+    assert.equal(off.projection.camera, undefined, "Map off is the local equirectangular view");
+    assert.equal(off.projection.bearing, undefined);
+});
+
+test("CHE icons turn by heading minus bearing over the D-107 map; Map off and a fitted Site keep the plain heading", () => {
+    const turned = (rotation, basemap, che = {}, layout = layoutModule.extractLayout(SNAPSHOT)) => {
+        const ctx = new FakeContext();
+        layoutModule.drawScene(ctx, {
+            width: 900, height: 600, layout, selectedId: null, basemap,
+            ches: [{ id: 9, name: "TT09", type: "TT", latitude: 17.96939, longitude: -102.16437, rotation, powered_on: true, ...che }],
+        });
+        return ctx.calls.filter((call) => call[0] === "rotate").map((call) => call[1][0]);
+    };
+    const deg = (radians) => radians * 180 / Math.PI;
+    assert.ok(Math.abs(deg(turned(0, true)[0]) - 92.8) < 1e-9, "heading north points right (north is on the right)");
+    assert.ok(Math.abs(deg(turned(267.2, true)[0]) - 360) < 1e-9, "heading 267.2 (the bearing direction) points straight up");
+    assert.ok(Math.abs(deg(turned(90, true)[0]) - 182.8) < 1e-9, "east points down");
+    assert.ok(Math.abs(deg(turned(0, false)[0])) < 1e-9);
+    assert.ok(Math.abs(deg(turned(90, false)[0]) - 90) < 1e-9);
+    assert.ok(Math.abs(deg(turned(90, true, { longitude: 10, latitude: 50 }, layoutModule.extractLayout(null))[0]) - 90) < 1e-9, "a Site elsewhere over the map is fitted and north-up");
+});
+
+test("the north arrow follows the bearing over the D-107 map and stays a plain upward arrow otherwise", () => {
+    const arrow = (basemap) => {
+        const ctx = new FakeContext();
+        layoutModule.drawScene(ctx, { width: 900, height: 600, layout: layoutModule.extractLayout(SNAPSHOT), ches: [], selectedId: null, basemap, origin: D096_ORIGIN });
+        return {
+            label: ctx.calls.find((call) => call[0] === "fillText" && call[1][0] === "N"),
+            tip: ctx.calls.filter((call) => call[0] === "moveTo").slice(-1)[0][1],
+        };
+    };
+    const plain = arrow(false);
+    assert.deepEqual(plain.label[1].slice(1), [878, 38], "the old arrow, label under it");
+    assert.deepEqual(plain.tip, [878, 14]);
+    const turned = arrow(true);
+    const [, x, y] = turned.label[1];
+    // North is to the right of the arrow's centre (width - 34, 34), 92.8 deg clockwise from up: a hair below level.
+    assert.ok(x < 900 - 34 && Math.abs(y - 34) < 4, `the N sits behind the arrow: ${x},${y}`);
+    assert.ok(turned.tip[0] > 900 - 34 + 10 && Math.abs(turned.tip[1] - 34) < 2, `the arrow points right: ${turned.tip}`);
 });

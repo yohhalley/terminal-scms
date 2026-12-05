@@ -97,6 +97,14 @@ class DemoControlsBarTests(TestCase):
         self.assertIn("EquipmentDemoControls", html)
         self.assertEqual(html.count("equipment_console_demo_controls.js"), 0)
 
+    def test_toggle_does_not_use_aria_pressed(self):
+        # QA M-2: the toggle's label changes, so it must not also carry aria-pressed.
+        self.make_site("site-a", 1)
+        html = self.console()
+        bar = self.bar(html)
+        self.assertNotIn("aria-pressed", bar)
+        self.assertIn('data-dc-on="false"', bar)
+
     def test_page_makes_no_external_requests_from_the_bar(self):
         self.make_site("site-a", 1)
         html = self.console()

@@ -258,6 +258,25 @@ placeholder switches rendered through S2, the panel and the admin, the
 ContainerVisit/Order/CarrierVisit admin changelist columns (CarrierVisit `ata`
 and received time in the same display zone), and the import_v1
 seed before and after InOperation.
+POL-4 (`test_pol4_live_refresh.py`) covers the live views the vessel visit
+panel and the discharge list poll (`vessel_visit_panel_live`,
+`vessel_visit_discharge_list_live`): the parent page's login redirect,
+capability (403; `can_manage_berth_plan` for the panel, `can_view_terminal` for
+the read-only list) and 404 scoping, GET/HEAD only, `Cache-Control: no-store`,
+the same row partial as the page, status buttons with a CSRF token that a
+CSRF-enforcing client can post, visit/container/order status and current CHE
+changes on the next poll, the visit facts fields (the zone label lives inside
+each live time field so a poll keeps it; a missing time stays a bare dash), a
+flat query count, the pages' live URL, status element and script, and the
+"Updated HH:MM:SS" stamp in the terminal zone with its UTC offset.
+`static/live_refresh.test.js` (node) covers the client: row diffing that
+ignores CSRF token values and copies the fresh token into unchanged rows, busy
+rows (focus or pressed pointer) left alone, reorders deferred while a row is
+busy, "Connection lost" on network errors, non-2xx, redirects and non-live
+responses and its recovery, pausing while the tab is hidden, stopping on
+submit, and `applyFields` leaving each time field's own nested timezone label
+intact when DST offsets differ (copied as `innerHTML`, so a newly filled time
+keeps its `span.zone`).
 D-077 (`D077DecisionTests`, `D077SeedWeightTests`) covers terminal local time
 with the zone on every displayed time, the single-string container number, the
 6-character BBRRTT slot display (3-digit bay above 99; stored code unchanged),
@@ -265,6 +284,15 @@ with the zone on every displayed time, the single-string container number, the
 top tier first, then the row nearest the quay per D-079 with the `QUAY_SIDE`
 default), the 48 h lead counted from ETA, the ISO 6346 check-digit warning on S2 and in the
 admin (entry saves with a warning, never rejects), and the seeded FCL weights.
+POL-5 (`test_pol5_berth_plan.py`, `static/berth_plan_helpers.test.js`) covers the
+berth plan opening on the week of the earliest visit not yet Departed (the
+seeded-like V001 on 25 Oct 2026 00:00 UTC with a 3-minute ETD and bollards 3–8
+on BERTH-01, Complete still counts, Departed and empty plans fall back to
+today, `?start=` / `?visit=` override the default week, the terminal zone and
+the UTC fallback), the "Go to visit" list (berth, time, Departed mark), and
+the client helpers that pick that week and grow a 3-minute visit block to a
+readable height while leaving multi-hour visits to scale and keeping the real
+ETA/ETD in the tooltip.
 POL-8 (`test_pol8_nav_time_labels.py`) covers the one demo header on the
 terminal browser, vessel visit panel, discharge list and berth plan (item
 order, the active page, the muted Inventory placeholder until POL-7, muted
@@ -274,6 +302,22 @@ link), and the zone labels with the UTC offset (#54 QA N3: Europe/Madrid across
 the autumn fall-back on the panel, S2 and the admin; negative and half-hour
 offsets; unknown zone falls back to a labelled UTC) with no zone label after a
 missing time (the "- UTC" fix).
+POL-6 UI (`test_pol6_manual_etd_ui.py`, `static/manual_etd.test.js`, D-097)
+covers the vessel visit panel's ETD cell: "ETD (planned)" / "ETD (calculated)"
+per row, the muted "Calculated:" hint beside a planned ETD in the terminal zone,
+"-" with no zone for an empty ETD, and the editor markup (PATCH url from the
+`carrier-visit-detail` route, CSRF input, no `<form>` so POL-4's live refresh
+keeps polling). The cell lives in `_vessel_visit_etd.html`, included from
+POL-4's `_vessel_visit_rows.html` so the live poll renders the same editor.
+The panel reads `etd_is_manual` / `calculated_etd` defensively. The Node suite
+covers terminal wall time <-> ISO-8601 (Europe/Madrid, both DST changes, a
+zone with no DST, half-hour offsets), the labels and hint, the set / clear
+PATCH payloads, DRF error messages, and the editor flow on a fake cell (CSRF
+header, in-place update from the 200, the 400 message with the input kept,
+network and non-JSON errors, double-submit guard, delegated handlers).
+"Use calculated" is hidden when `calculated_etd` is null (QA #88 S-2). An
+open editor sets `data-live-hold` on the visit row so POL-4's live poll
+does not replace it after focus leaves (QA #88 S-1).
 
 Not yet directly covered:
 
@@ -287,6 +331,35 @@ Not yet directly covered:
 - Full automated browser-driven MapLibre event integration. Editor workflow,
   geometry rules and backend contracts are covered; renderer smoke checks are
   currently manual, and native marker dragging still needs cross-browser checks.
+
+## POL-7 inventory page (UI)
+
+`test_pol7_inventory_ui.py` (Django) covers `/terminals/<id>/inventory/`: the
+same gate as `inventory.json` (anonymous to the admin login, 404 for an unknown
+or non-terminal location, GET/HEAD only); the three D-100 tabs with count
+badges (In terminal default, Inbound with the D-032 label, Departed with its
+own column and the terminal's `departed_window_days` as "last N days" / "last 1
+day", rows outside the window hidden); search by `q` and the `search` alias
+(tabs keep `q` and reset the page, Clear link), 50-row pages with the
+"Showing a–b of n · Page p of P" summary and Previous/Next links; hand-edited
+queries never 500 (unknown tab to In terminal; `abc`, `0`, `-2`, `²`, `٣`,
+`1.5` pages to 1; past the end to the last page); row cells (ISO type with
+description, Reefer/OOG pills, category, status pill, yard slot or `CHE:
+<name>`, inbound/outbound visit with vessel and voyage, `-` for missing);
+terminal-zone times with the UTC offset (Europe/Madrid fall-back night 02:30
+at UTC+02:00 and UTC+01:00, plain `UTC+00:00`, unknown zone to UTC, missing
+time `-` with no zone); the live hooks (JSON URL, 5 s interval, Updated stamp,
+hidden Connection lost banner, no external URLs), escaping of `q`, and a flat
+query count for 10 vs 120 rows.
+`static/inventory_page.test.js` (Node, its own CI step) covers the page script:
+URL building, address-bar parsing, debounced search (250 ms, page 1, the input
+is never written), tab switching carrying a typed search, pagination and the
+server's page clamp, dropping stale out-of-order responses (also when a poll
+is superseded), 5 s non-overlapping polling, pause while hidden and an
+immediate poll when shown, bfcache `pageshow` restart, Connection lost on a
+network error, non-2xx, login redirect, 10 s timeout or non-inventory body and
+its recovery, row/empty-state rendering and escaping, and the same time format
+as the server (fall-back night, negative and half-hour offsets).
 
 ## Residual risks
 

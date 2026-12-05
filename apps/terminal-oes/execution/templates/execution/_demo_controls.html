@@ -6,7 +6,7 @@
   .dc-site { color: var(--muted); }
   .dc-site b { color: var(--ink, #1f2a28); }
   .dc-bar button { min-height: 32px; }
-  .dc-bar button[aria-pressed="true"] { color: #fff; background: #34403d; border-color: #34403d; }
+  .dc-bar button[data-dc-on="true"] { color: #fff; background: #34403d; border-color: #34403d; }
   .dc-bar button:disabled { opacity: .55; cursor: not-allowed; }
   .dc-pill { display: inline-block; padding: 2px 10px; border: 1px solid transparent; border-radius: 10px; font-size: 12px; font-weight: 700; white-space: nowrap; }
   .dc-pill[data-dc-tone="off"] { color: #4a5553; background: #eef1ef; border-color: #d6dcda; }
@@ -40,7 +40,7 @@
   <h2>Scenario &amp; dispatch controls</h2>
   {% if dc.site_id %}
     <span class="dc-site">Site <b data-dc-role="site">{{ dc.site_label }}</b>{% if not dc.site_from_filter %} (pick a Site in the filter to change){% endif %}</span>
-    <button type="button" data-dc-action="toggle" aria-pressed="false" disabled>Run scenario (auto-dispatch)</button>
+    <button type="button" data-dc-action="toggle" data-dc-on="false" disabled>Run scenario (auto-dispatch)</button>
     <span class="dc-pill" data-dc-role="state" data-dc-tone="off" role="status">Auto-dispatch: &hellip;</span>
     <span class="dc-state-detail" data-dc-role="state-detail" hidden></span>
     <ul class="dc-counters" data-dc-role="counters" aria-label="Auto-dispatch counters"></ul>

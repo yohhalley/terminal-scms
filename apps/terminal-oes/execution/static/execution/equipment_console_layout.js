@@ -26,6 +26,13 @@
  * longitude/latitude in the picture and on the canvas. If the map is off, still
  * loading or fails, the layout is drawn as before.
  *
+ * POL-10 (D-107): over the map, a Site near Lazaro Cardenas opens on Yael's view:
+ * centre [-102.16437, 17.96939], zoom 16.37, rotation (bearing) -92.8. That view is
+ * rotated, so the canvas projection turns every point by the bearing exactly as
+ * MapLibre does and the CHE icons turn by heading - bearing. A Site elsewhere (or
+ * whose layout the default view would leave off the canvas) keeps the fitted,
+ * north-up view. Map off is never rotated.
+ *
  * The page inlines this file (the OES container serves no static files); Node
  * tests load the same file.
  */
@@ -52,6 +59,11 @@
     const MAPLIBRE_TILE_SIZE = 512;
     const MAX_FIT_ZOOM = 19;
     const MIN_SPAN_M = 40;
+    // D-107 (Yael, 2 Dec 2026): the default Street / Satellite view. Her note labelled the numbers
+    // longitude 17.96939 / latitude -102.16437; the team reads them swapped (Lazaro Cardenas is at
+    // latitude 17.96939, longitude -102.16437). Bearing is MapLibre's: the compass direction that
+    // points up on the screen, so -92.8 puts west (267.2 deg) at the top and north on the right.
+    const DEFAULT_VIEW = Object.freeze({ center: Object.freeze([-102.16437, 17.96939]), zoom: 16.37, bearing: -92.8 });
     const HIT_RADIUS_PX = 16;
     const TWEEN_MS = 450;
 
@@ -502,7 +514,8 @@
         const centre = [inverseMercatorLon(centreX), inverseMercatorLat(centreY)];
         return {
             scale: world / (EARTH_CIRCUMFERENCE_M * Math.max(Math.cos(centre[1] * Math.PI / 180), 0.01)),
-            camera: { center: centre, zoom },
+            camera: { center: centre, zoom, bearing: 0 },
+            bearing: 0,
             project(point) {
                 return {
                     x: (mercatorX(point[0]) - centreX) * world + width / 2,
@@ -513,6 +526,46 @@
                 return [inverseMercatorLon(centreX + (x - width / 2) / world), inverseMercatorLat(centreY + (y - height / 2) / world)];
             },
         };
+    }
+
+    // A Web Mercator view with a fixed camera {center, zoom, bearing} over width x height CSS pixels,
+    // as MapLibre draws it at pitch 0: the offset from the centre, in 512 * 2^zoom pixels per world,
+    // is turned so that the bearing direction points up the screen (bearing 90 puts east on top).
+    function viewProjection(view, width, height) {
+        const world = MAPLIBRE_TILE_SIZE * Math.pow(2, view.zoom);
+        const centreX = mercatorX(view.center[0]);
+        const centreY = mercatorY(view.center[1]);
+        const radians = view.bearing * Math.PI / 180;
+        const cos = Math.cos(radians);
+        const sin = Math.sin(radians);
+        return {
+            scale: world / (EARTH_CIRCUMFERENCE_M * Math.max(Math.cos(view.center[1] * Math.PI / 180), 0.01)),
+            camera: { center: view.center.slice(), zoom: view.zoom, bearing: view.bearing },
+            bearing: view.bearing,
+            project(point) {
+                const dx = (mercatorX(point[0]) - centreX) * world;
+                const dy = (mercatorY(point[1]) - centreY) * world;
+                return { x: dx * cos + dy * sin + width / 2, y: -dx * sin + dy * cos + height / 2 };
+            },
+            unproject(x, y) {
+                const ux = x - width / 2;
+                const uy = y - height / 2;
+                const dx = ux * cos - uy * sin;
+                const dy = ux * sin + uy * cos;
+                return [inverseMercatorLon(centreX + dx / world), inverseMercatorLat(centreY + dy / world)];
+            },
+        };
+    }
+
+    // The view over a base map: the D-107 default while the data is on that canvas, else the
+    // fitted north-up view. The data counts as there when the middle of its bounds falls inside
+    // the canvas (less the padding), so a Site elsewhere in the world is never left off-screen.
+    function mapViewProjection(bounds, width, height, padding) {
+        const pad = padding === undefined ? PADDING_PX : padding;
+        const view = viewProjection(DEFAULT_VIEW, width, height);
+        const middle = view.project([(bounds.minLon + bounds.maxLon) / 2, (bounds.minLat + bounds.maxLat) / 2]);
+        if (middle.x >= pad && middle.x <= width - pad && middle.y >= pad && middle.y <= height - pad) return view;
+        return mercatorProjection(bounds, width, height, padding);
     }
 
     /* ---------- CHE icons, colours and hit-testing ---------- */
@@ -857,7 +910,7 @@
         }
         ctx.save();
         ctx.translate(x, y);
-        ctx.rotate(normalizeHeading(item.rotation) * Math.PI / 180);
+        ctx.rotate((normalizeHeading(item.rotation) - (projection.bearing || 0)) * Math.PI / 180);
         if (state === "stale") ctx.globalAlpha = 0.75;
         drawIcon(ctx, kind, size, STATE_STYLE[state].fill);
         ctx.restore();
@@ -879,7 +932,6 @@
             // A pale backing, so the bar and the arrow read on a street or satellite picture.
             ctx.fillStyle = "rgba(255,255,255,0.8)";
             ctx.fillRect(x - 8, y - 25, px + 16, 33);
-            ctx.fillRect(width - 36, 8, 28, 40);
         }
         ctx.strokeStyle = COLOURS.label;
         ctx.lineWidth = 2;
@@ -887,8 +939,38 @@
         ctx.moveTo(x, y - 4); ctx.lineTo(x, y); ctx.lineTo(x + px, y); ctx.lineTo(x + px, y - 4);
         ctx.stroke();
         label(ctx, `${metres} m`, x + px / 2, y - 9, { font: "10px system-ui, sans-serif" });
-        // North arrow: the map is north-up.
+        // North arrow: north is up unless the view is turned (D-107), then it points where north is.
         ctx.fillStyle = COLOURS.label;
+        if (projection.bearing) {
+            const cx = width - 34;
+            const cy = 34;
+            const angle = -projection.bearing * Math.PI / 180;
+            const ux = Math.sin(angle);
+            const uy = -Math.cos(angle);
+            const at = (along, across) => [cx + ux * along - uy * across, cy + uy * along + ux * across];
+            if (overlay) {
+                ctx.fillStyle = "rgba(255,255,255,0.8)";
+                ctx.beginPath();
+                ctx.arc(cx, cy, 24, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.fillStyle = COLOURS.label;
+            }
+            const tip = at(12, 0);
+            const left = at(-6, -6);
+            const right = at(-6, 6);
+            ctx.beginPath();
+            ctx.moveTo(tip[0], tip[1]); ctx.lineTo(left[0], left[1]); ctx.lineTo(right[0], right[1]);
+            ctx.closePath();
+            ctx.fill();
+            const mark = at(-14, 0);
+            label(ctx, "N", mark[0], mark[1], { font: "700 10px system-ui, sans-serif" });
+            return;
+        }
+        if (overlay) {
+            ctx.fillStyle = "rgba(255,255,255,0.8)";
+            ctx.fillRect(width - 36, 8, 28, 40);
+            ctx.fillStyle = COLOURS.label;
+        }
         ctx.beginPath();
         ctx.moveTo(width - 22, 14); ctx.lineTo(width - 28, 30); ctx.lineTo(width - 16, 30);
         ctx.closePath();
@@ -919,7 +1001,7 @@
         const bounds = computeBounds(layout, ches, scene.origin);
         const padding = viewPadding(layout, ches, bounds, width, height);
         const overlay = Boolean(scene.basemap);
-        const projection = overlay ? mercatorProjection(bounds, width, height, padding) : createProjection(bounds, width, height, padding);
+        const projection = overlay ? mapViewProjection(bounds, width, height, padding) : createProjection(bounds, width, height, padding);
         ctx.clearRect(0, 0, width, height);
         if (!overlay) {
             ctx.fillStyle = COLOURS.background;
@@ -1028,7 +1110,7 @@
                 // The base map follows the view the canvas uses, also while it is still loading.
                 const bounds = computeBounds(layoutData, ches, origin);
                 const padding = viewPadding(layoutData, ches, bounds, width, height);
-                basemap.sync(mercatorProjection(bounds, width, height, padding).camera, width, height);
+                basemap.sync(mapViewProjection(bounds, width, height, padding).camera, width, height);
             }
         }
 
@@ -1113,6 +1195,7 @@
     }
 
     return {
+        DEFAULT_VIEW,
         FALLBACK_PADDING_PX,
         PADDING_PX,
         STATE_STYLE,
@@ -1129,9 +1212,11 @@
         interpolate,
         isEmptyLayout,
         layoutPoints,
+        mapViewProjection,
         mercatorProjection,
         pileCells,
         viewPadding,
+        viewProjection,
         slicePolyline,
         // The console started on this page (a hook for browser checks).
         get current() { return current; },

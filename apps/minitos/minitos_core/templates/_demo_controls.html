@@ -32,7 +32,7 @@
     <span class="dc-meta">Planned, not released: <b data-dc-role="remaining">{{ dc.remaining_planned }}</b></span>
     {% if not dc.in_operation %}<p class="dc-hint" data-dc-role="status-hint">Visit is {{ dc.visit_status_display }}. Discharge orders can only be released while the visit is In Operation; set it on the Vessel Visits panel first.</p>{% endif %}
     <p class="dc-banner" data-dc-role="banner" aria-live="polite" hidden><span data-dc-role="banner-text"></span><a data-dc-role="reload" href="" hidden>Refresh list</a></p>
-    <noscript><p class="dc-hint">These controls need JavaScript. With JavaScript off the discharge list stays read-only.</p></noscript>
+    <noscript><p class="dc-hint">These controls need JavaScript. With JavaScript off the release buttons stay disabled.</p></noscript>
 </section>
 <script src="{% static 'discharge_demo_controls.js' %}?v=20261202-1" defer></script>
 {% endif %}

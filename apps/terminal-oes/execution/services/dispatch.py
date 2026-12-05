@@ -857,13 +857,17 @@ def dispatch_next_operation(order_id, *, equipment_id=None):
 @transaction.atomic
 def apply_command_event(
     command_id, event, *, position_id=None, reason="", detail="", event_ms=None, source=None,
-    notify_che=False,
+    notify_che=False, skip_flags=None,
 ):
     """Apply one command result or operator event.
 
     ``notify_che`` is set by the OES API: an operator ``cancelled`` must also
     tell the CHE (B10/TCL-028), so a cancel DCMD is queued. Results that come
     from the CHE itself never echo a DCMD back.
+
+    ``skip_flags`` (D-056 BE-1) is ``{"synthetic": True, "skip_id": ...}`` for
+    a result of a simulator skip; it is added to ``container_dropped`` and
+    ``leg_completed`` only (§3.3).
 
     Lock hierarchy (see ``_lock_active_session``): the command's
     ``SimulationSession`` row is locked first, then the command with its joined
@@ -936,6 +940,8 @@ def apply_command_event(
             # Q8-R5: a giver hands over with handoff_completed, never by dropping.
             raise ValidationError("container_dropped is not valid for a hand-off giver.")
         extra = {"position_id": resolved_position_id} if resolved_position_id else {}
+        if event == "container_dropped" and skip_flags:
+            extra.update(skip_flags)
         if event == "container_picked_up":
             if source is None and command.command_type == COMMAND_QC_DISCHARGE:
                 source = "VESSEL"  # D-012/T-007: the container appears on the QC.
@@ -1069,6 +1075,8 @@ def apply_command_event(
         extra["reason"] = reason
     if detail and (failed or cancelled):
         extra["detail"] = detail
+    if skip_flags and tos_event == "leg_completed":
+        extra.update(skip_flags)
     outgoing = queue_execution_event(
         order, tos_event, operation=operation, equipment=equipment,
         extra=extra or None,

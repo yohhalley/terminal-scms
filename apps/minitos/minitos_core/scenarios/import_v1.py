@@ -373,7 +373,7 @@ def _visit_bollards(berth):
     return start, end
 
 
-def _seed_discharge(location, types, site_layout, rng, containers):
+def _seed_discharge(location, types, site_layout, rng, containers, crane=None):
     """Seed the vessel visit (Arrived) and its pre-advised import containers.
 
     TCL-010b / D-048: no discharge orders, legs or yard reservations here. The
@@ -392,12 +392,16 @@ def _seed_discharge(location, types, site_layout, rng, containers):
         carrier='Terminal Velocity Line', berth='BERTH-01', planned_berth=site_layout['berth'],
         berth_start_bollard=start_bollard, berth_end_bollard=end_bollard,
         eta=VESSEL_ETA, ata=SCENARIO_EPOCH, etd=SCENARIO_EPOCH + timedelta(hours=12),
+        etd_is_manual=True,
         discharge_list_received_at=VESSEL_ETA - DISCHARGE_LIST_LEAD_TIME,
         moves_in=containers, moves_import=containers, total_moves=containers,
         primary_equipment_type=types['STS'],
     )
+    # D-098 (POL-11): the queue belongs to one crane (QC01) and one vessel
+    # visit (V001); discharge planning picks the visit's queue.
     WorkQueue.objects.create(
         name=WORK_QUEUE_NAME, description='QC01 discharge V001', is_active=True, location=location,
+        crane=crane, carrier_visit=visit,
     )
     qc_position = site_layout['qc_lane'].positions.order_by('sequence').first().operational_position
     tl_position = site_layout['block_lane'].positions.order_by('sequence').first().operational_position
@@ -462,7 +466,9 @@ def seed(rng=None, containers=1):
     site = _seed_site(location)
     site_layout = _seed_layout(location, types)
     ches = _seed_ches(location, types, site_layout)
-    visit, container_visits = _seed_discharge(location, types, site_layout, rng, int(containers))
+    visit, container_visits = _seed_discharge(
+        location, types, site_layout, rng, int(containers), crane=ches['QC01'],
+    )
     # Real publish path: validates the layout, writes the snapshot and the
     # scms.site.configuration.published.v1 outbox event for OES/Godot.
     publish_layout(site_layout['layout'])

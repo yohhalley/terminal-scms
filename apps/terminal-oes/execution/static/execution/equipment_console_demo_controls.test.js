@@ -69,7 +69,7 @@ function bar() {
         "data-dc-interval-ms": "3000",
     }, [
         new El("input", { type: "hidden", name: "csrfmiddlewaretoken", value: "tok-oes" }),
-        new El("button", { "data-dc-action": "toggle", "aria-pressed": "false", disabled: "" }),
+        new El("button", { "data-dc-action": "toggle", "data-dc-on": "false", disabled: "" }),
         new El("span", { "data-dc-role": "state", "data-dc-tone": "off" }),
         new El("span", { "data-dc-role": "state-detail", hidden: "" }),
         new El("ul", { "data-dc-role": "counters" }),
@@ -257,7 +257,7 @@ test("first poll renders the pill, counters, failures and enables the toggle", a
     assert.equal(failures.children[0].textContent, "will retryQZXU1 \u2014 dispatch rejected: equipment not ready (equipment not ready)");
     const toggle = root.querySelector('[data-dc-action="toggle"]');
     assert.equal(toggle.disabled, false);
-    assert.equal(toggle.getAttribute("aria-pressed"), "true");
+    assert.equal(toggle.getAttribute("data-dc-on"), "true");
     assert.equal(toggle.textContent, "Stop auto-dispatch");
     assert.deepEqual(timers.pending().map((t) => t.ms), [3000]);
     controls.stop();
@@ -274,12 +274,12 @@ test("toggle posts site_id + enabled with CSRF and renders the returned status",
     await flush();
     const toggle = root.querySelector('[data-dc-action="toggle"]');
     assert.equal(toggle.textContent, "Run scenario (auto-dispatch)");
-    assert.equal(toggle.getAttribute("aria-pressed"), "false");
+    assert.equal(toggle.getAttribute("data-dc-on"), "false");
     const outcome = await controls.toggleAutoDispatch();
     assert.equal(outcome.tone, "ok");
     assert.deepEqual(calls[1], { url: "/equipment/auto-dispatch.json", method: "POST", body: '{"site_id":4,"enabled":true}', token: "tok-oes" });
     assert.equal(role(root, "state").textContent, "Auto-dispatch: Running");
-    assert.equal(toggle.getAttribute("aria-pressed"), "true");
+    assert.equal(toggle.getAttribute("data-dc-on"), "true");
     assert.equal(role(root, "banner").textContent, "Auto-dispatch is on: dispatched 1 order straight away.");
     controls.stop();
 });

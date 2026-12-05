@@ -91,6 +91,18 @@ class DischargeDemoControlsTests(TestCase):
         self.assertNotIn('discharge_demo_controls.js', html)
         self.assertNotIn('release-all.json', html)
 
+    def test_read_only_wording_only_without_manage_capability(self):
+        # QA M-1: the page has release buttons for managers, so it must not call itself read-only.
+        html = self.page()
+        self.assertIn('dc-bar', html)
+        self.assertNotIn('· read-only', html)
+        self.assertNotIn('stays read-only', html)
+        capabilities = {'can_view_terminal': True, 'can_edit_terminal': False, 'can_manage_berth_plan': False}
+        with mock.patch(TAG, return_value=capabilities), \
+                mock.patch('minitos_core.views.terminal_capabilities', return_value=capabilities):
+            viewer_html = self.page()
+        self.assertIn('· read-only', viewer_html)
+
     def test_script_is_same_origin_static(self):
         html = self.page()
         self.assertRegex(html, r'<script src="/static/discharge_demo_controls\.js\?v=[\w-]+" defer></script>')

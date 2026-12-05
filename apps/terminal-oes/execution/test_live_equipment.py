@@ -5,7 +5,9 @@ from datetime import timedelta
 from datetime import timezone as datetime_timezone
 
 from django.contrib.auth import get_user_model
+from django.db import connection
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -22,7 +24,8 @@ from .models import (
     SiteProjection,
 )
 from .services.dispatch import dispatch_next_operation
-from .test_handoffs import CONTAINER, HandoffTestBase
+from .services.live_equipment import action_details_for, action_summary_for
+from .test_handoffs import CONTAINER, HandoffTestBase, TT_TYPE
 
 
 LIVE_URL = "/equipment/live.json"
@@ -330,6 +333,23 @@ class LiveEquipmentEndpointTests(TestCase):
         for method in ("post", "put", "delete", "patch"):
             response = getattr(self.client, method)(LIVE_URL)
             self.assertEqual(response.status_code, 405, method)
+
+    def test_head_returns_200_with_etag(self):
+        self.login()
+        get_response = self.live()
+        head_response = self.client.head(LIVE_URL)
+        self.assertEqual(head_response.status_code, 200)
+        self.assertEqual(head_response["ETag"], get_response["ETag"])
+        self.assertEqual(head_response["Cache-Control"], "private, no-cache")
+
+    def test_head_returns_304_on_matching_etag(self):
+        self.login()
+        etag = self.live()["ETag"]
+        response = self.client.head(LIVE_URL, HTTP_IF_NONE_MATCH=etag)
+        self.assertEqual(response.status_code, 304)
+        self.assertEqual(response.content, b"")
+        self.assertEqual(response["ETag"], etag)
+        self.assertEqual(response["Cache-Control"], "private, no-cache")
 
     @override_settings(OES_API_TOKEN="secret", DEBUG=False)
     def test_token_api_equipment_list_is_unchanged(self):
@@ -704,3 +724,205 @@ class LiveEquipmentWordingTests(HandoffTestBase):
             )
         self.assertNotIn("to hand ", action["summary"])
         self.assertNotIn("QC01-L1.01", action["summary"])
+
+
+CONSOLE_CONTEXT_KEYS = (
+    "equipment", "selected", "form", "map_data", "stale_before",
+    "site_id", "site_options", "selected_current_action",
+    "selected_action_summary", "selected_action_details",
+)
+
+
+class EquipmentConsoleCurrentActionTests(HandoffTestBase):
+    """POL-2: first-paint current_action on GET /equipment/."""
+
+    def setUp(self):
+        super().setUp()
+        self.user = get_user_model().objects.create_user(
+            username="dispatcher",
+            password="secret",
+        )
+        self.client.force_login(self.user)
+
+    def console(self, **params):
+        return self.client.get(reverse("equipment-console-list"), params)
+
+    def live_actions_by_id(self):
+        body = self.client.get(LIVE_URL).json()
+        return {row["id"]: row["current_action"] for row in body["equipment"]}
+
+    def assert_console_matches_live(self, response, live_actions):
+        self.assertEqual(response.status_code, 200)
+        for key in CONSOLE_CONTEXT_KEYS:
+            self.assertIn(key, response.context, key)
+        equipment = list(response.context["equipment"])
+        self.assertEqual({item.pk for item in equipment}, set(live_actions))
+        for item in equipment:
+            self.assertEqual(item.current_action, live_actions[item.pk], item.name)
+        selected = response.context["selected"]
+        selected_action = response.context["selected_current_action"]
+        if selected is None:
+            self.assertIsNone(selected_action)
+            self.assertEqual(response.context["selected_action_summary"], action_summary_for(None))
+            self.assertEqual(response.context["selected_action_details"], [])
+        else:
+            self.assertEqual(selected_action, selected.current_action)
+            self.assertEqual(selected_action, live_actions[selected.pk])
+            self.assertEqual(
+                response.context["selected_action_summary"],
+                action_summary_for(selected.current_action),
+            )
+            self.assertEqual(
+                response.context["selected_action_details"],
+                action_details_for(selected.current_action, selected.site),
+            )
+        map_by_id = {entry["id"]: entry for entry in response.context["map_data"]}
+        for item in equipment:
+            summary = item.action_summary
+            self.assertEqual(summary, action_summary_for(item.current_action), item.name)
+            if item.latitude is None or item.longitude is None:
+                self.assertNotIn(item.pk, map_by_id)
+            else:
+                entry = map_by_id[item.pk]
+                self.assertEqual(entry["current_action"], live_actions[item.pk], item.name)
+                self.assertEqual(entry["action_tag"], summary["tag"], item.name)
+                self.assertEqual(
+                    entry["action_category"],
+                    summary["category"] if summary["tag"] else "",
+                    item.name,
+                )
+
+    def test_console_context_matches_live_json_when_idle(self):
+        response = self.console()
+        self.assert_console_matches_live(response, self.live_actions_by_id())
+        for item in response.context["equipment"]:
+            self.assertEqual(item.current_action["status"], "idle")
+            self.assertEqual(item.current_action["tag"], "Idle")
+        self.assertIsNotNone(response.context["selected"])
+        self.assertEqual(
+            response.context["selected_current_action"],
+            response.context["selected"].current_action,
+        )
+
+    def test_console_context_matches_live_json_after_dispatch(self):
+        dispatch_next_operation(self.order.pk)
+        tt = self.chosen_tt()
+        response = self.console()
+        self.assert_console_matches_live(response, self.live_actions_by_id())
+        by_name = {item.name: item.current_action for item in response.context["equipment"]}
+        self.assertEqual(by_name["QC01"]["status"], DispatchAssignment.ASSIGNED)
+        self.assertEqual(by_name["QC01"]["tag"], "Assigned")
+        self.assertEqual(by_name[tt.name]["status"], DispatchAssignment.ASSIGNED)
+        self.assertEqual(by_name[tt.name]["handoff_role"], Handoff.RECEIVER)
+        self.assertEqual(by_name["RTG01"]["status"], "idle")
+
+        selected_response = self.console(equipment=tt.pk)
+        self.assert_console_matches_live(selected_response, self.live_actions_by_id())
+        self.assertEqual(selected_response.context["selected"].pk, tt.pk)
+        self.assertEqual(
+            selected_response.context["selected_current_action"],
+            by_name[tt.name],
+        )
+
+    def test_console_selected_current_action_is_none_when_empty(self):
+        empty_site = SiteProjection.objects.create(
+            source_id=uuid.uuid4(), enterprise=self.enterprise,
+            source_location_id=99, code="empty-terminal", name="Empty Terminal",
+        )
+        response = self.console(site_id=empty_site.pk)
+        self.assertEqual(list(response.context["equipment"]), [])
+        self.assertIsNone(response.context["selected"])
+        self.assertIsNone(response.context["selected_current_action"])
+        self.assertEqual(response.context["map_data"], [])
+        self.assertEqual(response.context["site_id"], str(empty_site.pk))
+
+    def test_console_current_action_has_no_n_plus_one_queries(self):
+        dispatch_next_operation(self.order.pk)
+        # Warm the auth/session queries so the measured counts are stable.
+        self.assertEqual(self.console().status_code, 200)
+        with CaptureQueriesContext(connection) as baseline_ctx:
+            baseline_response = self.console()
+        self.assertEqual(baseline_response.status_code, 200)
+        baseline = len(baseline_ctx.captured_queries)
+        self.assertGreater(baseline, 0)
+
+        for index in range(8):
+            self._add_assigned_truck(100 + index, f"TT{20 + index}", 200 + index)
+
+        with CaptureQueriesContext(connection) as grown_ctx:
+            grown_response = self.console()
+        self.assertEqual(grown_response.status_code, 200)
+        self.assertGreaterEqual(len(grown_response.context["equipment"]), 12)
+        active = [
+            item for item in grown_response.context["equipment"]
+            if item.current_action["status"] in {
+                DispatchAssignment.ASSIGNED,
+                DispatchAssignment.ACCEPTED,
+                DispatchAssignment.EXECUTING,
+            }
+        ]
+        self.assertGreaterEqual(len(active), 10)
+        self.assertEqual(len(grown_ctx.captured_queries), baseline)
+
+    def test_console_html_shows_assigned_action_after_dispatch(self):
+        dispatch_next_operation(self.order.pk)
+        tt = self.chosen_tt()
+        response = self.console(equipment=tt.pk)
+        html = response.content.decode()
+        action = response.context["selected_current_action"]
+        summary = response.context["selected_action_summary"]
+        self.assertTrue(summary["tag"])
+        self.assertIn(
+            f'<span class="action-tag action-{summary["category"]}" data-role="action-tag-detail" title="{summary["summary"]}">{summary["tag"]}</span>',
+            html,
+        )
+        self.assertIn(
+            f'<p class="action-summary" data-role="action-summary">{summary["summary"]}</p>',
+            html,
+        )
+        self.assertNotIn("Loading current action…", html)
+        self.assertNotIn("Running", html[html.index('data-role="current-action"'):html.index('data-role="live-facts"')])
+        if action["tag"] == "Waiting":
+            self.assertIn("action-wait", html)
+        details = response.context["selected_action_details"]
+        if details:
+            self.assertIn('data-role="action-details">', html)
+            for entry in details:
+                self.assertIn(f"<dt>{entry['label']}</dt>", html)
+                self.assertIn(f"<dd>{entry['value']}</dd>", html)
+        else:
+            self.assertRegex(html, r'<dl class="action-details" data-role="action-details" hidden>')
+
+    def _add_assigned_truck(self, che_id, name, order_id):
+
+        che = self.che(che_id, name, TT_TYPE, "TT")
+        order = ExecutionOrder.objects.create(
+            tos_order_id=order_id, site=self.site, released_at=timezone.now(),
+            container_number=CONTAINER,
+        )
+        giver_op = ExecutionOperation.objects.create(
+            order=order, tos_leg_id=order_id * 100 + 1, sequence=1,
+            kind=ExecutionOperation.MOVE,
+        )
+        recv_op = ExecutionOperation.objects.create(
+            order=order, tos_leg_id=order_id * 100 + 2, sequence=2,
+            kind=ExecutionOperation.MOVE,
+        )
+        assignment = DispatchAssignment.objects.create(
+            operation=recv_op, equipment=che, status=DispatchAssignment.ASSIGNED,
+        )
+        EquipmentCommand.objects.create(
+            assignment=assignment,
+            command_type="execute_order_leg",
+            topic="spBv1.0/test/DCMD/x",
+        )
+        Handoff.objects.create(
+            handoff_id=uuid.uuid4(),
+            simulation_session=self.session,
+            order=order,
+            giver_operation=giver_op,
+            receiver_operation=recv_op,
+            giver_equipment=self.qc,
+            receiver_equipment=che,
+        )
+        return che
