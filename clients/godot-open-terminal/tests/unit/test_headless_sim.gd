@@ -166,6 +166,8 @@ func _initialize():
 	_test_skip_restart_after_checkpoint_does_not_rerun()
 	_test_skip_none_without_timeout()
 	_test_skip_cancel_after_skip()
+	# POL-14 groundwork (D-102): 10 moves, 1 QC, 2 TTs, 1 RTG, auto-dispatch style.
+	_test_d102_ten_moves_two_tts()
 	# D-056 GD-2: stall skip, five phases (v0.3 §2.2).
 	_test_stall_skip_tt_drive_to_source()
 	_test_stall_skip_qc_cycle()
@@ -2426,6 +2428,297 @@ func _test_margins_skip_no_show_when_off():
 	_assert(simulator.timing_margin_violations().size() == 1, "Off: the stall margin is still checked")
 	_free_simulator(simulator)
 
+
+# --- POL-14 / D-102: 10-move discharge, 1 QC, 2 TTs, 1 RTG ----------------
+#
+# A test-side stand-in for OES auto-dispatch (POL-13 rules, DSP _plan_dispatch /
+# _choose): H1 goes out as a QC + TT pair only when the QC and a TT are both free
+# (TT idle longest, tie -> lowest id); the chained H2 (assign_handoff + RTG leg)
+# goes out when the H1 has transferred AND RTG01 is free, else it is queued and
+# retried when RTG01 completes. A CHE is free again only on its terminal
+# `completed`. Dispatch runs after every fixed step, so a DCMD goes out at the
+# same Sim/TimeMs as the result that freed the CHE (zero OES latency).
+# Both TTs start at BLOCK01-TL; QC01-L1 -> BLOCK01-TL is BLOCK_LAT - QC_LAT
+# (~111.3 m, ~27.9 s at the 4 m/s default).
+
+const D102_BOXES := 10
+const TT2_ID := 4
+const D102_MAX_STEPS := 20000
+## Allowed dispatch/tick slack per box on top of the duration formula.
+const D102_SLACK_PER_BOX_MS := 500
+## The runs checkpoint once at the end instead of on every result: the full
+## runtime-state rewrite (HS _save_runtime_state, skipped while the revision
+## is 0) costs ~17 s wall per 10-box realistic run; the end-of-run checkpoint
+## below still checks what it holds. Commands carry the same revision 0.
+const D102_REVISION := 0
+
+
+func _d102_uuid(prefix: String, n: int) -> String:
+	return "%s-0000-4000-8000-%012d" % [prefix, n]
+
+
+func _d102_new_state(run_seed: int, profile: String, qc_hold: Array) -> Dictionary:
+	var simulator = _new_chain_simulator(run_seed, BLOCK_LAT)
+	simulator._ches[TT2_ID] = _che(TT2_ID, "TT02", BLOCK_LAT, QC_LON)
+	simulator.configure_timing_profile(profile)
+	simulator._configuration_revision = D102_REVISION
+	if not qc_hold.is_empty():
+		simulator.configure_qc_wait("hold", str(qc_hold[0]), str(qc_hold[1]))
+	_command_counter = 1000
+	return {
+		"sim": simulator, "boxes": [], "next_box": 0, "qc_free": true, "rtg_free": true,
+		"tt_free": {TT_ID: true, TT2_ID: true}, "tt_idle_since": {TT_ID: 0, TT2_ID: 0},
+		"h2_queue": [], "cmd_to_box": {}, "seen": 0, "trace": [], "bad": [],
+		"deferred_h2": 0, "tt_waiting_no_h2": 0, "rtg_busy_while_tt_waits": 0,
+	}
+
+
+func _d102_pick_tt(st: Dictionary) -> int:
+	var best := 0
+	for tt_id in [TT_ID, TT2_ID]:
+		if not st.tt_free[tt_id]:
+			continue
+		if best == 0 or int(st.tt_idle_since[tt_id]) < int(st.tt_idle_since[best]):
+			best = tt_id
+	return best
+
+
+func _d102_send_h1(st: Dictionary, tt_id: int):
+	var i = int(st.next_box)
+	st.next_box = i + 1
+	var order_id = 500 + i
+	var box = {
+		"i": i, "tt_id": tt_id, "visit": 5000 + i, "number": "QZXU%07d" % (5000000 + i),
+		"h1": _d102_uuid("d1020001", i), "h2": _d102_uuid("d1020002", i),
+		"tt_assignment": _d102_uuid("d102a000", i), "h2_sent": false, "done": false,
+		"h1_from": 0, "h1_to": 0, "h2_from": 0, "h2_to": 0, "h1_ms": -1, "h2_ms": -1, "end_ms": -1,
+	}
+	st.boxes.append(box)
+	var qc = _command(QC_ID, {
+		"Command/Type": "qc_discharge", "Command/AssignmentId": _d102_uuid("d102b000", i),
+		"Command/ConfigurationRevision": D102_REVISION,
+		"Command/OrderId": order_id, "Command/LegId": order_id * 10 + 1,
+		"Command/ContainerVisitId": box.visit, "Command/ContainerNumber": box.number,
+		"Command/HandoffId": box.h1, "Command/CounterpartCheId": tt_id,
+		"Command/DestinationInventoryPositionId": 112, "Command/MoveKind": "discharge",
+	})
+	var tt = _command(tt_id, {
+		"Command/Type": "execute_order_leg", "Command/AssignmentId": box.tt_assignment,
+		"Command/ConfigurationRevision": D102_REVISION,
+		"Command/OrderId": order_id, "Command/LegId": order_id * 10 + 2,
+		"Command/ContainerVisitId": box.visit, "Command/HandoffId": box.h1, "Command/CounterpartCheId": QC_ID,
+		"Command/SourcePositionId": 112, "Command/SourceLatitude": QC_LAT, "Command/SourceLongitude": QC_LON,
+		"Command/DestinationLatitude": BLOCK_LAT, "Command/DestinationLongitude": QC_LON,
+		"Command/DestinationInventoryPositionId": 900,
+	})
+	st.cmd_to_box[str(qc["Command/Id"])] = [i, "qc"]
+	st.cmd_to_box[str(tt["Command/Id"])] = [i, "tt"]
+	st.qc_free = false
+	st.tt_free[tt_id] = false
+	_send(st.sim, QC_ID, qc)
+	_send(st.sim, tt_id, tt)
+
+
+func _d102_send_h2(st: Dictionary, i: int):
+	var box: Dictionary = st.boxes[i]
+	var order_id = 500 + i
+	var assign = _command(box.tt_id, {
+		"Command/Type": "assign_handoff", "Command/AssignmentId": box.tt_assignment,
+		"Command/ConfigurationRevision": D102_REVISION,
+		"Command/OrderId": order_id, "Command/LegId": order_id * 10 + 2,
+		"Command/ContainerVisitId": box.visit, "Command/ContainerNumber": box.number,
+		"Command/HandoffId": box.h2, "Command/HandoffRole": "giver",
+		"Command/CounterpartCheId": RTG_ID, "Command/TransferPositionId": 900,
+	})
+	var rtg = _command(RTG_ID, {
+		"Command/Type": "execute_order_leg", "Command/AssignmentId": _d102_uuid("d102c000", i),
+		"Command/ConfigurationRevision": D102_REVISION,
+		"Command/OrderId": order_id, "Command/LegId": order_id * 10 + 3,
+		"Command/ContainerVisitId": box.visit, "Command/ContainerNumber": box.number,
+		"Command/HandoffId": box.h2, "Command/HandoffRole": "receiver", "Command/CounterpartCheId": box.tt_id,
+		"Command/TransferPositionCode": "BLOCK01-TL", "Command/SourcePositionId": 900,
+		"Command/DestinationLatitude": BLOCK_LAT, "Command/DestinationLongitude": QC_LON,
+		"Command/DestinationPositionId": 7000 + i, "Command/DestinationPositionCode": "BLOCK01-%02d-01-1" % (i + 1),
+		"Command/MoveKind": "discharge",
+	})
+	st.cmd_to_box[str(assign["Command/Id"])] = [i, "assign"]
+	st.cmd_to_box[str(rtg["Command/Id"])] = [i, "rtg"]
+	box.h2_sent = true
+	st.rtg_free = false
+	_send(st.sim, box.tt_id, assign)
+	_send(st.sim, RTG_ID, rtg)
+
+
+## OES side of one tick: H2 first (FIFO, Q18), then the next H1 pair.
+func _d102_dispatch(st: Dictionary):
+	while not st.h2_queue.is_empty() and st.rtg_free:
+		_d102_send_h2(st, int(st.h2_queue.pop_front()))
+	if st.qc_free and int(st.next_box) < D102_BOXES:
+		var tt_id = _d102_pick_tt(st)
+		if tt_id > 0:
+			_d102_send_h1(st, tt_id)
+
+
+## Reads the results published since the last call (PUBACK'd like a broker).
+func _d102_process(st: Dictionary):
+	var calls: Array = st.sim._mqtt._manager.calls
+	while int(st.seen) < calls.size():
+		var call = calls[int(st.seen)]
+		st.seen = int(st.seen) + 1
+		if str(call[0]) != "RESULT":
+			continue
+		var m := {}
+		for metric in call[2]:
+			m[str(metric.name)] = metric.value
+		var event = str(m["Command/Result/Event"])
+		var ms = int(m["Sim/TimeMs"])
+		st.trace.append([str(call[1]), event, str(m.get("Work/State", "")), ms])
+		var reason = str(m.get("Command/Result/Reason", ""))
+		if event in ["failed", "handoff_timed_out", "cancelled"] or reason in ["che_busy", "handoff_already_active"]:
+			st.bad.append("%s %s %s %s at %s" % [call[1], event, reason, m.get("Command/Result/Detail", ""), ms])
+		var ref = st.cmd_to_box.get(str(m["Command/Result/CommandId"]), [])
+		if ref.is_empty():
+			continue
+		var box: Dictionary = st.boxes[int(ref[0])]
+		var role = str(ref[1])
+		if role == "qc" and event == "handoff_completed":
+			box.h1_from = int(m.get("Command/Result/FromCheId", 0))
+			box.h1_to = int(m.get("Command/Result/ToCheId", 0))
+		elif role == "qc" and event == "completed":
+			st.qc_free = true
+		elif role == "tt" and event == "handoff_completed" and str(m.get("Command/Result/HandoffRole", "")) == "receiver":
+			box.h1_ms = ms
+			if not st.rtg_free or not st.h2_queue.is_empty():
+				st.deferred_h2 = int(st.deferred_h2) + 1
+			st.h2_queue.append(int(box.i))
+		elif role == "tt" and event == "arrived_at_destination" and not box.h2_sent:
+			# TT at BLOCK01-TL with no H2 yet: waiting for OES (no clock runs).
+			st.tt_waiting_no_h2 = int(st.tt_waiting_no_h2) + 1
+			if not st.rtg_free:
+				st.rtg_busy_while_tt_waits = int(st.rtg_busy_while_tt_waits) + 1
+		elif role == "tt" and event == "completed":
+			st.tt_free[int(box.tt_id)] = true
+			st.tt_idle_since[int(box.tt_id)] = ms
+		elif role == "assign" and event == "handoff_completed":
+			box.h2_ms = ms
+		elif role == "rtg" and event == "handoff_completed":
+			box.h2_from = int(m.get("Command/Result/FromCheId", 0))
+			box.h2_to = int(m.get("Command/Result/ToCheId", 0))
+		elif role == "rtg" and event == "completed":
+			st.rtg_free = true
+			box.done = true
+			box.end_ms = ms
+	_ack_all(st.sim)
+
+
+func _d102_all_done(st: Dictionary) -> bool:
+	if int(st.next_box) < D102_BOXES or not st.sim._active_commands.is_empty():
+		return false
+	for box in st.boxes:
+		if not box.done:
+			return false
+	return true
+
+
+func _d102_run(run_seed: int, profile: String, qc_hold := []) -> Dictionary:
+	var st = _d102_new_state(run_seed, profile, qc_hold)
+	var simulator: HeadlessSimulator = st.sim
+	var started_us = Time.get_ticks_usec()
+	_d102_dispatch(st)
+	var steps := 0
+	while steps < D102_MAX_STEPS and not _d102_all_done(st):
+		simulator._clock.step()
+		simulator._simulation_step(simulator._clock.step_seconds())
+		steps += 1
+		_d102_process(st)
+		_d102_dispatch(st)
+	_d102_process(st)
+	st["wall_ms"] = (Time.get_ticks_usec() - started_us) / 1000.0
+	st["steps"] = steps
+	st["end_ms"] = simulator._clock.now_ms
+	st["all_done"] = _d102_all_done(st)
+	st["margins"] = simulator.timing_margin_violations()
+	# One checkpoint of the whole run (as the live sim writes it), read back.
+	simulator._configuration_revision = 7
+	simulator._save_runtime_state()
+	var text = FileAccess.get_file_as_string("user://simulation_runtime_state.json")
+	var saved = JSON.parse_string(text)
+	st["checkpoint_bytes"] = text.length()
+	st["checkpoint_outcomes"] = saved.get("command_outcomes", {}).size() if saved is Dictionary else -1
+	st["checkpoint_outbox"] = saved.get("result_outbox", []).size() if saved is Dictionary else -1
+	st["checkpoint_active"] = saved.get("active_commands", {}).size() if saved is Dictionary else -1
+	st.erase("sim")
+	_free_simulator(simulator)
+	return st
+
+
+## Straight-line drive QC01-L1 <-> BLOCK01-TL in ms, as the simulator moves
+## (0.4 m per 100 ms step at 4 m/s, snap within 0.5 m: HS _drive_towards).
+func _d102_drive_ms() -> int:
+	var distance_m = deg_to_rad(BLOCK_LAT - QC_LAT) * 6378137.0
+	return int(ceil((distance_m - 0.5) / 0.4)) * 100
+
+
+func _d102_assert_clean(st: Dictionary, label: String):
+	_assert(st.all_done, "%s: all %s moves finish within %s steps" % [label, D102_BOXES, D102_MAX_STEPS])
+	_assert(st.bad.is_empty(), "%s: no failed / che_busy / handoff_already_active / handoff_timed_out (%s)" % [label, st.bad])
+	_assert(st.boxes.size() == D102_BOXES, "%s: %s boxes dispatched" % [label, D102_BOXES])
+	var per_tt := {TT_ID: 0, TT2_ID: 0}
+	for box in st.boxes:
+		per_tt[int(box.tt_id)] += 1
+		_assert(box.h1_from == QC_ID and box.h1_to == box.tt_id, "%s box %s: H1 QC01 -> its TT (%s -> %s)" % [label, box.i, box.h1_from, box.h1_to])
+		_assert(box.h2_from == box.tt_id and box.h2_to == RTG_ID, "%s box %s: H2 its TT -> RTG01 (%s -> %s)" % [label, box.i, box.h2_from, box.h2_to])
+		_assert(box.h1_ms >= 0 and box.h2_ms > box.h1_ms and box.end_ms > box.h2_ms, "%s box %s: H1 < H2 < RTG completed" % [label, box.i])
+	_assert(per_tt[TT_ID] == 5 and per_tt[TT2_ID] == 5, "%s: TT01 and TT02 carry 5 boxes each (%s)" % [label, per_tt])
+	_assert(st.margins.is_empty(), "%s: timing margins hold (%s)" % [label, st.margins])
+	_assert(st.checkpoint_outcomes == 4 * D102_BOXES and st.checkpoint_outbox == st.trace.size() and st.checkpoint_active == 0, "%s: checkpoint holds %s command outcomes, every result, no active leg (%s / %s / %s)" % [label, 4 * D102_BOXES, st.checkpoint_outcomes, st.checkpoint_outbox, st.checkpoint_active])
+
+
+func _d102_summary(st: Dictionary) -> String:
+	return "end %d ms, %d steps, %d results, deferred H2 %d, TT at BLOCK01-TL before H2 %d (RTG busy %d), checkpoint %d B, wall %.0f ms" % [
+		st.end_ms, st.steps, st.trace.size(), st.deferred_h2, st.tt_waiting_no_h2, st.rtg_busy_while_tt_waits, st.checkpoint_bytes, st.wall_ms,
+	]
+
+
+## POL-14 groundwork (D-102): 10 import moves, 1 QC, 2 TTs, 1 RTG, auto-dispatch
+## style. Duration formulas (vault Design/POL-14-sim-bounds.md):
+## fast      T = (N + 1) x drive + last RTG hold (QC hold 2..5 s < drive: the QC
+##           waits for the TT each box; the RTG is ready when the TT arrives)
+## realistic T = N x QC cycle (60 s) + RTG positioning (30 s) + RTG hold (30 s)
+##           (QC and RTG cycles are both 60 s; drive ~27.9 s < 30 s positioning)
+func _test_d102_ten_moves_two_tts():
+	var drive_ms = _d102_drive_ms()
+	var n = D102_BOXES
+	var expected := {
+		"fast": [(n + 1) * drive_ms + 2000, (n + 1) * drive_ms + 5000],
+		"realistic": [n * 60000 + 30000 + 30000, n * 60000 + 30000 + 30000],
+		# D-087 preview: first H1 after one 30 s QC cycle, then one 60 s RTG cycle per box.
+		"preview": [30000 + n * 60000, 30000 + n * 60000],
+	}
+	for profile in ["fast", "realistic"]:
+		var a = _d102_run(42, profile)
+		var b = _d102_run(42, profile)
+		var label = "D-102 %s" % profile
+		_d102_assert_clean(a, label)
+		_assert(a.trace == b.trace and a.end_ms == b.end_ms and a.trace.size() == b.trace.size(), "%s: same seed -> same events and sim times" % label)
+		var low = int(expected[profile][0])
+		var high = int(expected[profile][1]) + n * D102_SLACK_PER_BOX_MS
+		_assert(a.end_ms >= low and a.end_ms <= high, "%s: duration %s ms within [%s, %s]" % [label, a.end_ms, low, high])
+		print("POL-14 %s: %s; box end ms %s" % [label, _d102_summary(a), a.boxes.map(func(box): return box.end_ms)])
+		# Both profiles: each H1 after the first transfers before RTG01's
+		# `completed` for the previous box (realistic: in the same fixed step, the
+		# QC steps before the RTG, HS _simulation_step), so every chained H2 after
+		# the first must wait for RTG01 `completed` (retry path). With one 60 s
+		# QC a TT never reaches BLOCK01-TL before its H2 is sent.
+		_assert(a.deferred_h2 == n - 1 and a.tt_waiting_no_h2 == 0, "%s: H2 retried on RTG01 completed %s x, no TT waits for H2 (%s)" % [label, a.deferred_h2, a.tt_waiting_no_h2])
+	# D-087 preview (QC cycle 30 s, RTG 60 s, S6): the RTG is the bottleneck, a
+	# TT reaches BLOCK01-TL while RTG01 still works the previous box and waits
+	# there with no H2 (no clock runs) until RTG01 completes and H2 is sent.
+	var preview = _d102_run(42, "realistic", [30, 30])
+	_d102_assert_clean(preview, "D-087 preview")
+	_assert(preview.end_ms >= int(expected.preview[0]) and preview.end_ms <= int(expected.preview[1]) + n * D102_SLACK_PER_BOX_MS, "D-087 preview: duration %s ms is RTG-bound (%s)" % [preview.end_ms, expected.preview])
+	_assert(preview.rtg_busy_while_tt_waits > 0 and preview.deferred_h2 > 0, "D-087 preview: a TT waits at BLOCK01-TL behind RTG01 and H2 is retried (%s)" % _d102_summary(preview))
+	print("POL-14 D-087 preview (QC 30 s): %s" % _d102_summary(preview))
 
 # --- S6: checkpoint throttling ------------------------------------------------------
 
