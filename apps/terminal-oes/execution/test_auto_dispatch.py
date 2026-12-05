@@ -52,7 +52,8 @@ from .services.dispatch import (
     failure_label,
 )
 from .services.ingestion import ingest_released_order
-from .services.sparkplug_runtime import process_sparkplug_message
+from .services.skips import expected_skip_id
+from .services.sparkplug_runtime import _apply_command_result, process_sparkplug_message
 from .sparkplug import encode_payload
 from .test_handoffs import CONTAINER, QC_TYPE, START_EPOCH_MS, RESULT_NS, RTG_TYPE, TT_TYPE, HandoffTestBase
 
@@ -904,6 +905,166 @@ class AutoDispatchEndpointTests(AutoDispatchTestBase):
         site = SiteProjection.objects.get(pk=self.site.pk)
         self.assertEqual(site.name, "Site A renamed")
         self.assertTrue(site.auto_dispatch_enabled)
+
+
+class AutoDispatchSkipInteractionTests(AutoDispatchTestBase):
+    """#100 follow-up: skip / synthetic results next to auto mode (QA Minor-1).
+
+    Shipped auto-dispatch and skip suites never combined the two, so a skip
+    that scheduled an extra sweep, or an H2 transfer that swept, would have
+    gone unnoticed. These cases pin that behaviour.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.session.contract_version = "tcl-002.5"
+        self.session.save(update_fields=["contract_version"])
+
+    def skip_metrics(self, skipped_command, handoff_id, step, wait, *, stuck_ms=10_000):
+        return {
+            "Command/Result/Synthetic": True,
+            "Command/Result/SkipReason": "SIMULATOR_FAILURE",
+            "Command/Result/SkipWait": wait,
+            "Command/Result/SkippedStep": step,
+            "Command/Result/SkipId": str(expected_skip_id(self.session.pk, handoff_id, step)),
+            "Command/Result/SkippedCommandId": str(skipped_command.command_id),
+            "Command/Result/StuckSinceMs": stuck_ms,
+        }
+
+    def apply_counted(self, command, event, ms, **extra):
+        """Apply one result; run its after-commit callbacks; return (receipt, n)."""
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            receipt = self.result(command, event, ms, **extra)
+        return receipt, len(callbacks)
+
+    def handoff_at(self, order, n):
+        return Handoff.objects.filter(order=order).order_by("created_at")[n]
+
+    def n_step_skipped(self):
+        return OutboxEvent.objects.filter(
+            schema="scms.execution.event.v1", payload__data__event="step_skipped",
+        ).count()
+
+    def start_box1_h1(self):
+        self.enable()
+        qc1 = self.leg_command(self.box1, 1)
+        tt1 = self.leg_command(self.box1, 2)
+        self.committed(qc1, "acknowledged", 0)
+        self.committed(qc1, "started", 0)
+        self.committed(qc1, "container_picked_up", 0, **{"Command/Result/Source": "VESSEL"})
+        self.committed(tt1, "acknowledged", 0)
+        self.committed(tt1, "started", 0)
+        return qc1, tt1
+
+    def test_informational_wait_skips_schedule_no_sweep(self):
+        qc1, tt1 = self.start_box1_h1()
+        h1 = self.handoff_at(self.box1, 0).pk
+        before = self.counts()
+        for wait in ("W1", "W2", "W3", "W4"):
+            for event in ("arrived_at_source", "arrived_at_destination", "waiting_for_handoff"):
+                receipt, n = self.apply_counted(
+                    tt1, event, 300_000,
+                    **self.skip_metrics(tt1, h1, "tt_drive_to_source", wait),
+                )
+                self.assertEqual((receipt.status, n), ("informational", 0), (wait, event))
+        self.assertEqual(self.counts(), before)
+        self.assertEqual(self.n_step_skipped(), 0)
+
+    def test_stall_arrival_skip_schedules_no_sweep(self):
+        qc1, tt1 = self.start_box1_h1()
+        before = self.counts()
+        receipt, n = self.apply_counted(
+            tt1, "arrived_at_source", 605_000,
+            **self.skip_metrics(tt1, self.handoff_at(self.box1, 0).pk, "tt_drive_to_source", "STALL"),
+        )
+        self.assertEqual((receipt.status, n), ("applied", 0))
+        self.assertEqual(self.n_step_skipped(), 1)
+        self.assertEqual(self.counts(), before)
+        self.assertFalse(
+            EquipmentCommand.objects.filter(assignment__operation__order=self.box2).exists(),
+        )
+
+    def test_w1_synthetic_h1_transfer_dispatches_h2_once_and_next_box_once(self):
+        qc1, tt1 = self.start_box1_h1()
+        h1 = self.handoff_at(self.box1, 0).pk
+        skip = self.skip_metrics(tt1, h1, "tt_drive_to_source", "W1", stuck_ms=20_000)
+        self.committed(qc1, "waiting_for_handoff", 20_000)
+        receipt, n = self.apply_counted(tt1, "arrived_at_source", 320_000, **skip)
+        self.assertEqual((receipt.status, n), ("informational", 0))
+        self.assertEqual(EquipmentCommand.objects.count(), 2)
+        # QC handoff_completed (synthetic): H1 transfers, exactly one sweep, H2 dispatched.
+        receipt, n = self.apply_counted(qc1, "handoff_completed", 320_000, **skip)
+        self.assertEqual((receipt.status, n), ("applied", 1))
+        self.assertEqual(self.handoff_at(self.box1, 0).status, Handoff.TRANSFERRED)
+        self.assertTrue(self.handoff_at(self.box1, 0).synthetic)
+        self.assertEqual(self.assign_command(self.box1).command_type, "assign_handoff")
+        rtg1 = self.leg_command(self.box1, 3)
+        self.assertIsNotNone(rtg1)
+        self.assertEqual(
+            EquipmentCommand.objects.filter(assignment__operation__order=self.box1).count(), 4,
+        )
+        self.assertFalse(
+            EquipmentCommand.objects.filter(assignment__operation__order=self.box2).exists(),
+        )
+        # QC completed (terminal): one sweep, box 2 H1 now.
+        receipt, n = self.apply_counted(qc1, "completed", 320_000, **skip)
+        self.assertEqual((receipt.status, n), ("applied", 1))
+        self.assertTrue(
+            EquipmentCommand.objects.filter(assignment__operation__order=self.box2).exists(),
+        )
+        total = EquipmentCommand.objects.count()
+        # TT receiver handoff_completed (synthetic): no sweep, nothing new.
+        receipt, n = self.apply_counted(tt1, "handoff_completed", 320_000, **skip)
+        self.assertEqual(receipt.status, "applied")
+        self.assertEqual(EquipmentCommand.objects.count(), total)
+        self.assertEqual(self.n_step_skipped(), 1)
+        # No operation holds two leg commands (the skipped TT leg is not re-dispatched).
+        for op in ExecutionOperation.objects.filter(assignment__isnull=False):
+            legs = EquipmentCommand.objects.filter(
+                assignment__operation=op,
+            ).exclude(command_type__in=["assign_handoff", "cancel"]).count()
+            self.assertEqual(legs, 1, (op.order_id, op.sequence))
+        self.assertEqual(Handoff.objects.filter(order=self.box1).count(), 2)  # H1 + H2
+        self.assertEqual(Handoff.objects.filter(order=self.box2).count(), 1)  # box 2 H1 only
+
+    def test_w3_synthetic_h2_transfer_schedules_no_sweep(self):
+        qc1, tt1 = self.start_box1_h1()
+        self.committed(tt1, "arrived_at_source", 12_000)
+        self.committed(tt1, "waiting_for_handoff", 12_000)
+        self.committed(qc1, "handoff_completed", 20_000)
+        self.committed(qc1, "completed", 20_000)
+        self.committed(tt1, "container_picked_up", 20_000)
+        self.committed(tt1, "handoff_completed", 20_000)
+        h2_cmd = self.assign_command(self.box1)
+        rtg1 = self.leg_command(self.box1, 3)
+        self.committed(rtg1, "acknowledged", 20_000)
+        self.committed(rtg1, "started", 20_000)
+        self.committed(tt1, "arrived_at_destination", 80_000)
+        self.committed(h2_cmd, "waiting_for_handoff", 80_000)
+        h2 = self.handoff_at(self.box1, 1)
+        skip = self.skip_metrics(rtg1, h2.pk, "rtg_positioning", "W3", stuck_ms=80_000)
+        before = self.counts()
+        receipt, n = self.apply_counted(h2_cmd, "handoff_completed", 380_000, **skip)
+        self.assertEqual((receipt.status, n), ("applied", 0))
+        receipt, n = self.apply_counted(rtg1, "handoff_completed", 380_000, **skip)
+        self.assertEqual((receipt.status, n), ("applied", 0))
+        h2.refresh_from_db()
+        self.assertEqual((h2.status, h2.synthetic), (Handoff.TRANSFERRED, True))
+        self.assertEqual(self.counts(), before)
+
+    def test_redelivered_skip_result_schedules_nothing(self):
+        qc1, tt1 = self.start_box1_h1()
+        h1 = self.handoff_at(self.box1, 0).pk
+        skip = self.skip_metrics(tt1, h1, "tt_drive_to_source", "W1", stuck_ms=20_000)
+        self.committed(qc1, "waiting_for_handoff", 20_000)
+        receipt, n = self.apply_counted(qc1, "handoff_completed", 320_000, **skip)
+        self.assertEqual((receipt.status, n), ("applied", 1))
+        counts, events = self.counts(), OutboxEvent.objects.count()
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            _apply_command_result(receipt.raw_metrics, self.session)
+        self.assertEqual(len(callbacks), 0)
+        self.assertEqual(self.counts(), counts)
+        self.assertEqual(OutboxEvent.objects.count(), events)
 
 
 class AutoDispatchMigrationTests(TransactionTestCase):
