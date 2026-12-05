@@ -302,6 +302,22 @@ link), and the zone labels with the UTC offset (#54 QA N3: Europe/Madrid across
 the autumn fall-back on the panel, S2 and the admin; negative and half-hour
 offsets; unknown zone falls back to a labelled UTC) with no zone label after a
 missing time (the "- UTC" fix).
+POL-6 UI (`test_pol6_manual_etd_ui.py`, `static/manual_etd.test.js`, D-097)
+covers the vessel visit panel's ETD cell: "ETD (planned)" / "ETD (calculated)"
+per row, the muted "Calculated:" hint beside a planned ETD in the terminal zone,
+"-" with no zone for an empty ETD, and the editor markup (PATCH url from the
+`carrier-visit-detail` route, CSRF input, no `<form>` so POL-4's live refresh
+keeps polling). The cell lives in `_vessel_visit_etd.html`, included from
+POL-4's `_vessel_visit_rows.html` so the live poll renders the same editor.
+The panel reads `etd_is_manual` / `calculated_etd` defensively. The Node suite
+covers terminal wall time <-> ISO-8601 (Europe/Madrid, both DST changes, a
+zone with no DST, half-hour offsets), the labels and hint, the set / clear
+PATCH payloads, DRF error messages, and the editor flow on a fake cell (CSRF
+header, in-place update from the 200, the 400 message with the input kept,
+network and non-JSON errors, double-submit guard, delegated handlers).
+"Use calculated" is hidden when `calculated_etd` is null (QA #88 S-2). An
+open editor sets `data-live-hold` on the visit row so POL-4's live poll
+does not replace it after focus leaves (QA #88 S-1).
 
 Not yet directly covered:
 

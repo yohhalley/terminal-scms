@@ -1,4 +1,4 @@
-{% load demo_display_tags %}<!DOCTYPE html>
+{% load demo_display_tags static %}<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -42,6 +42,8 @@
             .heading { align-items: start; flex-direction: column; }
         }
     </style>
+    <link rel="stylesheet" href="{% static 'manual_etd.css' %}">
+    <script src="{% static 'manual_etd.js' %}" defer></script>
 </head>
 <body>
     {% include "_demo_nav.html" %}

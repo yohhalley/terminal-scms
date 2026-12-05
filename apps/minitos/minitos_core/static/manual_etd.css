@@ -1,0 +1,15 @@
+/* POL-6 (D-097): ETD label, calculated hint and inline editor on the vessel visits panel. */
+.etd-cell [hidden] { display: none !important; }
+.etd-meta { margin-top: 3px; }
+.etd-label { display: inline-block; padding: 1px 6px; border: 1px solid var(--line, #d9e1e3); border-radius: 3px; color: var(--muted, #66777c); background: #f7f9f9; font-size: 11px; font-weight: 650; }
+.etd-label.is-planned { color: var(--teal, #0f766e); border-color: #a8c7c4; background: #eff9f7; }
+.etd-hint { margin-top: 3px; color: var(--muted, #66777c); font-size: 11px; font-style: italic; }
+.etd-edit { margin-top: 4px; padding: 0; border: 0; color: var(--teal, #0f766e); background: none; font: inherit; font-size: 12px; font-weight: 650; text-decoration: underline; cursor: pointer; }
+.etd-edit:hover { color: var(--accent, #e85d2a); }
+.etd-editor { margin-top: 6px; padding: 8px; border: 1px solid var(--line, #d9e1e3); border-radius: 5px; background: #f7f9f9; }
+.etd-field { display: block; color: var(--muted, #66777c); font-size: 11px; font-weight: 650; }
+.etd-field input { display: block; width: 100%; min-width: 0; margin-top: 3px; padding: 5px 6px; border: 1px solid var(--line, #d9e1e3); border-radius: 4px; color: var(--ink, #17333a); background: #fff; font: inherit; font-size: 12px; }
+.etd-buttons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.etd-buttons .button { min-height: 28px; padding: 4px 9px; font-size: 12px; }
+.etd-error { margin-top: 6px; padding: 5px 7px; border: 1px solid #f1b8b2; border-radius: 4px; color: var(--danger, #b42318); background: #fdf1f0; font-size: 12px; }
+.etd-cell[aria-busy="true"] .etd-editor { opacity: 0.7; }
