@@ -105,6 +105,17 @@ inlined script, and that opening the console requests nothing outside this serve
 browser checks (headless Chrome against a local OES server) cover the live MapLibre map:
 alignment with `map.project`, resize, live polls, and offline / blocked CDN or tiles.
 
+POL-10 / D-107 (2026-12-03) opens Street / Satellite on Yael's default view: centre
+`[-102.16437, 17.96939]` (lon, lat; her note labelled them the other way round), zoom 16.37,
+bearing -92.8. `equipment_console_geo.test.js` pins those constants, the rotated Mercator
+projection against MapLibre's own transform (every point, four canvas sizes, under 0.01 px),
+project / unproject round trips under rotation, CHE icon rotation (heading - bearing), the
+north arrow, and the fallback to the fitted north-up view for a Site elsewhere or one the
+default view would leave off the canvas. `equipment_console_basemap.test.js` covers the map
+being created on, and following, the camera's bearing. `test_pol10_basemap.py` checks the
+constants reach the page and the seed map origin is still the D-096 point. Map Off is never
+rotated. The seed layout is not rotated (held until Yael confirms the quay orientation).
+
 Additional cross-process checks:
 
 - `apps/simulator-runner/test_runner.py` verifies no process starts without a

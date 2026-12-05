@@ -107,7 +107,7 @@ class ContainerVisitAdmin(VesselSlotColumnMixin, admin.ModelAdmin):
     # label without changing STATUS_CHOICES or adding a migration.
     list_display = (
         '__str__', 'container_number_display', 'check_digit', 'vessel_slot', 'status_display', 'category',
-        'ib_carrier',
+        'ib_carrier', 'departed_at',
     )
     list_select_related = ('container_number', 'ib_carrier')
 

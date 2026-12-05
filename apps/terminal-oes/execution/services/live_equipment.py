@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from datetime import timezone as datetime_timezone
 
 from django.conf import settings
@@ -29,6 +29,7 @@ from execution.services.dispatch import (
     QC_EQUIPMENT_TYPE_CODES,
     transfer_position_code,
 )
+from execution.terminal_time import format_terminal_time
 
 ACTIVE_ASSIGNMENT_STATES = frozenset({
     DispatchAssignment.ASSIGNED,
@@ -210,6 +211,102 @@ def _serialize_equipment(item, *, now, stale_before):
         ),
         "current_action": current_action_for(item),
     }
+
+
+# Keep in sync with equipment_console_live.js TAG_CATEGORY. Colour only;
+# operator wording is always tag + summary from current_action_for().
+TAG_CATEGORY = {
+    "Assigned": "work",
+    "Discharging": "work",
+    "Loading": "work",
+    "Driving": "work",
+    "Moving": "work",
+    "Stacking": "work",
+    "Hand-off": "work",
+    "Working": "work",
+    "Waiting": "wait",
+    "Idle": "idle",
+    "Failed": "alert",
+    "Cancelled": "alert",
+    "Maintenance": "off",
+    "Powered off": "off",
+    "Unavailable": "off",
+}
+
+NO_CURRENT_ACTION = "No current action reported."
+
+
+def action_summary_for(action):
+    """Same shape the console JS ``actionSummary()`` returns for first paint."""
+    if not isinstance(action, dict):
+        return {"tag": "", "summary": "", "category": "idle"}
+    tag = _action_text(action.get("tag"))
+    summary = _action_text(action.get("summary")) or tag
+    return {"tag": tag, "summary": summary, "category": TAG_CATEGORY.get(tag, "idle")}
+
+
+def action_details_for(action, site):
+    """Same facts the console JS ``actionDetails()`` lists, in the same order."""
+    if not isinstance(action, dict):
+        return []
+    details = []
+    order_id = action.get("order_id")
+    if order_id is not None and order_id != "":
+        details.append({"label": "Order", "value": f"#{order_id}"})
+    container = _action_text(action.get("container_number"))
+    if container:
+        details.append({"label": "Container", "value": container})
+    step = _finite_number(action.get("step_number"))
+    total = _finite_number(action.get("total_steps"))
+    if step is not None and action.get("step_number") is not None and step > 0:
+        step_label = _format_count(step)
+        if total is not None and action.get("total_steps") is not None and total > 0:
+            details.append({"label": "Step", "value": f"Step {step_label} of {_format_count(total)}"})
+        else:
+            details.append({"label": "Step", "value": f"Step {step_label}"})
+    partner = _action_text(action.get("handoff_partner"))
+    if partner:
+        details.append({"label": "Hand-off partner", "value": partner})
+    started = _parse_action_time(action.get("started_at"))
+    if started is not None:
+        details.append({"label": "Started", "value": format_terminal_time(started, site)})
+    return details
+
+
+def _action_text(value):
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _finite_number(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
+
+
+def _format_count(number):
+    return str(int(number)) if number == int(number) else str(number)
+
+
+def _parse_action_time(value):
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
 
 
 def current_action_for(item):

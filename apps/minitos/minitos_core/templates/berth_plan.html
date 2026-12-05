@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+{% load static %}<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -53,6 +53,10 @@
         .visit { position: absolute; z-index: 3; min-width: 8px; overflow: hidden; padding: 4px 6px; border: 1px solid #115e59; border-radius: 3px; color: #fff; background: rgba(15,118,110,.88); font-size: 11px; }
         .visit.preview { border-style: dashed; color: #9a3412; border-color: #ea580c; background: rgba(255,237,213,.90); }
         .visit strong, .visit span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .visit[data-visit-id] { cursor: pointer; }
+        .visit.short { border-bottom-style: dashed; box-shadow: 0 1px 3px rgba(15,23,42,.25); }
+        .visit.focused { z-index: 4; outline: 3px solid var(--accent); outline-offset: 1px; }
+        .controls .field.goto-visit { width: 260px; }
         .legend { display: flex; gap: 14px; color: var(--muted); font-size: 11px; }
         .timezone { padding-bottom: 8px; color: var(--muted); font-size: 11px; white-space: nowrap; }
         .route-list { display: grid; gap: 4px; margin-bottom: 10px; }
@@ -145,7 +149,8 @@
             <div class="controls">
                 <div class="field"><label for="horizonStart">Plan starts</label><input id="horizonStart" type="date"></div>
                 <div class="field"><label for="horizonDays">Days shown</label><select id="horizonDays"><option>7</option><option>14</option><option>21</option><option>28</option></select></div>
-                <button id="refreshPlan" type="button">Refresh</button>
+                <div class="field goto-visit"><label for="gotoVisit">Go to visit</label><select id="gotoVisit" data-field="goto-visit"><option value="">Choose a visit…</option>{% for option in goto_visits %}<option value="{{ option.id }}" data-week-start="{{ option.week_start }}"{% if option.id == plan_window.focus_visit_id %} selected{% endif %}>{{ option.label }}</option>{% endfor %}</select></div>
+                <button id="refreshPlan" type="button" data-berth-segments-url="{% url 'minitos_core:berth-segment-list' location.id %}">Refresh</button>
                 <div class="legend"><span><i class="swatch preview"></i>Service schedule</span><span><i class="swatch"></i>Generated visit</span></div>
                 <span class="timezone" data-field="timezone" title="Terminal time zone; the offset is the one in force now">{{ timezone_label }}</span>
                 <span class="status" id="status"></span>
@@ -160,8 +165,11 @@
     {{ pods_data|json_script:"pods-data" }}
     {{ iso_types_data|json_script:"iso-types-data" }}
     {{ equipment_types_data|json_script:"equipment-types-data" }}
+    {{ plan_window|json_script:"plan-window-data" }}
+    <script src="{% static 'berth_plan_helpers.js' %}?v=20261201-1"></script>
     <script>
         const locationId = {{ location.id }};
+        const berthSegmentsUrl = document.getElementById('refreshPlan').dataset.berthSegmentsUrl;
         const terminalTimezone = '{{ location.timezone|escapejs }}';
         let berths = JSON.parse(document.getElementById('berths-data').textContent);
         let services = JSON.parse(document.getElementById('services-data').textContent);
@@ -170,6 +178,8 @@
         const pods = JSON.parse(document.getElementById('pods-data').textContent);
         const isoTypes = JSON.parse(document.getElementById('iso-types-data').textContent);
         const equipmentTypes = JSON.parse(document.getElementById('equipment-types-data').textContent);
+        const planWindow = JSON.parse(document.getElementById('plan-window-data').textContent) || {};
+        let focusedVisitId = planWindow.focus_visit_id || null;
         let selectedServiceId = null;
         let selectedCargoRouteId = null;
         const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -194,7 +204,12 @@
 
         function initialize() {
             const today = terminalWallDate(new Date());
-            document.getElementById('horizonStart').value = isoDate(today);
+            // POL-5: the server picks the opening day (?start=, ?visit=, else the
+            // week of the earliest visit not yet Departed, else today); the
+            // helper applies the same rule if that value is missing.
+            document.getElementById('horizonStart').value = planWindow.start || isoDate(BerthPlanHelpers.openingPlanStart(visits, today, terminalTimezone));
+            document.getElementById('gotoVisit').addEventListener('change', event => goToVisit(event.target.value));
+            document.getElementById('plan').addEventListener('click', event => { const block = event.target.closest('.visit[data-visit-id]'); if (block) focusVisit(Number(block.dataset.visitId), false); });
             ['window_start_weekday','window_end_weekday'].forEach(id => {
                 document.getElementById(id).innerHTML = '<option value=""></option>' + weekdays.slice(1).concat(weekdays[0]).map(day => `<option>${day}</option>`).join('');
             });
@@ -219,6 +234,7 @@
             clearService();
             renderServiceList();
             renderPlan();
+            if (focusedVisitId) document.querySelector(`.visit[data-visit-id="${focusedVisitId}"]`)?.scrollIntoView({ block: 'center', inline: 'nearest' });
         }
 
         function syncBollardOptions(startValue = '', endValue = '') {
@@ -490,11 +506,43 @@
             const [serviceResponse, visitResponse, berthResponse] = await Promise.all([
                 fetch(`/minitos_core/carrier-services/?location=${locationId}`),
                 fetch(`/minitos_core/locations/${locationId}/carrier-visits/`),
-                fetch(`/minitos_core/locations/${locationId}/berths/`)
+                fetch(berthSegmentsUrl)
             ]);
             const serviceData = await serviceResponse.json(), visitData = await visitResponse.json(), berthData = await berthResponse.json();
             services = serviceData.results || serviceData; visits = visitData.results || visitData; berths = berthData.results || berthData;
-            renderServiceList(); if (selectedServiceId) await selectService(selectedServiceId); else renderPlan();
+            renderServiceList(); renderGotoOptions(); if (selectedServiceId) await selectService(selectedServiceId); else renderPlan();
+        }
+
+        // POL-5: "Go to visit" jumps to the chosen visit's week and highlights it.
+        function renderGotoOptions() {
+            const select = document.getElementById('gotoVisit');
+            const berthNames = Object.fromEntries(berths.map(berth => [berth.id, berth.name]));
+            const options = BerthPlanHelpers.gotoVisitOptions(visits, terminalTimezone, berthNames);
+            select.replaceChildren(new Option('Choose a visit…', ''), ...options.map(option => {
+                const element = new Option(option.label, option.id, false, option.id === focusedVisitId);
+                element.dataset.weekStart = option.weekStart;
+                return element;
+            }));
+        }
+
+        function goToVisit(value) {
+            const visit = visits.find(item => item.id === Number(value));
+            if (!visit) return;
+            const weekStart = BerthPlanHelpers.visitWeekStart(visit, terminalTimezone);
+            if (weekStart) document.getElementById('horizonStart').value = isoDate(weekStart);
+            focusVisit(visit.id, true);
+        }
+
+        function focusVisit(visitId, scroll) {
+            focusedVisitId = visitId;
+            document.getElementById('gotoVisit').value = String(visitId);
+            renderPlan();
+            const visit = visits.find(item => item.id === visitId);
+            const block = document.querySelector(`.visit[data-visit-id="${visitId}"]`);
+            if (block && scroll) block.scrollIntoView({ block: 'center', inline: 'nearest' });
+            if (!visit) return;
+            if (!block) setStatus(`${visit.name} is not drawn: it needs a berth, start/end bollards, ETA and ETD`);
+            else setStatus(BerthPlanHelpers.visitTooltip(visit, terminalTimezone).split('\n').join(' · '));
         }
 
         function draftOrSelectedService() {
@@ -570,7 +618,7 @@
                 visits.filter(visit => visit.planned_berth === berth.id && visit.eta && visit.etd).forEach(visit => {
                     const start = terminalWallDate(new Date(visit.eta)), end = terminalWallDate(new Date(visit.etd)); if (end < horizonStart || start >= horizonEnd) return;
                     const position = berthPosition(berth, visit.berth_start_bollard, visit.berth_end_bollard); if (!position) return;
-                    blocks.push(blockHtml(visit.name, start, end, horizonStart, days, position, false, `${visit.total_moves || 0} moves · ${visit.calculated_duration_display || ''}`));
+                    blocks.push(blockHtml(visit.vessel_name ? `${visit.name} · ${visit.vessel_name}` : visit.name, start, end, horizonStart, days, position, false, `${visit.total_moves || 0} moves · ${visit.calculated_duration_display || ''}`, visit));
                 });
                 if (draft && Number(draft.default_berth) === berth.id) {
                     const position = berthPosition(berth, draft.default_start_bollard, draft.default_end_bollard);
@@ -580,9 +628,17 @@
             }).join('');
         }
 
-        function blockHtml(name, start, end, horizonStart, days, position, preview, detail) {
-            const minutes = days * 1440, top = 100 * (start - horizonStart) / 60000 / minutes, height = Math.max(.5, 100 * (end - start) / 60000 / minutes);
-            return `<div class="visit ${preview ? 'preview' : ''}" style="left:${position[0]}%;width:${Math.max(position[1],1)}%;top:${top}%;height:${height}%"><strong>${name}</strong><span>${detail}</span></div>`;
+        function escapeHtml(value) { return String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]); }
+
+        // POL-5: a very short visit (e.g. a 3-minute ETD before POL-6) is drawn
+        // at least BerthPlanHelpers.MIN_BLOCK_PX tall so its name is readable;
+        // longer visits stay to scale. The tooltip keeps the real ETA/ETD.
+        function blockHtml(name, start, end, horizonStart, days, position, preview, detail, visit = null) {
+            const span = BerthPlanHelpers.blockSpan(start, end, horizonStart, days);
+            const classes = ['visit', preview ? 'preview' : '', span.minimumApplied ? 'short' : '', visit && visit.id === focusedVisitId ? 'focused' : ''].filter(Boolean).join(' ');
+            const title = visit ? BerthPlanHelpers.visitTooltip(visit, terminalTimezone) : `${name}\n${detail}`;
+            const attributes = visit ? ` data-visit-id="${visit.id}" data-visit-name="${escapeHtml(visit.name)}"` : '';
+            return `<div class="${classes}"${attributes} title="${escapeHtml(title)}" style="left:${position[0]}%;width:${Math.max(position[1],1)}%;top:${span.top}%;height:${span.height}%"><strong>${escapeHtml(name)}</strong><span>${escapeHtml(detail)}</span></div>`;
         }
 
         initialize();

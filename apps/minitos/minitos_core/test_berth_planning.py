@@ -158,6 +158,21 @@ class BerthPlanningTests(APITestCase):
         self.assertContains(editor, 'roadLanes')
         self.assertContains(editor, 'terminal_editor.js')
 
+    def test_berth_plan_refresh_uses_berth_segments_route(self):
+        self._berth()
+        self.client.force_login(self.user)
+        segments_url = reverse('minitos_core:berth-segment-list', args=[self.location.id])
+        page = self.client.get(reverse('berth_plan', args=[self.location.id]))
+        self.assertEqual(page.status_code, status.HTTP_200_OK)
+        self.assertContains(page, f'data-berth-segments-url="{segments_url}"')
+        self.assertNotContains(page, f'/minitos_core/locations/{self.location.id}/berths/')
+        api = self.client.get(segments_url)
+        self.assertEqual(api.status_code, status.HTTP_200_OK)
+        payload = api.json()
+        rows = payload['results'] if isinstance(payload, dict) and 'results' in payload else payload
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['name'], 'Berth A')
+
     def test_vessel_service_rejects_length_that_does_not_fit(self):
         berth = self._berth()
         response = self.client.post(

@@ -60,14 +60,17 @@ from .serializers import (
 from .services.discharge_planning import DischargePlanningError
 from .services.vessel_slots import vessel_slots_for
 from .services import crane_plan
-from . import demo_display, demo_nav
+from . import demo_display, demo_nav, manual_etd_ui
+from .services import inventory
 from .permissions import IsMESService, IsOESServiceOrAuthenticated
+from . import berth_plan_window
 from .services import (
     EXECUTION_EVENTS, accessible_terminals, apply_execution_event, create_site,
     current_layout, ensure_site_for_location,
     generate_service_visits, plan_order_route, publish_layout, release_order,
     sync_road_junctions, terminal_capabilities, validate_layout,
 )
+from . import inventory_page  # POL-7 UI
 
 ##################################################################
 
@@ -195,7 +198,23 @@ def berth_plan_view(request, location_id):
         'pods_data': list(POD.objects.order_by('name').values('id', 'name', 'uncode')),
         'iso_types_data': list(ISOType.objects.order_by('iso_type').values('id', 'iso_type', 'length', 'height')),
         'equipment_types_data': equipment_type_data,
+        **_berth_plan_window_context(request, location, visits),
     })
+
+
+# POL-5: the berth plan opens on the week of the earliest visit not yet
+# Departed (or ?start= / ?visit=), and lists every visit in "Go to visit".
+def _berth_plan_window_context(request, location, visits):
+    visits = list(visits)
+    window = berth_plan_window.initial_plan_window(location, visits, request.GET)
+    return {
+        'plan_window': {
+            'start': window['start'].isoformat(),
+            'source': window['source'],
+            'focus_visit_id': window['focus_visit_id'],
+        },
+        'goto_visits': berth_plan_window.goto_visit_options(location, visits),
+    }
 
 
 # TCL-009 (#4): vessel-visit admin panel.
@@ -233,6 +252,7 @@ def _vessel_visit_rows(location):
     for visit in visits:
         rows.append({
             'visit': visit,
+            'etd': manual_etd_ui.etd_state(visit, location),
             'next_statuses': [
                 {'value': value, 'label': labels.get(value, value)}
                 for value in CarrierVisit.allowed_next_statuses(visit.status)
@@ -454,6 +474,56 @@ def vessel_visit_transition_view(request, location_id, visit_id):
         f'Visit {visit.name} status changed from {valid_statuses[old_status]} to {valid_statuses[new_status]}.',
     )
     return redirect('vessel_visit_panel', location_id=location.pk)
+
+
+# POL-7 (D-099, D-100): the Inventory data for one terminal, as JSON. The page
+# itself (Flycatcher) can call services.inventory.get_terminal_inventory directly;
+# this serves the same dict for live refresh. Login, then can_view_terminal, then
+# 404 for a non-terminal location. Anonymous requests redirect to the admin login.
+@login_required(login_url='admin:login')
+@require_safe
+def terminal_inventory_json(request, location_id):
+    """GET /terminals/<id>/inventory.json?tab=in_terminal|inbound|departed&q=<number>&page=<n>
+
+    - ``tab``: default ``in_terminal``; any other value than the three tabs is a 400.
+    - ``q`` (alias ``search``): case-insensitive part of a container number.
+    - ``page``: 1-based, 50 rows a page; not a positive integer is a 400, past the
+      last page returns the last page.
+    """
+    location = _view_location(request, location_id)
+    tab = request.GET.get('tab') or inventory.DEFAULT_TAB
+    if tab not in inventory.TAB_STATUSES:
+        return JsonResponse(
+            {'error': f'{tab!r} is not an inventory tab.', 'valid_tabs': list(inventory.TABS)}, status=400,
+        )
+    page_text = request.GET.get('page', '1')
+    try:
+        page = int(page_text)
+        if page < 1:
+            raise ValueError
+    except ValueError:
+        return JsonResponse({'error': f'{page_text!r} is not a valid page number.'}, status=400)
+    search = request.GET.get('q', request.GET.get('search', ''))
+    return JsonResponse(inventory.get_terminal_inventory(location, tab=tab, search=search, page=page))
+
+
+# POL-7 UI (D-099, D-100): the Inventory page. Same gate as inventory.json
+# (login, then can_view_terminal, 404 for a non-terminal location). Rendered from
+# the same service call so it works on first paint and with JS off; hand-edited
+# query strings fall back (unknown tab -> in_terminal, bad page -> 1) instead of
+# the JSON endpoint's 400. static/inventory_page.js keeps it live.
+@login_required(login_url='admin:login')
+@require_safe
+def terminal_inventory_view(request, location_id):
+    """GET /terminals/<id>/inventory/?tab=in_terminal|inbound|departed&q=<number>&page=<n>"""
+    location = _view_location(request, location_id)
+    tab = inventory_page.parse_tab(request.GET.get('tab'))
+    page = inventory_page.parse_page(request.GET.get('page'))
+    search = request.GET.get('q', request.GET.get('search', ''))
+    data = inventory.get_terminal_inventory(location, tab=tab, search=search, page=page)
+    context = inventory_page.page_context(data, location)
+    context['demo_nav'] = demo_nav.demo_nav(request, location, demo_nav.INVENTORY)
+    return render(request, 'terminal_inventory.html', context)
 
 
 def _location_time_data(location):
