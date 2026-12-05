@@ -54,6 +54,14 @@ which is the case today) it is null.
 
 Visits at a location that is not a Site have no UNS topic root and publish
 nothing.
+
+BL-37b / D-057: besides status changes, a container visit publishes one named
+milestone on the same topic and schema, ``Discharged``, at the QC-to-TT landing
+(``queue_discharged_milestone``). The visit stays ``OnEquipment``, so the event
+has ``from_status`` = ``to_status`` = ``OnEquipment`` and adds
+``data.milestone``, ``data.discharged_at_ms`` (simulation ms) and, after a
+D-056 simulator skip, ``data.synthetic`` and ``data.skip_id``. It bumps the
+visit's ``status_revision`` like any other event of the aggregate.
 """
 
 import contextvars
@@ -180,6 +188,33 @@ def queue_status_changed(sender, instance, created=False, raw=False, **kwargs):
     instance.status_revision = rows.values_list('status_revision', flat=True).get()
     event = build_event(instance, from_status)
     IntegrationOutbox.objects.create(**event)
+
+
+MILESTONE_DISCHARGED = 'Discharged'
+
+
+def queue_discharged_milestone(visit, *, discharged_at_ms, synthetic=False, skip_id=None):
+    """BL-37b: queue the Discharged milestone of ``visit`` in this transaction.
+
+    Returns the outbox row, or None when the visit's location is not a Site.
+    The caller decides that this is the first QC-to-TT landing (idempotency
+    lives on ``ContainerVisit.discharged_at``).
+    """
+    from minitos_core.models import ContainerVisit, IntegrationOutbox
+
+    if _site(visit.location_id) is None:
+        return None
+    rows = ContainerVisit.objects.filter(pk=visit.pk)
+    rows.update(status_revision=F('status_revision') + 1)
+    visit.status_revision = rows.values_list('status_revision', flat=True).get()
+    event = build_event(visit, visit.status)
+    data = event['payload']['data']
+    data['milestone'] = MILESTONE_DISCHARGED
+    data['discharged_at_ms'] = int(discharged_at_ms)
+    if synthetic:
+        data['synthetic'] = True
+        data['skip_id'] = str(skip_id)
+    return IntegrationOutbox.objects.create(**event)
 
 
 def _entity_type(instance):
