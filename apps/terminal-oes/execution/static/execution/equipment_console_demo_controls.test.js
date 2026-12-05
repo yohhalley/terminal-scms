@@ -258,6 +258,7 @@ test("first poll renders the pill, counters, failures and enables the toggle", a
     const toggle = root.querySelector('[data-dc-action="toggle"]');
     assert.equal(toggle.disabled, false);
     assert.equal(toggle.getAttribute("data-dc-on"), "true");
+    assert.equal(toggle.getAttribute("aria-pressed"), null);
     assert.equal(toggle.textContent, "Stop auto-dispatch");
     assert.deepEqual(timers.pending().map((t) => t.ms), [3000]);
     controls.stop();
@@ -280,6 +281,7 @@ test("toggle posts site_id + enabled with CSRF and renders the returned status",
     assert.deepEqual(calls[1], { url: "/equipment/auto-dispatch.json", method: "POST", body: '{"site_id":4,"enabled":true}', token: "tok-oes" });
     assert.equal(role(root, "state").textContent, "Auto-dispatch: Running");
     assert.equal(toggle.getAttribute("data-dc-on"), "true");
+    assert.equal(toggle.getAttribute("aria-pressed"), null);
     assert.equal(role(root, "banner").textContent, "Auto-dispatch is on: dispatched 1 order straight away.");
     controls.stop();
 });

@@ -51,6 +51,10 @@ jobs:
       - run: python manage.py makemigrations --check --dry-run
       - name: POL-7 inventory page JS tests
         run: node --test minitos_core/static/inventory_page.test.js
+      - name: POL-12/13 demo controls JS tests
+        run: |
+          node --test minitos_core/static/discharge_demo_controls.test.js
+          node --test ../terminal-oes/execution/static/execution/equipment_console_demo_controls.test.js
       - run: python manage.py test
       - run: node --test minitos_core/static/terminal_editor_map_tools.test.js minitos_core/static/terminal_editor_render.test.js minitos_core/static/live_refresh.test.js minitos_core/static/manual_etd.test.js  minitos_core/static/berth_plan_helpers.test.js minitos_core/static/live_refresh.test.js
 
