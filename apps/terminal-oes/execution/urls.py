@@ -10,9 +10,12 @@ from .views import (
     SimulationSessionViewSet,
     SiteProjectionViewSet,
     equipment_console,
+    equipment_live,
     health,
     simulation_console,
 )
+
+from .auto_dispatch_views import equipment_auto_dispatch
 
 router = DefaultRouter()
 router.register("orders", ExecutionOrderViewSet, basename="execution-order")
@@ -32,8 +35,14 @@ urlpatterns = [
         name="login",
     ),
     path("logout/", auth_views.LogoutView.as_view(), name="logout"),
+    path("equipment/live.json", equipment_live, name="equipment-live"),
     path("equipment/", equipment_console, name="equipment-console-list"),
     path("simulations/", simulation_console, name="simulation-console"),
     path("health/", health, name="health"),
     path("api/", include(router.urls)),
+    # POL-13 / D-101: auto-dispatch ("Run scenario") switch and status.
+    path(
+        "equipment/auto-dispatch.json", equipment_auto_dispatch,
+        name="equipment-auto-dispatch",
+    ),
 ]

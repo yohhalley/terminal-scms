@@ -57,6 +57,10 @@ DISPATCH_EQUIPMENT_INVALID = "equipment_invalid"
 # TL TCL-028: the failure_reason / leg_failed ``reason`` of a failed leg whose
 # result carries no Command/Result/Reason (missing, null or blank).
 DEFAULT_FAILURE_REASON = "UNSPECIFIED"
+# D-049 (Yael, 2026-11-15): once the box is on a truck (the QC -> TT hand-off
+# has transferred custody), an operator cancel is refused and the order
+# completes as planned. MiniTOS applies the same rule (same code).
+CANCEL_REFUSED_IN_TRANSIT = "cancel_refused_in_transit"
 # QA M1: a request body that fails validation (HTTP 400, with DRF ``errors``).
 DISPATCH_INVALID_REQUEST = "invalid_request"
 # TL review S-1: a leg is in flight, but its session is stopped or offline, so
@@ -67,6 +71,16 @@ SIMULATION_NOT_RUNNING_MESSAGE = (
     "running and connected (stopped, or the Edge Node is offline). The leg cannot "
     "progress; restart or reset the simulation."
 )
+# POL-13 / D-103(1) (``Design/POL-13-sim-check.md`` §2, §5 item 2): Godot
+# rejects a DCMD sent to a CHE that still holds a command with ``che_busy``,
+# or ``handoff_already_active`` when the CHE holds a hand-off. That is a
+# dispatch fault (sent too early), not a machine fault: it is labelled
+# "dispatch rejected: equipment not ready" and kept out of equipment-failure
+# counts. The raw reason is still stored and sent as is (§3.2c).
+PREMATURE_DISPATCH_REASONS = frozenset({"che_busy", "handoff_already_active"})
+FAILURE_CATEGORY_DISPATCH_REJECTED = "dispatch_rejected"
+FAILURE_CATEGORY_EQUIPMENT = "equipment_failure"
+DISPATCH_REJECTED_NOT_READY_LABEL = "dispatch rejected: equipment not ready"
 NO_EQUIPMENT_MESSAGE = "No fresh, available CHE satisfies this operation."
 EQUIPMENT_INVALID_MESSAGE = (
     "The requested CHE is not a fresh, available CHE of the right type in the active session."
@@ -79,6 +93,31 @@ DISPATCH_IN_FLIGHT_CODES = frozenset({
     DISPATCH_WAITING_FOR_HANDOFF,
     DISPATCH_EARLIER_INCOMPLETE,
 })
+
+
+def is_premature_dispatch_reason(reason):
+    """True for a Godot rejection of a DCMD that was sent too early."""
+    return str(reason or "").strip().lower() in PREMATURE_DISPATCH_REASONS
+
+
+def failure_category(reason):
+    """``dispatch_rejected`` for a premature-DCMD rejection, ``equipment_failure``
+    for any other failure reason, ``None`` when there is no failure reason."""
+    if not str(reason or "").strip():
+        return None
+    if is_premature_dispatch_reason(reason):
+        return FAILURE_CATEGORY_DISPATCH_REJECTED
+    return FAILURE_CATEGORY_EQUIPMENT
+
+
+def failure_label(reason):
+    """Operator wording for a failure reason: the D-103(1) label for a premature
+    DCMD, else the raw reason (``None`` when there is none)."""
+    if not str(reason or "").strip():
+        return None
+    if is_premature_dispatch_reason(reason):
+        return DISPATCH_REJECTED_NOT_READY_LABEL
+    return str(reason)
 
 
 def order_has_live_leg(order):
@@ -622,10 +661,21 @@ def queue_cancel_dcmd(command, *, reason, anchor_sim_ms=None):
 
 
 def _create_handoff(session, order, giver_operation, receiver_operation, giver, receiver):
-    handoff_id = derived_id(
+    parts = [
         "handoff", session.pk, order.tos_order_id,
         giver_operation.tos_leg_id, receiver_operation.tos_leg_id,
-    )
+    ]
+    # POL-13 / F1: a transfer re-dispatched after a premature rejection is a
+    # new transfer and gets a new HandoffId (the rejected attempt's command
+    # rows are kept as FAILED, so the count is the attempt number). Zero for
+    # every transfer that was never rejected, so existing ids are unchanged.
+    attempts = EquipmentCommand.objects.filter(
+        assignment__operation__in=[giver_operation, receiver_operation],
+        status=EquipmentCommand.FAILED,
+    ).count()
+    if attempts:
+        parts.append(f"retry{attempts}")
+    handoff_id = derived_id(*parts)
     return Handoff.objects.create(
         handoff_id=handoff_id,
         simulation_session=session,
@@ -649,6 +699,31 @@ def _transfer_sim_ms(session, giver_operation):
     if session.start_epoch_ms is None:
         return None
     return incoming.transferred_event_ms - session.start_epoch_ms
+
+
+def _assign(operation, equipment):
+    """The operation's assignment for ``equipment``.
+
+    An operation rolled back after a premature rejection keeps its (failed or
+    cancelled) assignment row, because the assignment is one-to-one with the
+    operation; the retry reuses it, with the earlier attempt's commands kept
+    on it as history, and clears the "will retry" marker on the operation.
+    """
+    assignment = DispatchAssignment.objects.filter(operation=operation).first()
+    if assignment is None:
+        return DispatchAssignment.objects.create(operation=operation, equipment=equipment)
+    assignment.equipment = equipment
+    assignment.status = DispatchAssignment.ASSIGNED
+    assignment.accepted_at = None
+    assignment.started_at = None
+    assignment.completed_at = None
+    assignment.failure_reason = ""
+    assignment.failure_detail = ""
+    assignment.save()
+    operation.failure_reason = ""
+    operation.failure_detail = ""
+    operation.save(update_fields=["failure_reason", "failure_detail"])
+    return assignment
 
 
 def _mark_dispatched(order, operation, equipment):
@@ -733,9 +808,7 @@ def dispatch_next_operation(order_id, *, equipment_id=None):
         handoff = _create_handoff(session, order, first, receiver_operation, giver, receiver)
         anchor = _transfer_sim_ms(session, first)
         _issue_assign_handoff(session, order, first, handoff, receiver, anchor_sim_ms=anchor)
-        assignment = DispatchAssignment.objects.create(
-            operation=receiver_operation, equipment=receiver,
-        )
+        assignment = _assign(receiver_operation, receiver)
         _issue_leg_command(
             session, order, receiver_operation, receiver, assignment,
             handoffs=[(handoff, Handoff.RECEIVER, giver)], anchor_sim_ms=anchor,
@@ -761,7 +834,7 @@ def dispatch_next_operation(order_id, *, equipment_id=None):
         receiver = _choose(receiver_operation, session, order, exclude={equipment.pk})
         handoff = _create_handoff(session, order, first, receiver_operation, equipment, receiver)
 
-    assignment = DispatchAssignment.objects.create(operation=first, equipment=equipment)
+    assignment = _assign(first, equipment)
     _issue_leg_command(
         session, order, first, equipment, assignment,
         handoffs=[(handoff, Handoff.GIVER, receiver)] if handoff else (),
@@ -772,9 +845,7 @@ def dispatch_next_operation(order_id, *, equipment_id=None):
         order.save(update_fields=["status", "started_at", "updated_at"])
     _mark_dispatched(order, first, equipment)
     if handoff is not None:
-        receiver_assignment = DispatchAssignment.objects.create(
-            operation=receiver_operation, equipment=receiver,
-        )
+        receiver_assignment = _assign(receiver_operation, receiver)
         _issue_leg_command(
             session, order, receiver_operation, receiver, receiver_assignment,
             handoffs=[(handoff, Handoff.RECEIVER, equipment)],
@@ -786,13 +857,17 @@ def dispatch_next_operation(order_id, *, equipment_id=None):
 @transaction.atomic
 def apply_command_event(
     command_id, event, *, position_id=None, reason="", detail="", event_ms=None, source=None,
-    notify_che=False,
+    notify_che=False, skip_flags=None,
 ):
     """Apply one command result or operator event.
 
     ``notify_che`` is set by the OES API: an operator ``cancelled`` must also
     tell the CHE (B10/TCL-028), so a cancel DCMD is queued. Results that come
     from the CHE itself never echo a DCMD back.
+
+    ``skip_flags`` (D-056 BE-1) is ``{"synthetic": True, "skip_id": ...}`` for
+    a result of a simulator skip; it is added to ``container_dropped`` and
+    ``leg_completed`` only (§3.3).
 
     Lock hierarchy (see ``_lock_active_session``): the command's
     ``SimulationSession`` row is locked first, then the command with its joined
@@ -865,6 +940,8 @@ def apply_command_event(
             # Q8-R5: a giver hands over with handoff_completed, never by dropping.
             raise ValidationError("container_dropped is not valid for a hand-off giver.")
         extra = {"position_id": resolved_position_id} if resolved_position_id else {}
+        if event == "container_dropped" and skip_flags:
+            extra.update(skip_flags)
         if event == "container_picked_up":
             if source is None and command.command_type == COMMAND_QC_DISCHARGE:
                 source = "VESSEL"  # D-012/T-007: the container appears on the QC.
@@ -885,11 +962,33 @@ def apply_command_event(
 
     failed = event == "failed"
     cancelled = event == "cancelled"
+    if cancelled and notify_che and order.handoffs.filter(status=Handoff.TRANSFERRED).exists():
+        # D-049: only the operator API sets notify_che. A ``cancelled`` result
+        # from the CHE itself answers a cancel DCMD OES already sent, so it is
+        # not refused here.
+        raise ValidationError(
+            "The container is already on a truck; a cancel is refused and the "
+            "order completes as planned (D-049).",
+            code=CANCEL_REFUSED_IN_TRANSIT,
+        )
     # §3.2c: the code is kept as sent (not stripped); only a missing, null or
     # blank code on a failure becomes the default.
     reason = "" if reason is None else str(reason)
     if failed and not reason.strip():
         reason = DEFAULT_FAILURE_REASON
+    if failed and is_premature_dispatch_reason(reason):
+        # POL-13 / F1: "equipment not ready" means try again later. The busy
+        # CHE keeps its flags (it is working its real job), no sweep starts
+        # (the next terminal result of that job retries), the order is not
+        # failed and the TOS gets no ``leg_failed``.
+        from execution.services.handoffs import roll_back_premature_dispatch
+
+        if roll_back_premature_dispatch(command, reason=reason, event_ms=event_ms):
+            return command
+        logger.warning(
+            "%s (%s) for command %s on %s: not retryable (leg already started).",
+            DISPATCH_REJECTED_NOT_READY_LABEL, reason.strip(), command.pk, equipment.name,
+        )
     if failed and reason.strip() == "SIMULATOR_FAILURE":
         # TCL-011 §8 d / S2: stall path, before leg_failed and the B-2 abort.
         # The Sparkplug router also calls this; the REST/operator path needs it too.
@@ -955,6 +1054,11 @@ def apply_command_event(
     equipment.save(update_fields=[
         "working", "is_dispatched", "is_available", "idle_since_event_ms",
     ])
+    # POL-13: the CHE is free only now, on its terminal result; auto mode
+    # retries a deferred H2 / starts the next order after commit.
+    from execution.services.auto_dispatch import schedule_auto_dispatch
+
+    schedule_auto_dispatch(order.site_id)
 
     if failed or cancelled:
         # TL review B-2: the other side of a pending hand-off can never
@@ -971,6 +1075,8 @@ def apply_command_event(
         extra["reason"] = reason
     if detail and (failed or cancelled):
         extra["detail"] = detail
+    if skip_flags and tos_event == "leg_completed":
+        extra.update(skip_flags)
     outgoing = queue_execution_event(
         order, tos_event, operation=operation, equipment=equipment,
         extra=extra or None,

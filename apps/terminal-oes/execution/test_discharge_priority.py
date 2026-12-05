@@ -122,6 +122,21 @@ class IngestedPriorityTests(TestCase):
         )
         self.assertEqual(next_dispatchable_order().tos_order_id, 2)
 
+    def test_arrival_order_does_not_matter(self):
+        """BL-66c item 3: the MiniTOS sequence (priorities 10, 11, 12) arrives
+        bottom box first; OES still dispatches by priority, and a string
+        priority is read as an int."""
+        base = self.now
+        self.release(30, priority=12, released_at=base)
+        self.release(31, priority="11", released_at=base + timedelta(seconds=1))
+        self.release(32, priority=10, released_at=base + timedelta(seconds=2))
+        self.assertEqual(ExecutionOrder.objects.get(tos_order_id=31).priority, 11)
+        self.assertEqual(next_dispatchable_order().tos_order_id, 32)
+        self.assertEqual(
+            list(ExecutionOrder.objects.order_by("priority").values_list("tos_order_id", flat=True)),
+            [32, 31, 30],
+        )
+
     def test_missing_priority_uses_the_default(self):
         payload_time = self.now
         ingest_released_order(

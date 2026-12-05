@@ -6,8 +6,10 @@ Covers the model link and its constraint, the reversible migration, the
 ``crane-plan.json`` endpoint, and the Queue / Crane fields of the discharge list.
 """
 
+import importlib
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest import mock
 
 from django.contrib.auth.models import User
@@ -29,6 +31,15 @@ from minitos_core.services import crane_plan
 from minitos_core.services.discharge_planning import (
     CODE_NO_WORK_QUEUE, DischargePlanningError, plan_visit_discharge,
 )
+
+# S-2: pick up the migration by its stable suffix so a later git mv of
+# 0055_workqueue_crane_carrier_visit does not have to edit this file.
+_WORKQUEUE_MIGRATION = next(
+    Path(__file__).resolve().parent.joinpath('migrations').glob('*_workqueue_crane_carrier_visit.py')
+)
+WorkQueueCraneVisitMigration = importlib.import_module(
+    f'minitos_core.migrations.{_WORKQUEUE_MIGRATION.stem}'
+).Migration
 
 ZERO = {key: 0 for key in crane_plan.JOB_COUNT_KEYS}
 
@@ -189,8 +200,10 @@ class WorkQueueModelTests(CranePlanTestCase):
 
 
 class WorkQueueMigrationTests(TransactionTestCase):
-    migrate_from = [('minitos_core', '0052_carriervisit_discharge_list_received_at')]
-    migrate_to = [('minitos_core', '0053_workqueue_crane_carrier_visit')]
+    # S-2: read the names from the migration so a later renumber (git mv +
+    # one-line dependency bump) does not have to edit this test as well.
+    migrate_from = list(WorkQueueCraneVisitMigration.dependencies)
+    migrate_to = [('minitos_core', WorkQueueCraneVisitMigration.__module__.rsplit('.', 1)[-1])]
 
     def tearDown(self):
         executor = MigrationExecutor(connection)
@@ -295,6 +308,15 @@ class DischargePlanningQueueTests(CranePlanTestCase):
         qc02 = Che.objects.create(name='QC02', equipment_type=self.qc01.equipment_type, location=self.location)
         WorkQueue.objects.create(
             name='AAA-QC02', is_active=True, location=self.location, crane=qc02, carrier_visit=self.visit,
+        )
+        self.assertEqual({r.order.work_queue_id for r in self.plan()}, {self.own.pk})
+
+    def test_a_no_crane_queue_does_not_sort_ahead_of_a_crane_queue(self):
+        # S-1: SQLite sorts NULL first, PostgreSQL last. nulls_last keeps the
+        # crane's queue (QC01-WQ) ahead of an unlinked-crane queue even when
+        # that queue's name would sort first.
+        WorkQueue.objects.create(
+            name='AA-NOCRANE', is_active=True, location=self.location, carrier_visit=self.visit,
         )
         self.assertEqual({r.order.work_queue_id for r in self.plan()}, {self.own.pk})
 
