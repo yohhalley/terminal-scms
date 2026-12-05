@@ -2,7 +2,8 @@
 
 - Header (``demo_nav.py``, ``templates/_demo_nav.html``): Terminal browser ·
   Vessel visits · Berth plan · Inventory · Equipment (OES), the current page
-  highlighted. Inventory (POL-7) has no page yet: muted, no link.
+  highlighted. Inventory links to the POL-7 page when a terminal is in view;
+  without a terminal it is muted, like Vessel visits and Berth plan.
 - Time labels (#54 QA N3): zone name plus the UTC offset at that instant, so
   the repeated autumn fall-back hour is unambiguous; a missing time is ``-``
   with no zone label (the "- UTC" fix). Non-UTC panel and S2 cases use
@@ -168,26 +169,36 @@ class DemoNavTests(TestCase):
     def assert_location_links(self, items):
         self.assertIn(f'href="{reverse("vessel_visit_panel", args=[self.location.pk])}"', items[demo_nav.VESSEL_VISITS]['attrs'])
         self.assertIn(f'href="{reverse("berth_plan", args=[self.location.pk])}"', items[demo_nav.BERTH_PLAN]['attrs'])
+        self.assertIn(f'href="{reverse("terminal_inventory", args=[self.location.pk])}"', items[demo_nav.INVENTORY]['attrs'])
 
-    def assert_inventory_is_a_muted_placeholder(self, items):
+    def assert_inventory_links_to_the_page(self, items):
         inventory = items[demo_nav.INVENTORY]
-        self.assertEqual(inventory['tag'], 'span')
-        self.assertIn('disabled', inventory['classes'])
-        self.assertNotIn('href', inventory['attrs'])
-        self.assertIn('Coming soon', inventory['attrs'])
+        self.assertEqual(inventory['tag'], 'a')
+        self.assertEqual(inventory['label'], 'Inventory')
+        self.assertNotIn('disabled', inventory['classes'])
+        self.assertIn(f'href="{reverse("terminal_inventory", args=[self.location.pk])}"', inventory['attrs'])
+        self.assertNotIn('Coming soon', inventory['attrs'])
 
     def test_every_demo_page_has_the_one_header_with_its_page_active(self):
         pages = [
-            (self.get('terminal_browser'), demo_nav.TERMINAL_BROWSER),
-            (self.get('vessel_visit_panel', self.location.pk), demo_nav.VESSEL_VISITS),
-            (self.get('vessel_visit_discharge_list', self.location.pk, self.visit.pk), demo_nav.VESSEL_VISITS),
-            (self.get('berth_plan', self.location.pk), demo_nav.BERTH_PLAN),
+            (self.get('terminal_browser'), demo_nav.TERMINAL_BROWSER, False),
+            (self.get('vessel_visit_panel', self.location.pk), demo_nav.VESSEL_VISITS, True),
+            (self.get('vessel_visit_discharge_list', self.location.pk, self.visit.pk), demo_nav.VESSEL_VISITS, True),
+            (self.get('berth_plan', self.location.pk), demo_nav.BERTH_PLAN, True),
+            (self.get('terminal_inventory', self.location.pk), demo_nav.INVENTORY, True),
         ]
-        for html, active in pages:
+        for html, active, inventory_is_a_link in pages:
             with self.subTest(active=active):
                 items = nav_items(html)
                 self.assert_order_and_active(items, active)
-                self.assert_inventory_is_a_muted_placeholder(items)
+                if inventory_is_a_link:
+                    self.assert_inventory_links_to_the_page(items)
+                else:
+                    inventory = items[demo_nav.INVENTORY]
+                    self.assertEqual(inventory['tag'], 'span')
+                    self.assertIn('disabled', inventory['classes'])
+                    self.assertNotIn('href', inventory['attrs'])
+                    self.assertIn('Choose a terminal', inventory['attrs'])
                 self.assertEqual(items[demo_nav.EQUIPMENT_OES]['label'], 'Equipment (OES)')
                 self.assertNotIn('class="topbar"', html)
 
@@ -196,6 +207,7 @@ class DemoNavTests(TestCase):
             self.get('vessel_visit_panel', self.location.pk),
             self.get('vessel_visit_discharge_list', self.location.pk, self.visit.pk),
             self.get('berth_plan', self.location.pk),
+            self.get('terminal_inventory', self.location.pk),
         ):
             items = nav_items(html)
             self.assert_location_links(items)
@@ -204,7 +216,7 @@ class DemoNavTests(TestCase):
     def test_terminal_browser_mutes_the_terminal_items_and_keeps_its_actions(self):
         html = self.get('terminal_browser')
         items = nav_items(html)
-        for key in (demo_nav.VESSEL_VISITS, demo_nav.BERTH_PLAN):
+        for key in (demo_nav.VESSEL_VISITS, demo_nav.BERTH_PLAN, demo_nav.INVENTORY):
             self.assertEqual(items[key]['tag'], 'span')
             self.assertIn('Choose a terminal', items[key]['attrs'])
         header = NAV_RE.search(html).group(0)
@@ -227,6 +239,7 @@ class DemoNavTests(TestCase):
         for key in (demo_nav.VESSEL_VISITS, demo_nav.BERTH_PLAN):
             self.assertEqual(items[key]['tag'], 'span')
             self.assertNotIn('href', items[key]['attrs'])
+        self.assert_inventory_links_to_the_page(items)
 
     def test_equipment_link_defaults_to_this_host_on_the_oes_port(self):
         with override_settings(OES_CONSOLE_URL='', OES_CONSOLE_PORT='8010'):
@@ -248,6 +261,7 @@ class DemoNavTests(TestCase):
             self.get('terminal_browser'),
             self.get('vessel_visit_panel', self.location.pk),
             self.get('berth_plan', self.location.pk),
+            self.get('terminal_inventory', self.location.pk),
         ):
             for match in re.finditer(r'href="(/[^"]*)"', NAV_RE.search(html).group(0)):
                 with self.subTest(href=match[1]):
