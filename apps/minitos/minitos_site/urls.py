@@ -21,9 +21,10 @@ from rest_framework.urlpatterns import format_suffix_patterns
 from minitos_core.views import (
     berth_plan_view, che_editor_view, landing_page, terminal_browser_view,
     terminal_editor_view, terminal_inventory_json, terminal_inventory_view,
-    vessel_visit_discharge_list_live_view, vessel_visit_discharge_list_view,
-    vessel_visit_panel_live_view, vessel_visit_panel_view,
-    vessel_visit_release_next_view, vessel_visit_transition_view,
+    vessel_visit_crane_plan_json, vessel_visit_discharge_list_live_view,
+    vessel_visit_discharge_list_view, vessel_visit_panel_live_view,
+    vessel_visit_panel_view, vessel_visit_release_next_view,
+    vessel_visit_transition_view,
 )
 
 
@@ -49,6 +50,10 @@ urlpatterns = [
     path(
         'terminals/<int:location_id>/vessel-visits/<int:visit_id>/release-next.json',
         vessel_visit_release_next_view, name='vessel_visit_release_next',
+    ),
+    path(
+        'terminals/<int:location_id>/vessel-visits/<int:visit_id>/crane-plan.json',
+        vessel_visit_crane_plan_json, name='vessel_visit_crane_plan_json',
     ),
     # POL-4: live rows polled by the panel and the discharge list.
     path(
