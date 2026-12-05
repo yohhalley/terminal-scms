@@ -167,20 +167,29 @@ class DischargeListPageTests(CranePlanTestCase):
         html = self.page()
         self.assertIn('data-field="queue-header">Queue</th>', html)
         self.assertIn('data-field="crane-header">Quay crane (QC)</th>', html)
-        row = re.search(r'<tr data-container-visit="%d">.*?</tr>' % box.pk, html, re.S).group(0)
+        row = re.search(r'<tr data-container-visit="%d"[^>]*>.*?</tr>' % box.pk, html, re.S).group(0)
         self.assertIn('data-field="queue">A-QC01<', row)
         self.assertIn('data-field="crane">QC01<', row)
 
     def test_a_row_without_a_queue_shows_dashes(self):
         box = self.make_container()
         html = self.page()
-        row = re.search(r'<tr data-container-visit="%d">.*?</tr>' % box.pk, html, re.S).group(0)
+        row = re.search(r'<tr data-container-visit="%d"[^>]*>.*?</tr>' % box.pk, html, re.S).group(0)
         self.assertIn('data-field="queue">-<', row)
         self.assertIn('data-field="crane">-<', row)
 
     def test_empty_discharge_list_colspan_covers_the_new_columns(self):
         html = self.page()
         self.assertIn('<td colspan="10" class="empty">', html)
+
+    def test_discharge_order_column_says_done_not_complete(self):
+        queue = self.make_queue('A-QC01', crane=self.qc1, visit=self.visit)
+        box = self.make_container()
+        self.make_job(queue, container_visit=box, status=Order.COMPLETE)
+        html = self.page()
+        row = re.search(r'<tr data-container-visit="%d"[^>]*>.*?</tr>' % box.pk, html, re.S).group(0)
+        self.assertIn('data-field="order-status">Done<', row)
+        self.assertNotIn('data-field="order-status">Complete<', html)
 
     def test_section_loads_assets_and_embeds_config_and_data_for_the_script(self):
         queue = self.make_queue('A-QC01', crane=self.qc1, visit=self.visit)
