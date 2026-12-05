@@ -302,6 +302,22 @@ link), and the zone labels with the UTC offset (#54 QA N3: Europe/Madrid across
 the autumn fall-back on the panel, S2 and the admin; negative and half-hour
 offsets; unknown zone falls back to a labelled UTC) with no zone label after a
 missing time (the "- UTC" fix).
+POL-6 UI (`test_pol6_manual_etd_ui.py`, `static/manual_etd.test.js`, D-097)
+covers the vessel visit panel's ETD cell: "ETD (planned)" / "ETD (calculated)"
+per row, the muted "Calculated:" hint beside a planned ETD in the terminal zone,
+"-" with no zone for an empty ETD, and the editor markup (PATCH url from the
+`carrier-visit-detail` route, CSRF input, no `<form>` so POL-4's live refresh
+keeps polling). The cell lives in `_vessel_visit_etd.html`, included from
+POL-4's `_vessel_visit_rows.html` so the live poll renders the same editor.
+The panel reads `etd_is_manual` / `calculated_etd` defensively. The Node suite
+covers terminal wall time <-> ISO-8601 (Europe/Madrid, both DST changes, a
+zone with no DST, half-hour offsets), the labels and hint, the set / clear
+PATCH payloads, DRF error messages, and the editor flow on a fake cell (CSRF
+header, in-place update from the 200, the 400 message with the input kept,
+network and non-JSON errors, double-submit guard, delegated handlers).
+"Use calculated" is hidden when `calculated_etd` is null (QA #88 S-2). An
+open editor sets `data-live-hold` on the visit row so POL-4's live poll
+does not replace it after focus leaves (QA #88 S-1).
 
 Not yet directly covered:
 
@@ -315,6 +331,35 @@ Not yet directly covered:
 - Full automated browser-driven MapLibre event integration. Editor workflow,
   geometry rules and backend contracts are covered; renderer smoke checks are
   currently manual, and native marker dragging still needs cross-browser checks.
+
+## POL-7 inventory page (UI)
+
+`test_pol7_inventory_ui.py` (Django) covers `/terminals/<id>/inventory/`: the
+same gate as `inventory.json` (anonymous to the admin login, 404 for an unknown
+or non-terminal location, GET/HEAD only); the three D-100 tabs with count
+badges (In terminal default, Inbound with the D-032 label, Departed with its
+own column and the terminal's `departed_window_days` as "last N days" / "last 1
+day", rows outside the window hidden); search by `q` and the `search` alias
+(tabs keep `q` and reset the page, Clear link), 50-row pages with the
+"Showing a–b of n · Page p of P" summary and Previous/Next links; hand-edited
+queries never 500 (unknown tab to In terminal; `abc`, `0`, `-2`, `²`, `٣`,
+`1.5` pages to 1; past the end to the last page); row cells (ISO type with
+description, Reefer/OOG pills, category, status pill, yard slot or `CHE:
+<name>`, inbound/outbound visit with vessel and voyage, `-` for missing);
+terminal-zone times with the UTC offset (Europe/Madrid fall-back night 02:30
+at UTC+02:00 and UTC+01:00, plain `UTC+00:00`, unknown zone to UTC, missing
+time `-` with no zone); the live hooks (JSON URL, 5 s interval, Updated stamp,
+hidden Connection lost banner, no external URLs), escaping of `q`, and a flat
+query count for 10 vs 120 rows.
+`static/inventory_page.test.js` (Node, its own CI step) covers the page script:
+URL building, address-bar parsing, debounced search (250 ms, page 1, the input
+is never written), tab switching carrying a typed search, pagination and the
+server's page clamp, dropping stale out-of-order responses (also when a poll
+is superseded), 5 s non-overlapping polling, pause while hidden and an
+immediate poll when shown, bfcache `pageshow` restart, Connection lost on a
+network error, non-2xx, login redirect, 10 s timeout or non-inventory body and
+its recovery, row/empty-state rendering and escaping, and the same time format
+as the server (fall-back night, negative and half-hour offsets).
 
 ## Residual risks
 

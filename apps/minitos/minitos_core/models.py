@@ -238,6 +238,31 @@ class ContainerVisit(models.Model):
         max_length=200, blank=True, default='',
         help_text='Free-text detail of the exception, e.g. "no TT within 300 s".',
     )
+    # D-056 BE-2 (BE N13): which path flagged the visit. A relocation
+    # (D-013 / tcl-002.4) is idempotent on replay; a skip-flagged visit is not
+    # "already relocated", so a late relocation for it fails loudly.
+    EXCEPTION_SOURCE_RELOCATION = 'relocation'
+    EXCEPTION_SOURCE_SKIP = 'skip'
+    EXCEPTION_SOURCE_CHOICES = [
+        (EXCEPTION_SOURCE_RELOCATION, 'Relocated by exception'),
+        (EXCEPTION_SOURCE_SKIP, 'Skipped by simulator'),
+    ]
+    exception_source = models.CharField(
+        max_length=12, blank=True, default='', choices=EXCEPTION_SOURCE_CHOICES,
+        help_text='D-056: relocation (D-013) or skip (simulator skip). Blank for a normal move.',
+    )
+    # BL-37b / D-057: the QC-to-TT landing, in simulation time (D-050: the OES
+    # event time, i.e. Event/TimeMs). Set once; a replay or a later transfer
+    # never moves it. The Discharged milestone carries it as discharged_at_ms.
+    discharged_at = models.DateTimeField(
+        blank=True, null=True,
+        help_text='Discharged milestone (QC to TT landing), simulation time. Set once.',
+    )
+    # D-074 E24: dwell starts when a CHE sets the box down on terminal ground.
+    dwell_started_at = models.DateTimeField(
+        blank=True, null=True,
+        help_text='Yard dwell start (first drop by a CHE), simulation time. Set once.',
+    )
     last_updated = models.DateTimeField(auto_now=True)
     # POL-7 / D-099: when the container left the terminal. Stamped by save() on the change
     # into Departed or Completed (not last_updated, which moves on every save); cleared when the
@@ -1589,6 +1614,12 @@ class Order(models.Model):
     atc = models.DateTimeField('actual time of completion', blank=True, null=True)
     released_at = models.DateTimeField(blank=True, null=True)
     completed_at = models.DateTimeField(blank=True, null=True)
+    # D-056 SME N4: a job whose move had a simulator skip still counts as done;
+    # this flag says so (FE-1 badge, KPI-1 exclusion, POL-11 queue counts).
+    skipped_by_simulator = models.BooleanField(
+        default=False,
+        help_text='D-056: a step of this job was skipped by the simulator (simulator failure).',
+    )
     from_position = models.ForeignKey(
         'OperationalPosition',
         on_delete=models.RESTRICT,
@@ -1643,6 +1674,63 @@ class IntegrationOutbox(models.Model):
     class Meta:
         ordering = ['created_at']
 
+
+class ExecutionSkip(models.Model):
+    """D-056 BE-2: one OES ``step_skipped`` (one per ``SkipId``), as MiniTOS applied it.
+
+    The audit record FE-1 ("Skipped by simulator (simulator failure)") and
+    KPI-1 (distinct ``container_visit`` over skips; F2 time base from
+    ``stuck_since_ms`` / ``affected_che_ids``) read. CHE ids are MiniTOS
+    ``Che`` pks (the TOS CHE ids OES sends).
+    """
+
+    WAIT_CHOICES = [(value, value) for value in ('W1', 'W2', 'W3', 'W4', 'STALL')]
+    SKIPPED_STEP_CHOICES = [
+        (value, value) for value in (
+            'tt_drive_to_source', 'qc_cycle', 'rtg_positioning',
+            'tt_drive_to_destination', 'rtg_drop',
+        )
+    ]
+
+    skip_id = models.UUIDField(unique=True)
+    event_id = models.UUIDField(blank=True, null=True, help_text='The step_skipped event id.')
+    order = models.ForeignKey(
+        'Order', related_name='execution_skips', on_delete=models.CASCADE,
+    )
+    container_visit = models.ForeignKey(
+        'ContainerVisit', related_name='execution_skips', on_delete=models.SET_NULL,
+        blank=True, null=True,
+    )
+    container_number = models.CharField(max_length=11, blank=True, default='')
+    order_leg = models.ForeignKey(
+        'OrderLeg', related_name='execution_skips', on_delete=models.SET_NULL,
+        blank=True, null=True, help_text='The skipped live leg.',
+    )
+    che = models.ForeignKey(
+        'Che', related_name='+', on_delete=models.SET_NULL, blank=True, null=True,
+        help_text='The stuck CHE (the skipped leg\'s CHE).',
+    )
+    from_che = models.ForeignKey(
+        'Che', related_name='+', on_delete=models.SET_NULL, blank=True, null=True,
+    )
+    to_che = models.ForeignKey(
+        'Che', related_name='+', on_delete=models.SET_NULL, blank=True, null=True,
+    )
+    handoff_id = models.UUIDField(blank=True, null=True)
+    reason = models.CharField(max_length=40, choices=ExceptionReason.choices)
+    detail = models.CharField(max_length=200, blank=True, default='')
+    wait = models.CharField(max_length=8, choices=WAIT_CHOICES)
+    skipped_step = models.CharField(max_length=32, choices=SKIPPED_STEP_CHOICES)
+    stuck_since_ms = models.BigIntegerField()
+    affected_che_ids = models.JSONField(default=list)
+    occurred_at = models.DateTimeField(help_text='Skip time (simulation time).')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['occurred_at', 'pk']
+
+    def __str__(self):
+        return f'Skip {self.skip_id} ({self.wait}, {self.skipped_step}) on order {self.order_id}'
 
 
 class ScenarioResetEpoch(models.Model):

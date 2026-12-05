@@ -9,7 +9,7 @@
                     <div><span class="status" data-status="{{ row.visit.status }}">{{ row.visit.get_status_display }}</span></div>
                     <div class="times">
                         <div><b>ETA</b> {{ row.visit.eta|demo_time:location }}{{ row.visit.eta|demo_zone:location }}</div>
-                        <div><b>ETD</b> {{ row.visit.etd|demo_time:location }}{{ row.visit.etd|demo_zone:location }}</div>
+                        {% include "_vessel_visit_etd.html" %}
                     </div>
                     <div class="times">
                         <div><b>Berthed</b> <span data-field="ata">{{ row.visit.ata|demo_time:location }}</span>{{ row.visit.ata|demo_zone:location }}</div>

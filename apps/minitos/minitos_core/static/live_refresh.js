@@ -153,7 +153,13 @@
         function isBusy(row) {
             const active = doc.activeElement;
             if (active && active !== doc.body && row.contains(active)) return true;
-            return Boolean(state.pointerTarget && row.contains(state.pointerTarget));
+            if (state.pointerTarget && row.contains(state.pointerTarget)) return true;
+            // POL-6: an open (or dirty) ETD editor holds the row across polls
+            // even after focus leaves it (QA #88 S-1).
+            if (row.hasAttribute && row.hasAttribute("data-live-hold")) return true;
+            if (row.matches && row.matches("[data-live-hold]")) return true;
+            if (row.querySelector && row.querySelector("[data-live-hold]")) return true;
+            return false;
         }
 
         function showUpdated(stamp) {
