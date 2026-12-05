@@ -6,8 +6,9 @@ Equipment (OES). ``demo_nav(request, location, active)`` builds the context the
 
 - Vessel visits and Berth plan need a terminal and ``can_manage_berth_plan``;
   without them the item is shown muted, never as a link that 403s/404s.
-- Inventory is POL-7 and has no page yet, so it is always a muted item
-  ("Coming soon") with no link.
+- Inventory (POL-7) needs a terminal and ``can_view_terminal``; without them
+  the item is shown muted, never as a link that 403s/404s. There is one
+  Inventory entry, pointing at ``terminal_inventory``.
 - Equipment (OES) points at the OES equipment console, a separate service and
   login: ``settings.OES_CONSOLE_URL`` if set, else this request's host name on
   ``settings.OES_CONSOLE_PORT`` (``/equipment/``).
@@ -24,9 +25,9 @@ BERTH_PLAN = 'berth-plan'
 INVENTORY = 'inventory'
 EQUIPMENT_OES = 'equipment-oes'
 
-INVENTORY_PENDING_TITLE = 'Coming soon: the inventory page is POL-7.'
 NO_TERMINAL_TITLE = 'Choose a terminal in the terminal browser first.'
 NO_PERMISSION_TITLE = 'Your account cannot manage this terminal.'
+NO_VIEW_TITLE = 'Your account cannot view this terminal.'
 
 
 def _request_host_name(request):
@@ -58,21 +59,24 @@ def _item(key, label, url=None, *, active_key=None, title='', external=False):
 def demo_nav(request, location=None, active=None, *, actions=()):
     """Context for ``_demo_nav.html``; ``actions`` are page buttons ``(label, url, primary)``."""
     can_manage = False
+    can_view = False
     if location is not None and request.user.is_authenticated:
-        can_manage = terminal_capabilities(request.user, location)['can_manage_berth_plan']
+        capabilities = terminal_capabilities(request.user, location)
+        can_manage = capabilities['can_manage_berth_plan']
+        can_view = capabilities['can_view_terminal']
 
-    def terminal_item(key, label, url_name):
+    def terminal_item(key, label, url_name, *, allowed, denied_title=NO_PERMISSION_TITLE):
         if location is None:
             return _item(key, label, active_key=active, title=NO_TERMINAL_TITLE)
-        if not can_manage:
-            return _item(key, label, active_key=active, title=NO_PERMISSION_TITLE)
+        if not allowed:
+            return _item(key, label, active_key=active, title=denied_title)
         return _item(key, label, reverse(url_name, args=[location.pk]), active_key=active)
 
     items = [
         _item(TERMINAL_BROWSER, 'Terminal browser', reverse('terminal_browser'), active_key=active),
-        terminal_item(VESSEL_VISITS, 'Vessel visits', 'vessel_visit_panel'),
-        terminal_item(BERTH_PLAN, 'Berth plan', 'berth_plan'),
-        _item(INVENTORY, 'Inventory', active_key=active, title=INVENTORY_PENDING_TITLE),
+        terminal_item(VESSEL_VISITS, 'Vessel visits', 'vessel_visit_panel', allowed=can_manage),
+        terminal_item(BERTH_PLAN, 'Berth plan', 'berth_plan', allowed=can_manage),
+        terminal_item(INVENTORY, 'Inventory', 'terminal_inventory', allowed=can_view, denied_title=NO_VIEW_TITLE),
         _item(
             EQUIPMENT_OES, 'Equipment (OES)', oes_console_url(request), active_key=active,
             title='Terminal OES equipment console (separate login)', external=True,

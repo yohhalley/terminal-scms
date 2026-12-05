@@ -332,6 +332,35 @@ Not yet directly covered:
   geometry rules and backend contracts are covered; renderer smoke checks are
   currently manual, and native marker dragging still needs cross-browser checks.
 
+## POL-7 inventory page (UI)
+
+`test_pol7_inventory_ui.py` (Django) covers `/terminals/<id>/inventory/`: the
+same gate as `inventory.json` (anonymous to the admin login, 404 for an unknown
+or non-terminal location, GET/HEAD only); the three D-100 tabs with count
+badges (In terminal default, Inbound with the D-032 label, Departed with its
+own column and the terminal's `departed_window_days` as "last N days" / "last 1
+day", rows outside the window hidden); search by `q` and the `search` alias
+(tabs keep `q` and reset the page, Clear link), 50-row pages with the
+"Showing a–b of n · Page p of P" summary and Previous/Next links; hand-edited
+queries never 500 (unknown tab to In terminal; `abc`, `0`, `-2`, `²`, `٣`,
+`1.5` pages to 1; past the end to the last page); row cells (ISO type with
+description, Reefer/OOG pills, category, status pill, yard slot or `CHE:
+<name>`, inbound/outbound visit with vessel and voyage, `-` for missing);
+terminal-zone times with the UTC offset (Europe/Madrid fall-back night 02:30
+at UTC+02:00 and UTC+01:00, plain `UTC+00:00`, unknown zone to UTC, missing
+time `-` with no zone); the live hooks (JSON URL, 5 s interval, Updated stamp,
+hidden Connection lost banner, no external URLs), escaping of `q`, and a flat
+query count for 10 vs 120 rows.
+`static/inventory_page.test.js` (Node, its own CI step) covers the page script:
+URL building, address-bar parsing, debounced search (250 ms, page 1, the input
+is never written), tab switching carrying a typed search, pagination and the
+server's page clamp, dropping stale out-of-order responses (also when a poll
+is superseded), 5 s non-overlapping polling, pause while hidden and an
+immediate poll when shown, bfcache `pageshow` restart, Connection lost on a
+network error, non-2xx, login redirect, 10 s timeout or non-inventory body and
+its recovery, row/empty-state rendering and escaping, and the same time format
+as the server (fall-back night, negative and half-hour offsets).
+
 ## Residual risks
 
 - `transition_visit_status` and `transition_container_status` still reference
