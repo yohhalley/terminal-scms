@@ -403,12 +403,14 @@ def _active_action(item, assignment):
     )
     waiting = _is_waiting(command, handoff)
     stacking = _is_stacking(kind, role, handoff)
+    loaded = _is_loaded_travel(kind, role, handoff)
     summary, tag = _action_copy(
         kind=kind,
         command_type=command_type,
         started=started,
         waiting=waiting,
         stacking=stacking,
+        loaded=loaded,
         container=container,
         place=place,
         dest_slot=dest_slot,
@@ -480,7 +482,7 @@ def _transfer_place(handoff):
 
 
 def _action_place(operation, handoff, *, role, kind):
-    if _is_stacking(kind, role, handoff):
+    if _is_stacking(kind, role, handoff) or _is_loaded_travel(kind, role, handoff):
         return _destination_code(operation)
     if role in {Handoff.RECEIVER, Handoff.GIVER}:
         return _transfer_place(handoff) or (
@@ -508,6 +510,21 @@ def _is_stacking(kind, role, handoff):
     )
 
 
+def _is_loaded_travel(kind, role, handoff):
+    """True when the truck already holds the box and is bound for its destination.
+
+    After an incoming hand-off transfers and before the outgoing yard hand-off
+    is dispatched, ``_handoff_context`` still returns the completed receive
+    (walk-through G2). The truck is loaded; do not keep the 'to receive' line.
+    """
+    return (
+        kind == KIND_TT
+        and role == Handoff.RECEIVER
+        and handoff is not None
+        and handoff.status == Handoff.TRANSFERRED
+    )
+
+
 def _action_copy(
     *,
     kind,
@@ -515,6 +532,7 @@ def _action_copy(
     started,
     waiting,
     stacking,
+    loaded,
     container,
     place,
     dest_slot,
@@ -565,6 +583,11 @@ def _action_copy(
         if not started:
             return f"Assigned to collect {box}", TAG_ASSIGNED
         return _working_line(box, place)
+
+    if loaded:
+        if place:
+            return f"Driving to {place} with {box}", TAG_DRIVING
+        return f"Driving with {box}", TAG_DRIVING
 
     if role == Handoff.RECEIVER and partner:
         destination = f" to {place}" if place else ""
