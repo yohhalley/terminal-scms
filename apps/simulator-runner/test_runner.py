@@ -12,7 +12,7 @@ import uuid
 from unittest.mock import Mock, patch
 
 from runner import (
-    ALLOWED_ENVIRONMENT, FAILURE_REASON_LIMIT, TRUNCATION_MARKER, DockerLauncher, OESClient,
+    ALLOWED_ENVIRONMENT, FAILURE_REASON_LIMIT, FAULT_INJECT_PROFILE, TRUNCATION_MARKER, DockerLauncher, OESClient,
     ProcessLauncher, Runner, SHUTDOWN_STOP_REASON, SessionStore, SessionWorker,
     bound_failure_reason,
 )
@@ -20,6 +20,9 @@ from runner import (
 
 def launch_environment():
     values = {key: f"value-{key.lower()}" for key in ALLOWED_ENVIRONMENT}
+    # D-056 GD-3: a fault is only valid with the fast profile.
+    values["SIMULATOR_TIMING_PROFILE"] = "fast"
+    values["SIMULATOR_FAULT_INJECT"] = "freeze:TT01@0"
     values["SIMULATOR_SESSION_ID"] = str(uuid.uuid4())
     values["SIMULATOR_SITE_ID"] = str(uuid.uuid4())
     values["SIMULATOR_CONFIG_REVISION"] = "3"
@@ -99,6 +102,59 @@ class DockerLauncherTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown"):
             DockerLauncher("allowed").command(environment)
 
+    def test_fault_inject_is_allowlisted_and_passed_with_the_fast_profile(self):
+        """D-056 GD-3: the key is on the closed allowlist and reaches the container."""
+        self.assertIn("SIMULATOR_FAULT_INJECT", ALLOWED_ENVIRONMENT)
+        environment = launch_environment()
+        environment["SIMULATOR_FAULT_INJECT"] = "freeze:TT01@120,freeze:QC01"
+        _, command = DockerLauncher("allowed").command(environment)
+        self.assertIn("SIMULATOR_FAULT_INJECT=freeze:TT01@120,freeze:QC01", command)
+        self.assertIn("SIMULATOR_TIMING_PROFILE=fast", command)
+
+    def test_fault_inject_is_refused_unless_the_profile_is_fast(self):
+        for profile in ("realistic", "Realistic", "", "  ", "value-simulator_timing_profile", "fast-ish", "fastest"):
+            environment = launch_environment()
+            environment["SIMULATOR_TIMING_PROFILE"] = profile
+            with self.subTest(profile=profile), self.assertRaisesRegex(ValueError, "SIMULATOR_FAULT_INJECT"):
+                DockerLauncher("allowed").command(environment)
+        # No profile in the claim at all: Godot would default to realistic, so refuse.
+        environment = launch_environment()
+        del environment["SIMULATOR_TIMING_PROFILE"]
+        with self.assertRaisesRegex(ValueError, "SIMULATOR_TIMING_PROFILE=fast"):
+            DockerLauncher("allowed").command(environment)
+
+    def test_fault_inject_accepts_the_fast_profile_in_any_case_like_godot(self):
+        for profile in ("fast", "FAST", " fast "):
+            environment = launch_environment()
+            environment["SIMULATOR_TIMING_PROFILE"] = profile
+            with self.subTest(profile=profile):
+                DockerLauncher("allowed").command(environment)
+
+    def test_blank_fault_inject_is_no_fault_in_any_profile(self):
+        for fault in ("", "   ", "\t"):
+            for profile in ("realistic", "fast", None):
+                environment = launch_environment()
+                environment["SIMULATOR_FAULT_INJECT"] = fault
+                if profile is None:
+                    del environment["SIMULATOR_TIMING_PROFILE"]
+                else:
+                    environment["SIMULATOR_TIMING_PROFILE"] = profile
+                with self.subTest(fault=fault, profile=profile):
+                    DockerLauncher("allowed").command(environment)
+        # And an unset key is the normal run.
+        environment = launch_environment()
+        del environment["SIMULATOR_FAULT_INJECT"]
+        environment["SIMULATOR_TIMING_PROFILE"] = "realistic"
+        DockerLauncher("allowed").command(environment)
+
+    def test_a_refused_fault_never_starts_a_container(self):
+        environment = launch_environment()
+        environment["SIMULATOR_TIMING_PROFILE"] = "realistic"
+        launcher = DockerLauncher("allowed")
+        with patch("runner.subprocess.run") as run, self.assertRaises(ValueError):
+            launcher.start(environment)
+        run.assert_not_called()
+
 
 GODOT_SOURCE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "clients", "godot-open-terminal", "source",
@@ -153,6 +209,16 @@ class GodotAllowlistTests(unittest.TestCase):
         """TCL-034e (D-053): the new switch is a live key, not a retired one."""
         self.assertIn("SIMULATOR_NO_SHOW_TIMEOUT_ENABLED", ALLOWED_ENVIRONMENT)
         self.assertNotIn("SIMULATOR_NO_SHOW_TIMEOUT_ENABLED", RETIRED)
+
+    def test_fault_inject_is_a_live_godot_key_with_the_same_fast_rule(self):
+        """D-056 GD-3: Godot reads the key, and both sides gate on the same profile."""
+        self.assertIn("SIMULATOR_FAULT_INJECT", ALLOWED_ENVIRONMENT)
+        self.assertIn("SIMULATOR_FAULT_INJECT", godot_simulator_keys())
+        self.assertNotIn("SIMULATOR_FAULT_INJECT", RETIRED)
+        path = os.path.join(GODOT_SOURCE, "headless", "FaultInject.gd")
+        with open(path, encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertIn(f'const REQUIRED_PROFILE := "{FAULT_INJECT_PROFILE}"', source)
 
 
 class RunnerTests(unittest.TestCase):
@@ -221,9 +287,30 @@ class ProcessLauncherTests(unittest.TestCase):
             _name, _command, child = launcher.command(environment)
         self.assertEqual(child["SIMULATOR_TIMING_PROFILE"], "fast")
         del environment["SIMULATOR_TIMING_PROFILE"]
+        del environment["SIMULATOR_FAULT_INJECT"]  # a fault needs the profile (D-056 GD-3)
         with patch.dict(os.environ, {"SIMULATOR_TIMING_PROFILE": "fast"}):
             _name, _command, child = launcher.command(environment)
         self.assertNotIn("SIMULATOR_TIMING_PROFILE", child)
+
+    def test_a_fault_reaches_the_child_only_with_the_fast_profile(self):
+        launcher = ProcessLauncher("godot", "/app", self.data_root)
+        environment = launch_environment()
+        environment["SIMULATOR_FAULT_INJECT"] = "freeze:RTG01@30"
+        _name, _command, child = launcher.command(environment)
+        self.assertEqual(child["SIMULATOR_FAULT_INJECT"], "freeze:RTG01@30")
+        self.assertEqual(child["SIMULATOR_TIMING_PROFILE"], "fast")
+        # The runner's own environment never supplies a fault.
+        del environment["SIMULATOR_FAULT_INJECT"]
+        with patch.dict(os.environ, {"SIMULATOR_FAULT_INJECT": "freeze:TT01"}):
+            _name, _command, child = launcher.command(environment)
+        self.assertNotIn("SIMULATOR_FAULT_INJECT", child)
+        # Refused before any process or directory is created.
+        environment = launch_environment()
+        environment["SIMULATOR_TIMING_PROFILE"] = "realistic"
+        with patch("runner.subprocess.Popen") as popen, self.assertRaisesRegex(ValueError, "SIMULATOR_FAULT_INJECT"):
+            launcher.start(environment)
+        popen.assert_not_called()
+        self.assertFalse(os.path.exists(self.data_root))
 
     def test_unknown_or_missing_environment_is_rejected(self):
         launcher = ProcessLauncher("godot", "/app", self.data_root)

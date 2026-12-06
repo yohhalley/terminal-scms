@@ -14,6 +14,7 @@ const SimIds = preload("res://source/headless/SimIds.gd")
 const QcDischarge = preload("res://source/headless/QcDischarge.gd")
 const RtgStack = preload("res://source/headless/RtgStack.gd")
 const SimTiming = preload("res://source/headless/SimTiming.gd")
+const FaultInject = preload("res://source/headless/FaultInject.gd")
 const MQTTClient = preload("res://addons/mqtt/mqtt.gd")
 
 const SESSION_ID := "11111111-1111-4111-8111-111111111111"
@@ -166,6 +167,20 @@ func _initialize():
 	_test_skip_restart_after_checkpoint_does_not_rerun()
 	_test_skip_none_without_timeout()
 	_test_skip_cancel_after_skip()
+	# D-056 GD-3: test-only fault injection (SIMULATOR_FAULT_INJECT).
+	_test_fault_inject_parse()
+	_test_fault_inject_fast_profile_only()
+	_test_fault_inject_nbirth_and_env()
+	_test_fault_inject_unset_is_a_noop()
+	_test_fault_inject_frozen_window()
+	_test_fault_inject_freeze_tt_w1()
+	_test_fault_inject_freeze_tt_mid_leg_stalls()
+	_test_fault_inject_freeze_qc_w2()
+	_test_fault_inject_freeze_rtg_w3()
+	_test_fault_inject_frozen_che_is_skipped_w1_to_w4()
+	_test_fault_inject_frozen_che_skip_is_not_applicable_keeps_no_show()
+	_test_fault_inject_normal_pairing_excludes_frozen_che()
+	_test_fault_inject_frozen_che_stall_skips()
 	# POL-14 groundwork (D-102): 10 moves, 1 QC, 2 TTs, 1 RTG, auto-dispatch style.
 	_test_d102_ten_moves_two_tts()
 	# D-056 GD-2: stall skip, five phases (v0.3 §2.2).
@@ -2429,6 +2444,26 @@ func _test_margins_skip_no_show_when_off():
 	_free_simulator(simulator)
 
 
+# --- D-056 GD-3: fault injection ----------------------------------------------
+
+## "device event sim-ms" per result, plus the number of Sparkplug calls: the
+## whole observable output of a run, for same-output comparisons.
+func _signature(simulator) -> Array:
+	var out: Array = []
+	for item in _results(simulator):
+		out.append("%s %s %s" % [item.device, item.m["Command/Result/Event"], item.m["Sim/TimeMs"]])
+	out.append("calls=%d" % simulator._mqtt._manager.calls.size())
+	return out
+
+
+func _ddata_count(simulator, device: String) -> int:
+	var count := 0
+	for call in simulator._mqtt._manager.calls:
+		if str(call[0]) == "DDATA" and str(call[1]) == device:
+			count += 1
+	return count
+
+
 # --- POL-14 / D-102: 10-move discharge, 1 QC, 2 TTs, 1 RTG ----------------
 #
 # A test-side stand-in for OES auto-dispatch (POL-13 rules, DSP _plan_dispatch /
@@ -2732,6 +2767,471 @@ func _ddata_total(simulator) -> int:
 		if str(call[0]) == "DDATA":
 			count += 1
 	return count
+
+
+func _test_fault_inject_parse():
+	var ok_cases := {
+		"freeze:TT01": "freeze:TT01@0",
+		"freeze:TT01@120": "freeze:TT01@120",
+		"  freeze:TT01@5 ,\tfreeze:QC01  ": "freeze:QC01@0,freeze:TT01@5",
+		"freeze:RTG01@86400": "freeze:RTG01@86400",
+		"freeze:Che_1.a-b@007": "freeze:Che_1.a-b@7",
+		"freeze:TT01,freeze:TT02,freeze:RTG01,freeze:QC01": "freeze:QC01@0,freeze:RTG01@0,freeze:TT01@0,freeze:TT02@0",
+	}
+	for text in ok_cases:
+		var parsed = FaultInject.parse(text, "fast")
+		_assert(bool(parsed.ok) and str(parsed.canonical) == ok_cases[text], "Fault spec '%s' parses to '%s' (got '%s' %s)" % [text, ok_cases[text], parsed.canonical, parsed.error])
+	var parsed = FaultInject.parse("freeze:TT01@120,freeze:QC01", "fast")
+	_assert(parsed.entries.size() == 2 and str(parsed.entries[0].che) == "QC01" and int(parsed.entries[0].at_ms) == 0, "Entries are sorted by CHE name, default start 0")
+	_assert(str(parsed.entries[1].mode) == "freeze" and int(parsed.entries[1].at_ms) == 120000 and int(parsed.entries[1].at_s) == 120, "Start seconds are whole sim seconds, kept in ms")
+	# Blank is valid and empty, whatever the profile.
+	for blank in ["", "   ", "\t\n"]:
+		for profile in ["fast", "realistic", ""]:
+			var empty = FaultInject.parse(blank, profile)
+			_assert(bool(empty.ok) and empty.entries.is_empty() and str(empty.canonical) == "", "Blank spec is a valid no-op (profile '%s')" % profile)
+	var too_many: Array = []
+	for index in range(FaultInject.MAX_ENTRIES + 1):
+		too_many.append("freeze:TT%02d" % index)
+	var bad_cases: Array = [
+		"freeze", "freeze:", ":TT01", "TT01", "freeze:TT01@", "freeze:TT01@-1", "freeze:TT01@+1",
+		"freeze:TT01@1.5", "freeze:TT01@1e3", "freeze:TT01@ 5", "freeze:TT01@86401", "freeze:TT01@1234567",
+		"freeze:TT01@0@1", "freeze:TT01:2", "FREEZE:TT01", "Freeze:TT01", "stall:TT01", "hang:TT01",
+		"freeze:TT01,", ",freeze:TT01", "freeze:TT01,,freeze:QC01", "freeze:TT01,freeze:TT01",
+		"freeze:TT01@0,freeze:TT01@9", "freeze:TT 01", "freeze:tt/01", "freeze:TT01;freeze:QC01",
+		"freeze:" + "A".repeat(33), "freeze:TT\u00e901", ",".join(too_many),
+	]
+	for text in bad_cases:
+		var bad = FaultInject.parse(text, "fast")
+		_assert(not bool(bad.ok) and bad.entries.is_empty() and str(bad.canonical) == "" and not str(bad.error).is_empty(), "Fault spec '%s' is refused as a whole" % text)
+	_assert(bool(FaultInject.parse("freeze:" + "A".repeat(32), "fast").ok), "A 32-character CHE name is accepted")
+	_assert(bool(FaultInject.parse(",".join(too_many.slice(0, FaultInject.MAX_ENTRIES)), "fast").ok), "Eight entries are accepted")
+	var entries = FaultInject.parse("freeze:TT01@10", "fast").entries
+	_assert(not FaultInject.is_frozen(entries, "TT01", 9999) and FaultInject.is_frozen(entries, "TT01", 10000) and FaultInject.is_frozen(entries, "TT01", 99999999), "A freeze is active from its start second on")
+	_assert(not FaultInject.is_frozen(entries, "QC01", 99999999) and not FaultInject.is_frozen([], "TT01", 99999999), "Other CHEs and an empty list are never frozen")
+
+
+## D-056 GD-3: refused unless SIMULATOR_TIMING_PROFILE=fast, in Godot too.
+func _test_fault_inject_fast_profile_only():
+	var simulator = _new_simulator(1, QC_LAT)
+	simulator.configure_timing_profile("fast")
+	_assert(simulator.configure_fault_inject("freeze:TT01@30") and simulator._fault_inject_text == "freeze:TT01@30", "fast: the fault applies")
+	simulator.configure_timing_profile("realistic")
+	_assert(not simulator.configure_fault_inject("freeze:TT01@30"), "realistic: the fault is refused")
+	_assert(simulator._fault_inject.is_empty() and simulator._fault_inject_text == "" and not simulator._fault_inject_error.is_empty(), "A refused spec applies nothing and clears an earlier fault")
+	_assert(simulator.configure_fault_inject("") and simulator.configure_fault_inject("  "), "realistic: blank is fine")
+	# The profile the simulator really runs decides (default is realistic, D-039).
+	var fresh = HeadlessSimulator.new()
+	_assert(fresh._timing_profile == "realistic" and not fresh.configure_fault_inject("freeze:TT01"), "The built-in default profile (realistic) refuses a fault")
+	fresh._mqtt.free()
+	fresh._bootstrap.free()
+	fresh.free()
+	# The env path reports the refusal text (the process then exits 2).
+	var saved = OS.get_environment("SIMULATOR_FAULT_INJECT")
+	OS.set_environment("SIMULATOR_FAULT_INJECT", "freeze:TT01")
+	_assert(simulator._configure_fault_inject_from_env().contains("SIMULATOR_TIMING_PROFILE=fast"), "Refusal text names the fast-profile rule")
+	_restore_env("SIMULATOR_FAULT_INJECT", saved)
+	_free_simulator(simulator)
+
+
+func _restore_env(name: String, saved: String):
+	if saved.is_empty():
+		OS.unset_environment(name)
+	else:
+		OS.set_environment(name, saved)
+
+
+func _test_fault_inject_nbirth_and_env():
+	var simulator = _new_simulator(2, QC_LAT)
+	simulator.configure_timing_profile("fast")
+	var metric = _nbirth_metric(simulator, "Sim/FaultInject")
+	_assert(not metric.is_empty() and str(metric.type) == "String" and str(metric.value) == "", "NBIRTH Sim/FaultInject is an empty String when unset")
+	_assert(HeadlessSimulator.CONTRACT_VERSION == "tcl-002.5", "GD-3 leaves Contract/Version at tcl-002.5 (GD-1 bump; fault inject is optional)")
+	_assert(simulator.configure_fault_inject(" freeze:TT01@120, freeze:QC01 "), "A valid spec applies")
+	metric = _nbirth_metric(simulator, "Sim/FaultInject")
+	_assert(str(metric.type) == "String" and str(metric.value) == "freeze:QC01@0,freeze:TT01@120", "NBIRTH carries the canonical text: %s" % metric.value)
+	_assert(not simulator.configure_fault_inject("freeze:TT01@x"), "An invalid spec returns false")
+	_assert(str(_nbirth_metric(simulator, "Sim/FaultInject").value) == "" and simulator._fault_inject.is_empty(), "An invalid spec leaves NBIRTH empty and applies nothing")
+	_assert(simulator.configure_fault_inject("freeze:TT01") and simulator.configure_fault_inject("") and str(_nbirth_metric(simulator, "Sim/FaultInject").value) == "", "A blank spec clears the fault")
+	var names: Array = []
+	for item in simulator.node_birth_metrics():
+		names.append(str(item.name))
+	_assert(names.count("Sim/FaultInject") == 1, "Sim/FaultInject is published once")
+	# Env: SIMULATOR_FAULT_INJECT wins over the local SIM_ alias; unset is "".
+	var saved_main = OS.get_environment("SIMULATOR_FAULT_INJECT")
+	var saved_alias = OS.get_environment("SIM_FAULT_INJECT")
+	OS.unset_environment("SIMULATOR_FAULT_INJECT")
+	OS.unset_environment("SIM_FAULT_INJECT")
+	_assert(simulator._configure_fault_inject_from_env() == "" and simulator._fault_inject_text == "", "Unset env: no fault, no error")
+	OS.set_environment("SIM_FAULT_INJECT", "freeze:QC01@3")
+	_assert(simulator._configure_fault_inject_from_env() == "" and simulator._fault_inject_text == "freeze:QC01@3", "The local SIM_ alias works")
+	OS.set_environment("SIMULATOR_FAULT_INJECT", "freeze:TT01@4")
+	_assert(simulator._configure_fault_inject_from_env() == "" and simulator._fault_inject_text == "freeze:TT01@4", "SIMULATOR_FAULT_INJECT wins over the alias")
+	OS.set_environment("SIMULATOR_FAULT_INJECT", "   ")
+	OS.unset_environment("SIM_FAULT_INJECT")
+	_assert(simulator._configure_fault_inject_from_env() == "" and simulator._fault_inject_text == "", "A blank env value is unset")
+	OS.set_environment("SIMULATOR_FAULT_INJECT", "freeze:TT01@-5")
+	var message = simulator._configure_fault_inject_from_env()
+	_assert(message.begins_with("Refused SIMULATOR_FAULT_INJECT 'freeze:TT01@-5'") and simulator._fault_inject_text == "", "An invalid env value is refused with its text: %s" % message)
+	_restore_env("SIMULATOR_FAULT_INJECT", saved_main)
+	_restore_env("SIM_FAULT_INJECT", saved_alias)
+	_free_simulator(simulator)
+
+
+func _nbirth_metric(simulator, name: String) -> Dictionary:
+	for item in simulator.node_birth_metrics():
+		if str(item.name) == name:
+			return item
+	return {}
+
+
+## Unset, blank, another CHE's name and a freeze that starts after the run all
+## give exactly the output of a normal run (calls included).
+func _test_fault_inject_unset_is_a_noop():
+	var signatures: Array = []
+	for spec in [null, "", "   ", "freeze:TT99@0", "freeze:RTG01@86400", "freeze:TT01@86400"]:
+		_command_counter = 400
+		var simulator = _new_chain_simulator(42, QC_LAT)
+		if spec != null:
+			simulator.configure_timing_profile("fast")
+			_assert(simulator.configure_fault_inject(str(spec)), "Spec '%s' applies" % [spec])
+		_run_chain(simulator, false)
+		_assert(simulator._active_commands.is_empty(), "Spec '%s': the chain still finishes" % [spec])
+		signatures.append(_signature(simulator))
+		_free_simulator(simulator)
+	for index in range(1, signatures.size()):
+		_assert(signatures[index] == signatures[0], "No fault effect on the run (case %d)" % index)
+	_assert(signatures[0].size() >= 15, "The compared run is a full chain (%d lines)" % signatures[0].size())
+
+
+func _test_fault_inject_frozen_window():
+	var simulator = _new_chain_simulator(3, QC_LAT)
+	simulator.configure_timing_profile("fast")
+	simulator.configure_fault_inject("freeze:TT01@120")
+	simulator._clock.now_ms = 119900
+	_assert(not simulator._fault_frozen(TT_ID), "Not frozen before its start second")
+	simulator._clock.now_ms = 120000
+	_assert(simulator._fault_frozen(TT_ID) and not simulator._fault_frozen(QC_ID) and not simulator._fault_frozen(RTG_ID), "Frozen from the start second, only the named CHE")
+	_assert(not simulator._fault_frozen(999), "An unknown CHE id is never frozen")
+	_free_simulator(simulator)
+
+
+## W1 setup: the TT is genuinely absent (frozen). The QC waits; on the normal
+## no-show clock the skip applies (D-056 GD-1) and snaps the frozen TT to the QC
+## lane, which hands over the box. The frozen TT then stays where the skip left
+## it and publishes nothing but the skip's own state publish.
+func _test_fault_inject_freeze_tt_w1():
+	var runs: Array = []
+	for _run in range(2):
+		_command_counter = 500
+		var simulator = _new_simulator(11, QC_LAT - 0.0036)
+		simulator._mqtt.session_id = SESSION_ID  # periodic DDATA needs the session id
+		simulator.configure_timing_profile("fast")
+		simulator.configure_tt_no_show_timeout("30")
+		_assert(simulator.configure_fault_inject("freeze:TT01"), "freeze:TT01 applies")
+		var start_lat = float(simulator._ches[TT_ID].latitude)
+		_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
+		_send(simulator, TT_ID, _command(TT_ID, _tt_metrics()))
+		_assert(simulator._active_commands.size() == 2, "A frozen CHE still receives its DCMD")
+		var tt_ddata_at_accept = _ddata_count(simulator, "TT01")
+		var hold_s = SimRandom.new(11).draw_wait_s("QC01", "leg:4101", 0, 2, 5)
+		var skip_ms = hold_s * 1000 + 30000
+		# Until the skip the TT is genuinely absent: no move, no telemetry.
+		_assert(_run_until(simulator, func(): return simulator._clock.now_ms >= skip_ms - 100, 1500), "Run up to the no-show tick")
+		_assert(float(simulator._ches[TT_ID].latitude) == start_lat and float(simulator._ches[TT_ID].get("speed_mps", 0.0)) == 0.0, "The frozen TT never moves")
+		_assert(str(simulator._active_commands[TT_ID].get("tt_phase", "")) == "driving_to_source", "The frozen TT stays in its first phase")
+		_assert(_ddata_count(simulator, "TT01") == tt_ddata_at_accept and _ddata_count(simulator, "QC01") > 5, "The frozen TT publishes no telemetry, the QC still does")
+		_assert(_events_of(_results(simulator), "TT01") == ["acknowledged", "started"] and simulator._skips_applied == 0, "Before the no-show tick the frozen TT only acknowledged and started: %s" % [_events_of(_results(simulator), "TT01")])
+		_tick(simulator, 3)
+		var results = _results(simulator)
+		var skip = _synthetic(results)
+		_assert(simulator._skips_applied == 1 and skip.size() == 4, "W1: the no-show skip applies to the frozen TT (%s results)" % skip.size())
+		_assert(not skip.is_empty() and int(skip[0].m["Sim/TimeMs"]) == skip_ms and str(skip[0].m["Command/Result/SkipWait"]) == "W1" and str(skip[0].m["Command/Result/SkippedStep"]) == "tt_drive_to_source", "W1: Synthetic at 30 s after the hold end, step tt_drive_to_source")
+		_assert(_events_of(results, "TT01") == ["acknowledged", "started", "arrived_at_source", "handoff_completed"], "The frozen TT is snapped to the lane and receives the box: %s" % [_events_of(results, "TT01")])
+		_assert(_find(results, "QC01", "handoff_timed_out").is_empty(), "No handoff_timed_out when the skip applies")
+		_assert(is_equal_approx(float(simulator._ches[TT_ID].latitude), QC_LAT) and str(simulator._active_commands[TT_ID].tt_phase) == "driving_to_destination", "The TT is at the QC lane with the box")
+		var ddata_after_skip = _ddata_count(simulator, "TT01")
+		var results_after_skip = _events_of(results, "TT01").size()
+		_tick(simulator, 600)
+		_assert(simulator._fault_frozen(TT_ID) and is_equal_approx(float(simulator._ches[TT_ID].latitude), QC_LAT), "The TT stays frozen at the lane: it does not drive on")
+		_assert(_ddata_count(simulator, "TT01") == ddata_after_skip and _events_of(_results(simulator), "TT01").size() == results_after_skip, "Nothing more from the frozen TT after the skip")
+		runs.append(_signature(simulator))
+		_free_simulator(simulator)
+	_assert(runs[0] == runs[1], "Same fault, same seed: the same output on a rerun (D-016)")
+	# Control: without the fault the same setup transfers the box and the TT reports telemetry.
+	_command_counter = 500
+	var control = _new_simulator(11, QC_LAT - 0.0036)
+	control._mqtt.session_id = SESSION_ID
+	_send(control, QC_ID, _command(QC_ID, _qc_metrics()))
+	_send(control, TT_ID, _command(TT_ID, _tt_metrics()))
+	_run_until(control, func(): return _tt_phase(control) == "driving_to_destination", 3000)
+	_assert(not _find(_results(control), "QC01", "handoff_completed").is_empty() and _ddata_count(control, "TT01") > 0 and control._skips_applied == 0, "Control: without the fault the hand-off completes by itself, no skip, and the TT reports")
+	_free_simulator(control)
+
+
+## Phase setup: the TT stops 20 s into its drive. Godot's own stall clock then
+## fires on sim time. A frozen TT is eligible for the STALL skip like any CHE
+## (Tech Lead, 2 Dec / GD-2, now on main): it is snapped to the QC lane
+## (tt_drive_to_source) and stays frozen. The stall check is stopped short of
+## the clock first, so "the frozen TT stands still" is tested before the skip
+## moves it.
+func _test_fault_inject_freeze_tt_mid_leg_stalls():
+	var skipped_at: Array = []
+	for _run in range(2):
+		var simulator = _new_simulator(5, QC_LAT - 0.0036)
+		simulator.configure_timing_profile("fast")
+		simulator.configure_leg_stall_timeout("60")
+		_assert(simulator.configure_fault_inject("freeze:TT01@20"), "freeze:TT01@20 applies")
+		_send(simulator, TT_ID, _command(TT_ID, _tt_metrics()))
+		for _i in range(199):
+			simulator._clock.step()
+			simulator._simulation_step(simulator._clock.step_seconds())
+		var before = float(simulator._ches[TT_ID].latitude)
+		_assert(before > QC_LAT - 0.0036 and simulator._clock.now_ms == 19900, "The TT drove before the freeze (lat moved, t=19.9 s)")
+		for _i in range(395):
+			simulator._clock.step()
+			simulator._simulation_step(simulator._clock.step_seconds())
+		var frozen_lat = float(simulator._ches[TT_ID].latitude)
+		_assert(frozen_lat >= before and frozen_lat - before < 0.00001, "At most the 20 s step is driven, then the TT stands still (%s -> %s)" % [before, frozen_lat])
+		for _i in range(400):
+			simulator._clock.step()
+			simulator._simulation_step(simulator._clock.step_seconds())
+		var results = _results(simulator)
+		var failed = _find(results, "TT01", "failed")
+		var stall_skips = _synthetic(results)
+		_assert(failed.is_empty() and stall_skips.size() >= 1, "A frozen leg gets the STALL skip, not `failed`")
+		var first: Dictionary = stall_skips[0].m
+		_assert(str(first["Command/Result/SkipWait"]) == "STALL" and str(first["Command/Result/SkippedStep"]) == "tt_drive_to_source", "STALL skip of tt_drive_to_source on the frozen TT")
+		_assert(int(first["Sim/TimeMs"]) == _last_result_ms(results, "TT01", int(first["Sim/TimeMs"])) + 60000, "The skip fires 60 s after the last progress result")
+		skipped_at.append(int(first["Sim/TimeMs"]))
+		_assert(simulator._fault_frozen(TT_ID) and is_equal_approx(float(simulator._ches[TT_ID].latitude), QC_LAT), "The frozen TT was moved to the QC lane by the skip only, and stays frozen")
+		_free_simulator(simulator)
+	_assert(skipped_at.size() == 2 and skipped_at[0] == skipped_at[1], "Same fault, same stall tick on a rerun")
+
+
+## W2 setup: the QC is genuinely absent (frozen): it never finishes its cycle.
+## The TT's no-show fires and the skip finishes the frozen QC's cycle (qc_cycle),
+## so it hands over the box; the QC stays frozen and idle afterwards.
+func _test_fault_inject_freeze_qc_w2():
+	_command_counter = 600
+	var simulator = _new_simulator(13, QC_LAT)
+	simulator._mqtt.session_id = SESSION_ID
+	simulator.configure_timing_profile("fast")
+	simulator.configure_qc_no_show_timeout("30")
+	_assert(simulator.configure_fault_inject("freeze:QC01"), "freeze:QC01 applies")
+	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
+	_send(simulator, TT_ID, _command(TT_ID, _tt_metrics()))
+	var qc_ddata_at_accept = _ddata_count(simulator, "QC01")
+	_run_until(simulator, func(): return _tt_phase(simulator) == "at_source_waiting", 800)
+	_run_steps(simulator, 295)
+	var results = _results(simulator)
+	_assert(_events_of(results, "QC01") == ["acknowledged", "started", "container_picked_up"], "Before the no-show the frozen QC stops after the pick-up at accept time (no wait, no transfer): %s" % [_events_of(results, "QC01")])
+	_assert(_ddata_count(simulator, "QC01") == qc_ddata_at_accept and _synthetic(results).is_empty(), "The frozen QC publishes no telemetry and nothing is skipped yet")
+	var arrived = _find(results, "TT01", "arrived_at_source")
+	_assert(_run_until(simulator, func(): return not _synthetic(_results(simulator)).is_empty(), 100), "W2: the skip fires")
+	results = _results(simulator)
+	var skip = _synthetic(results)
+	_assert(simulator._skips_applied == 1 and not skip.is_empty() and int(skip[0].m["Sim/TimeMs"]) == int(arrived["Sim/TimeMs"]) + 30000, "W2: the TT no-show skip fires 30 s after it arrives")
+	_assert(str(skip[0].m["Command/Result/SkipWait"]) == "W2" and str(skip[0].m["Command/Result/SkippedStep"]) == "qc_cycle", "W2: SkipWait W2, step qc_cycle")
+	_assert(_events_of(results, "QC01") == ["acknowledged", "started", "container_picked_up", "handoff_completed", "completed"], "The skip finishes the frozen QC's cycle: %s" % [_events_of(results, "QC01")])
+	_assert(_find(results, "TT01", "handoff_timed_out").is_empty() and not _find(results, "TT01", "handoff_completed").is_empty(), "The TT receives the box, no handoff_timed_out")
+	_assert(_tt_phase(simulator) == "driving_to_destination" and not simulator._active_commands.has(QC_ID), "The TT carries the box on; the QC leg is done")
+	var qc_ddata_after_skip = _ddata_count(simulator, "QC01")
+	_tick(simulator, 300)
+	_assert(simulator._fault_frozen(QC_ID) and _ddata_count(simulator, "QC01") == qc_ddata_after_skip, "The QC stays frozen and publishes no periodic telemetry after the skip")
+	_free_simulator(simulator)
+
+
+## W3 setup: the RTG is genuinely absent (frozen): the TT's H2 wait times out
+## and the skip ends the frozen RTG's positioning (rtg_positioning), so it picks.
+func _test_fault_inject_freeze_rtg_w3():
+	_command_counter = 700
+	var simulator = _new_chain_simulator(42, QC_LAT)
+	simulator.configure_timing_profile("fast")
+	simulator.configure_rtg_no_show_timeout("30")
+	simulator._rtg_positioning_s = 120
+	_assert(simulator.configure_fault_inject("freeze:RTG01"), "freeze:RTG01 applies")
+	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
+	_send(simulator, TT_ID, _command(TT_ID, _tt_metrics()))
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 3000), "H1 is not affected by an RTG fault")
+	_send(simulator, TT_ID, _command(TT_ID, _assign_metrics()))
+	_send(simulator, RTG_ID, _command(RTG_ID, _rtg_skip_metrics()))
+	_assert(_work_state(simulator, RTG_ID) == "gantry_to_bay", "The frozen RTG accepted its command and is still positioning")
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_destination_waiting", 2000), "The TT reaches the block lane")
+	_run_steps(simulator, 200)
+	var results = _results(simulator)
+	_assert(_events_of(results, "RTG01") == ["acknowledged", "started"] and simulator._skips_applied == 0, "The frozen RTG never positions or picks before the no-show: %s" % [_events_of(results, "RTG01")])
+	_assert(_run_until(simulator, func(): return simulator._skips_applied == 1, 1000), "W3: the skip fires on the normal clock")
+	results = _results(simulator)
+	var skip = _synthetic(results)
+	_assert(not skip.is_empty() and str(skip[0].m["Command/Result/SkipWait"]) == "W3" and str(skip[0].m["Command/Result/SkippedStep"]) == "rtg_positioning", "W3: SkipWait W3, step rtg_positioning")
+	_assert(_find(results, "TT01", "handoff_timed_out").is_empty() and not _find(results, "RTG01", "handoff_completed").is_empty() and not _find(results, "TT01", "completed").is_empty(), "H2 transfers: the frozen RTG receives the box, no handoff_timed_out")
+	_assert(_work_state(simulator, RTG_ID) == "holding" and simulator._fault_frozen(RTG_ID), "The RTG holds the box and stays frozen")
+	_run_steps(simulator, 300)
+	_assert(_work_state(simulator, RTG_ID) == "holding" and _find(results, "RTG01", "container_dropped").is_empty(), "The frozen RTG does not drop: it never runs again")
+	_free_simulator(simulator)
+
+
+## D-056 GD-3 x GD-1 (Tech Lead, 2 Dec): a frozen CHE is eligible for W1 to W4
+## skips. Freeze stops the CHE's own progress; the skip is the simulator's
+## synthetic completion, so it may snap or finish the frozen CHE. The full skip
+## oracle applies (order, metrics, ids, one checkpoint), switch on and off. After
+## it the CHE stays frozen: it does not move or work and publishes nothing new.
+func _test_fault_inject_frozen_che_is_skipped_w1_to_w4():
+	for off in [false, true]:
+		for wait in ["W1", "W2", "W3", "W4"]:
+			var s = _skip_setup(wait, {"switch_off": off, "freeze_absent": true})
+			s.label = "frozen %s %s switch %s" % [s.frozen_name, wait, "off" if off else "on"]
+			var simulator = s.sim
+			var absent = int(s.absent)
+			var device = str(s.frozen_name)
+			_assert(simulator._skip_target_for(int(s.waiter)).get("wait", "") == wait, "%s: a frozen absent CHE is a skip target" % s.label)
+			_assert_skip(s)
+			var after_skip = {
+				"lat": float(simulator._ches[absent].latitude), "lon": float(simulator._ches[absent].longitude),
+				"ddata": _ddata_count(simulator, device), "results": _events_of(_results(simulator), device).size(),
+				"phase": _tt_phase(simulator) if device == "TT01" else _work_state(simulator, absent),
+			}
+			_assert(simulator._fault_frozen(absent), "%s: still frozen after the skip" % s.label)
+			_tick(simulator, 100)
+			var now_phase = _tt_phase(simulator) if device == "TT01" else _work_state(simulator, absent)
+			_assert(float(simulator._ches[absent].latitude) == after_skip.lat and float(simulator._ches[absent].longitude) == after_skip.lon, "%s: the frozen CHE does not move after the skip" % s.label)
+			_assert(now_phase == after_skip.phase, "%s: the frozen CHE does not advance after the skip (%s)" % [s.label, now_phase])
+			_assert(_ddata_count(simulator, device) == after_skip.ddata, "%s: the frozen CHE publishes no telemetry after the skip" % s.label)
+			_assert(_events_of(_results(simulator), device).size() == after_skip.results, "%s: the frozen CHE reports nothing more (no repeat, no second skip)" % s.label)
+			_assert(simulator._skips_applied == 1, "%s: exactly one skip" % s.label)
+			_free_simulator(simulator)
+
+
+## The skip is still decided by the §2 rules, not by freeze: with no Source
+## position the frozen TT cannot be skipped, so the genuine no-show stays
+## today's handoff_timed_out (and its D-059 repeats), nothing Synthetic.
+func _test_fault_inject_frozen_che_skip_is_not_applicable_keeps_no_show():
+	var s = _skip_setup("W1", {"tt_no_source": true, "freeze_absent": true})
+	var simulator = s.sim
+	_assert(simulator._skip_target_for(QC_ID).is_empty(), "W1: no Source position, no skip target even when the TT is frozen")
+	_run_until(simulator, func(): return _timeout_results(_results(simulator)).size() >= 2, 700)
+	var results = _results(simulator)
+	_assert(_synthetic(results).is_empty() and simulator._skips_applied == 0, "Nothing Synthetic")
+	var reports = _timeout_results(results)
+	_assert(reports.size() >= 2 and reports[0].device == "QC01" and int(reports[0].m["Sim/TimeMs"]) == int(s.due), "The QC reports handoff_timed_out at the no-show time and repeats (D-059)")
+	_assert(_events_of(results, "TT01") == ["acknowledged", "started"], "The frozen TT stays where it was")
+	_free_simulator(simulator)
+
+
+## D-056 GD-3 / S-1 (QA, 4 Dec): normal pairing, outside a skip batch, must
+## still exclude a frozen CHE (Tech Lead: freeze stops the CHE's own progress;
+## only a skip may complete it). Covers both lookup helpers: QC
+## `_ready_counterpart_for` and RTG `_ready_tt_for_rtg`. The counterpart (the
+## TT) is already at the lane and then frozen, so the crane's own cycle ending
+## is the thing that would hand off if the exclusion were dropped. A control
+## without the freeze completes the transfer in the same window. No-show clocks
+## are left at 300 s so a skip cannot fire here.
+func _test_fault_inject_normal_pairing_excludes_frozen_che():
+	# QC lookup: TT is already at_source_waiting when it freezes; the QC hold
+	# then ends. Neither side hands off; the QC enters waiting_for_tt.
+	_command_counter = 900
+	var simulator = _new_simulator(7, QC_LAT)
+	simulator.configure_timing_profile("fast")
+	_assert(simulator.configure_qc_wait("hold", "20", "20"), "QC hold 20 s")
+	simulator.configure_tt_no_show_timeout("300")
+	simulator.configure_qc_no_show_timeout("300")
+	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
+	_send(simulator, TT_ID, _command(TT_ID, _tt_metrics()))
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_source_waiting", 50), "QC path: TT at the QC lane")
+	_assert(_work_state(simulator, QC_ID) == "holding", "QC path: QC still holding when the TT arrives")
+	_assert(simulator.configure_fault_inject("freeze:TT01") and simulator._fault_frozen(TT_ID), "QC path: TT frozen at the lane")
+	_assert(simulator._ready_counterpart_for(QC_ID, simulator._active_commands[QC_ID], false) == 0, "QC lookup (normal pairing) does not see the frozen TT")
+	_assert(simulator._ready_counterpart_for(QC_ID, simulator._active_commands[QC_ID], true) == TT_ID, "QC skip-applicability lookup still sees the frozen TT")
+	var hold_end = int(simulator._active_commands[QC_ID].wait_until_ms)
+	_tick(simulator, maxi(1, int((hold_end + 2000 - int(simulator._clock.now_ms)) / simulator._clock.step_ms)))
+	var results = _results(simulator)
+	_assert(_find(results, "QC01", "handoff_completed").is_empty() and _find(results, "TT01", "handoff_completed").is_empty(), "QC path: no transfer to the frozen TT")
+	_assert(_tt_phase(simulator) == "at_source_waiting" and _work_state(simulator, QC_ID) == "waiting_for_tt", "QC path: TT stays at the lane, QC enters waiting_for_tt")
+	_assert(simulator._skips_applied == 0 and _synthetic(results).is_empty(), "QC path: no skip in this window")
+	_assert(simulator._fault_frozen(TT_ID), "QC path: still frozen after the hold")
+	_assert(simulator._active_commands.has(QC_ID) and simulator._ready_counterpart_for(QC_ID, simulator._active_commands[QC_ID], false) == 0, "QC path: still excluded after the hold")
+	_free_simulator(simulator)
+	# Control: the same setup without the freeze hands off when the hold ends.
+	_command_counter = 900
+	var control = _new_simulator(7, QC_LAT)
+	control.configure_timing_profile("fast")
+	_assert(control.configure_qc_wait("hold", "20", "20"), "QC control: 20 s hold")
+	control.configure_tt_no_show_timeout("300")
+	control.configure_qc_no_show_timeout("300")
+	_send(control, QC_ID, _command(QC_ID, _qc_metrics()))
+	_send(control, TT_ID, _command(TT_ID, _tt_metrics()))
+	_assert(_run_until(control, func(): return not _find(_results(control), "QC01", "handoff_completed").is_empty(), 400), "QC control: the hand-off completes when the hold ends")
+	_assert(control._skips_applied == 0 and _tt_phase(control) == "driving_to_destination", "QC control: no skip, TT has the box")
+	_free_simulator(control)
+
+	# RTG lookup: TT is already at_destination_waiting when it freezes; the RTG
+	# then finishes positioning. It must open W4, not pick from the frozen TT.
+	_command_counter = 910
+	simulator = _new_chain_simulator(42, QC_LAT)
+	simulator.configure_timing_profile("fast")
+	simulator._rtg_positioning_s = 120
+	simulator.configure_tt_no_show_timeout("300")
+	simulator.configure_rtg_no_show_timeout("300")
+	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
+	_send(simulator, TT_ID, _command(TT_ID, _tt_metrics()))
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 3000), "RTG path: H1 completes")
+	_send(simulator, TT_ID, _command(TT_ID, _assign_metrics()))
+	_send(simulator, RTG_ID, _command(RTG_ID, _rtg_skip_metrics()))
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_destination_waiting", 2000), "RTG path: TT at the block lane")
+	_assert(_work_state(simulator, RTG_ID) == "gantry_to_bay", "RTG path: RTG still positioning")
+	_assert(simulator.configure_fault_inject("freeze:TT01") and simulator._fault_frozen(TT_ID), "RTG path: TT frozen at the lane")
+	_assert(simulator._ready_tt_for_rtg(RTG_ID, simulator._active_commands[RTG_ID], false) == 0, "RTG lookup (normal pairing) does not see the frozen TT")
+	_assert(simulator._ready_tt_for_rtg(RTG_ID, simulator._active_commands[RTG_ID], true) == TT_ID, "RTG skip-applicability lookup still sees the frozen TT")
+	var positioned_at = int(simulator._active_commands[RTG_ID].positioned_at_ms)
+	_tick(simulator, maxi(1, int((positioned_at + 2000 - int(simulator._clock.now_ms)) / simulator._clock.step_ms)))
+	results = _results(simulator)
+	var h2 = results.filter(func(item): return str(item.m.get("Command/Result/HandoffId", "")) == HANDOFF_ID_2)
+	_assert(_find(h2, "RTG01", "handoff_completed").is_empty() and _find(h2, "TT01", "handoff_completed").is_empty() and _find(results, "TT01", "completed").is_empty(), "RTG path: no H2 transfer from the frozen TT")
+	_assert(_tt_phase(simulator) == "at_destination_waiting" and _work_state(simulator, RTG_ID) == "waiting_for_tt", "RTG path: TT stays at the lane, RTG opens W4")
+	_assert(simulator._skips_applied == 0 and _synthetic(results).is_empty(), "RTG path: no skip in this window")
+	_assert(simulator._fault_frozen(TT_ID), "RTG path: still frozen after positioning")
+	_assert(simulator._active_commands.has(RTG_ID) and simulator._ready_tt_for_rtg(RTG_ID, simulator._active_commands[RTG_ID], false) == 0, "RTG path: still excluded after positioning")
+	_free_simulator(simulator)
+	# Control: the same setup without the freeze picks when positioning ends.
+	_command_counter = 910
+	control = _new_chain_simulator(42, QC_LAT)
+	control.configure_timing_profile("fast")
+	control._rtg_positioning_s = 120
+	control.configure_tt_no_show_timeout("300")
+	control.configure_rtg_no_show_timeout("300")
+	_send(control, QC_ID, _command(QC_ID, _qc_metrics()))
+	_send(control, TT_ID, _command(TT_ID, _tt_metrics()))
+	_assert(_run_until(control, func(): return _tt_phase(control) == "driving_to_destination", 3000), "RTG control: H1 completes")
+	_send(control, TT_ID, _command(TT_ID, _assign_metrics()))
+	_send(control, RTG_ID, _command(RTG_ID, _rtg_skip_metrics()))
+	_assert(_run_until(control, func(): return _tt_phase(control) == "at_destination_waiting", 2000), "RTG control: TT at the block lane")
+	var control_at = int(control._active_commands[RTG_ID].positioned_at_ms)
+	_tick(control, maxi(1, int((control_at + 2000 - int(control._clock.now_ms)) / control._clock.step_ms)))
+	_assert(not _find(_results(control), "RTG01", "handoff_completed").is_empty() and not _find(_results(control), "TT01", "completed").is_empty(), "RTG control: the pick happens when positioning ends")
+	_assert(control._skips_applied == 0 and _work_state(control, RTG_ID) == "holding", "RTG control: no skip, RTG holds the box")
+	_free_simulator(control)
+
+
+## D-056 GD-3 x GD-2 / S-2 (QA, 4 Dec): a frozen CHE is eligible for every
+## stall skip (Tech Lead, 2 Dec). Covers all five SkippedStep values, with
+## only the stuck CHE frozen and with QC01, RTG01 and TT01 all frozen. The
+## full `_assert_stall_skip` oracle applies, exactly one skip fires, and the
+## stuck CHE stays frozen afterwards.
+func _test_fault_inject_frozen_che_stall_skips():
+	for mode in ["stuck_only", "everyone"]:
+		for step in ["tt_drive_to_source", "qc_cycle", "rtg_positioning", "tt_drive_to_destination", "rtg_drop"]:
+			var s = _stall_setup(step)
+			var simulator = s.sim
+			s.label += " frozen(%s)" % mode
+			var spec = "freeze:%s" % simulator._ches[int(s.stuck)].name
+			if mode == "everyone":
+				spec = "freeze:QC01,freeze:RTG01,freeze:TT01"
+			_assert(simulator.configure_fault_inject(spec) and simulator._fault_frozen(int(s.stuck)), "%s: frozen" % s.label)
+			if _stall_fire(s):
+				_assert_stall_skip(s)
+				_assert(simulator._skips_applied == 1, "%s: one skip" % s.label)
+			_assert(simulator._fault_frozen(int(s.stuck)), "%s: still frozen after the skip" % s.label)
+			_free_simulator(simulator)
 
 
 ## Two QC -> TT -> RTG chains with checkpoints on. Old behaviour: a write per
@@ -3242,6 +3742,11 @@ func _skip_setup(wait: String, opts := {}) -> Dictionary:
 			],
 		})
 	s["due"] = int(s.stuck) + n_ms
+	if bool(opts.get("freeze_absent", false)):
+		# D-056 GD-3: the absent CHE is genuinely frozen (from now on), as with
+		# SIMULATOR_FAULT_INJECT=freeze:<CHE> in the fast profile.
+		s["frozen_name"] = str(simulator._ches[int(s.absent)].name)
+		_assert(simulator.configure_fault_inject("freeze:%s" % s.frozen_name) and simulator._fault_frozen(int(s.absent)), "Skip setup: %s is frozen" % s.frozen_name)
 	if bool(opts.get("reversed", false)):
 		_reverse_iteration_order(simulator)
 	return s
