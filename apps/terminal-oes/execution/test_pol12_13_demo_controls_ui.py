@@ -97,6 +97,14 @@ class DemoControlsBarTests(TestCase):
         self.assertIn("EquipmentDemoControls", html)
         self.assertEqual(html.count("equipment_console_demo_controls.js"), 0)
 
+    def test_dispatch_next_keeps_its_tooltip_for_the_script_to_restore(self):
+        # G19: the script swaps the title for the reason the button is off and restores it from data-dc-title.
+        self.make_site("site-a", 1)
+        bar = self.bar(self.console())
+        tip = "Internal testing: dispatch the next ready step of the next released order"
+        self.assertIn(f'data-dc-title="{tip}"', bar)
+        self.assertIn(f'title="{tip}"', bar)
+
     def test_toggle_does_not_use_aria_pressed(self):
         # QA M-2: the toggle's label changes, so it must not also carry aria-pressed.
         self.make_site("site-a", 1)

@@ -389,7 +389,7 @@ test("dispatch next posts {site_id}, shows the result and refreshes the status a
     const calls = [];
     const { root, controls } = controller(async (url, init) => {
         calls.push([init.method, url, init.body]);
-        if (init.method === "GET") return jsonResponse(200, status({ state: "running", auto_dispatch_enabled: true, active_orders: calls.length > 1 ? 1 : 0 }));
+        if (init.method === "GET") return jsonResponse(200, status({ simulation_running: true, active_orders: calls.length > 1 ? 1 : 0 }));
         return jsonResponse(200, { dispatched: true, order_id: 1, tos_order_id: 41, container_number: "QZXU1234568", operation_sequence: 2, ches: [{ id: 1, name: "QC01", type: "STS" }] });
     });
     controls.start();
@@ -406,8 +406,9 @@ test("dispatch next posts {site_id}, shows the result and refreshes the status a
 });
 
 test("dispatch next 409 is an alert and the buttons come back", async () => {
+    // the simulator stopped between the last status poll and the click: the server still answers 409
     const { root, controls } = controller(async (url, init) => {
-        if (init.method === "GET") return jsonResponse(200, status());
+        if (init.method === "GET") return jsonResponse(200, status({ simulation_running: true }));
         return jsonResponse(409, { dispatched: false, reason: "no_simulation", detail: "No running simulation session." });
     });
     controls.start();
@@ -420,11 +421,78 @@ test("dispatch next 409 is an alert and the buttons come back", async () => {
     controls.stop();
 });
 
+/* ---------- G19: "Dispatch next step" is off without a simulator ---------- */
+
+function nextButtonOf(root) { return root.querySelector('[data-dc-action="dispatch-next"]'); }
+
+function barWithTip() {
+    const root = bar();
+    const next = nextButtonOf(root);
+    next.setAttribute("data-dc-title", "Internal testing: dispatch the next step");
+    next.setAttribute("title", "Internal testing: dispatch the next step");
+    return root;
+}
+
+function controllerWith(root, fetchImpl) {
+    const timers = clock();
+    const controls = dc.createControls(root, {
+        fetch: fetchImpl, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+        AbortController: null, document: fakeDocument, isHidden: () => false,
+    });
+    return { controls, timers };
+}
+
+test("G19: no simulator disables Dispatch next step with a tooltip and sends nothing", async () => {
+    const root = barWithTip();
+    const calls = [];
+    const { controls } = controllerWith(root, async (url, init) => {
+        calls.push(init.method);
+        return jsonResponse(200, status({ simulation_running: false }));
+    });
+    controls.start();
+    await flush();
+    const next = nextButtonOf(root);
+    assert.equal(next.disabled, true);
+    assert.equal(next.getAttribute("aria-disabled"), "true");
+    assert.equal(next.getAttribute("title"), "No simulation is running. Start the simulator first.");
+    assert.equal(await controls.dispatchNext(), null);
+    next.click();
+    await flush();
+    assert.deepEqual(calls, ["GET"]); // never a POST, so never a 409 no_simulation
+    controls.stop();
+});
+
+test("G19: the button comes back with its normal tooltip once a simulator is running", async () => {
+    const root = barWithTip();
+    let running = false;
+    const { controls } = controllerWith(root, async () => jsonResponse(200, status({ simulation_running: running })));
+    controls.start();
+    await flush();
+    assert.equal(nextButtonOf(root).disabled, true);
+    running = true;
+    await controls.poll();
+    await flush();
+    const next = nextButtonOf(root);
+    assert.equal(next.disabled, false);
+    assert.equal(next.getAttribute("title"), "Internal testing: dispatch the next step");
+    assert.equal(next.getAttribute("aria-disabled"), "false");
+    controls.stop();
+});
+
+test("G19: before the first status answer the button stays off, old payloads without simulation_running are fine", () => {
+    const root = barWithTip();
+    const { controls } = controllerWith(root, async () => jsonResponse(200, status()));
+    assert.match(controls.stepBlockedReason(), /^Checking the simulator/);
+    assert.equal(nextButtonOf(root).disabled, true);
+    assert.match(dc.stepBlockedReason(null), /^Checking the simulator/);
+    assert.equal(dc.stepBlockedReason({ state: "off" }), "");
+});
+
 test("double clicks during an action are ignored", async () => {
     let posts = 0;
     let resolvePost;
     const { controls } = controller((url, init) => {
-        if (init.method === "GET") return Promise.resolve(jsonResponse(200, status()));
+        if (init.method === "GET") return Promise.resolve(jsonResponse(200, status({ simulation_running: true })));
         posts += 1;
         return new Promise((resolve) => { resolvePost = resolve; });
     });
