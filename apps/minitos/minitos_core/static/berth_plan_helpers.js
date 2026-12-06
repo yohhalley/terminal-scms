@@ -155,8 +155,9 @@
 
     function berthBollardCount(berth) {
         if (!berth || typeof berth !== "object") return null;
-        const direct = Number(berth.bollard_count);
-        if (Number.isInteger(direct) && direct > 0) return direct;
+        const raw = berth.bollard_count;
+        const direct = Number(raw);
+        if ((typeof raw === "number" || typeof raw === "string") && Number.isInteger(direct) && direct > 0) return direct;
         if (Array.isArray(berth.bollards)) return berth.bollards.length;
         return null;
     }

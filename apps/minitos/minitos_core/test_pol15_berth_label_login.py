@@ -120,7 +120,7 @@ class Pol15BerthLabelPageTests(TestCase):
         html = response.content.decode()
         # Exact call: formatBerthLabel(berth), not berth.name or berth.length_m.
         self.assertIn('BerthPlanHelpers.formatBerthLabel(berth)}', html)
-        self.assertIn('berth_plan_helpers.js?v=20261206-1', html)
+        self.assertIn('berth_plan_helpers.js?v=20261206-2', html)
         self.assertNotIn('${berth.bollard_count}', html)
         self.assertNotIn('${berth.length_m} m', html)
 

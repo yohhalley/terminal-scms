@@ -36,15 +36,15 @@
         .status { margin-left: auto; color: var(--muted); font-size: 12px; }
         .plan { min-width: 760px; padding-bottom: 30px; }
         .empty { padding: 60px 20px; color: var(--muted); text-align: center; }
-        .berth-row { display: grid; grid-template-columns: 160px minmax(640px, 1fr); border-bottom: 1px solid var(--line); }
+        .berth-row { display: grid; grid-template-columns: 160px minmax(600px, 1fr); border-bottom: 1px solid var(--line); }
         .berth-label { position: sticky; left: 0; z-index: 5; padding: 14px 12px; background: #eef3f3; border-right: 1px solid var(--line); }
         .berth-label strong { display: block; font-size: 13px; }
         .berth-label span { color: var(--muted); font-size: 11px; white-space: nowrap; }
         .berth-track { position: relative; height: 100%; background-color: #fff; background-image: linear-gradient(to bottom, transparent 29px, #e9eeee 30px); background-size: 100% 30px; }
-        .scale-row { position: sticky; top: 55px; z-index: 6; display: grid; grid-template-columns: 112px minmax(640px, 1fr); height: 42px; background: #eef3f3; border-bottom: 1px solid var(--line); }
+        .scale-row { position: sticky; top: 55px; z-index: 6; display: grid; grid-template-columns: 112px minmax(600px, 1fr); height: 42px; background: #eef3f3; border-bottom: 1px solid var(--line); }
         .axis-heading { padding: 6px 7px; color: var(--muted); border-right: 1px solid var(--line); font-size: 9px; font-weight: 700; }
         .scale { position: relative; }
-        .track-row { display: grid; grid-template-columns: 112px minmax(640px, 1fr); }
+        .track-row { display: grid; grid-template-columns: 112px minmax(600px, 1fr); }
         .time-axis { position: relative; background: #f5f8f8; border-right: 1px solid var(--line); }
         .bollard { position: absolute; bottom: 0; transform: translateX(-50%); height: 100%; border-left: 1px solid #9fb0b5; }
         .bollard span { position: absolute; top: 5px; left: 4px; white-space: nowrap; font-size: 10px; color: var(--muted); }
@@ -166,7 +166,7 @@
     {{ iso_types_data|json_script:"iso-types-data" }}
     {{ equipment_types_data|json_script:"equipment-types-data" }}
     {{ plan_window|json_script:"plan-window-data" }}
-    <script src="{% static 'berth_plan_helpers.js' %}?v=20261206-1"></script>
+    <script src="{% static 'berth_plan_helpers.js' %}?v=20261206-2"></script>
     <script>
         const locationId = {{ location.id }};
         const berthSegmentsUrl = document.getElementById('refreshPlan').dataset.berthSegmentsUrl;

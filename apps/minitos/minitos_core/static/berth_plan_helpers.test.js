@@ -153,7 +153,7 @@ test("formatBerthLabel uses bollards.length when bollard_count is missing and ne
 
 test("berthBollardCount treats a non-positive or non-integer count as missing", () => {
     const bollards = [{}, {}, {}];
-    for (const count of [null, "", false, 0, -3, 1.5, NaN, "x"]) {
+    for (const count of [null, "", false, true, 0, -3, 1.5, NaN, "x"]) {
         assert.equal(helpers.berthBollardCount({ bollard_count: count, bollards }), 3, String(count));
         assert.equal(
             helpers.formatBerthLabel({ length_m: 300, bollard_count: count, bollards }),
