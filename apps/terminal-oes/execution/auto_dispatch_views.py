@@ -22,6 +22,7 @@ from .services.auto_dispatch import (
 from .services.dispatch import (
     FAILURE_CATEGORY_DISPATCH_REJECTED, failure_category, failure_label,
 )
+from .services.live_equipment import stalled_legs_for_site
 
 ACTIONS = {"start": True, "stop": False}
 BOOLEAN_STRINGS = {"true": True, "1": True, "false": False, "0": False}
@@ -146,6 +147,11 @@ def auto_dispatch_status(site):
     that changes), ``idle`` (on, no open orders). ``waiting_reason`` is ``null``
     outside ``waiting``. ``failures[]`` lists failed / cancelled orders and open
     orders waiting for a retry (``will_retry`` true, "equipment not ready").
+
+    OT-1 (b), additive and read only: ``no_result`` is true when any CHE of the
+    Site has a dispatched leg with no result for ``STALLED_LEG_HINT_SECONDS`` of
+    sim time, and ``no_result_equipment`` lists ``{code, no_result_summary,
+    no_result_detail}`` for each. It never changes ``state``.
     """
     orders = ExecutionOrder.objects.filter(site=site)
     counts = orders.aggregate(
@@ -199,6 +205,9 @@ def auto_dispatch_status(site):
         and item["failure_category"] == FAILURE_CATEGORY_DISPATCH_REJECTED
     )
     simulation_running = running_session_exists(site.pk)
+    # OT-1 (b): read-only. ``state`` is not changed by it: a leg in flight keeps
+    # the run ``running``; these two keys say why it may not be moving.
+    stalled = stalled_legs_for_site(site.pk)
     waiting_reason = None
     if not site.auto_dispatch_enabled:
         state = STATE_OFF
@@ -230,6 +239,8 @@ def auto_dispatch_status(site):
         "dispatch_rejected_orders": dispatch_rejected,
         "cancelled_orders": counts["cancelled"],
         "failures": items,
+        "no_result": bool(stalled),
+        "no_result_equipment": stalled,
     }
 
 

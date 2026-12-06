@@ -825,6 +825,9 @@ class AutoDispatchEndpointTests(AutoDispatchTestBase):
             "dispatch_rejected_orders": 0,
             "cancelled_orders": 0,
             "failures": [],
+            # OT-1 (b): additive, off when no dispatched leg is overdue.
+            "no_result": False,
+            "no_result_equipment": [],
         })
 
     def test_post_action_start_and_stop(self):
