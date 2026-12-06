@@ -138,9 +138,10 @@
     // POL-15 G3: berth-row subtitle. Length is shown as a whole number of
     // metres when it is within 0.05 m of an integer (so 299.996… → "300 m"),
     // otherwise one decimal. bollard_count is write-only on the serializer,
-    // so the GET payload often has none; fall back to berth.bollards.length.
-    // If the count is still missing, omit the bollards part rather than
-    // printing "undefined".
+    // so the GET payload often has none. Only a positive integer count is
+    // used; null, "", false, 0 or a non-integer fall back to
+    // berth.bollards.length. If the count is still missing, omit the
+    // bollards part rather than printing "undefined".
     function formatLengthM(length) {
         if (length == null || length === "") return "";
         const n = Number(length);
@@ -155,7 +156,7 @@
     function berthBollardCount(berth) {
         if (!berth || typeof berth !== "object") return null;
         const direct = Number(berth.bollard_count);
-        if (Number.isFinite(direct)) return direct;
+        if (Number.isInteger(direct) && direct > 0) return direct;
         if (Array.isArray(berth.bollards)) return berth.bollards.length;
         return null;
     }
