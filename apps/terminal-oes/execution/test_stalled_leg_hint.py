@@ -9,11 +9,12 @@ View level (``StalledLegHintTests``): ``GET /equipment/live.json`` and
 * under, at and over N; cleared by a result; a rejected receipt does not clear;
 * the sim clock, never the wall clock; a paused or stopped sim;
 * separate from Stale, the no-show and the stall skip;
-* no hint on a Waiting line (and the flag that turns it on);
+* Waiting lines are hinted by default (and the flag that turns that off);
 * the setting and the per-kind override;
 * additive JSON keys only; read only (no writes, no events, no state change).
 """
 
+import uuid
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 
@@ -25,6 +26,7 @@ from django.utils import timezone
 
 from .models import (
     CommandResultReceipt,
+    DispatchAssignment,
     EquipmentCommand,
     EquipmentState,
     ExecutionOrder,
@@ -73,19 +75,38 @@ class StalledLegUnitTests(SimpleTestCase):
         self.assertEqual(stalled_leg.threshold_seconds("TT"), 180)
         self.assertEqual(stalled_leg.threshold_seconds("RTG"), 180)
 
-    @override_settings(STALLED_LEG_HINT_SECONDS=90)
-    def test_setting_changes_n_for_every_kind(self):
+    def test_by_kind_is_the_primary_config(self):
+        self.assertEqual(
+            stalled_leg.threshold_seconds("QC"), 180,
+        )
+        # A listed kind keeps its own limit when the fallback moves.
+        with override_settings(STALLED_LEG_HINT_SECONDS=90):
+            self.assertEqual(stalled_leg.threshold_seconds("QC"), 180)
+            self.assertEqual(stalled_leg.threshold_seconds("TT"), 180)
+            self.assertEqual(stalled_leg.threshold_seconds("RTG"), 180)
+        # An unlisted kind uses the fallback.
+        with override_settings(
+            STALLED_LEG_HINT_SECONDS=90,
+            STALLED_LEG_HINT_SECONDS_BY_KIND={"QC": 180},
+        ):
+            self.assertEqual(stalled_leg.threshold_seconds("QC"), 180)
+            self.assertEqual(stalled_leg.threshold_seconds("TT"), 90)
+            self.assertEqual(stalled_leg.threshold_seconds("YK"), 90)
+            self.assertEqual(stalled_leg.threshold_seconds(None), 90)
+
+    @override_settings(STALLED_LEG_HINT_SECONDS=90, STALLED_LEG_HINT_SECONDS_BY_KIND={})
+    def test_the_fallback_applies_when_no_kind_is_listed(self):
         for kind in ("QC", "TT", "RTG", None):
             self.assertEqual(stalled_leg.threshold_seconds(kind), 90)
 
-    @override_settings(STALLED_LEG_HINT_SECONDS=0)
+    @override_settings(STALLED_LEG_HINT_SECONDS=0, STALLED_LEG_HINT_SECONDS_BY_KIND={})
     def test_zero_or_less_switches_the_hint_off(self):
         self.assertIsNone(stalled_leg.threshold_seconds("QC"))
         self.assertFalse(stalled_leg.is_overdue("QC", 10**9, waiting=False))
-        with override_settings(STALLED_LEG_HINT_SECONDS=-5):
+        with override_settings(STALLED_LEG_HINT_SECONDS=-5, STALLED_LEG_HINT_SECONDS_BY_KIND={}):
             self.assertIsNone(stalled_leg.threshold_seconds("QC"))
 
-    @override_settings(STALLED_LEG_HINT_SECONDS="not a number")
+    @override_settings(STALLED_LEG_HINT_SECONDS="not a number", STALLED_LEG_HINT_SECONDS_BY_KIND={})
     def test_a_bad_value_switches_the_hint_off_instead_of_raising(self):
         self.assertIsNone(stalled_leg.threshold_seconds("QC"))
 
@@ -102,11 +123,11 @@ class StalledLegUnitTests(SimpleTestCase):
         self.assertTrue(stalled_leg.is_overdue("QC", 180_001, waiting=False))
         self.assertFalse(stalled_leg.is_overdue("QC", None, waiting=False))
 
-    def test_waiting_lines_get_no_hint_unless_the_flag_is_on(self):
-        self.assertFalse(stalled_leg.is_overdue("TT", 10**9, waiting=True))
-        with override_settings(STALLED_LEG_HINT_ON_WAITING=True):
-            self.assertFalse(stalled_leg.is_overdue("TT", 179_999, waiting=True))
-            self.assertTrue(stalled_leg.is_overdue("TT", 180_000, waiting=True))
+    def test_waiting_lines_are_hinted_unless_the_flag_is_off(self):
+        self.assertFalse(stalled_leg.is_overdue("TT", 179_999, waiting=True))
+        self.assertTrue(stalled_leg.is_overdue("TT", 180_000, waiting=True))
+        with override_settings(STALLED_LEG_HINT_ON_WAITING=False):
+            self.assertFalse(stalled_leg.is_overdue("TT", 10**9, waiting=True))
 
     def test_elapsed_never_goes_negative_and_needs_both_clocks(self):
         self.assertEqual(stalled_leg.elapsed_ms(5_000, 2_000), 3_000)
@@ -352,22 +373,11 @@ class StalledLegHintTests(StalledLegBase):
         self.assertFalse(self.action("QC01")["no_result"])
         self.set_sim(THREE_MINUTES_MS)
         self.assertTrue(self.action("QC01")["no_result"])
-        with override_settings(STALLED_LEG_HINT_SECONDS=300):
+        with override_settings(STALLED_LEG_HINT_SECONDS_BY_KIND={"QC": 300, "TT": 180, "RTG": 180}):
             self.assertFalse(self.action("QC01")["no_result"])  # only its own setting does
 
     # --- Waiting lines ----------------------------------------------------
-    def test_no_hint_on_a_waiting_line_but_the_other_machine_is_hinted(self):
-        qc_cmd, tt, tt_cmd = self.run_h1(tt_ready_ms=12_000)
-        self.set_sim(1_000_000)  # far past N, hand-off still pending
-        waiting = self.action(tt.name)
-        self.assertEqual(waiting["tag"], "Waiting")
-        self.assertFalse(waiting["no_result"])
-        qc = self.action("QC01")  # the QC reported nothing after picking up
-        self.assertTrue(qc["no_result"])
-        self.assertNotEqual(qc["tag"], "Waiting")
-
-    @override_settings(STALLED_LEG_HINT_ON_WAITING=True)
-    def test_the_waiting_flag_turns_the_hint_on_for_waiting_lines(self):
+    def test_a_waiting_line_is_hinted_by_default(self):
         qc_cmd, tt, tt_cmd = self.run_h1(tt_ready_ms=12_000)
         self.set_sim(12_000 + THREE_MINUTES_MS - 1)
         self.assertFalse(self.action(tt.name)["no_result"])
@@ -376,15 +386,29 @@ class StalledLegHintTests(StalledLegBase):
         self.assertEqual(waiting["tag"], "Waiting")
         self.assertTrue(waiting["no_result"])
         self.assertEqual(waiting["no_result_since_sim_ms"], 12_000)
+        qc = self.action("QC01")  # the QC reported nothing after picking up
+        self.assertTrue(qc["no_result"])
+        self.assertNotEqual(qc["tag"], "Waiting")
+
+    @override_settings(STALLED_LEG_HINT_ON_WAITING=False)
+    def test_the_waiting_flag_off_leaves_the_waiting_line_unhinted(self):
+        qc_cmd, tt, tt_cmd = self.run_h1(tt_ready_ms=12_000)
+        self.set_sim(1_000_000)  # far past N, hand-off still pending
+        waiting = self.action(tt.name)
+        self.assertEqual(waiting["tag"], "Waiting")
+        self.assertFalse(waiting["no_result"])
+        qc = self.action("QC01")
+        self.assertTrue(qc["no_result"])
+        self.assertNotEqual(qc["tag"], "Waiting")
 
     def test_a_truck_parked_at_the_block_lane_before_the_next_dispatch_is_waiting(self):
         qc_cmd, tt, tt_cmd = self.run_h1()
         self.transfer_h1(qc_cmd, tt_cmd)
         self.result(tt_cmd, "arrived_at_destination", 30_000)
         self.set_sim(30_000 + 10 * THREE_MINUTES_MS)  # H2 still not dispatched
-        self.assertFalse(self.action(tt.name)["no_result"])
-        with override_settings(STALLED_LEG_HINT_ON_WAITING=True):
-            self.assertTrue(self.action(tt.name)["no_result"])
+        self.assertTrue(self.action(tt.name)["no_result"])
+        with override_settings(STALLED_LEG_HINT_ON_WAITING=False):
+            self.assertFalse(self.action(tt.name)["no_result"])
 
     # --- settings ---------------------------------------------------------
     def test_the_setting_moves_n(self):
@@ -395,11 +419,12 @@ class StalledLegHintTests(StalledLegBase):
         self.result(self.command_for(self.qc), "started", 0)
         self.set_sim(60_000)
         self.assertFalse(self.action("QC01")["no_result"])
-        with override_settings(STALLED_LEG_HINT_SECONDS=60):
+        # QC is listed in the primary config, so only its kind entry moves N.
+        with override_settings(STALLED_LEG_HINT_SECONDS_BY_KIND={"QC": 60, "TT": 180, "RTG": 180}):
             qc = self.action("QC01")
             self.assertTrue(qc["no_result"])
             self.assertEqual(qc["no_result_for_sim_s"], 60)
-        with override_settings(STALLED_LEG_HINT_SECONDS=0):
+        with override_settings(STALLED_LEG_HINT_SECONDS_BY_KIND={"QC": 0, "TT": 180, "RTG": 180}):
             self.assertFalse(self.action("QC01")["no_result"])
 
     def test_the_per_kind_override_moves_n_for_that_kind_only(self):
@@ -509,6 +534,49 @@ class StalledLegHintTests(StalledLegBase):
         self.assertFalse(crane["no_result"])
         self.assertFalse(self.auto()["no_result"])
         self.assertEqual(self.auto()["no_result_equipment"], [])
+
+    def test_an_old_session_receipt_on_the_live_command_is_ignored(self):
+        """P8 (QA m-1): a live command carrying only an old-session receipt.
+
+        Direct-DB: real ingest never stores a receipt under another session.
+        If the session filter were dropped, last progress would be 3,600,000 ms
+        and the hint would wrongly disappear.
+        """
+        from .test_handoffs import START_EPOCH_MS
+
+        old = self.session
+        dispatch_next_operation(self.order.pk)
+        self.result(self.command_for(self.qc), "acknowledged", 3_600_000)
+        SimulationSession.objects.filter(pk=old.pk).update(
+            last_sim_time_ms=3_600_000,
+            actual_state=SimulationSession.STOPPED,
+            node_connected=False,
+        )
+        new = SimulationSession.objects.create(
+            site=self.site, configuration_revision=1, configuration_checksum="a" * 64,
+            sparkplug_group_id="ENTERPRISE_A", sparkplug_node_id="SCMS_ENTERPRISE_A_SITE_A",
+            actual_state=SimulationSession.RUNNING, node_connected=True,
+            seed=4242, start_epoch_ms=START_EPOCH_MS,
+        )
+        EquipmentState.objects.filter(site=self.site).update(simulation_session=new)
+        DispatchAssignment.objects.filter(operation__order=self.order).update(
+            status=DispatchAssignment.CANCELLED,
+        )
+        EquipmentState.objects.filter(site=self.site).update(
+            is_dispatched=False, is_available=True,
+        )
+        self.session = new
+        order2 = self.release(42)
+        dispatch_next_operation(order2.pk)
+        qc2 = self.command_for(self.qc)
+        CommandResultReceipt.objects.create(
+            result_id=uuid.uuid4(), command=qc2, simulation_session=old,
+            event="started", status="applied", sim_time_ms=3_600_000,
+        )
+        SimulationSession.objects.filter(pk=new.pk).update(last_sim_time_ms=250_000)
+        qa = self.action("QC01")
+        self.assertTrue(qa["no_result"])
+        self.assertNotEqual(qa["no_result_since_sim_ms"], 3_600_000)
 
     def test_a_closed_command_is_not_hinted(self):
         """The closed-command guard: complete/failed/cancelled never hint."""

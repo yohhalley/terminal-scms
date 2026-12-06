@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from datetime import timezone as datetime_timezone
 
 from django.conf import settings
-from django.db.models import Prefetch
+from django.db.models import F, Prefetch
 from django.utils import timezone
 
 from execution.models import (
@@ -124,11 +124,14 @@ def build_live_equipment_payload(site_id=None, *, now=None):
 
 def prefetched_equipment_queryset(site_id=None):
     """CHE queryset with assignment/handoff prefetches for live.json and the console."""
-    # All accepted receipts: _is_waiting reads the wait events, and the OT-1 (b)
-    # "No result" hint needs the latest accepted one of this session
-    # (stalled_leg.last_progress filters to simulation_session_id).
+    # Accepted receipts of the CHE's current session only (QA m-2).
+    # _is_waiting reads the wait events; the OT-1 (b) hint takes the latest
+    # accepted one (stalled_leg.last_progress also filters in Python).
     receipts = CommandResultReceipt.objects.filter(
         status__in=ACCEPTED_RECEIPT_STATES,
+        simulation_session_id=F(
+            "command__assignment__equipment__simulation_session_id"
+        ),
     ).only(
         "command_id", "event", "status", "sim_time_ms", "received_at",
         "simulation_session_id",

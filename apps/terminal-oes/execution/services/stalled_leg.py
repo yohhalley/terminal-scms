@@ -4,7 +4,9 @@ A dispatched leg is *overdue* when its machine still has an active assignment
 (the dispatch flags set in ``dispatch._mark_dispatched`` and cleared only by a
 terminal ``completed`` / ``failed`` / ``cancelled`` result in
 ``dispatch.apply_command_event``) and the live command has had no accepted
-result for ``STALLED_LEG_HINT_SECONDS`` of **simulator** time (``Sim/TimeMs``).
+result for N seconds of **simulator** time (``Sim/TimeMs``). N comes from
+``STALLED_LEG_HINT_SECONDS_BY_KIND`` (default QC=TT=RTG=180), falling back
+to ``STALLED_LEG_HINT_SECONDS`` for a kind that is not listed.
 
 Everything here is derived at read time from rows that already exist. It
 writes nothing, queues nothing, emits nothing and changes no state: no new
@@ -20,9 +22,11 @@ field, no migration, no contract change. It is deliberately separate from
 Product answers are one-line changes (design note
 ``Design/OT-1b stalled-leg operator hint.md`` §8):
 
-* the value: ``STALLED_LEG_HINT_SECONDS`` (0 or less switches the hint off);
-* one value per CHE kind: ``STALLED_LEG_HINT_SECONDS_BY_KIND`` ("QC=120,TT=240");
-* a hint on Waiting lines too: ``STALLED_LEG_HINT_ON_WAITING``;
+* one value per CHE kind: ``STALLED_LEG_HINT_SECONDS_BY_KIND``
+  (default ``QC=180,TT=180,RTG=180``; 0 or less switches that kind off);
+* the fallback for a kind that is not listed: ``STALLED_LEG_HINT_SECONDS``
+  (default 180; 0 or less switches it off);
+* a hint on Waiting lines too: ``STALLED_LEG_HINT_ON_WAITING`` (default on);
 * the clock label zone: ``clock_label`` below.
 
 Wording is Rabbid Racoon's proposal
@@ -56,9 +60,9 @@ NO_RESULT_OFF = {
 def threshold_seconds(kind=None):
     """N for a CHE ``kind`` ("QC", "TT", "RTG"), or ``None`` when the hint is off.
 
-    ``STALLED_LEG_HINT_SECONDS_BY_KIND`` wins over ``STALLED_LEG_HINT_SECONDS``
-    for a kind it names. A value of 0 or less (either setting) switches that
-    kind, or every kind, off.
+    ``STALLED_LEG_HINT_SECONDS_BY_KIND`` is the primary config. A kind it does
+    not name falls back to ``STALLED_LEG_HINT_SECONDS``. A value of 0 or less
+    (either setting) switches that kind, or the fallback, off.
     """
     by_kind = getattr(settings, "STALLED_LEG_HINT_SECONDS_BY_KIND", None) or {}
     value = by_kind.get(str(kind or "").upper())
@@ -72,7 +76,7 @@ def threshold_seconds(kind=None):
 
 
 def hint_on_waiting():
-    return bool(getattr(settings, "STALLED_LEG_HINT_ON_WAITING", False))
+    return bool(getattr(settings, "STALLED_LEG_HINT_ON_WAITING", True))
 
 
 def progress_receipts(command, session=None):
