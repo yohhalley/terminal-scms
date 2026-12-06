@@ -54,6 +54,13 @@
         return typeof status === "string" ? status.replace(/([a-z])([A-Z])/g, "$1 $2") : "";
     }
 
+    // The facts line shows the display label ("In Operation"); only that one differs from the stored status.
+    function statusFromLabel(label) {
+        const trimmed = typeof label === "string" ? label.trim() : "";
+        if (!trimmed) return "";
+        return trimmed === "In Operation" ? RELEASABLE_STATUS : trimmed;
+    }
+
     // Why the release buttons are off for a visit that is not In Operation (tooltip text).
     function blockedReason(status, label) {
         const shown = joinText(typeof label === "string" ? label : "") || statusLabel(status);
@@ -253,6 +260,17 @@
             return visitStatus === null || visitStatus === "" || visitStatus === RELEASABLE_STATUS;
         }
 
+        function refreshHint() {
+            const hint = root.querySelector('[data-dc-role="status-hint"]');
+            if (!hint) return;
+            if (releasable()) {
+                hint.hidden = true;
+                return;
+            }
+            hint.hidden = false;
+            hint.textContent = blockedReason(visitStatus, visitLabel);
+        }
+
         function refreshButtons() {
             const blocked = !releasable();
             buttons.forEach((button) => {
@@ -262,6 +280,7 @@
                 else if (button.removeAttribute) button.removeAttribute("title");
                 button.setAttribute("aria-disabled", blocked ? "true" : "false");
             });
+            refreshHint();
         }
 
         function setBusy(value) {
@@ -270,14 +289,53 @@
             root.setAttribute("aria-busy", value ? "true" : "false");
         }
 
+        function setVisit(status, label) {
+            if (typeof status !== "string" || !status) return;
+            const shown = joinText(typeof label === "string" ? label : "") || statusLabel(status);
+            visitStatus = status;
+            visitLabel = shown;
+            root.setAttribute("data-dc-visit-status", visitStatus);
+            root.setAttribute("data-dc-visit-status-label", visitLabel);
+            refreshButtons();
+        }
+
         // A 409 visit_not_in_operation means this page is stale: adopt the status the server reports.
         function adoptVisitStatus(outcome) {
             if (!outcome || typeof outcome.visitStatus !== "string" || !outcome.visitStatus) return;
             if (outcome.visitStatus === visitStatus) return;
-            visitStatus = outcome.visitStatus;
-            visitLabel = statusLabel(outcome.visitStatus);
-            root.setAttribute("data-dc-visit-status", visitStatus);
-            root.setAttribute("data-dc-visit-status-label", visitLabel);
+            setVisit(outcome.visitStatus, statusLabel(outcome.visitStatus));
+        }
+
+        // S-1: follow the same live-refresh update that rewrites the facts-line status (no reload).
+        function factsField() {
+            const doc = deps.document;
+            if (!doc || typeof doc.querySelector !== "function") return null;
+            return doc.querySelector('[data-live-facts] [data-field="visit-status"]');
+        }
+
+        function syncFromFacts() {
+            const field = factsField();
+            if (!field) return false;
+            const label = typeof field.textContent === "string" ? field.textContent.trim() : "";
+            const status = statusFromLabel(label);
+            if (!status) return false;
+            setVisit(status, status === RELEASABLE_STATUS ? "In Operation" : label);
+            return true;
+        }
+
+        function onPageShow(event) {
+            // Browser Back / bfcache: the bar may be stale; re-read the facts line (live_refresh also polls at once).
+            if (event && event.persisted) syncFromFacts();
+        }
+
+        const Mut = deps.MutationObserver || (typeof MutationObserver !== "undefined" ? MutationObserver : null);
+        const field = factsField();
+        if (field && Mut) {
+            const observer = new Mut(() => { syncFromFacts(); });
+            observer.observe(field, { childList: true, characterData: true, subtree: true });
+        }
+        if (deps.window && typeof deps.window.addEventListener === "function") {
+            deps.window.addEventListener("pageshow", onPageShow);
         }
 
         function show(outcome) {
@@ -318,7 +376,7 @@
             });
         });
         setBusy(false);
-        return { run, isBusy: () => busy, isReleasable: releasable, show };
+        return { run, isBusy: () => busy, isReleasable: releasable, show, syncFromFacts, onPageShow, setVisit };
     }
 
     function autoInit(win, doc) {
@@ -333,6 +391,8 @@
                     clearTimeout: win.clearTimeout.bind(win),
                     AbortController: win.AbortController,
                     document: doc,
+                    window: win,
+                    MutationObserver: win.MutationObserver,
                     currentUrl: () => win.location.pathname + win.location.search,
                     dispatch: (name, detail) => doc.dispatchEvent(new win.CustomEvent(name, { detail })),
                 });
@@ -352,6 +412,7 @@
         describeReleaseNext,
         postJson,
         readCsrfToken,
+        statusFromLabel,
         statusLabel,
     };
 }));

@@ -99,7 +99,8 @@ class DischargeDemoControlsTests(TestCase):
         self.assertIn(f'Visit is {self.visit.get_status_display()}.', bar)
         self.assertIn('In Operation', bar)
         run_step('import_v1', 'visit-in-operation')
-        self.assertNotIn('data-dc-role="status-hint"', self.bar(self.page()))
+        # The hint stays in the DOM so the script can show it again after a live status flip, but it is hidden.
+        self.assertRegex(self.bar(self.page()), r'data-dc-role="status-hint"[^>]*\bhidden\b')
 
     def test_hidden_without_manage_capability(self):
         capabilities = {'can_view_terminal': True, 'can_edit_terminal': False, 'can_manage_berth_plan': False}
@@ -126,6 +127,10 @@ class DischargeDemoControlsTests(TestCase):
         html = self.page()
         self.assertRegex(html, r'<script src="/static/discharge_demo_controls\.js\?v=[\w-]+" defer></script>')
         self.assertNotRegex(self.bar(html), r'(src|href)="(https?:)?//')
+
+    def test_script_cache_bust_is_pinned(self):
+        # m-2: this exact query string is what makes a browser that cached the previous JS pick up the change.
+        self.assertIn('discharge_demo_controls.js?v=20261206-2', self.page())
 
     def test_page_stays_form_free(self):
         self.assertNotIn('<form', self.page())

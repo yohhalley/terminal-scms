@@ -268,6 +268,47 @@ test("controller enables the buttons, posts, shows the banner and updates remain
     assert.deepEqual(events, [{ name: dc.RELEASED_EVENT, detail: { action: "release-next", remaining: 9 } }]);
 });
 
+
+function factsPage({ status = "Arrived", label = "Arrived", titleStale = false } = {}) {
+    const root = bar({ status, label });
+    const hint = new El("p", { "data-dc-role": "status-hint" });
+    hint.hidden = status === "InOperation";
+    hint.textContent = `Visit is ${label}. Discharge orders can only be released while the visit is In Operation; set it on the Vessel Visits panel first.`;
+    root.appendChild(hint);
+    const field = new El("span", { "data-field": "visit-status" });
+    field.textContent = label;
+    const facts = new El("section", { "data-live-facts": "" }, [field]);
+    if (titleStale) {
+        root.querySelectorAll("[data-dc-action]").forEach((button) => {
+            button.setAttribute("title", "Visit is Arrived. Stale tooltip.");
+        });
+    }
+    const pageshow = [];
+    const observed = { observer: null };
+    class FakeMutationObserver {
+        constructor(fn) { this.fn = fn; observed.observer = this; }
+        observe(target, options) { this.target = target; this.options = options; }
+        fire() { this.fn(); }
+    }
+    const document = {
+        cookie: "",
+        querySelector(selector) {
+            if (selector === '[data-live-facts] [data-field="visit-status"]') return field;
+            return root.querySelector(selector);
+        },
+    };
+    const win = { addEventListener(type, fn) { if (type === "pageshow") pageshow.push(fn); } };
+    return { root, field, hint, document, win, pageshow, observed, FakeMutationObserver };
+}
+
+function attach(page, fetchImpl) {
+    return dc.createControls(page.root, deps(fetchImpl || (async () => jsonResponse(200, {})), {
+        document: page.document,
+        window: page.win,
+        MutationObserver: page.FakeMutationObserver,
+    }));
+}
+
 /* ---------- G18: release buttons are off unless the visit is In Operation ---------- */
 
 test("G18: an Arrived visit keeps both release buttons disabled with a tooltip, also after setBusy(false)", async () => {
@@ -301,10 +342,15 @@ test("G18: every status except In Operation disables the buttons", () => {
 
 test("G18: an In Operation visit enables the buttons and restores the normal tooltips", () => {
     const root = bar({ status: "InOperation" });
-    const controls = dc.createControls(root, deps(async () => jsonResponse(200, {})));
     const [all, next] = root.querySelectorAll("[data-dc-action]");
+    // m-1: start from a stale title so a missing restore (title left untouched or cleared) is caught
+    all.setAttribute("title", "Visit is Arrived. Stale tooltip.");
+    next.setAttribute("title", "Visit is Arrived. Stale tooltip.");
+    const controls = dc.createControls(root, deps(async () => jsonResponse(200, {})));
     assert.equal(controls.isReleasable(), true);
     assert.equal(all.disabled, false);
+    assert.equal(all.getAttribute("title"), all.getAttribute("data-dc-title"));
+    assert.equal(next.getAttribute("title"), next.getAttribute("data-dc-title"));
     assert.equal(all.getAttribute("title"), "Release all tip");
     assert.equal(next.getAttribute("title"), "Release next tip");
     assert.equal(all.getAttribute("aria-disabled"), "false");
@@ -334,6 +380,82 @@ test("G18: statusLabel splits CamelCase backend statuses", () => {
     assert.equal(dc.statusLabel("InOperation"), "In Operation");
     assert.equal(dc.statusLabel("Arrived"), "Arrived");
     assert.equal(dc.statusLabel(null), "");
+});
+
+
+test("S-1: a live status flip from Arrived to In Operation re-enables the buttons, and the reverse", () => {
+    const page = factsPage({ status: "Arrived", label: "Arrived" });
+    const controls = attach(page);
+    const [all, next] = page.root.querySelectorAll("[data-dc-action]");
+    assert.equal(all.disabled, true);
+    assert.equal(page.hint.hidden, false);
+    page.field.textContent = "In Operation";
+    assert.equal(controls.syncFromFacts(), true);
+    assert.equal(controls.isReleasable(), true);
+    assert.equal(all.disabled, false);
+    assert.equal(next.disabled, false);
+    assert.equal(all.getAttribute("title"), all.getAttribute("data-dc-title"));
+    assert.equal(next.getAttribute("title"), next.getAttribute("data-dc-title"));
+    assert.equal(page.root.getAttribute("data-dc-visit-status"), "InOperation");
+    assert.equal(page.root.getAttribute("data-dc-visit-status-label"), "In Operation");
+    assert.equal(page.hint.hidden, true);
+
+    page.field.textContent = "Arrived";
+    assert.equal(controls.syncFromFacts(), true);
+    assert.equal(controls.isReleasable(), false);
+    assert.equal(all.disabled, true);
+    assert.equal(next.disabled, true);
+    assert.match(all.getAttribute("title"), /^Visit is Arrived\. Discharge orders can only be released while the visit is In Operation/);
+    assert.equal(page.hint.hidden, false);
+    assert.match(page.hint.textContent, /^Visit is Arrived\./);
+    assert.equal(page.root.getAttribute("data-dc-visit-status"), "Arrived");
+});
+
+test("S-1: MutationObserver on the facts-line status re-enables the buttons", () => {
+    const page = factsPage({ status: "Arrived", label: "Arrived" });
+    const controls = attach(page);
+    assert.ok(page.observed.observer);
+    assert.equal(page.observed.observer.target, page.field);
+    assert.equal(controls.isReleasable(), false);
+    page.field.textContent = "In Operation";
+    page.observed.observer.fire();
+    assert.equal(controls.isReleasable(), true);
+    page.root.querySelectorAll("[data-dc-action]").forEach((button) => assert.equal(button.disabled, false));
+});
+
+test("S-1: pageshow from bfcache re-reads the facts line", () => {
+    const page = factsPage({ status: "Arrived", label: "Arrived" });
+    const controls = attach(page);
+    assert.equal(page.pageshow.length, 1);
+    page.field.textContent = "In Operation";
+    page.pageshow[0]({ persisted: false });
+    assert.equal(controls.isReleasable(), false);
+    page.pageshow[0]({ persisted: true });
+    assert.equal(controls.isReleasable(), true);
+    page.root.querySelectorAll("[data-dc-action]").forEach((button) => {
+        assert.equal(button.disabled, false);
+        assert.equal(button.getAttribute("title"), button.getAttribute("data-dc-title"));
+    });
+});
+
+test("S-1: after a 409, a later facts-line flip back to In Operation re-enables the buttons", async () => {
+    const page = factsPage({ status: "InOperation", label: "In Operation" });
+    const controls = attach(page, async () => jsonResponse(409, {
+        released_count: 0, order_ids: [], reason: "visit_not_in_operation", visit_status: "Arrived", detail: "Not yet.", remaining_planned: 10,
+    }));
+    await controls.run("release-all");
+    assert.equal(controls.isReleasable(), false);
+    page.field.textContent = "In Operation";
+    controls.syncFromFacts();
+    assert.equal(controls.isReleasable(), true);
+    page.root.querySelectorAll("[data-dc-action]").forEach((button) => assert.equal(button.disabled, false));
+});
+
+test("S-1: statusFromLabel maps the facts-line display back to the stored status", () => {
+    assert.equal(dc.statusFromLabel("In Operation"), "InOperation");
+    assert.equal(dc.statusFromLabel("  Arrived  "), "Arrived");
+    assert.equal(dc.statusFromLabel("Created"), "Created");
+    assert.equal(dc.statusFromLabel(""), "");
 });
 
 test("controller blocks double clicks while a request is in flight", async () => {
