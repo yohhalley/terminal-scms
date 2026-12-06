@@ -522,6 +522,33 @@ class LiveEquipmentWordingTests(HandoffTestBase):
         self.assertNotIn("QC01-L1.01", action["summary"])
         self.assertNotIn("to hand over", action["summary"])
 
+    def test_loaded_travel_stops_once_the_outgoing_handoff_exists(self):
+        """QA m-1: the G2 loaded line applies only before the yard hand-off exists."""
+        qc_cmd, tt, tt_cmd = self.run_h1()
+        self.transfer_h1(qc_cmd, tt_cmd)
+        loaded = self.action(tt.name)
+        self.assertEqual(loaded["tag"], "Driving")
+        self.assertEqual(
+            loaded["summary"],
+            f"Driving to BLOCK01-TL.01 with {CONTAINER}",
+        )
+
+        dispatch_next_operation(self.order.pk)
+        h2_cmd = self.command_for(tt, "assign_handoff")
+        rtg_cmd = self.command_for(self.rtg)
+        self.result(rtg_cmd, "acknowledged", 20_000)
+        self.result(rtg_cmd, "started", 20_000)
+        self.result(tt_cmd, "arrived_at_destination", 80_000)
+        self.result(h2_cmd, "handoff_completed", 95_000)
+        self.result(rtg_cmd, "handoff_completed", 95_000)
+        after = self.action(tt.name)
+        self.assertEqual(after["tag"], "Hand-off")
+        self.assertEqual(
+            after["summary"],
+            f"Receiving {CONTAINER} from QC01 at QC01-L1.01",
+        )
+        self.assertNotIn("BLOCK01-TL.01", after["summary"])
+
     def test_qc_waiting_for_truck_at_quay_transfer_point(self):
         dispatch_next_operation(self.order.pk)
         tt_name = self.chosen_tt().name
