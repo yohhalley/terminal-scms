@@ -75,22 +75,31 @@ def hint_on_waiting():
     return bool(getattr(settings, "STALLED_LEG_HINT_ON_WAITING", False))
 
 
-def progress_receipts(command):
-    """The accepted receipts of ``command`` (prefetched, never queried here)."""
-    return [
+def progress_receipts(command, session=None):
+    """The accepted receipts of ``command`` (prefetched, never queried here).
+
+    When ``session`` is given, only receipts of that session count, so a
+    leftover receipt from an earlier run cannot move last progress.
+    """
+    receipts = [
         receipt for receipt in command.result_receipts.all()
         if receipt.status in PROGRESS_RECEIPT_STATUSES
     ]
+    if session is not None:
+        receipts = [r for r in receipts if r.simulation_session_id == session.pk]
+    return receipts
 
 
 def last_progress(command, session, receipts=None):
     """``(since_sim_ms, since_wall)`` for the live ``command``, or ``(None, None)``.
 
     ``since_sim_ms``, on the ``Sim/TimeMs`` clock: the greatest ``sim_time_ms``
-    of an accepted receipt, else the issue time rebuilt from the command's
-    sim-time expiry (``expires_at_sim_ms`` minus the TTL OES used), else
-    ``None`` (no hint: the leg cannot be placed on the sim clock). ``session`` is
-    the CHE's simulation session (already loaded; nothing is queried here).
+    of an accepted receipt of this ``session``, else the issue time rebuilt
+    from the command's sim-time expiry (``expires_at_sim_ms`` minus the TTL
+    OES used), else ``None`` (no hint: the leg cannot be placed on the sim
+    clock). ``session`` is the CHE's simulation session (already loaded;
+    receipts are filtered to ``simulation_session_id == session.pk``, nothing
+    is queried here).
 
     ``since_wall`` is only for the printed "Last progress" clock: the wall time
     that receipt arrived, else the command was created. It never feeds the
@@ -98,7 +107,7 @@ def last_progress(command, session, receipts=None):
     """
     from execution.services.dispatch import command_ttl_seconds
 
-    receipts = progress_receipts(command) if receipts is None else receipts
+    receipts = progress_receipts(command, session) if receipts is None else receipts
     timed = [r for r in receipts if r.sim_time_ms is not None]
     if timed:
         latest = max(timed, key=lambda r: (r.sim_time_ms, r.received_at))
@@ -108,66 +117,6 @@ def last_progress(command, session, receipts=None):
     since = int(command.expires_at_sim_ms) - command_ttl_seconds(session) * 1000
     wall = max((r.received_at for r in receipts), default=None) or command.created_at
     return since, wall
-
-
-def resolve_current_sim_ms(last_sim_time_ms, receipts_max):
-    """The current sim clock: the session clock, or the latest receipt if it is ahead.
-
-    Production raises ``SimulationSession.last_sim_time_ms`` in the MQTT wrapper
-    (``_advance_sim_clock``). Direct applies (the test ``result()`` helper) store
-    ``Sim/TimeMs`` on the receipt and leave the session clock behind. The hint
-    must still see the gap, so "now" is the greater of the two. A paused sim
-    freezes both, so it does not trip later by wall time.
-    """
-    clock = 0 if last_sim_time_ms is None else int(last_sim_time_ms)
-    if receipts_max is None:
-        return clock
-    return max(clock, int(receipts_max))
-
-
-def current_sim_ms(session):
-    """Current ``Sim/TimeMs`` for ``session``, cached on the instance for this read."""
-    cached = getattr(session, "_stalled_leg_now_ms", None)
-    if cached is not None:
-        return cached
-    from django.db.models import Max
-    from execution.models import CommandResultReceipt
-
-    latest = CommandResultReceipt.objects.filter(
-        simulation_session_id=session.pk,
-        sim_time_ms__isnull=False,
-    ).aggregate(v=Max("sim_time_ms"))["v"]
-    now = resolve_current_sim_ms(session.last_sim_time_ms, latest)
-    session._stalled_leg_now_ms = now
-    return now
-
-
-def stamp_current_sim_ms(items):
-    """Cache ``current_sim_ms`` on every session represented in ``items``.
-
-    Walks already-prefetched receipts so the live snapshot and the console
-    do not each issue a query per CHE. Different ``select_related`` session
-    instances of the same row all get the same value.
-    """
-    latest = {}
-    sessions = []
-    for item in items:
-        session = item.simulation_session
-        if session is None:
-            continue
-        sessions.append(session)
-        latest[session.pk] = resolve_current_sim_ms(
-            session.last_sim_time_ms, latest.get(session.pk),
-        )
-        for assignment in item.assignments.all():
-            for command in assignment.commands.all():
-                for receipt in command.result_receipts.all():
-                    if receipt.sim_time_ms is not None:
-                        latest[session.pk] = resolve_current_sim_ms(
-                            latest[session.pk], receipt.sim_time_ms,
-                        )
-    for session in sessions:
-        session._stalled_leg_now_ms = latest[session.pk]
 
 
 def elapsed_ms(now_sim_ms, since_sim_ms):

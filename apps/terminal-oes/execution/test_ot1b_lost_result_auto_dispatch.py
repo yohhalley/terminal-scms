@@ -82,6 +82,12 @@ class OT1bBase(AutoDispatchTestBase):
         self.session.contract_version = "tcl-002.5"
         self.session.save(update_fields=["contract_version"])
 
+    def result(self, command, event, sim_ms, **extra):
+        """Like process_sparkplug_message: raise the session clock, then apply (:575 then :577/:609)."""
+        from execution.services.sparkplug_runtime import _advance_sim_clock
+        _advance_sim_clock(self.session, {"Sim/TimeMs": sim_ms})
+        return super().result(command, event, sim_ms, **extra)
+
     skip_metrics = auto_tests.AutoDispatchSkipInteractionTests.skip_metrics
     apply_counted = auto_tests.AutoDispatchSkipInteractionTests.apply_counted
     handoff_at = auto_tests.AutoDispatchSkipInteractionTests.handoff_at

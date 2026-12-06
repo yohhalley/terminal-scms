@@ -119,12 +119,6 @@ class StalledLegUnitTests(SimpleTestCase):
         self.assertEqual(stalled_leg.elapsed_text(180), "3 min")
         self.assertEqual(stalled_leg.elapsed_text(45), "45 s")
 
-    def test_current_sim_ms_is_the_greater_of_the_session_clock_and_receipts(self):
-        self.assertEqual(stalled_leg.resolve_current_sim_ms(0, 1_250_000), 1_250_000)
-        self.assertEqual(stalled_leg.resolve_current_sim_ms(200_000, 150_000), 200_000)
-        self.assertEqual(stalled_leg.resolve_current_sim_ms(100_000, None), 100_000)
-        self.assertEqual(stalled_leg.resolve_current_sim_ms(None, None), 0)
-
     def test_action_verbs_are_the_pol2_verbs_in_lower_case(self):
         self.assertEqual(stalled_leg.action_verb("Discharging", None), "discharging")
         self.assertEqual(stalled_leg.action_verb("Driving", "receiver"), "driving")
@@ -478,26 +472,57 @@ class StalledLegHintTests(StalledLegBase):
             stalled_leg.NO_RESULT_OFF,
         )
 
-    def test_the_hint_sees_other_results_when_the_session_clock_lags(self):
-        """Direct apply stores Sim/TimeMs on the receipt, not last_sim_time_ms.
+    def test_an_old_session_receipt_does_not_hint_a_healthy_new_session(self):
+        """Stop/start without a wipe must not show a false hint (QA S-1)."""
+        from .models import DispatchAssignment
+        from .test_handoffs import START_EPOCH_MS
 
-        The hint still uses the greatest stored Sim/TimeMs, so a test (and any
-        apply path that skips the MQTT wrapper) still sees the gap.
-        """
-        self.start_qc()
-        self.assertEqual(
-            SimulationSession.objects.get(pk=self.session.pk).last_sim_time_ms, 0,
+        old = self.session
+        dispatch_next_operation(self.order.pk)
+        self.result(self.command_for(self.qc), "acknowledged", 3_600_000)
+        SimulationSession.objects.filter(pk=old.pk).update(
+            last_sim_time_ms=3_600_000,
+            actual_state=SimulationSession.STOPPED,
+            node_connected=False,
         )
-        self.assertFalse(self.action("QC01")["no_result"])  # latest receipt is 150 s
-        self.result(self.command_for(self.chosen_tt()), "arrived_at_source", THREE_MINUTES_MS)
-        self.assertEqual(
-            SimulationSession.objects.get(pk=self.session.pk).last_sim_time_ms, 0,
+        new = SimulationSession.objects.create(
+            site=self.site, configuration_revision=1, configuration_checksum="a" * 64,
+            sparkplug_group_id="ENTERPRISE_A", sparkplug_node_id="SCMS_ENTERPRISE_A_SITE_A",
+            actual_state=SimulationSession.RUNNING, node_connected=True,
+            seed=4242, start_epoch_ms=START_EPOCH_MS,
         )
+        EquipmentState.objects.filter(site=self.site).update(simulation_session=new)
+        DispatchAssignment.objects.filter(operation__order=self.order).update(
+            status=DispatchAssignment.CANCELLED,
+        )
+        EquipmentState.objects.filter(site=self.site).update(
+            is_dispatched=False, is_available=True,
+        )
+        self.session = new
+        order2 = self.release(42)
+        dispatch_next_operation(order2.pk)
+        qc2 = self.command_for(self.qc)
+        self.result(qc2, "acknowledged", 1_000)
+        self.result(qc2, "started", 2_000)
+        SimulationSession.objects.filter(pk=new.pk).update(last_sim_time_ms=2_000)
         crane = self.action("QC01")
-        self.assertTrue(crane["no_result"])
-        self.assertEqual(crane["no_result_for_sim_s"], 180)
-        self.assertEqual(crane["no_result_since_sim_ms"], 0)
-        self.assertFalse(self.action(self.chosen_tt().name)["no_result"])
+        self.assertFalse(crane["no_result"])
+        self.assertFalse(self.auto()["no_result"])
+        self.assertEqual(self.auto()["no_result_equipment"], [])
+
+    def test_a_closed_command_is_not_hinted(self):
+        """The closed-command guard: complete/failed/cancelled never hint."""
+        self.start_qc()
+        self.set_sim(THREE_MINUTES_MS)
+        self.assertTrue(self.action("QC01")["no_result"])
+        EquipmentCommand.objects.filter(pk=self.command_for(self.qc).pk).update(
+            status=EquipmentCommand.COMPLETE,
+        )
+        self.assertFalse(self.action("QC01")["no_result"])
+        self.assertFalse(self.auto()["no_result"])
+        # The assignment is still live and the CHE is still dispatched; only
+        # the closed-command guard is what suppresses the hint.
+        self.assertTrue(EquipmentState.objects.get(pk=self.qc.pk).is_dispatched)
 
     def test_the_hint_is_read_only(self):
         qc_cmd = self.start_qc()
