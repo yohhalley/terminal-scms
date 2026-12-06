@@ -25,8 +25,8 @@ What is pinned here:
    order stays ``in_progress``, QC01 stays dispatched, box 2 is never
    dispatched, and the auto-dispatch status says ``running`` with no
    ``waiting_reason``.
-2. ``OT1bOperatorHintTests.test_hint_names_the_crane_with_no_result``
-   (``expectedFailure``): the feature. After a long gap with no result from
+2. ``OT1bOperatorHintTests.test_hint_names_the_crane_with_no_result``:
+   the feature. After a long gap with no result from
    QC01 while its leg is dispatched, an operator-visible OES payload (the
    live equipment snapshot ``/equipment/live.json`` or the auto-dispatch
    status ``/equipment/auto-dispatch.json``) carries a hint that contains
@@ -242,9 +242,8 @@ class OT1bTodayTests(OT1bBase):
 class OT1bOperatorHintTests(OT1bBase):
     """The OT-1 (b) feature: a read-only operator hint (standup 6 Dec, Archer)."""
 
-    @unittest.expectedFailure
     def test_hint_names_the_crane_with_no_result(self):
-        """Expected to fail on 8e24cdf: no OES payload says "no result" for QC01."""
+        """After the gap, an operator-visible payload says "no result" and names QC01."""
         _, tt1, _ = self.lose_qc_results_after_skip("W1")
         self.finish_box1_in_yard(tt1)
         qc_entry, status = self.operator_reads()

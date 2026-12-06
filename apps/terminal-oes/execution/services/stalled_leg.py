@@ -110,6 +110,66 @@ def last_progress(command, session, receipts=None):
     return since, wall
 
 
+def resolve_current_sim_ms(last_sim_time_ms, receipts_max):
+    """The current sim clock: the session clock, or the latest receipt if it is ahead.
+
+    Production raises ``SimulationSession.last_sim_time_ms`` in the MQTT wrapper
+    (``_advance_sim_clock``). Direct applies (the test ``result()`` helper) store
+    ``Sim/TimeMs`` on the receipt and leave the session clock behind. The hint
+    must still see the gap, so "now" is the greater of the two. A paused sim
+    freezes both, so it does not trip later by wall time.
+    """
+    clock = 0 if last_sim_time_ms is None else int(last_sim_time_ms)
+    if receipts_max is None:
+        return clock
+    return max(clock, int(receipts_max))
+
+
+def current_sim_ms(session):
+    """Current ``Sim/TimeMs`` for ``session``, cached on the instance for this read."""
+    cached = getattr(session, "_stalled_leg_now_ms", None)
+    if cached is not None:
+        return cached
+    from django.db.models import Max
+    from execution.models import CommandResultReceipt
+
+    latest = CommandResultReceipt.objects.filter(
+        simulation_session_id=session.pk,
+        sim_time_ms__isnull=False,
+    ).aggregate(v=Max("sim_time_ms"))["v"]
+    now = resolve_current_sim_ms(session.last_sim_time_ms, latest)
+    session._stalled_leg_now_ms = now
+    return now
+
+
+def stamp_current_sim_ms(items):
+    """Cache ``current_sim_ms`` on every session represented in ``items``.
+
+    Walks already-prefetched receipts so the live snapshot and the console
+    do not each issue a query per CHE. Different ``select_related`` session
+    instances of the same row all get the same value.
+    """
+    latest = {}
+    sessions = []
+    for item in items:
+        session = item.simulation_session
+        if session is None:
+            continue
+        sessions.append(session)
+        latest[session.pk] = resolve_current_sim_ms(
+            session.last_sim_time_ms, latest.get(session.pk),
+        )
+        for assignment in item.assignments.all():
+            for command in assignment.commands.all():
+                for receipt in command.result_receipts.all():
+                    if receipt.sim_time_ms is not None:
+                        latest[session.pk] = resolve_current_sim_ms(
+                            latest[session.pk], receipt.sim_time_ms,
+                        )
+    for session in sessions:
+        session._stalled_leg_now_ms = latest[session.pk]
+
+
 def elapsed_ms(now_sim_ms, since_sim_ms):
     """Sim milliseconds since last progress; never negative; ``None`` if unknown."""
     if now_sim_ms is None or since_sim_ms is None:

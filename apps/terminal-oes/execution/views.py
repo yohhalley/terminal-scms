@@ -48,6 +48,7 @@ from .services.dispatch import (
     live_leg_session_running,
     order_has_live_leg,
 )
+from .services import stalled_leg
 from .services.live_equipment import (
     action_details_for,
     action_summary_for,
@@ -108,6 +109,7 @@ def equipment_console(request):
 
     stale_before = timezone.now() - timedelta(seconds=settings.EQUIPMENT_STALE_SECONDS)
     equipment = list(equipment_queryset)
+    stalled_leg.stamp_current_sim_ms(equipment)
     for item in equipment:
         item.current_action = current_action_for(item)
         item.action_summary = action_summary_for(item.current_action)

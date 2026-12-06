@@ -109,7 +109,8 @@ def build_live_equipment_payload(site_id=None, *, now=None):
     """
     now = now or timezone.now()
     stale_before = now - timedelta(seconds=settings.EQUIPMENT_STALE_SECONDS)
-    queryset = prefetched_equipment_queryset(site_id)
+    queryset = list(prefetched_equipment_queryset(site_id))
+    stalled_leg.stamp_current_sim_ms(queryset)
     equipment = [
         _serialize_equipment(item, now=now, stale_before=stale_before)
         for item in queryset
@@ -181,9 +182,10 @@ def stalled_legs_for_site(site_id):
     the inspector and the auto-run status can never disagree. Returns
     ``[{"code", "no_result_summary", "no_result_detail"}, ...]`` by CHE name.
     """
-    queryset = prefetched_equipment_queryset(site_id).filter(
+    queryset = list(prefetched_equipment_queryset(site_id).filter(
         assignments__status__in=ACTIVE_ASSIGNMENT_STATES,
-    ).distinct()
+    ).distinct())
+    stalled_leg.stamp_current_sim_ms(queryset)
     rows = []
     for item in queryset:
         action = current_action_for(item)
@@ -493,10 +495,11 @@ def _parked_for_dispatch(command, operation):
 def _no_result_for(item, assignment, command, *, kind, tag, role, container, waiting):
     """OT-1 (b): the additive "No result" fields for one CHE, else ``None``.
 
-    Read only. The clock is the simulator's (``Sim/TimeMs``): ``last_sim_time_ms``
-    of the CHE's active session against the last accepted result on the live
-    command, so a paused or stopped sim never trips it and wall time is never
-    mixed in. See ``services.stalled_leg``.
+    Read only. The clock is the simulator's (``Sim/TimeMs``): the greater of
+    the session's ``last_sim_time_ms`` and the latest stored receipt on that
+    session, against the last accepted result on the live command, so a paused
+    or stopped sim never trips it and wall time is never mixed in. See
+    ``services.stalled_leg``.
     """
     session = item.simulation_session
     if command is None or session is None or not session.is_active:
@@ -504,7 +507,7 @@ def _no_result_for(item, assignment, command, *, kind, tag, role, container, wai
     if command.status in _CLOSED_COMMAND_STATUSES:
         return None
     since_sim_ms, since_wall = stalled_leg.last_progress(command, session)
-    elapsed = stalled_leg.elapsed_ms(session.last_sim_time_ms, since_sim_ms)
+    elapsed = stalled_leg.elapsed_ms(stalled_leg.current_sim_ms(session), since_sim_ms)
     if not stalled_leg.is_overdue(kind, elapsed, waiting=waiting):
         return None
     return stalled_leg.no_result_fields(

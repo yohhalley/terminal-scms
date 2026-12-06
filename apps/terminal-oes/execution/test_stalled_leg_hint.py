@@ -119,6 +119,12 @@ class StalledLegUnitTests(SimpleTestCase):
         self.assertEqual(stalled_leg.elapsed_text(180), "3 min")
         self.assertEqual(stalled_leg.elapsed_text(45), "45 s")
 
+    def test_current_sim_ms_is_the_greater_of_the_session_clock_and_receipts(self):
+        self.assertEqual(stalled_leg.resolve_current_sim_ms(0, 1_250_000), 1_250_000)
+        self.assertEqual(stalled_leg.resolve_current_sim_ms(200_000, 150_000), 200_000)
+        self.assertEqual(stalled_leg.resolve_current_sim_ms(100_000, None), 100_000)
+        self.assertEqual(stalled_leg.resolve_current_sim_ms(None, None), 0)
+
     def test_action_verbs_are_the_pol2_verbs_in_lower_case(self):
         self.assertEqual(stalled_leg.action_verb("Discharging", None), "discharging")
         self.assertEqual(stalled_leg.action_verb("Driving", "receiver"), "driving")
@@ -388,7 +394,11 @@ class StalledLegHintTests(StalledLegBase):
 
     # --- settings ---------------------------------------------------------
     def test_the_setting_moves_n(self):
-        self.start_qc()
+        # QC only: start_qc also starts the TT at 150 s, which would pin "now"
+        # at 150 s when the session clock is set below that.
+        dispatch_next_operation(self.order.pk)
+        self.result(self.command_for(self.qc), "acknowledged", 0)
+        self.result(self.command_for(self.qc), "started", 0)
         self.set_sim(60_000)
         self.assertFalse(self.action("QC01")["no_result"])
         with override_settings(STALLED_LEG_HINT_SECONDS=60):
@@ -430,6 +440,64 @@ class StalledLegHintTests(StalledLegBase):
         idle = self.action("RTG01")
         self.assertEqual(idle["status"], "idle")
         self.assertFalse(idle["no_result"])
+
+    def test_no_result_keys_and_values_are_exact_in_a_stalled_case(self):
+        """The exact set of no_result* keys, and their values on one overdue QC."""
+        self.start_qc()
+        self.set_sim(THREE_MINUTES_MS)
+        started = CommandResultReceipt.objects.get(
+            command=self.command_for(self.qc), event="started",
+        )
+        clock = stalled_leg.clock_label(started.received_at)
+        since = (
+            started.received_at.astimezone(dt_timezone.utc)
+            .isoformat(timespec="microseconds")
+            .replace("+00:00", "Z")
+        )
+        qc = self.action("QC01")
+        no_result = {key: qc[key] for key in qc if key.startswith("no_result")}
+        self.assertEqual(set(no_result), NEW_ACTION_KEYS)
+        self.assertEqual(
+            no_result,
+            {
+                "no_result": True,
+                "no_result_badge": "No result",
+                "no_result_summary": f"No result since {clock}",
+                "no_result_detail": (
+                    f"QC01: no result for 3 min on {CONTAINER} (order #41), "
+                    f"discharging. Last progress {clock}."
+                ),
+                "no_result_for_sim_s": 180,
+                "no_result_since_sim_ms": 0,
+                "no_result_since": since,
+            },
+        )
+        idle = self.action("RTG01")
+        self.assertEqual(
+            {key: idle[key] for key in idle if key.startswith("no_result")},
+            stalled_leg.NO_RESULT_OFF,
+        )
+
+    def test_the_hint_sees_other_results_when_the_session_clock_lags(self):
+        """Direct apply stores Sim/TimeMs on the receipt, not last_sim_time_ms.
+
+        The hint still uses the greatest stored Sim/TimeMs, so a test (and any
+        apply path that skips the MQTT wrapper) still sees the gap.
+        """
+        self.start_qc()
+        self.assertEqual(
+            SimulationSession.objects.get(pk=self.session.pk).last_sim_time_ms, 0,
+        )
+        self.assertFalse(self.action("QC01")["no_result"])  # latest receipt is 150 s
+        self.result(self.command_for(self.chosen_tt()), "arrived_at_source", THREE_MINUTES_MS)
+        self.assertEqual(
+            SimulationSession.objects.get(pk=self.session.pk).last_sim_time_ms, 0,
+        )
+        crane = self.action("QC01")
+        self.assertTrue(crane["no_result"])
+        self.assertEqual(crane["no_result_for_sim_s"], 180)
+        self.assertEqual(crane["no_result_since_sim_ms"], 0)
+        self.assertFalse(self.action(self.chosen_tt().name)["no_result"])
 
     def test_the_hint_is_read_only(self):
         qc_cmd = self.start_qc()
