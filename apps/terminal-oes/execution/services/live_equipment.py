@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from datetime import timezone as datetime_timezone
 
 from django.conf import settings
-from django.db.models import Prefetch
+from django.db.models import F, Prefetch
 from django.utils import timezone
 
 from execution.models import (
@@ -22,6 +22,7 @@ from execution.models import (
     DispatchAssignment,
     EquipmentCommand,
     EquipmentState,
+    ExecutionOperation,
     Handoff,
 )
 from execution.services.dispatch import (
@@ -29,6 +30,7 @@ from execution.services.dispatch import (
     QC_EQUIPMENT_TYPE_CODES,
     transfer_position_code,
 )
+from execution.services import stalled_leg
 from execution.terminal_time import format_terminal_time
 
 ACTIVE_ASSIGNMENT_STATES = frozenset({
@@ -122,9 +124,17 @@ def build_live_equipment_payload(site_id=None, *, now=None):
 
 def prefetched_equipment_queryset(site_id=None):
     """CHE queryset with assignment/handoff prefetches for live.json and the console."""
+    # Accepted receipts of the CHE's current session only (QA m-2).
+    # _is_waiting reads the wait events; the OT-1 (b) hint takes the latest
+    # accepted one (stalled_leg.last_progress also filters in Python).
     receipts = CommandResultReceipt.objects.filter(
-        event__in=WAIT_RECEIPT_EVENTS,
         status__in=ACCEPTED_RECEIPT_STATES,
+        simulation_session_id=F(
+            "command__assignment__equipment__simulation_session_id"
+        ),
+    ).only(
+        "command_id", "event", "status", "sim_time_ms", "received_at",
+        "simulation_session_id",
     )
     assignment_qs = DispatchAssignment.objects.select_related(
         "operation__order",
@@ -169,6 +179,28 @@ def prefetched_equipment_queryset(site_id=None):
     if site_id is not None:
         queryset = queryset.filter(site_id=site_id)
     return queryset
+
+
+def stalled_legs_for_site(site_id):
+    """OT-1 (b): the CHEs of one Site whose dispatched leg has no result for N s.
+
+    Read only; the same ``current_action_for`` the console polls, so the list,
+    the inspector and the auto-run status can never disagree. Returns
+    ``[{"code", "no_result_summary", "no_result_detail"}, ...]`` by CHE name.
+    """
+    queryset = prefetched_equipment_queryset(site_id).filter(
+        assignments__status__in=ACTIVE_ASSIGNMENT_STATES,
+    ).distinct()
+    rows = []
+    for item in queryset:
+        action = current_action_for(item)
+        if action["no_result"]:
+            rows.append({
+                "code": item.name,
+                "no_result_summary": action["no_result_summary"],
+                "no_result_detail": action["no_result_detail"],
+            })
+    return sorted(rows, key=lambda row: row["code"])
 
 
 def _serialize_equipment(item, *, now, stale_before):
@@ -417,6 +449,10 @@ def _active_action(item, assignment):
         partner=partner,
         role=role,
     )
+    no_result = _no_result_for(
+        item, assignment, command, kind=kind, tag=tag, role=role, container=container,
+        waiting=waiting or _parked_for_dispatch(command, operation, item.simulation_session),
+    )
     return _action_fields(
         status=assignment.status,
         summary=summary,
@@ -431,6 +467,59 @@ def _active_action(item, assignment):
         command_type=command_type,
         command_status=command.status if command else None,
         idle_since=None,
+        no_result=no_result,
+    )
+
+
+_CLOSED_COMMAND_STATUSES = frozenset({
+    EquipmentCommand.COMPLETE, EquipmentCommand.FAILED, EquipmentCommand.CANCELLED,
+})
+
+
+def _parked_for_dispatch(command, operation, session=None):
+    """A machine that reported ``arrived_at_destination`` and waits for OES.
+
+    A TT that has delivered at the block lane before the next leg (the RTG
+    pick) is dispatched is waiting for a dispatch, not for a result of its
+    own: that gap is by design (manual stepping, or an RTG still busy). It
+    counts as a Waiting line for the hint.
+    """
+    if command is None:
+        return False
+    receipts = stalled_leg.progress_receipts(command, session)
+    timed = [r for r in receipts if r.sim_time_ms is not None]
+    if not timed:
+        return False
+    latest = max(timed, key=lambda r: (r.sim_time_ms, r.received_at))
+    if latest.event != "arrived_at_destination":
+        return False
+    return any(
+        row.sequence > operation.sequence and row.status == ExecutionOperation.PLANNED
+        for row in operation.order.operations.all()
+    )
+
+
+def _no_result_for(item, assignment, command, *, kind, tag, role, container, waiting):
+    """OT-1 (b): the additive "No result" fields for one CHE, else ``None``.
+
+    Read only. The clock is the simulator's (``Sim/TimeMs``): the session's
+    ``last_sim_time_ms`` against the last accepted result on the live command
+    that belongs to this session, so a paused or stopped sim never trips it
+    and wall time is never mixed in. See ``services.stalled_leg``.
+    """
+    session = item.simulation_session
+    if command is None or session is None or not session.is_active:
+        return None
+    if command.status in _CLOSED_COMMAND_STATUSES:
+        return None
+    since_sim_ms, since_wall = stalled_leg.last_progress(command, session)
+    elapsed = stalled_leg.elapsed_ms(session.last_sim_time_ms, since_sim_ms)
+    if not stalled_leg.is_overdue(kind, elapsed, waiting=waiting):
+        return None
+    return stalled_leg.no_result_fields(
+        machine=item.name, tag=tag, role=role,
+        order_id=assignment.operation.order.tos_order_id, container=container,
+        elapsed=elapsed, since_sim_ms=since_sim_ms, since_wall=since_wall,
     )
 
 
@@ -634,6 +723,7 @@ def _action_fields(
     command_type=None,
     command_status=None,
     idle_since=None,
+    no_result=None,
 ):
     return {
         "status": status,
@@ -649,6 +739,8 @@ def _action_fields(
         "command_type": command_type,
         "command_status": command_status,
         "idle_since": idle_since,
+        # OT-1 (b): additive, always present (all null / false when not overdue).
+        **(no_result or stalled_leg.NO_RESULT_OFF),
     }
 
 
