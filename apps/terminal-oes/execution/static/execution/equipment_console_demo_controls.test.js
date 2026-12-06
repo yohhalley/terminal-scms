@@ -488,6 +488,50 @@ test("G19: before the first status answer the button stays off, old payloads wit
     assert.equal(dc.stepBlockedReason({ state: "off" }), "");
 });
 
+test("auto-dispatch on greys out Dispatch next step but never the Stop button", async () => {
+    const root = barWithTip();
+    const { controls } = controllerWith(root, async () => jsonResponse(200, status({
+        state: "running", auto_dispatch_enabled: true, simulation_running: true, remaining_orders: 3,
+    })));
+    controls.start();
+    await flush();
+    const next = nextButtonOf(root);
+    const toggle = root.querySelector('[data-dc-action="toggle"]');
+    assert.equal(next.disabled, true);
+    assert.match(next.getAttribute("title"), /^Auto-dispatch is on and dispatches the next step by itself\. Stop auto-dispatch/);
+    assert.equal(toggle.disabled, false);
+    assert.equal(toggle.textContent, "Stop auto-dispatch");
+    assert.equal(await controls.dispatchNext(), null);
+    controls.stop();
+});
+
+test("auto-dispatch waiting for the simulator is still amber 'Waiting', never 'Running', and the step button stays off", async () => {
+    const root = barWithTip();
+    const { controls } = controllerWith(root, async () => jsonResponse(200, status({
+        state: "waiting", auto_dispatch_enabled: true, waiting_reason: "no_simulation", simulation_running: false, remaining_orders: 2,
+    })));
+    controls.start();
+    await flush();
+    assert.equal(role(root, "state").textContent, "Auto-dispatch: Waiting");
+    assert.equal(role(root, "state").getAttribute("data-dc-tone"), "waiting");
+    assert.equal(nextButtonOf(root).disabled, true);
+    controls.stop();
+});
+
+test("turning auto-dispatch off re-enables Dispatch next step when a simulator runs", async () => {
+    const root = barWithTip();
+    const { controls } = controllerWith(root, async (url, init) => {
+        if (init.method === "POST") return jsonResponse(200, status({ simulation_running: true }));
+        return jsonResponse(200, status({ state: "running", auto_dispatch_enabled: true, simulation_running: true, remaining_orders: 1 }));
+    });
+    controls.start();
+    await flush();
+    assert.equal(nextButtonOf(root).disabled, true);
+    await controls.toggleAutoDispatch();
+    assert.equal(nextButtonOf(root).disabled, false);
+    controls.stop();
+});
+
 test("double clicks during an action are ignored", async () => {
     let posts = 0;
     let resolvePost;
