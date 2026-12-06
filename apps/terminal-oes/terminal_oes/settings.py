@@ -103,6 +103,34 @@ MINITOS_URL = os.getenv("MINITOS_URL", "http://localhost:8000")
 MINITOS_OES_TOKEN = os.getenv("MINITOS_OES_TOKEN", OES_API_TOKEN)
 MINITOS_HTTP_TIMEOUT_SECONDS = float(os.getenv("MINITOS_HTTP_TIMEOUT_SECONDS", "10"))
 EQUIPMENT_STALE_SECONDS = int(os.getenv("EQUIPMENT_STALE_SECONDS", "60"))
+# OT-1 (b): read-only "No result" operator hint. A dispatched leg with no
+# command result for this many seconds of *simulator* time (Sim/TimeMs) shows
+# the hint. Default 180 s = 3 x the 60 s crane cycle (D-054 / D-102). The value
+# is the Product Owner's call; 0 or less switches the hint off. Not the same
+# thing as EQUIPMENT_STALE_SECONDS (telemetry), the 300 s no-show or the 600 s
+# stall skip. See execution/services/stalled_leg.py.
+STALLED_LEG_HINT_SECONDS = int(os.getenv("STALLED_LEG_HINT_SECONDS", "180"))
+# Optional per-CHE-kind overrides, e.g. "QC=120,TT=240,RTG=90" (kinds QC, TT,
+# RTG). Empty = one value for every kind. A kind set to 0 switches it off.
+def _seconds_by_kind(raw):
+    """``"QC=120,TT=240"`` -> ``{"QC": 120, "TT": 240}``; bad parts are skipped."""
+    result = {}
+    for part in raw.split(","):
+        kind, _, seconds = part.partition("=")
+        try:
+            result[kind.strip().upper()] = int(seconds)
+        except ValueError:
+            continue
+    result.pop("", None)
+    return result
+
+
+STALLED_LEG_HINT_SECONDS_BY_KIND = _seconds_by_kind(
+    os.getenv("STALLED_LEG_HINT_SECONDS_BY_KIND", "")
+)
+# Also hint on a machine whose current action is Waiting (hand-off wait)?
+# Default off: those waits already have the 300 s no-show and the stall skip.
+STALLED_LEG_HINT_ON_WAITING = env_bool("STALLED_LEG_HINT_ON_WAITING", False)
 # TCL-028: command expiry is measured on the simulator clock (Sim/TimeMs), not wall time.
 # Fallback only: the simulator's NBIRTH Sim/Timing/CommandTtlS wins when present.
 EQUIPMENT_COMMAND_TTL_SIM_SECONDS = int(os.getenv("EQUIPMENT_COMMAND_TTL_SIM_SECONDS", "600"))

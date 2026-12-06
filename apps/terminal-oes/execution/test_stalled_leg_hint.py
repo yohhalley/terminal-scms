@@ -1,0 +1,567 @@
+"""OT-1 (b): the read-only "No result" operator hint (design note v0.2).
+
+Unit level (``StalledLegUnitTests``): the threshold setting, the per-kind
+override, the Waiting flag, the exact boundary and Rabbid Racoon's wording.
+
+View level (``StalledLegHintTests``): ``GET /equipment/live.json`` and
+``GET /equipment/auto-dispatch.json`` on real dispatched legs:
+
+* under, at and over N; cleared by a result; a rejected receipt does not clear;
+* the sim clock, never the wall clock; a paused or stopped sim;
+* separate from Stale, the no-show and the stall skip;
+* no hint on a Waiting line (and the flag that turns it on);
+* the setting and the per-kind override;
+* additive JSON keys only; read only (no writes, no events, no state change).
+"""
+
+from datetime import datetime, timedelta
+from datetime import timezone as dt_timezone
+
+from django.contrib.auth import get_user_model
+from django.db import connection
+from django.test import SimpleTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
+
+from .models import (
+    CommandResultReceipt,
+    EquipmentCommand,
+    EquipmentState,
+    ExecutionOrder,
+    Handoff,
+    OutboxEvent,
+    SimulationSession,
+)
+from .services import stalled_leg
+from .services.dispatch import dispatch_next_operation
+from .test_handoffs import CONTAINER, HandoffTestBase
+from .test_skip_results import SkipTestBase
+
+LIVE_URL = "/equipment/live.json"
+AUTO_URL = "/equipment/auto-dispatch.json"
+
+# current_action keys before OT-1 (b); they must keep their names and meaning.
+OLD_ACTION_KEYS = {
+    "status", "summary", "tag", "order_id", "container_number", "step_number",
+    "total_steps", "handoff_partner", "handoff_role", "started_at",
+    "command_type", "command_status", "idle_since",
+}
+NEW_ACTION_KEYS = {
+    "no_result", "no_result_badge", "no_result_summary", "no_result_detail",
+    "no_result_for_sim_s", "no_result_since_sim_ms", "no_result_since",
+}
+OLD_ROW_KEYS = {
+    "id", "tos_che_id", "code", "name", "type", "site_id", "site_code",
+    "enterprise_code", "powered_on", "working", "available", "dispatched",
+    "in_maintenance", "override", "manual_override_at", "manual_override_by",
+    "state_source", "device_connected", "data_valid", "connected", "stale",
+    "last_seen", "latitude", "longitude", "heading", "speed_mps", "fuel_level",
+    "energy_level", "simulation_session_id", "current_action",
+}
+OLD_AUTO_KEYS = {
+    "site_id", "site_code", "auto_dispatch_enabled", "state", "waiting_reason",
+    "simulation_running", "remaining_orders", "active_orders", "completed_orders",
+    "failed_orders", "dispatch_rejected_orders", "cancelled_orders", "failures",
+}
+THREE_MINUTES_MS = 180_000
+
+
+class StalledLegUnitTests(SimpleTestCase):
+    def test_default_is_three_times_the_sixty_second_cycle(self):
+        self.assertEqual(stalled_leg.DEFAULT_SECONDS, 180)
+        self.assertEqual(stalled_leg.threshold_seconds("QC"), 180)
+        self.assertEqual(stalled_leg.threshold_seconds("TT"), 180)
+        self.assertEqual(stalled_leg.threshold_seconds("RTG"), 180)
+
+    @override_settings(STALLED_LEG_HINT_SECONDS=90)
+    def test_setting_changes_n_for_every_kind(self):
+        for kind in ("QC", "TT", "RTG", None):
+            self.assertEqual(stalled_leg.threshold_seconds(kind), 90)
+
+    @override_settings(STALLED_LEG_HINT_SECONDS=0)
+    def test_zero_or_less_switches_the_hint_off(self):
+        self.assertIsNone(stalled_leg.threshold_seconds("QC"))
+        self.assertFalse(stalled_leg.is_overdue("QC", 10**9, waiting=False))
+        with override_settings(STALLED_LEG_HINT_SECONDS=-5):
+            self.assertIsNone(stalled_leg.threshold_seconds("QC"))
+
+    @override_settings(STALLED_LEG_HINT_SECONDS="not a number")
+    def test_a_bad_value_switches_the_hint_off_instead_of_raising(self):
+        self.assertIsNone(stalled_leg.threshold_seconds("QC"))
+
+    @override_settings(STALLED_LEG_HINT_SECONDS_BY_KIND={"QC": 120, "RTG": 0})
+    def test_per_kind_override_wins_and_zero_switches_that_kind_off(self):
+        self.assertEqual(stalled_leg.threshold_seconds("QC"), 120)
+        self.assertEqual(stalled_leg.threshold_seconds("qc"), 120)
+        self.assertEqual(stalled_leg.threshold_seconds("TT"), 180)
+        self.assertIsNone(stalled_leg.threshold_seconds("RTG"))
+
+    def test_the_exact_boundary_counts(self):
+        self.assertFalse(stalled_leg.is_overdue("QC", 179_999, waiting=False))
+        self.assertTrue(stalled_leg.is_overdue("QC", 180_000, waiting=False))
+        self.assertTrue(stalled_leg.is_overdue("QC", 180_001, waiting=False))
+        self.assertFalse(stalled_leg.is_overdue("QC", None, waiting=False))
+
+    def test_waiting_lines_get_no_hint_unless_the_flag_is_on(self):
+        self.assertFalse(stalled_leg.is_overdue("TT", 10**9, waiting=True))
+        with override_settings(STALLED_LEG_HINT_ON_WAITING=True):
+            self.assertFalse(stalled_leg.is_overdue("TT", 179_999, waiting=True))
+            self.assertTrue(stalled_leg.is_overdue("TT", 180_000, waiting=True))
+
+    def test_elapsed_never_goes_negative_and_needs_both_clocks(self):
+        self.assertEqual(stalled_leg.elapsed_ms(5_000, 2_000), 3_000)
+        self.assertEqual(stalled_leg.elapsed_ms(1_000, 2_000), 0)
+        self.assertIsNone(stalled_leg.elapsed_ms(None, 2_000))
+        self.assertIsNone(stalled_leg.elapsed_ms(5_000, None))
+
+    def test_elapsed_text(self):
+        self.assertEqual(stalled_leg.elapsed_text(200), "3 min 20 s")
+        self.assertEqual(stalled_leg.elapsed_text(180), "3 min")
+        self.assertEqual(stalled_leg.elapsed_text(45), "45 s")
+
+    def test_action_verbs_are_the_pol2_verbs_in_lower_case(self):
+        self.assertEqual(stalled_leg.action_verb("Discharging", None), "discharging")
+        self.assertEqual(stalled_leg.action_verb("Driving", "receiver"), "driving")
+        self.assertEqual(stalled_leg.action_verb("Hand-off", "giver"), "handing over")
+        self.assertEqual(stalled_leg.action_verb("Hand-off", "receiver"), "receiving")
+
+    def test_wording_is_rabbids(self):
+        since = datetime(2026, 12, 6, 10, 14, 5, tzinfo=dt_timezone.utc)
+        fields = stalled_leg.no_result_fields(
+            machine="QC01", tag="Discharging", role="giver", order_id=12,
+            container="TEST1234567", elapsed=200_000, since_sim_ms=7_000, since_wall=since,
+        )
+        self.assertEqual(fields["no_result_badge"], "No result")
+        self.assertEqual(fields["no_result_summary"], "No result since 10:14 UTC")
+        self.assertEqual(
+            fields["no_result_detail"],
+            "QC01: no result for 3 min 20 s on TEST1234567 (order #12), discharging. "
+            "Last progress 10:14 UTC.",
+        )
+        self.assertEqual(fields["no_result_for_sim_s"], 200)
+        self.assertEqual(fields["no_result_since_sim_ms"], 7_000)
+        self.assertEqual(fields["no_result_since"], "2026-12-06T10:14:05.000000Z")
+        self.assertEqual(set(fields), set(stalled_leg.NO_RESULT_OFF))
+
+    def test_wording_without_a_container_omits_the_on_part(self):
+        fields = stalled_leg.no_result_fields(
+            machine="TT01", tag="Driving", role=None, order_id=3, container="",
+            elapsed=180_000, since_sim_ms=0,
+            since_wall=datetime(2026, 12, 6, 9, 0, tzinfo=dt_timezone.utc),
+        )
+        self.assertEqual(
+            fields["no_result_detail"],
+            "TT01: no result for 3 min (order #3), driving. Last progress 09:00 UTC.",
+        )
+
+    def test_off_fields_are_all_null_or_false(self):
+        self.assertEqual(
+            {k: v for k, v in stalled_leg.NO_RESULT_OFF.items() if v not in (None, False)},
+            {},
+        )
+
+
+class StalledLegBase(HandoffTestBase):
+    def setUp(self):
+        super().setUp()
+        self.user = get_user_model().objects.create_user(username="dispatcher", password="x")
+        self.client.force_login(self.user)
+
+    def set_sim(self, ms):
+        """The simulator clock, as ``_advance_sim_clock`` would raise it."""
+        SimulationSession.objects.filter(pk=self.session.pk).update(last_sim_time_ms=ms)
+        self.session.refresh_from_db()
+
+    def rows(self):
+        body = self.client.get(LIVE_URL).json()
+        return {row["name"]: row for row in body["equipment"]}
+
+    def action(self, name):
+        return self.rows()[name]["current_action"]
+
+    def auto(self):
+        return self.client.get(AUTO_URL, {"site_id": self.site.pk}).json()
+
+    def start_qc(self):
+        """Dispatch H1 and start the QC leg at sim 0 (acknowledged, started)."""
+        dispatch_next_operation(self.order.pk)
+        qc_cmd = self.command_for(self.qc)
+        self.result(qc_cmd, "acknowledged", 0)
+        self.result(qc_cmd, "started", 0)
+        # The truck reported later, so only the QC is overdue at 180 s.
+        tt_cmd = self.command_for(self.chosen_tt())
+        self.result(tt_cmd, "acknowledged", 150_000)
+        self.result(tt_cmd, "started", 150_000)
+        return qc_cmd
+
+
+class StalledLegHintTests(StalledLegBase):
+    def test_under_the_threshold_there_is_no_hint(self):
+        self.start_qc()
+        self.set_sim(THREE_MINUTES_MS - 1)
+        qc = self.action("QC01")
+        self.assertFalse(qc["no_result"])
+        for key in NEW_ACTION_KEYS - {"no_result"}:
+            self.assertIsNone(qc[key], key)
+
+    def test_at_the_exact_boundary_the_hint_is_on_with_rabbids_wording(self):
+        self.start_qc()
+        self.set_sim(THREE_MINUTES_MS)
+        qc = self.action("QC01")
+        started = CommandResultReceipt.objects.get(
+            command=self.command_for(self.qc), event="started",
+        )
+        clock = stalled_leg.clock_label(started.received_at)
+        self.assertTrue(qc["no_result"])
+        self.assertEqual(qc["no_result_badge"], "No result")
+        self.assertEqual(qc["no_result_summary"], f"No result since {clock}")
+        self.assertEqual(
+            qc["no_result_detail"],
+            f"QC01: no result for 3 min on {CONTAINER} (order #41), discharging. "
+            f"Last progress {clock}.",
+        )
+        self.assertEqual(qc["no_result_for_sim_s"], 180)
+        self.assertEqual(qc["no_result_since_sim_ms"], 0)
+        self.assertTrue(qc["no_result_since"].endswith("Z"))
+        # The job line underneath is untouched.
+        self.assertEqual(qc["tag"], "Discharging")
+        self.assertEqual(qc["summary"], f"Discharging {CONTAINER} from the vessel")
+
+    def test_over_the_threshold_reports_the_elapsed_sim_seconds(self):
+        self.start_qc()
+        self.set_sim(200_000)
+        qc = self.action("QC01")
+        self.assertTrue(qc["no_result"])
+        self.assertEqual(qc["no_result_for_sim_s"], 200)
+        self.assertIn("no result for 3 min 20 s", qc["no_result_detail"])
+
+    def test_a_result_clears_the_hint_and_restarts_the_clock(self):
+        qc_cmd = self.start_qc()
+        self.set_sim(200_000)
+        self.assertTrue(self.action("QC01")["no_result"])
+        self.result(qc_cmd, "container_picked_up", 190_000, **{"Command/Result/Source": "VESSEL"})
+        cleared = self.action("QC01")
+        self.assertFalse(cleared["no_result"])
+        self.assertIsNone(cleared["no_result_detail"])
+        self.set_sim(190_000 + THREE_MINUTES_MS - 1)
+        self.assertFalse(self.action("QC01")["no_result"])
+        self.set_sim(190_000 + THREE_MINUTES_MS)
+        again = self.action("QC01")
+        self.assertTrue(again["no_result"])
+        self.assertEqual(again["no_result_since_sim_ms"], 190_000)
+        self.assertEqual(again["no_result_for_sim_s"], 180)
+
+    def test_a_rejected_receipt_is_not_progress(self):
+        qc_cmd = self.start_qc()
+        CommandResultReceipt.objects.create(
+            result_id="00000000-0000-4000-8000-0000000000aa", command=qc_cmd,
+            simulation_session=self.session, event="container_picked_up",
+            status=CommandResultReceipt.REJECTED, reason="test", sim_time_ms=170_000,
+        )
+        self.set_sim(THREE_MINUTES_MS)
+        qc = self.action("QC01")
+        self.assertTrue(qc["no_result"])
+        self.assertEqual(qc["no_result_since_sim_ms"], 0)
+
+    def test_telemetry_alone_is_not_a_result(self):
+        """last_seen_at keeps moving while the job result is missing."""
+        self.start_qc()
+        EquipmentState.objects.filter(pk=self.qc.pk).update(last_seen_at=timezone.now())
+        self.set_sim(THREE_MINUTES_MS)
+        row = self.rows()["QC01"]
+        self.assertFalse(row["stale"])
+        self.assertTrue(row["current_action"]["no_result"])
+
+    def test_a_leg_with_no_result_yet_counts_from_its_issue_time_on_the_sim_clock(self):
+        self.set_sim(50_000)
+        dispatch_next_operation(self.order.pk)  # QC01 + TT, no result at all yet
+        self.set_sim(50_000 + THREE_MINUTES_MS - 1)
+        self.assertFalse(self.action("QC01")["no_result"])
+        self.set_sim(50_000 + THREE_MINUTES_MS)
+        qc = self.action("QC01")
+        self.assertTrue(qc["no_result"])
+        self.assertEqual(qc["no_result_since_sim_ms"], 50_000)
+        self.assertIn("assigned", qc["no_result_detail"])
+        self.assertEqual(qc["tag"], "Assigned")
+
+    def test_a_leg_that_cannot_be_placed_on_the_sim_clock_gets_no_hint(self):
+        qc_cmd = self.start_qc()
+        CommandResultReceipt.objects.filter(command=qc_cmd).update(sim_time_ms=None)
+        EquipmentCommand.objects.filter(pk=qc_cmd.pk).update(expires_at_sim_ms=None)
+        self.set_sim(10**9)
+        self.assertFalse(self.action("QC01")["no_result"])
+
+    # --- the sim clock: never wall time; paused and stopped ---------------
+    def test_a_paused_sim_does_not_trip_the_hint_however_long_the_wall_clock_runs(self):
+        qc_cmd = self.start_qc()
+        self.set_sim(100_000)
+        long_ago = timezone.now() - timedelta(hours=3)
+        CommandResultReceipt.objects.filter(command=qc_cmd).update(received_at=long_ago)
+        EquipmentCommand.objects.filter(pk=qc_cmd.pk).update(created_at=long_ago)
+        qc = self.action("QC01")
+        self.assertFalse(qc["no_result"])  # 100 s of sim time, 3 h of wall time
+        # Resumed: sim time moves, and only then does it trip.
+        self.set_sim(THREE_MINUTES_MS)
+        self.assertTrue(self.action("QC01")["no_result"])
+
+    def test_sim_time_running_fast_trips_it_in_a_second_of_wall_time(self):
+        self.start_qc()
+        self.set_sim(THREE_MINUTES_MS)  # just now, in wall time
+        self.assertTrue(self.action("QC01")["no_result"])
+
+    def test_the_hint_stays_on_while_the_sim_is_paused_and_never_goes_backwards(self):
+        self.start_qc()
+        self.set_sim(250_000)
+        first = self.action("QC01")
+        self.assertEqual(first["no_result_for_sim_s"], 250)
+        self.assertEqual(self.action("QC01")["no_result_for_sim_s"], 250)
+
+    def test_a_stopped_session_shows_no_hint(self):
+        self.start_qc()
+        self.set_sim(THREE_MINUTES_MS)
+        SimulationSession.objects.filter(pk=self.session.pk).update(
+            actual_state=SimulationSession.STOPPED,
+        )
+        self.assertFalse(self.action("QC01")["no_result"])
+
+    # --- separate from Stale, no-show and stall skip ----------------------
+    def test_stale_and_no_result_are_independent(self):
+        self.start_qc()
+        old = timezone.now() - timedelta(seconds=600)
+        EquipmentState.objects.filter(pk=self.qc.pk).update(last_seen_at=old)
+        self.set_sim(10_000)
+        row = self.rows()["QC01"]
+        self.assertTrue(row["stale"])
+        self.assertFalse(row["current_action"]["no_result"])  # stale, but not overdue
+        self.set_sim(THREE_MINUTES_MS)
+        row = self.rows()["QC01"]
+        self.assertTrue(row["stale"])
+        self.assertTrue(row["current_action"]["no_result"])  # both at once
+        with override_settings(EQUIPMENT_STALE_SECONDS=10**6):
+            row = self.rows()["QC01"]
+        self.assertFalse(row["stale"])
+        self.assertTrue(row["current_action"]["no_result"])  # the stale setting does not move N
+
+    def test_the_no_show_and_stall_timeouts_do_not_move_n(self):
+        self.start_qc()
+        SimulationSession.objects.filter(pk=self.session.pk).update(
+            tt_no_show_timeout_s=30, qc_no_show_timeout_s=30, rtg_no_show_timeout_s=30,
+            leg_stall_timeout_s=60, command_ttl_s=60,
+        )
+        self.set_sim(THREE_MINUTES_MS - 1)
+        self.assertFalse(self.action("QC01")["no_result"])
+        self.set_sim(THREE_MINUTES_MS)
+        self.assertTrue(self.action("QC01")["no_result"])
+        with override_settings(STALLED_LEG_HINT_SECONDS=300):
+            self.assertFalse(self.action("QC01")["no_result"])  # only its own setting does
+
+    # --- Waiting lines ----------------------------------------------------
+    def test_no_hint_on_a_waiting_line_but_the_other_machine_is_hinted(self):
+        qc_cmd, tt, tt_cmd = self.run_h1(tt_ready_ms=12_000)
+        self.set_sim(1_000_000)  # far past N, hand-off still pending
+        waiting = self.action(tt.name)
+        self.assertEqual(waiting["tag"], "Waiting")
+        self.assertFalse(waiting["no_result"])
+        qc = self.action("QC01")  # the QC reported nothing after picking up
+        self.assertTrue(qc["no_result"])
+        self.assertNotEqual(qc["tag"], "Waiting")
+
+    @override_settings(STALLED_LEG_HINT_ON_WAITING=True)
+    def test_the_waiting_flag_turns_the_hint_on_for_waiting_lines(self):
+        qc_cmd, tt, tt_cmd = self.run_h1(tt_ready_ms=12_000)
+        self.set_sim(12_000 + THREE_MINUTES_MS - 1)
+        self.assertFalse(self.action(tt.name)["no_result"])
+        self.set_sim(12_000 + THREE_MINUTES_MS)
+        waiting = self.action(tt.name)
+        self.assertEqual(waiting["tag"], "Waiting")
+        self.assertTrue(waiting["no_result"])
+        self.assertEqual(waiting["no_result_since_sim_ms"], 12_000)
+
+    def test_a_truck_parked_at_the_block_lane_before_the_next_dispatch_is_waiting(self):
+        qc_cmd, tt, tt_cmd = self.run_h1()
+        self.transfer_h1(qc_cmd, tt_cmd)
+        self.result(tt_cmd, "arrived_at_destination", 30_000)
+        self.set_sim(30_000 + 10 * THREE_MINUTES_MS)  # H2 still not dispatched
+        self.assertFalse(self.action(tt.name)["no_result"])
+        with override_settings(STALLED_LEG_HINT_ON_WAITING=True):
+            self.assertTrue(self.action(tt.name)["no_result"])
+
+    # --- settings ---------------------------------------------------------
+    def test_the_setting_moves_n(self):
+        self.start_qc()
+        self.set_sim(60_000)
+        self.assertFalse(self.action("QC01")["no_result"])
+        with override_settings(STALLED_LEG_HINT_SECONDS=60):
+            qc = self.action("QC01")
+            self.assertTrue(qc["no_result"])
+            self.assertEqual(qc["no_result_for_sim_s"], 60)
+        with override_settings(STALLED_LEG_HINT_SECONDS=0):
+            self.assertFalse(self.action("QC01")["no_result"])
+
+    def test_the_per_kind_override_moves_n_for_that_kind_only(self):
+        qc_cmd, tt, tt_cmd = self.run_h1(tt_ready_ms=1_000)
+        self.result(tt_cmd, "container_picked_up", 1_000)  # TT progress, not waiting-only
+        self.set_sim(150_000)
+        with override_settings(STALLED_LEG_HINT_SECONDS_BY_KIND={"QC": 120}):
+            self.assertTrue(self.action("QC01")["no_result"])
+            self.assertFalse(self.action(tt.name)["no_result"])
+        self.assertFalse(self.action("QC01")["no_result"])
+
+    # --- additive keys, read only ----------------------------------------
+    def test_json_keys_are_additive_only(self):
+        self.start_qc()
+        for ms in (0, THREE_MINUTES_MS):
+            self.set_sim(ms)
+            for row in self.rows().values():
+                self.assertEqual(set(row), OLD_ROW_KEYS)
+                self.assertEqual(
+                    set(row["current_action"]), OLD_ACTION_KEYS | NEW_ACTION_KEYS,
+                )
+        # Existing keys keep their meaning with the hint on.
+        qc = self.action("QC01")
+        self.assertEqual(qc["status"], "executing")
+        self.assertEqual(qc["order_id"], 41)
+        self.assertEqual(qc["container_number"], CONTAINER)
+        self.assertEqual(qc["step_number"], 1)
+        self.assertEqual(qc["total_steps"], 3)
+        self.assertEqual(qc["command_type"], "qc_discharge")
+        self.assertEqual(qc["command_status"], EquipmentCommand.ACKNOWLEDGED)
+        self.assertIsNone(qc["idle_since"])
+        idle = self.action("RTG01")
+        self.assertEqual(idle["status"], "idle")
+        self.assertFalse(idle["no_result"])
+
+    def test_the_hint_is_read_only(self):
+        qc_cmd = self.start_qc()
+        self.set_sim(THREE_MINUTES_MS)
+        before = (
+            EquipmentCommand.objects.count(), OutboxEvent.objects.count(),
+            CommandResultReceipt.objects.count(),
+            EquipmentCommand.objects.get(pk=qc_cmd.pk).status,
+            EquipmentState.objects.get(pk=self.qc.pk).is_dispatched,
+            ExecutionOrder.objects.get(pk=self.order.pk).status,
+        )
+        with CaptureQueriesContext(connection) as queries:
+            self.assertTrue(self.action("QC01")["no_result"])
+            self.assertTrue(self.auto()["no_result"])
+        writes = [
+            q["sql"] for q in queries
+            if q["sql"].lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+        ]
+        self.assertEqual(writes, [])
+        after = (
+            EquipmentCommand.objects.count(), OutboxEvent.objects.count(),
+            CommandResultReceipt.objects.count(),
+            EquipmentCommand.objects.get(pk=qc_cmd.pk).status,
+            EquipmentState.objects.get(pk=self.qc.pk).is_dispatched,
+            ExecutionOrder.objects.get(pk=self.order.pk).status,
+        )
+        self.assertEqual(before, after)
+        self.assertTrue(after[4])  # still dispatched: the hint frees nothing
+
+    def test_the_etag_changes_when_the_hint_turns_on(self):
+        self.start_qc()
+        self.set_sim(THREE_MINUTES_MS - 1)
+        etag = self.client.get(LIVE_URL)["ETag"]
+        self.assertEqual(self.client.get(LIVE_URL, HTTP_IF_NONE_MATCH=etag).status_code, 304)
+        self.set_sim(THREE_MINUTES_MS)
+        self.assertEqual(self.client.get(LIVE_URL, HTTP_IF_NONE_MATCH=etag).status_code, 200)
+
+    # --- the auto-run status ---------------------------------------------
+    def test_auto_dispatch_status_adds_two_keys_and_keeps_the_rest(self):
+        quiet = self.auto()
+        self.assertEqual(set(quiet), OLD_AUTO_KEYS | {"no_result", "no_result_equipment"})
+        self.assertFalse(quiet["no_result"])
+        self.assertEqual(quiet["no_result_equipment"], [])
+
+    def test_auto_dispatch_status_lists_the_overdue_machines_and_keeps_state(self):
+        from .models import SiteProjection
+
+        SiteProjection.objects.filter(pk=self.site.pk).update(auto_dispatch_enabled=True)
+        self.start_qc()
+        self.set_sim(THREE_MINUTES_MS - 1)
+        before = self.auto()
+        self.assertFalse(before["no_result"])
+        self.assertEqual(before["state"], "running")
+        self.set_sim(THREE_MINUTES_MS)
+        after = self.auto()
+        self.assertTrue(after["no_result"])
+        self.assertEqual(after["state"], "running")  # the hint does not change state
+        self.assertEqual(after["waiting_reason"], before["waiting_reason"])
+        self.assertEqual(
+            after["no_result_equipment"],
+            [{
+                "code": "QC01",
+                "no_result_summary": self.action("QC01")["no_result_summary"],
+                "no_result_detail": self.action("QC01")["no_result_detail"],
+            }],
+        )
+        hint_keys = {"no_result", "no_result_equipment"}
+        self.assertEqual(
+            {k: v for k, v in after.items() if k not in hint_keys},
+            {k: v for k, v in before.items() if k not in hint_keys},
+        )
+
+    def test_auto_dispatch_status_is_the_same_with_the_switch_off(self):
+        self.start_qc()
+        self.set_sim(THREE_MINUTES_MS)
+        status = self.auto()
+        self.assertFalse(status["auto_dispatch_enabled"])
+        self.assertTrue(status["no_result"])
+        self.assertEqual([row["code"] for row in status["no_result_equipment"]], ["QC01"])
+
+    def test_a_late_result_clears_both_endpoints(self):
+        qc_cmd = self.start_qc()
+        self.set_sim(THREE_MINUTES_MS)
+        self.assertTrue(self.auto()["no_result"])
+        self.result(qc_cmd, "container_picked_up", THREE_MINUTES_MS,
+                    **{"Command/Result/Source": "VESSEL"})
+        self.assertFalse(self.action("QC01")["no_result"])
+        self.assertFalse(self.auto()["no_result"])
+        self.assertEqual(self.auto()["no_result_equipment"], [])
+
+
+class StalledLegSkipTests(SkipTestBase):
+    """The OT-1 (b) gap: a skip leaves the crane's leg open (QC results lost)."""
+
+    def setUp(self):
+        super().setUp()
+        self.user = get_user_model().objects.create_user(username="dispatcher", password="x")
+        self.client.force_login(self.user)
+
+    def set_sim(self, ms):
+        SimulationSession.objects.filter(pk=self.session.pk).update(last_sim_time_ms=ms)
+
+    def action(self, name):
+        rows = {r["name"]: r for r in self.client.get(LIVE_URL).json()["equipment"]}
+        return rows[name]["current_action"]
+
+    def test_after_a_skip_the_open_crane_is_hinted_and_the_truck_is_not(self):
+        qc_cmd, tt, tt_cmd = self.start_h1()
+        skip = self.skip(tt_cmd, self.h1().pk, "tt_drive_to_source", "W1")
+        self.result(tt_cmd, "handoff_completed", 320_000, **skip)  # QC results lost
+        self.assertEqual(self.h1().status, Handoff.TRANSFERRED)
+        self.set_sim(320_000)
+        crane = self.action("QC01")
+        self.assertTrue(crane["no_result"])
+        self.assertEqual(crane["no_result_since_sim_ms"], 0)
+        self.assertEqual(crane["no_result_for_sim_s"], 320)
+        self.assertFalse(self.action(tt.name)["no_result"])  # the truck just reported
+        # Read only: the leg is still open, nothing was cancelled or completed.
+        qc_cmd.refresh_from_db()
+        self.assertNotIn(qc_cmd.status, {EquipmentCommand.COMPLETE, EquipmentCommand.CANCELLED})
+        self.assertEqual(self.cancel_dcmds(), 0)
+        self.assertTrue(EquipmentState.objects.get(pk=self.qc.pk).is_dispatched)
+        # The truck's own clock then runs out like any other leg.
+        self.set_sim(320_000 + THREE_MINUTES_MS)
+        self.assertTrue(self.action(tt.name)["no_result"])
+
+    def test_a_skip_is_not_a_no_show_copy(self):
+        qc_cmd, tt, tt_cmd = self.start_h1()
+        skip = self.skip(tt_cmd, self.h1().pk, "tt_drive_to_source", "W1")
+        self.result(tt_cmd, "handoff_completed", 320_000, **skip)
+        self.set_sim(320_000)
+        crane = self.action("QC01")
+        for key in ("no_result_badge", "no_result_summary", "no_result_detail"):
+            self.assertNotIn("Skipped", crane[key])
+            self.assertNotIn("simulator", crane[key].lower())
