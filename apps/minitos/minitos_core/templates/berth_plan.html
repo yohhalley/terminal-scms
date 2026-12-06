@@ -166,7 +166,7 @@
     {{ iso_types_data|json_script:"iso-types-data" }}
     {{ equipment_types_data|json_script:"equipment-types-data" }}
     {{ plan_window|json_script:"plan-window-data" }}
-    <script src="{% static 'berth_plan_helpers.js' %}?v=20261201-1"></script>
+    <script src="{% static 'berth_plan_helpers.js' %}?v=20261206-1"></script>
     <script>
         const locationId = {{ location.id }};
         const berthSegmentsUrl = document.getElementById('refreshPlan').dataset.berthSegmentsUrl;
@@ -624,7 +624,7 @@
                     const position = berthPosition(berth, draft.default_start_bollard, draft.default_end_bollard);
                     if (position) occurrences(draft, horizonStart, days).forEach(date => { const [start,end] = windowFor(draft,date); blocks.push(blockHtml(draft.name,start,end,horizonStart,days,position,true,`${draft.moves_in + draft.moves_out} moves · ${durationDisplay(calculatedDurationMinutes(draft))}`)); });
                 }
-                return `<div class="berth-row"><div class="berth-label"><strong>${berth.name}</strong><span>${berth.length_m} m · ${berth.bollard_count} bollards</span></div><div><div class="scale-row"><div class="axis-heading">DATE / TIME<br>${terminalTimezone}</div><div class="scale">${ticks}</div></div><div class="track-row" style="height:${days * 120}px"><div class="time-axis">${labels}</div><div class="berth-track">${blocks.join('')}</div></div></div></div>`;
+                return `<div class="berth-row"><div class="berth-label"><strong>${berth.name}</strong><span>${BerthPlanHelpers.formatBerthLabel(berth)}</span></div><div><div class="scale-row"><div class="axis-heading">DATE / TIME<br>${terminalTimezone}</div><div class="scale">${ticks}</div></div><div class="track-row" style="height:${days * 120}px"><div class="time-axis">${labels}</div><div class="berth-track">${blocks.join('')}</div></div></div></div>`;
             }).join('');
         }
 

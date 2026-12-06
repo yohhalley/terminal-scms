@@ -118,3 +118,35 @@ test("the tooltip keeps the exact ETA/ETD and duration in the terminal zone", ()
     assert.equal(helpers.durationLabel(new Date(0), new Date(12.5 * 3600000)), "12 h 30 min");
     assert.equal(helpers.durationLabel(new Date(0), new Date(2 * 3600000)), "2 h");
 });
+
+test("formatLengthM rounds near-integers and otherwise keeps one decimal", () => {
+    assert.equal(helpers.formatLengthM(299.9960337481289), "300 m");
+    assert.equal(helpers.formatLengthM(300), "300 m");
+    assert.equal(helpers.formatLengthM(300.0), "300 m");
+    assert.equal(helpers.formatLengthM("299.996"), "300 m");
+    assert.equal(helpers.formatLengthM(299.94), "299.9 m");
+    assert.equal(helpers.formatLengthM(300.15), "300.2 m");
+    assert.equal(helpers.formatLengthM(0), "0 m");
+    assert.equal(helpers.formatLengthM(null), "");
+    assert.equal(helpers.formatLengthM(undefined), "");
+    assert.equal(helpers.formatLengthM(NaN), "");
+    assert.equal(helpers.formatLengthM("not-a-length"), "");
+});
+
+test("formatBerthLabel uses bollards.length when bollard_count is missing and never prints undefined", () => {
+    const almost300 = { length_m: 299.9960337481289, bollards: new Array(13).fill({}) };
+    assert.equal(helpers.formatBerthLabel(almost300), "300 m · 13 bollards");
+    assert.equal(helpers.formatBerthLabel({ length_m: 300, bollard_count: 5, bollards: new Array(13).fill({}) }), "300 m · 5 bollards");
+    assert.equal(helpers.formatBerthLabel({ length_m: 180.4, bollard_count: "8" }), "180.4 m · 8 bollards");
+    assert.equal(helpers.formatBerthLabel({ length_m: 100, bollard_count: 1 }), "100 m · 1 bollard");
+    // write-only count missing and no bollards array: omit the bollards part
+    assert.equal(helpers.formatBerthLabel({ length_m: 299.9960337481289 }), "300 m");
+    assert.equal(helpers.formatBerthLabel({ length_m: 250, bollards: undefined, bollard_count: undefined }), "250 m");
+    assert.equal(helpers.formatBerthLabel({ bollards: [{}, {}] }), "2 bollards");
+    assert.equal(helpers.formatBerthLabel({}), "");
+    assert.equal(helpers.formatBerthLabel(undefined), "");
+    const rendered = helpers.formatBerthLabel({ length_m: 299.9960337481289 });
+    assert.equal(rendered.includes("undefined"), false);
+    assert.equal(helpers.berthBollardCount({ bollards: [] }), 0);
+    assert.equal(helpers.formatBerthLabel({ length_m: 50, bollards: [] }), "50 m · 0 bollards");
+});
