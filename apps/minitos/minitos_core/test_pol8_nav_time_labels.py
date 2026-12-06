@@ -15,7 +15,8 @@ from datetime import UTC, datetime
 from unittest import mock
 
 from django.contrib.auth.models import User
-from django.test import TestCase, override_settings
+from django.template.loader import render_to_string
+from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 
 from minitos_core import demo_display, demo_nav
@@ -240,6 +241,48 @@ class DemoNavTests(TestCase):
             self.assertEqual(items[key]['tag'], 'span')
             self.assertNotIn('href', items[key]['attrs'])
         self.assert_inventory_links_to_the_page(items)
+
+    def test_inventory_nav_is_muted_without_can_view_terminal(self):
+        # Moon Unit M1 should-fix: dropping allowed=can_view on the Inventory
+        # item left every official test green. Terminal pages 403 when the
+        # same caps are applied to the view, so this renders _demo_nav.html
+        # from demo_nav() (muted items are a <span class="demo-nav-link
+        # disabled" aria-disabled="true">, not an <a>).
+        request = RequestFactory().get('/')
+        request.user = self.user
+        inventory_url = reverse('terminal_inventory', args=[self.location.pk])
+
+        denied = {
+            'can_view_terminal': False,
+            'can_edit_terminal': False,
+            'can_manage_berth_plan': True,
+        }
+        with mock.patch('minitos_core.demo_nav.terminal_capabilities', return_value=denied):
+            html = render_to_string('_demo_nav.html', {
+                'demo_nav': demo_nav.demo_nav(request, self.location),
+            })
+        items = nav_items(html)
+        inventory = items[demo_nav.INVENTORY]
+        self.assertEqual(inventory['tag'], 'span')
+        self.assertIn('disabled', inventory['classes'])
+        self.assertIn('aria-disabled="true"', inventory['attrs'])
+        self.assertNotIn('href', inventory['attrs'])
+        self.assertIn(demo_nav.NO_VIEW_TITLE, inventory['attrs'])
+        self.assertEqual(inventory['label'], 'Inventory')
+        self.assertNotIn(inventory_url, html)
+        # Manage is still allowed, so muting is specific to can_view_terminal.
+        self.assertEqual(items[demo_nav.VESSEL_VISITS]['tag'], 'a')
+
+        allowed = {
+            'can_view_terminal': True,
+            'can_edit_terminal': False,
+            'can_manage_berth_plan': True,
+        }
+        with mock.patch('minitos_core.demo_nav.terminal_capabilities', return_value=allowed):
+            html = render_to_string('_demo_nav.html', {
+                'demo_nav': demo_nav.demo_nav(request, self.location),
+            })
+        self.assert_inventory_links_to_the_page(nav_items(html))
 
     def test_equipment_link_defaults_to_this_host_on_the_oes_port(self):
         with override_settings(OES_CONSOLE_URL='', OES_CONSOLE_PORT='8010'):
