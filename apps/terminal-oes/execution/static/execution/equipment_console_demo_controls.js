@@ -96,6 +96,26 @@
         return { tone: "off", label: "Unknown", detail: "" };
     }
 
+    // G19 + auto-dispatch: why "Dispatch next step" is off right now ("" = usable). It needs a live status, like the
+    // Run scenario button, so it stays off until the first answer. A simulator that stops between two
+    // polls still gets the 409 no_simulation banner.
+    const STEP_BLOCKED = {
+        unknown: "Checking the simulator and auto-dispatch status\u2026",
+        autoOn: "Auto-dispatch is on and dispatches the next step by itself. Stop auto-dispatch to dispatch a step by hand.",
+        noSimulation: "No simulation is running. Start the simulator first.",
+    };
+
+    function stepBlockedReason(status) {
+        if (!status || typeof status !== "object") return STEP_BLOCKED.unknown;
+        // No simulator is the more fundamental reason: name it even when auto-dispatch is also on.
+        if (status.simulation_running === false) return STEP_BLOCKED.noSimulation;
+        const on = typeof status.auto_dispatch_enabled === "boolean"
+            ? status.auto_dispatch_enabled
+            : Boolean(status.state && status.state !== "off");
+        if (on) return STEP_BLOCKED.autoOn;
+        return "";
+    }
+
     function isEnabled(status) {
         if (status && typeof status.auto_dispatch_enabled === "boolean") return status.auto_dispatch_enabled;
         return Boolean(status && status.state && status.state !== "off");
@@ -291,6 +311,11 @@
         let pendingRefresh = false;
         let generation = 0;
         let lastStatus = null;
+        const nextTitle = nextButton ? (nextButton.getAttribute("data-dc-title") || nextButton.getAttribute("title")) : null;
+
+        function stepBlocked() {
+            return stepBlockedReason(lastStatus);
+        }
 
         function setButtons() {
             if (toggle) {
@@ -298,7 +323,14 @@
                 toggle.setAttribute("data-dc-on", enabled ? "true" : "false");
                 toggle.textContent = enabled ? "Stop auto-dispatch" : "Run scenario (auto-dispatch)";
             }
-            if (nextButton) nextButton.disabled = busy;
+            if (nextButton) {
+                const reason = stepBlocked();
+                nextButton.disabled = busy || reason !== "";
+                nextButton.setAttribute("aria-disabled", reason ? "true" : "false");
+                if (reason) nextButton.setAttribute("title", reason);
+                else if (nextTitle) nextButton.setAttribute("title", nextTitle);
+                else if (nextButton.removeAttribute) nextButton.removeAttribute("title");
+            }
             root.setAttribute("aria-busy", busy ? "true" : "false");
         }
 
@@ -452,6 +484,7 @@
         }
 
         function dispatchNext() {
+            if (stepBlocked()) return Promise.resolve(null); // the button is off: no request, so no 409
             return act(async () => {
                 showBanner({ tone: "busy", text: "Dispatching the next step\u2026" });
                 const result = await postJson(deps, nextUrl, readCsrfToken(root, doc), { site_id: siteId });
@@ -503,6 +536,7 @@
             toggleAutoDispatch,
             dispatchNext,
             isBusy: () => busy,
+            stepBlockedReason: stepBlocked,
             isPolling: () => polling,
             lastStatus: () => lastStatus,
         };
@@ -550,5 +584,7 @@
         readCsrfToken,
         stateView,
         statusUrl,
+        stepBlockedReason,
+        STEP_BLOCKED,
     };
 }));

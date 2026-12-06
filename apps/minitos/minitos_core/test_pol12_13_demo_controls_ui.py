@@ -66,6 +66,25 @@ class DischargeDemoControlsTests(TestCase):
         self.assertIn('<noscript>', bar)
         self.assertIn('need JavaScript', bar)
 
+    def test_g18_buttons_explain_why_they_are_off_unless_in_operation(self):
+        # G18: the server answers 409 visit_not_in_operation for any other status, so the
+        # buttons carry the reason as a tooltip (and the status for the script).
+        self.assertNotEqual(self.visit.status, CarrierVisit.IN_OPERATION)
+        bar = self.bar(self.page())
+        reason = f'Visit is {self.visit.get_status_display()}. Discharge orders can only be released while the visit is In Operation'
+        self.assertEqual(bar.count(f'title="{reason}'), 2)
+        self.assertIn(f'data-dc-visit-status="{self.visit.status}"', bar)
+        self.assertIn(f'data-dc-visit-status-label="{self.visit.get_status_display()}"', bar)
+        self.assertIn('data-dc-title="Release every planned discharge order of this visit (all or nothing)"', bar)
+
+    def test_g18_in_operation_keeps_the_normal_tooltips(self):
+        run_step('import_v1', 'visit-in-operation')
+        bar = self.bar(self.page())
+        self.assertNotIn('can only be released while the visit is In Operation; set it', bar.split('data-dc-role="remaining"')[0])
+        self.assertIn('title="Release every planned discharge order of this visit (all or nothing)"', bar)
+        self.assertIn('title="Internal testing: release only the next planned discharge order"', bar)
+        self.assertIn('data-dc-visit-status="InOperation"', bar)
+
     def test_planned_count_is_shown(self):
         run_step('import_v1', 'visit-in-operation')
         count = self.planned()
@@ -80,7 +99,8 @@ class DischargeDemoControlsTests(TestCase):
         self.assertIn(f'Visit is {self.visit.get_status_display()}.', bar)
         self.assertIn('In Operation', bar)
         run_step('import_v1', 'visit-in-operation')
-        self.assertNotIn('data-dc-role="status-hint"', self.bar(self.page()))
+        # The hint stays in the DOM so the script can show it again after a live status flip, but it is hidden.
+        self.assertRegex(self.bar(self.page()), r'data-dc-role="status-hint"[^>]*\bhidden\b')
 
     def test_hidden_without_manage_capability(self):
         capabilities = {'can_view_terminal': True, 'can_edit_terminal': False, 'can_manage_berth_plan': False}
@@ -107,6 +127,10 @@ class DischargeDemoControlsTests(TestCase):
         html = self.page()
         self.assertRegex(html, r'<script src="/static/discharge_demo_controls\.js\?v=[\w-]+" defer></script>')
         self.assertNotRegex(self.bar(html), r'(src|href)="(https?:)?//')
+
+    def test_script_cache_bust_is_pinned(self):
+        # m-2: this exact query string is what makes a browser that cached the previous JS pick up the change.
+        self.assertIn('discharge_demo_controls.js?v=20261206-2', self.page())
 
     def test_page_stays_form_free(self):
         self.assertNotIn('<form', self.page())

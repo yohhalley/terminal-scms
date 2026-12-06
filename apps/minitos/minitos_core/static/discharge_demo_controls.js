@@ -22,6 +22,8 @@
 
     const TIMEOUT_MS = 15000;
     const RELEASED_EVENT = "minitos:discharge-released";
+    // The one status in which MiniTOS accepts a release (anything else is a 409 visit_not_in_operation).
+    const RELEASABLE_STATUS = "InOperation";
 
     function plural(count, one, many) {
         return `${count} ${count === 1 ? one : many}`;
@@ -45,6 +47,24 @@
         if (typeof text !== "string" || !text.trim()) return "";
         const trimmed = text.trim();
         return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+    }
+
+    // "InOperation" -> "In Operation"; other statuses ("Arrived") pass through.
+    function statusLabel(status) {
+        return typeof status === "string" ? status.replace(/([a-z])([A-Z])/g, "$1 $2") : "";
+    }
+
+    // The facts line shows the display label ("In Operation"); only that one differs from the stored status.
+    function statusFromLabel(label) {
+        const trimmed = typeof label === "string" ? label.trim() : "";
+        if (!trimmed) return "";
+        return trimmed === "In Operation" ? RELEASABLE_STATUS : trimmed;
+    }
+
+    // Why the release buttons are off for a visit that is not In Operation (tooltip text).
+    function blockedReason(status, label) {
+        const shown = joinText(typeof label === "string" ? label : "") || statusLabel(status);
+        return `Visit is ${shown || "not In Operation"}. Discharge orders can only be released while the visit is In Operation; set it on the Vessel Visits panel first.`;
     }
 
     /* ---------- errors shared by both buttons ---------- */
@@ -104,6 +124,7 @@
                 `Visit must be In Operation before releasing${status ? ` (current status: ${status})` : ""}.`,
                 sentence(detail),
             ),
+            visitStatus: status,
         };
     }
 
@@ -229,11 +250,92 @@
             "release-next": root.getAttribute("data-dc-release-next-url"),
         };
         let busy = false;
+        // G18: the release buttons stay off unless the visit is In Operation (the server answers 409 otherwise).
+        // No status attribute at all means "unknown": leave it to the server.
+        let visitStatus = root.getAttribute("data-dc-visit-status");
+        let visitLabel = root.getAttribute("data-dc-visit-status-label");
+        const baseTitles = new Map(buttons.map((button) => [button, button.getAttribute("data-dc-title") || button.getAttribute("title")]));
+
+        function releasable() {
+            return visitStatus === null || visitStatus === "" || visitStatus === RELEASABLE_STATUS;
+        }
+
+        function refreshHint() {
+            const hint = root.querySelector('[data-dc-role="status-hint"]');
+            if (!hint) return;
+            if (releasable()) {
+                hint.hidden = true;
+                return;
+            }
+            hint.hidden = false;
+            hint.textContent = blockedReason(visitStatus, visitLabel);
+        }
+
+        function refreshButtons() {
+            const blocked = !releasable();
+            buttons.forEach((button) => {
+                button.disabled = busy || blocked;
+                const title = blocked ? blockedReason(visitStatus, visitLabel) : baseTitles.get(button);
+                if (title) button.setAttribute("title", title);
+                else if (button.removeAttribute) button.removeAttribute("title");
+                button.setAttribute("aria-disabled", blocked ? "true" : "false");
+            });
+            refreshHint();
+        }
 
         function setBusy(value) {
             busy = value;
-            buttons.forEach((button) => { button.disabled = value; });
+            refreshButtons();
             root.setAttribute("aria-busy", value ? "true" : "false");
+        }
+
+        function setVisit(status, label) {
+            if (typeof status !== "string" || !status) return;
+            const shown = joinText(typeof label === "string" ? label : "") || statusLabel(status);
+            visitStatus = status;
+            visitLabel = shown;
+            root.setAttribute("data-dc-visit-status", visitStatus);
+            root.setAttribute("data-dc-visit-status-label", visitLabel);
+            refreshButtons();
+        }
+
+        // A 409 visit_not_in_operation means this page is stale: adopt the status the server reports.
+        function adoptVisitStatus(outcome) {
+            if (!outcome || typeof outcome.visitStatus !== "string" || !outcome.visitStatus) return;
+            if (outcome.visitStatus === visitStatus) return;
+            setVisit(outcome.visitStatus, statusLabel(outcome.visitStatus));
+        }
+
+        // S-1: follow the same live-refresh update that rewrites the facts-line status (no reload).
+        function factsField() {
+            const doc = deps.document;
+            if (!doc || typeof doc.querySelector !== "function") return null;
+            return doc.querySelector('[data-live-facts] [data-field="visit-status"]');
+        }
+
+        function syncFromFacts() {
+            const field = factsField();
+            if (!field) return false;
+            const label = typeof field.textContent === "string" ? field.textContent.trim() : "";
+            const status = statusFromLabel(label);
+            if (!status) return false;
+            setVisit(status, status === RELEASABLE_STATUS ? "In Operation" : label);
+            return true;
+        }
+
+        function onPageShow(event) {
+            // Browser Back / bfcache: the bar may be stale; re-read the facts line (live_refresh also polls at once).
+            if (event && event.persisted) syncFromFacts();
+        }
+
+        const Mut = deps.MutationObserver || (typeof MutationObserver !== "undefined" ? MutationObserver : null);
+        const field = factsField();
+        if (field && Mut) {
+            const observer = new Mut(() => { syncFromFacts(); });
+            observer.observe(field, { childList: true, characterData: true, subtree: true });
+        }
+        if (deps.window && typeof deps.window.addEventListener === "function") {
+            deps.window.addEventListener("pageshow", onPageShow);
         }
 
         function show(outcome) {
@@ -250,7 +352,7 @@
         }
 
         async function run(action) {
-            if (busy || !urls[action]) return null;
+            if (busy || !urls[action] || !releasable()) return null;
             setBusy(true);
             show({ tone: "busy", text: action === "release-all" ? "Releasing all planned discharge orders\u2026" : "Releasing the next planned discharge order\u2026" });
             let outcome;
@@ -261,6 +363,7 @@
                 outcome = { tone: "error", text: "Something went wrong in the page script. Nothing changed on this page; try again." };
             }
             show(outcome);
+            adoptVisitStatus(outcome);
             setBusy(false);
             if (outcome.changed && deps.dispatch) deps.dispatch(RELEASED_EVENT, { action, remaining: outcome.remaining });
             return outcome;
@@ -273,7 +376,7 @@
             });
         });
         setBusy(false);
-        return { run, isBusy: () => busy, show };
+        return { run, isBusy: () => busy, isReleasable: releasable, show, syncFromFacts, onPageShow, setVisit };
     }
 
     function autoInit(win, doc) {
@@ -288,6 +391,8 @@
                     clearTimeout: win.clearTimeout.bind(win),
                     AbortController: win.AbortController,
                     document: doc,
+                    window: win,
+                    MutationObserver: win.MutationObserver,
                     currentUrl: () => win.location.pathname + win.location.search,
                     dispatch: (name, detail) => doc.dispatchEvent(new win.CustomEvent(name, { detail })),
                 });
@@ -299,6 +404,7 @@
 
     return {
         RELEASED_EVENT,
+        RELEASABLE_STATUS,
         TIMEOUT_MS,
         autoInit,
         createControls,
@@ -306,5 +412,7 @@
         describeReleaseNext,
         postJson,
         readCsrfToken,
+        statusFromLabel,
+        statusLabel,
     };
 }));
