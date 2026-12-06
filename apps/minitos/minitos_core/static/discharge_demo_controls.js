@@ -22,6 +22,8 @@
 
     const TIMEOUT_MS = 15000;
     const RELEASED_EVENT = "minitos:discharge-released";
+    // The one status in which MiniTOS accepts a release (anything else is a 409 visit_not_in_operation).
+    const RELEASABLE_STATUS = "InOperation";
 
     function plural(count, one, many) {
         return `${count} ${count === 1 ? one : many}`;
@@ -45,6 +47,17 @@
         if (typeof text !== "string" || !text.trim()) return "";
         const trimmed = text.trim();
         return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+    }
+
+    // "InOperation" -> "In Operation"; other statuses ("Arrived") pass through.
+    function statusLabel(status) {
+        return typeof status === "string" ? status.replace(/([a-z])([A-Z])/g, "$1 $2") : "";
+    }
+
+    // Why the release buttons are off for a visit that is not In Operation (tooltip text).
+    function blockedReason(status, label) {
+        const shown = joinText(typeof label === "string" ? label : "") || statusLabel(status);
+        return `Visit is ${shown || "not In Operation"}. Discharge orders can only be released while the visit is In Operation; set it on the Vessel Visits panel first.`;
     }
 
     /* ---------- errors shared by both buttons ---------- */
@@ -104,6 +117,7 @@
                 `Visit must be In Operation before releasing${status ? ` (current status: ${status})` : ""}.`,
                 sentence(detail),
             ),
+            visitStatus: status,
         };
     }
 
@@ -229,11 +243,41 @@
             "release-next": root.getAttribute("data-dc-release-next-url"),
         };
         let busy = false;
+        // G18: the release buttons stay off unless the visit is In Operation (the server answers 409 otherwise).
+        // No status attribute at all means "unknown": leave it to the server.
+        let visitStatus = root.getAttribute("data-dc-visit-status");
+        let visitLabel = root.getAttribute("data-dc-visit-status-label");
+        const baseTitles = new Map(buttons.map((button) => [button, button.getAttribute("data-dc-title") || button.getAttribute("title")]));
+
+        function releasable() {
+            return visitStatus === null || visitStatus === "" || visitStatus === RELEASABLE_STATUS;
+        }
+
+        function refreshButtons() {
+            const blocked = !releasable();
+            buttons.forEach((button) => {
+                button.disabled = busy || blocked;
+                const title = blocked ? blockedReason(visitStatus, visitLabel) : baseTitles.get(button);
+                if (title) button.setAttribute("title", title);
+                else if (button.removeAttribute) button.removeAttribute("title");
+                button.setAttribute("aria-disabled", blocked ? "true" : "false");
+            });
+        }
 
         function setBusy(value) {
             busy = value;
-            buttons.forEach((button) => { button.disabled = value; });
+            refreshButtons();
             root.setAttribute("aria-busy", value ? "true" : "false");
+        }
+
+        // A 409 visit_not_in_operation means this page is stale: adopt the status the server reports.
+        function adoptVisitStatus(outcome) {
+            if (!outcome || typeof outcome.visitStatus !== "string" || !outcome.visitStatus) return;
+            if (outcome.visitStatus === visitStatus) return;
+            visitStatus = outcome.visitStatus;
+            visitLabel = statusLabel(outcome.visitStatus);
+            root.setAttribute("data-dc-visit-status", visitStatus);
+            root.setAttribute("data-dc-visit-status-label", visitLabel);
         }
 
         function show(outcome) {
@@ -250,7 +294,7 @@
         }
 
         async function run(action) {
-            if (busy || !urls[action]) return null;
+            if (busy || !urls[action] || !releasable()) return null;
             setBusy(true);
             show({ tone: "busy", text: action === "release-all" ? "Releasing all planned discharge orders\u2026" : "Releasing the next planned discharge order\u2026" });
             let outcome;
@@ -261,6 +305,7 @@
                 outcome = { tone: "error", text: "Something went wrong in the page script. Nothing changed on this page; try again." };
             }
             show(outcome);
+            adoptVisitStatus(outcome);
             setBusy(false);
             if (outcome.changed && deps.dispatch) deps.dispatch(RELEASED_EVENT, { action, remaining: outcome.remaining });
             return outcome;
@@ -273,7 +318,7 @@
             });
         });
         setBusy(false);
-        return { run, isBusy: () => busy, show };
+        return { run, isBusy: () => busy, isReleasable: releasable, show };
     }
 
     function autoInit(win, doc) {
@@ -299,6 +344,7 @@
 
     return {
         RELEASED_EVENT,
+        RELEASABLE_STATUS,
         TIMEOUT_MS,
         autoInit,
         createControls,
@@ -306,5 +352,6 @@
         describeReleaseNext,
         postJson,
         readCsrfToken,
+        statusLabel,
     };
 }));

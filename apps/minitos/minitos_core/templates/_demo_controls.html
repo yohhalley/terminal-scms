@@ -22,17 +22,20 @@
 </style>
 <section class="dc-bar" aria-label="Scenario and release controls" data-dc-root="discharge"
          data-dc-release-all-url="{{ dc.release_all_url }}" data-dc-release-next-url="{{ dc.release_next_url }}"
-         data-dc-visit-status="{{ dc.visit_status }}">
+         data-dc-visit-status="{{ dc.visit_status }}" data-dc-visit-status-label="{{ dc.visit_status_display }}">
     {% csrf_token %}
     <h2>Scenario &amp; release controls</h2>
+    {# G18: the buttons are only usable while the visit is In Operation (otherwise the server answers 409 visit_not_in_operation); the tooltip says why. #}
     <button type="button" class="dc-primary" data-dc-action="release-all" disabled
-            title="Release every planned discharge order of this visit (all or nothing)">Run scenario (Release all)</button>
+            data-dc-title="Release every planned discharge order of this visit (all or nothing)"
+            title="{% if dc.in_operation %}Release every planned discharge order of this visit (all or nothing){% else %}Visit is {{ dc.visit_status_display }}. Discharge orders can only be released while the visit is In Operation; set it on the Vessel Visits panel first.{% endif %}">Run scenario (Release all)</button>
     <button type="button" class="dc-secondary" data-dc-action="release-next" disabled
-            title="Internal testing: release only the next planned discharge order">Release next</button>
+            data-dc-title="Internal testing: release only the next planned discharge order"
+            title="{% if dc.in_operation %}Internal testing: release only the next planned discharge order{% else %}Visit is {{ dc.visit_status_display }}. Discharge orders can only be released while the visit is In Operation; set it on the Vessel Visits panel first.{% endif %}">Release next</button>
     <span class="dc-meta">Planned, not released: <b data-dc-role="remaining">{{ dc.remaining_planned }}</b></span>
     {% if not dc.in_operation %}<p class="dc-hint" data-dc-role="status-hint">Visit is {{ dc.visit_status_display }}. Discharge orders can only be released while the visit is In Operation; set it on the Vessel Visits panel first.</p>{% endif %}
     <p class="dc-banner" data-dc-role="banner" aria-live="polite" hidden><span data-dc-role="banner-text"></span><a data-dc-role="reload" href="" hidden>Refresh list</a></p>
     <noscript><p class="dc-hint">These controls need JavaScript. With JavaScript off the release buttons stay disabled.</p></noscript>
 </section>
-<script src="{% static 'discharge_demo_controls.js' %}?v=20261202-1" defer></script>
+<script src="{% static 'discharge_demo_controls.js' %}?v=20261206-1" defer></script>
 {% endif %}

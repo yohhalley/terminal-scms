@@ -66,6 +66,25 @@ class DischargeDemoControlsTests(TestCase):
         self.assertIn('<noscript>', bar)
         self.assertIn('need JavaScript', bar)
 
+    def test_g18_buttons_explain_why_they_are_off_unless_in_operation(self):
+        # G18: the server answers 409 visit_not_in_operation for any other status, so the
+        # buttons carry the reason as a tooltip (and the status for the script).
+        self.assertNotEqual(self.visit.status, CarrierVisit.IN_OPERATION)
+        bar = self.bar(self.page())
+        reason = f'Visit is {self.visit.get_status_display()}. Discharge orders can only be released while the visit is In Operation'
+        self.assertEqual(bar.count(f'title="{reason}'), 2)
+        self.assertIn(f'data-dc-visit-status="{self.visit.status}"', bar)
+        self.assertIn(f'data-dc-visit-status-label="{self.visit.get_status_display()}"', bar)
+        self.assertIn('data-dc-title="Release every planned discharge order of this visit (all or nothing)"', bar)
+
+    def test_g18_in_operation_keeps_the_normal_tooltips(self):
+        run_step('import_v1', 'visit-in-operation')
+        bar = self.bar(self.page())
+        self.assertNotIn('can only be released while the visit is In Operation; set it', bar.split('data-dc-role="remaining"')[0])
+        self.assertIn('title="Release every planned discharge order of this visit (all or nothing)"', bar)
+        self.assertIn('title="Internal testing: release only the next planned discharge order"', bar)
+        self.assertIn('data-dc-visit-status="InOperation"', bar)
+
     def test_planned_count_is_shown(self):
         run_step('import_v1', 'visit-in-operation')
         count = self.planned()

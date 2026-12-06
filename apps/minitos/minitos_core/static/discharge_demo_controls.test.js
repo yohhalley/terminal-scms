@@ -44,15 +44,20 @@ class El {
     querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
 }
 
-function bar({ token = "tok-123" } = {}) {
-    return new El("section", {
+function bar({ token = "tok-123", status = "InOperation", label = "In Operation" } = {}) {
+    const attrs = {
         "data-dc-root": "discharge",
         "data-dc-release-all-url": "/terminals/1/vessel-visits/2/release-all.json",
         "data-dc-release-next-url": "/terminals/1/vessel-visits/2/release-next.json",
-    }, [
+    };
+    if (status !== null) {
+        attrs["data-dc-visit-status"] = status;
+        attrs["data-dc-visit-status-label"] = label;
+    }
+    return new El("section", attrs, [
         new El("input", { type: "hidden", name: "csrfmiddlewaretoken", value: token }),
-        new El("button", { "data-dc-action": "release-all", disabled: "" }),
-        new El("button", { "data-dc-action": "release-next", disabled: "" }),
+        new El("button", { "data-dc-action": "release-all", disabled: "", "data-dc-title": "Release all tip", title: "Release all tip" }),
+        new El("button", { "data-dc-action": "release-next", disabled: "", "data-dc-title": "Release next tip", title: "Release next tip" }),
         new El("b", { "data-dc-role": "remaining" }),
         new El("p", { "data-dc-role": "banner", hidden: "" }, [
             new El("span", { "data-dc-role": "banner-text" }),
@@ -261,6 +266,74 @@ test("controller enables the buttons, posts, shows the banner and updates remain
     assert.equal(reload.hidden, false);
     assert.equal(reload.getAttribute("href"), "/terminals/1/vessel-visits/2/discharge-list/");
     assert.deepEqual(events, [{ name: dc.RELEASED_EVENT, detail: { action: "release-next", remaining: 9 } }]);
+});
+
+/* ---------- G18: release buttons are off unless the visit is In Operation ---------- */
+
+test("G18: an Arrived visit keeps both release buttons disabled with a tooltip, also after setBusy(false)", async () => {
+    const root = bar({ status: "Arrived", label: "Arrived" });
+    let calls = 0;
+    const controls = dc.createControls(root, deps(async () => { calls += 1; return jsonResponse(200, {}); }));
+    const buttons = root.querySelectorAll("[data-dc-action]");
+    assert.equal(controls.isReleasable(), false);
+    buttons.forEach((button) => {
+        assert.equal(button.disabled, true);
+        assert.equal(button.getAttribute("aria-disabled"), "true");
+        assert.match(button.getAttribute("title"), /^Visit is Arrived\. Discharge orders can only be released while the visit is In Operation/);
+    });
+    // clicking and running do nothing: no request, so no 409 can be triggered from the UI
+    buttons[0].click();
+    assert.equal(await controls.run("release-all"), null);
+    assert.equal(await controls.run("release-next"), null);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(calls, 0);
+    assert.equal(controls.isBusy(), false);
+    buttons.forEach((button) => assert.equal(button.disabled, true));
+});
+
+test("G18: every status except In Operation disables the buttons", () => {
+    ["Planned", "Announced", "Arrived", "Complete", "Departed"].forEach((status) => {
+        const root = bar({ status, label: status });
+        dc.createControls(root, deps(async () => jsonResponse(200, {})));
+        root.querySelectorAll("[data-dc-action]").forEach((button) => assert.equal(button.disabled, true, status));
+    });
+});
+
+test("G18: an In Operation visit enables the buttons and restores the normal tooltips", () => {
+    const root = bar({ status: "InOperation" });
+    const controls = dc.createControls(root, deps(async () => jsonResponse(200, {})));
+    const [all, next] = root.querySelectorAll("[data-dc-action]");
+    assert.equal(controls.isReleasable(), true);
+    assert.equal(all.disabled, false);
+    assert.equal(all.getAttribute("title"), "Release all tip");
+    assert.equal(next.getAttribute("title"), "Release next tip");
+    assert.equal(all.getAttribute("aria-disabled"), "false");
+});
+
+test("G18: a page without a status attribute leaves the decision to the server", () => {
+    const root = bar({ status: null });
+    dc.createControls(root, deps(async () => jsonResponse(200, {})));
+    root.querySelectorAll("[data-dc-action]").forEach((button) => assert.equal(button.disabled, false));
+});
+
+test("G18: a stale page that gets 409 visit_not_in_operation turns the buttons off with the reported status", async () => {
+    const root = bar();
+    const controls = dc.createControls(root, deps(async () => jsonResponse(409, {
+        released_count: 0, order_ids: [], reason: "visit_not_in_operation", visit_status: "Arrived", detail: "Not yet.", remaining_planned: 10,
+    })));
+    await controls.run("release-all");
+    assert.equal(controls.isReleasable(), false);
+    root.querySelectorAll("[data-dc-action]").forEach((button) => {
+        assert.equal(button.disabled, true);
+        assert.match(button.getAttribute("title"), /^Visit is Arrived\./);
+    });
+    assert.equal(root.getAttribute("data-dc-visit-status"), "Arrived");
+});
+
+test("G18: statusLabel splits CamelCase backend statuses", () => {
+    assert.equal(dc.statusLabel("InOperation"), "In Operation");
+    assert.equal(dc.statusLabel("Arrived"), "Arrived");
+    assert.equal(dc.statusLabel(null), "");
 });
 
 test("controller blocks double clicks while a request is in flight", async () => {
