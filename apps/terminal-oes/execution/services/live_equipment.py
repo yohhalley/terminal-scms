@@ -403,7 +403,7 @@ def _active_action(item, assignment):
     )
     waiting = _is_waiting(command, handoff)
     stacking = _is_stacking(kind, role, handoff)
-    loaded = _is_loaded_travel(kind, role, handoff)
+    loaded = _is_loaded_travel(kind, role, handoff, operation)
     summary, tag = _action_copy(
         kind=kind,
         command_type=command_type,
@@ -482,7 +482,7 @@ def _transfer_place(handoff):
 
 
 def _action_place(operation, handoff, *, role, kind):
-    if _is_stacking(kind, role, handoff) or _is_loaded_travel(kind, role, handoff):
+    if _is_stacking(kind, role, handoff) or _is_loaded_travel(kind, role, handoff, operation):
         return _destination_code(operation)
     if role in {Handoff.RECEIVER, Handoff.GIVER}:
         return _transfer_place(handoff) or (
@@ -510,19 +510,24 @@ def _is_stacking(kind, role, handoff):
     )
 
 
-def _is_loaded_travel(kind, role, handoff):
-    """True when the truck already holds the box and is bound for its destination.
+def _is_loaded_travel(kind, role, handoff, operation):
+    """True only in the G2 window: incoming transferred, no outgoing hand-off yet.
 
-    After an incoming hand-off transfers and before the outgoing yard hand-off
-    is dispatched, ``_handoff_context`` still returns the completed receive
-    (walk-through G2). The truck is loaded; do not keep the 'to receive' line.
+    After the QC→TT hand-off transfers and before the yard hand-off is
+    created, ``_handoff_context`` still returns the completed receive, and
+    the truck should read "Driving to {destination} with {box}". Once an
+    outgoing hand-off exists, leave later wording on the transfer point it
+    already used (QA m-1: after H2 transfers, do not move
+    "Receiving … from QC01" onto BLOCK01-TL.01).
     """
-    return (
+    if not (
         kind == KIND_TT
         and role == Handoff.RECEIVER
         and handoff is not None
         and handoff.status == Handoff.TRANSFERRED
-    )
+    ):
+        return False
+    return not list(operation.outgoing_handoffs.all())
 
 
 def _action_copy(
