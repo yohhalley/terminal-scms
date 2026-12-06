@@ -118,7 +118,9 @@ class Pol15BerthLabelPageTests(TestCase):
         response = self.client.get(reverse('berth_plan', args=[self.location.id]))
         self.assertEqual(response.status_code, 200)
         html = response.content.decode()
-        self.assertIn('BerthPlanHelpers.formatBerthLabel', html)
+        # Exact call: formatBerthLabel(berth), not berth.name or berth.length_m.
+        self.assertIn('BerthPlanHelpers.formatBerthLabel(berth)}', html)
+        self.assertIn('berth_plan_helpers.js?v=20261206-1', html)
         self.assertNotIn('${berth.bollard_count}', html)
         self.assertNotIn('${berth.length_m} m', html)
 
