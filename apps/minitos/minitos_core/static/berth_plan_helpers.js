@@ -135,6 +135,42 @@
         return `${isoDate(wall)} ${pad(wall.getHours())}:${pad(wall.getMinutes())}`;
     }
 
+    // POL-15 G3: berth-row subtitle. Length is shown as a whole number of
+    // metres when it is within 0.05 m of an integer (so 299.996… → "300 m"),
+    // otherwise one decimal. bollard_count is write-only on the serializer,
+    // so the GET payload often has none. Only a positive integer count is
+    // used; null, "", false, 0 or a non-integer fall back to
+    // berth.bollards.length. If the count is still missing, omit the
+    // bollards part rather than printing "undefined".
+    function formatLengthM(length) {
+        if (length == null || length === "") return "";
+        const n = Number(length);
+        if (!Number.isFinite(n)) return "";
+        const toTenth = Math.round(n * 10) / 10;
+        if (Math.abs(toTenth - Math.round(toTenth)) < 1e-9) {
+            return `${Math.round(toTenth)} m`;
+        }
+        return `${toTenth.toFixed(1)} m`;
+    }
+
+    function berthBollardCount(berth) {
+        if (!berth || typeof berth !== "object") return null;
+        const raw = berth.bollard_count;
+        const direct = Number(raw);
+        if ((typeof raw === "number" || typeof raw === "string") && Number.isInteger(direct) && direct > 0) return direct;
+        if (Array.isArray(berth.bollards)) return berth.bollards.length;
+        return null;
+    }
+
+    function formatBerthLabel(berth) {
+        const length = formatLengthM(berth && berth.length_m);
+        const count = berthBollardCount(berth);
+        if (count == null) return length;
+        const noun = count === 1 ? "bollard" : "bollards";
+        const bollards = `${count} ${noun}`;
+        return length ? `${length} · ${bollards}` : bollards;
+    }
+
     // Tooltip with the exact, unmodified times.
     function visitTooltip(visit, timeZone, zoneLabel) {
         const lines = [visit.vessel_name ? `${visit.name} · ${visit.vessel_name}` : visit.name];
@@ -157,6 +193,9 @@
         openingPlanStart,
         visitOptionLabel,
         visitPlanTime,
+        berthBollardCount,
+        formatBerthLabel,
+        formatLengthM,
         visitTooltip,
         visitWeekStart,
         wallDate,
