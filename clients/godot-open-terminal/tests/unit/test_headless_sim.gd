@@ -195,6 +195,8 @@ func _initialize():
 	_test_stall_skip_not_applicable_keeps_failed()
 	_test_stall_skip_determinism_same_seed_and_order()
 	_test_stall_skip_restart_before_checkpoint_replays_identically()
+	# QA-1 / D-103 #1 (F1): documenting test, today's real-failure path (v0.3 §2.3).
+	_test_d103_f1_real_failure_box_cleared()
 	_cleanup_state_file()
 	if not _failed:
 		print("Headless simulation checks passed")
@@ -4840,3 +4842,64 @@ func _test_stall_skip_restart_before_checkpoint_replays_identically():
 	_tick(restarted, 1)
 	_assert(_skip_digest(restarted) == original, "Stall restart: identical skip after the restart")
 	_free_simulator(restarted)
+
+
+# --- QA-1 / D-103 #1 (F1): real (non-stuck) failure, documenting test --------
+## D-056 design note v0.3 §2.3 and §5 invariant 10. Pins TODAY's Godot side on
+## main 8e24cdf; the recovery is a follow-up card, not this test.
+## Target (D-103 #1 = A): a real failure is not skipped; after the TT pickup
+## the box STAYS on its machine and an operator decides.
+## Today: a real failure is rejected at DCMD receipt (no skip, the TT keeps the
+## box), but OES then sends a cancel DCMD for the counterpart TT leg
+## (abort_handoffs_for_operation, pinned in apps/terminal-oes/execution/
+## test_d103_real_failure.py) and the TT cancel clears the box: it disappears
+## from the simulator while MiniTOS still shows it on the TT
+## (apps/minitos/minitos_core/test_d103_real_failure.py).
+func _test_d103_f1_real_failure_box_cleared():
+	# After the TT pickup: H2, the RTG serves another block (D-011, rtg_block_mismatch).
+	var simulator = _new_chain_simulator(42, QC_LAT)
+	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
+	var tt_leg = _command(TT_ID, _tt_metrics())
+	_send(simulator, TT_ID, tt_leg)
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_destination_waiting", 3000), "F1 setup: H1 done, TT waits at the block")
+	_assert(int(simulator._active_commands[TT_ID].get("load_container_visit_id", 0)) == 101, "F1 setup: the TT holds the box")
+	_send(simulator, TT_ID, _command(TT_ID, _assign_metrics()))
+	simulator._ches[RTG_ID]["block_code"] = "BLOCK02"
+	_send(simulator, RTG_ID, _command(RTG_ID, _rtg_metrics()))
+	var rejected = _last_result(simulator)
+	_assert(str(rejected["Command/Result/Event"]) == "failed" and str(rejected["Command/Result/Reason"]) == "rtg_block_mismatch", "F1: real failure is failed/rtg_block_mismatch, not SIMULATOR_FAILURE")
+	_assert(not rejected.has("Command/Result/Synthetic") and simulator._skips_applied == 0, "F1: a real failure is not skipped")
+	_assert(not simulator._active_commands.has(RTG_ID), "F1: the rejected RTG leg is not kept")
+	# Target and today agree up to here: the box is still on the TT.
+	_assert(int(simulator._active_commands[TT_ID].get("load_container_visit_id", 0)) == 101, "F1: right after the failure the TT still holds the box")
+	# TODAY: OES answers leg_failed with a cancel DCMD for the TT leg (B-2).
+	_send(simulator, TT_ID, _cancel(TT_ID, str(tt_leg["Command/Id"])))
+	var cancelled = _last_result(simulator)
+	_assert(str(cancelled["Command/Result/Event"]) == "cancelled" and str(cancelled["Command/Result/CommandId"]) == str(tt_leg["Command/Id"]), "F1 TODAY: the TT leg is cancelled")
+	_assert(int(cancelled["Carrying/ContainerVisitId"]) == 0, "F1 TODAY: the cancelled TT reports Carrying/ContainerVisitId 0 (target: still 101)")
+	_assert(not simulator._active_commands.has(TT_ID) and bool(simulator._ches[TT_ID].is_available), "F1 TODAY: the TT is idle and available (target: held for an operator)")
+	_run_steps(simulator, 400)
+	var holders: Array = []
+	for che_id in simulator._active_commands:
+		if int(simulator._active_commands[che_id].get("load_container_visit_id", 0)) == 101:
+			holders.append(int(che_id))
+	_assert(holders.is_empty(), "F1 TODAY: the box is on no CHE in Godot, it disappeared (%s)" % [holders])
+	var dropped := false
+	for item in _results(simulator):
+		if str(item.m["Command/Result/Event"]) == "container_dropped":
+			dropped = true
+	_assert(not dropped, "F1 TODAY: the box is never dropped anywhere either")
+	_free_simulator(simulator)
+	# Before the TT pickup: the QC rejects its command (container_visit_id_missing).
+	simulator = _new_chain_simulator(42, QC_LAT)
+	var bad_qc = _qc_metrics()
+	bad_qc.erase("Command/ContainerVisitId")
+	_send(simulator, QC_ID, _command(QC_ID, bad_qc))
+	_assert(str(_last_result(simulator)["Command/Result/Reason"]) == "container_visit_id_missing" and not simulator._active_commands.has(QC_ID), "F1 before pickup: the QC rejects at receipt, nothing picked from the vessel")
+	var empty_tt = _command(TT_ID, _tt_metrics())
+	_send(simulator, TT_ID, empty_tt)
+	_send(simulator, TT_ID, _cancel(TT_ID, str(empty_tt["Command/Id"])))
+	cancelled = _last_result(simulator)
+	_assert(str(cancelled["Command/Result/Event"]) == "cancelled" and int(cancelled["Carrying/ContainerVisitId"]) == 0, "F1 before pickup: the empty TT is cancelled, no box lost (target and today agree)")
+	_assert(simulator._active_commands.is_empty(), "F1 before pickup: no CHE holds a command or the box")
+	_free_simulator(simulator)
