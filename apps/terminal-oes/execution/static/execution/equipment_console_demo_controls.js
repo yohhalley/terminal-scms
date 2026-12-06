@@ -107,11 +107,12 @@
 
     function stepBlockedReason(status) {
         if (!status || typeof status !== "object") return STEP_BLOCKED.unknown;
+        // No simulator is the more fundamental reason: name it even when auto-dispatch is also on.
+        if (status.simulation_running === false) return STEP_BLOCKED.noSimulation;
         const on = typeof status.auto_dispatch_enabled === "boolean"
             ? status.auto_dispatch_enabled
             : Boolean(status.state && status.state !== "off");
         if (on) return STEP_BLOCKED.autoOn;
-        if (status.simulation_running === false) return STEP_BLOCKED.noSimulation;
         return "";
     }
 

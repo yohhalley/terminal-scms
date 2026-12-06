@@ -505,6 +505,20 @@ test("auto-dispatch on greys out Dispatch next step but never the Stop button", 
     controls.stop();
 });
 
+test("when auto-dispatch is on and there is no simulator, the tooltip names the no-simulator cause", async () => {
+    const root = barWithTip();
+    const { controls } = controllerWith(root, async () => jsonResponse(200, status({
+        state: "waiting", auto_dispatch_enabled: true, waiting_reason: "no_simulation", simulation_running: false, remaining_orders: 2,
+    })));
+    controls.start();
+    await flush();
+    const next = nextButtonOf(root);
+    assert.equal(next.disabled, true);
+    assert.equal(next.getAttribute("title"), "No simulation is running. Start the simulator first.");
+    assert.equal(dc.stepBlockedReason({ auto_dispatch_enabled: true, simulation_running: false, state: "waiting" }), dc.STEP_BLOCKED.noSimulation);
+    controls.stop();
+});
+
 test("auto-dispatch waiting for the simulator is still amber 'Waiting', never 'Running', and the step button stays off", async () => {
     const root = barWithTip();
     const { controls } = controllerWith(root, async () => jsonResponse(200, status({
