@@ -1,0 +1,14 @@
+{% comment %}POL-11 FE (D-098): the Crane plan & work queues section. Keep the markup between the
+data-cp-body tags in step with renderBody() in static/crane_plan_live.js; a golden-file test
+(test_pol11_crane_plan_ui.py and static/crane_plan.test.js) checks both against one expected HTML.{% endcomment %}
+<section class="crane-plan" id="crane-plan" aria-labelledby="crane-plan-title" data-crane-plan data-cp-url="{{ json_url }}">
+    <div class="cp-head">
+        <h2 id="crane-plan-title">Crane plan &amp; work queues</h2>
+        <span class="cp-stamp" data-cp-status aria-live="off">Updated {{ stamp_time }} {{ stamp_zone }}</span>
+    </div>
+    <div class="cp-lost" data-cp-lost role="alert"></div>
+    <noscript><p class="cp-note">Live refresh needs JavaScript. Reload the page to see the latest plan.</p></noscript>
+    <div class="cp-body" data-cp-body>{% spaceless %}{% include "_crane_plan_body.html" %}{% endspaceless %}</div>
+    {{ ui_config|json_script:"crane-plan-config" }}
+    {{ plan|json_script:"crane-plan-data" }}
+</section>

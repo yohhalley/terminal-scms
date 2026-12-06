@@ -1,0 +1,47 @@
+/* POL-11 FE (D-098): the "Crane plan & work queues" section of the discharge list. */
+.crane-plan { margin: 0 0 22px; padding: 16px; border: 1px solid #d9e1e3; border-radius: 6px; background: #fff; font-size: 13px; }
+.crane-plan .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; }
+.crane-plan .zone { margin-left: 5px; color: #66777c; font-size: 11px; white-space: nowrap; }
+.cp-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 16px; }
+.cp-head h2 { margin: 0; font-size: 17px; letter-spacing: 0; }
+.cp-stamp { color: #66777c; font-size: 12px; }
+.cp-lost { margin: 10px 0 0; }
+.cp-lost:empty { display: none; }
+.cp-lost:not(:empty) { padding: 8px 12px; border: 1px solid #f1b8b2; border-radius: 4px; color: #b42318; background: #fdf1f0; font-weight: 650; }
+.cp-note { margin: 10px 0 0; color: #66777c; font-size: 12px; }
+.cp-summary { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
+.cp-chip { display: flex; flex-direction: column; min-width: 92px; padding: 8px 12px; border: 1px solid #d9e1e3; border-radius: 5px; background: #f4f7f7; }
+.cp-chip-label { color: #66777c; font-size: 11px; font-weight: 750; text-transform: uppercase; }
+.cp-chip-value { margin-top: 2px; font-size: 22px; font-weight: 700; line-height: 1.1; }
+.cp-chip-done { border-color: #a6d8b8; background: #eef9f1; }
+.cp-chip-remaining { border-color: #e85d2a; background: #fff4ef; }
+.cp-chip-failed { border-color: #f1b8b2; background: #fdf1f0; color: #b42318; }
+.cp-chip-cancelled, .cp-chip-draft { background: #fafafa; }
+.cp-crane { margin: 18px 0 0; padding-top: 14px; border-top: 1px solid #d9e1e3; }
+.cp-crane-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin: 0; font-size: 15px; }
+.cp-crane-label { color: #66777c; font-size: 11px; font-weight: 750; text-transform: uppercase; }
+.cp-counts { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 6px 0 0; padding: 0; color: #66777c; font-size: 12px; list-style: none; }
+.cp-counts b { margin-left: 2px; color: #17333a; }
+.cp-counts .cp-count-failed b { color: #b42318; }
+.cp-queue { margin: 12px 0 0; border: 1px solid #d9e1e3; border-radius: 5px; }
+.cp-queue > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 9px 12px; background: #edf2f2; cursor: pointer; }
+.cp-queue > summary:focus-visible { outline: 2px solid #0f766e; outline-offset: -2px; }
+.cp-queue-name { font-weight: 700; }
+.cp-queue-desc { color: #66777c; }
+.cp-counts-queue { margin: 0 0 0 auto; }
+.cp-badge { padding: 1px 7px; border-radius: 10px; font-size: 11px; font-weight: 700; }
+.cp-badge-active { color: #0b5d3b; background: #d8f2e3; }
+.cp-badge-inactive { color: #8a4b08; background: #fde9cf; }
+.cp-scroll { overflow-x: auto; }
+.cp-jobs { width: 100%; border: 0; border-radius: 0; border-collapse: collapse; font-size: 12px; }
+.cp-jobs th { padding: 7px 9px; white-space: nowrap; }
+.cp-jobs td { padding: 8px 9px; border-top: 1px solid #d9e1e3; }
+.cp-seq { color: #66777c; text-align: right; }
+.cp-pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; font-weight: 700; white-space: nowrap; color: #17333a; background: #e4e9ea; }
+.cp-pill-planned { color: #1d4f91; background: #dbe9fb; }
+.cp-pill-released { color: #6b3fa0; background: #ebe0f7; }
+.cp-pill-in_progress { color: #8a4b08; background: #fde9cf; }
+.cp-pill-complete { color: #0b5d3b; background: #d8f2e3; }
+.cp-pill-failed { color: #b42318; background: #fdf1f0; }
+.cp-empty { margin: 0; padding: 18px 14px; color: #66777c; text-align: center; }
+td[data-field="queue"], td[data-field="crane"] { white-space: nowrap; }

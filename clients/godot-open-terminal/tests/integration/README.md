@@ -56,6 +56,11 @@ This covers:
 - device id mapping
 - MQTT packet-id wrap
 - sim-time command expiry and `Sim/TimeMs` + `Session/Id` on periodic DDATA
+- D-056 GD-3 fault injection (`FaultInject.gd`): the `SIMULATOR_FAULT_INJECT`
+  syntax (valid and invalid specs, canonical text), the fast-profile-only rule,
+  NBIRTH `Sim/FaultInject`, a no-op when unset, blank, naming another CHE or
+  starting after the run, and a frozen TT, QC or RTG (W1, W2, W3 set-ups and a
+  mid-leg freeze that ends in the normal stall `failed`), deterministic on a rerun
 - TCL-014b, TT to RTG at `BLOCK01-TL`:
   - the RTG stack state machine (pick, seeded hold, drop into a dummy slot, late
     TT, no-show, cancel)
@@ -81,7 +86,14 @@ always on): `SIMULATOR_TT_NO_SHOW_TIMEOUT_S` (QC and RTG wait for a TT),
 `SIMULATOR_QC_NO_SHOW_TIMEOUT_S` (TT waits for its QC),
 `SIMULATOR_RTG_NO_SHOW_TIMEOUT_S` (TT waits for its RTG);
 `SIMULATOR_LEG_STALL_TIMEOUT_S` (default 600 s) fails a leg without progress. Each variable also
-accepts a `SIM_*` alias. See `NOTES-TCL-014a.md` and `NOTES-TCL-014b.md` for open
+accepts a `SIM_*` alias. `SIMULATOR_FAULT_INJECT` (D-056 GD-3, test-only, **fast
+profile only**; the simulator exits 2 and the runner raises otherwise) is
+`freeze:<CHE name>[@<sim seconds>]`, comma-separated, e.g.
+`freeze:TT01@120,freeze:QC01`: that CHE stops moving, working, pairing and
+publishing telemetry from that sim second (default 0), while its commands are
+still acknowledged and the stall and no-show clocks keep running. NBIRTH
+`Sim/FaultInject` (String) echoes it, empty when unset; `Contract/Version`
+stays `tcl-002.5`. See `NOTES-TCL-014a.md` and `NOTES-TCL-014b.md` for open
 points.
 
 ## Rail movement checks

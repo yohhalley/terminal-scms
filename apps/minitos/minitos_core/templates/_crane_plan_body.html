@@ -1,0 +1,28 @@
+{% spaceless %}
+<div class="cp-summary" data-cp="summary">
+{% for item in view.counts %}<div class="cp-chip cp-chip-{{ item.key }}" data-count="{{ item.key }}"><span class="cp-chip-label">{{ item.label }}</span><span class="cp-chip-value">{{ item.value }}</span></div>{% endfor %}
+</div>
+{% for crane in view.cranes %}
+<article class="cp-crane" data-cp="crane" data-crane-key="{{ crane.key }}">
+<h3 class="cp-crane-title">{% if crane.name %}<span class="cp-crane-label">{{ crane_column_label }}</span><span class="cp-crane-name mono">{{ crane.name }}</span>{% else %}<span class="cp-crane-name">{{ unassigned_crane_label }}</span>{% endif %}</h3>
+<ul class="cp-counts" data-cp="crane-counts">{% for item in crane.counts %}<li class="cp-count-{{ item.key }}" data-count="{{ item.key }}">{{ item.label }} <b>{{ item.value }}</b></li>{% endfor %}</ul>
+{% for queue in crane.queues %}
+<details class="cp-queue" data-cp="queue" data-queue-id="{{ queue.id }}" open>
+<summary><span class="cp-queue-name mono">{{ queue.name }}</span><span class="cp-badge {% if queue.is_active %}cp-badge-active{% else %}cp-badge-inactive{% endif %}" data-cp="queue-active">{% if queue.is_active %}Active{% else %}Inactive{% endif %}</span>{% if queue.description %}<span class="cp-queue-desc">{{ queue.description }}</span>{% endif %}<ul class="cp-counts cp-counts-queue" data-cp="queue-counts">{% for item in queue.counts %}<li class="cp-count-{{ item.key }}" data-count="{{ item.key }}">{{ item.label }} <b>{{ item.value }}</b></li>{% endfor %}</ul></summary>
+{% if queue.jobs %}
+<div class="cp-scroll"><table class="cp-jobs" aria-label="Jobs of {{ queue.name }}">
+<thead><tr><th>#</th><th>Container</th><th>Size-type</th><th>Move</th><th>Vessel slot</th><th>From</th><th>To</th><th>Current CHE</th><th>Status</th><th>Released</th><th>Done at</th></tr></thead>
+<tbody>
+{% for job in queue.jobs %}<tr data-cp="job" data-job-id="{{ job.order_id }}"><td class="cp-seq">{{ job.sequence }}</td><td class="mono" data-cp-field="container">{{ job.container }}</td><td data-cp-field="iso-type">{{ job.iso_type }}</td><td data-cp-field="move">{{ job.move }}</td><td class="mono" data-cp-field="slot">{{ job.slot }}</td><td class="mono" data-cp-field="from">{{ job.from_position }}</td><td class="mono" data-cp-field="to">{{ job.to_position }}</td><td data-cp-field="che">{{ job.current_che }}</td><td data-cp-field="status"><span class="cp-pill cp-pill-{{ job.status }}">{{ job.status_label }}</span></td><td data-cp-field="released">{{ job.released }}{% if job.released_zone %}<span class="zone">{{ job.released_zone }}</span>{% endif %}</td><td data-cp-field="completed">{{ job.completed }}{% if job.completed_zone %}<span class="zone">{{ job.completed_zone }}</span>{% endif %}</td></tr>{% endfor %}
+</tbody>
+</table></div>
+{% else %}
+<p class="cp-empty" data-cp="no-jobs">No jobs in this queue yet.</p>
+{% endif %}
+</details>
+{% endfor %}
+</article>
+{% empty %}
+<p class="cp-empty" data-cp="no-queues">No work queues are linked to this vessel visit yet.</p>
+{% endfor %}
+{% endspaceless %}

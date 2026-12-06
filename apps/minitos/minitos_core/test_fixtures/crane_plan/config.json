@@ -1,0 +1,52 @@
+{
+  "always_counts": [
+    "planned",
+    "released",
+    "in_progress",
+    "done",
+    "remaining",
+    "total"
+  ],
+  "count_labels": {
+    "cancelled": "Cancelled",
+    "done": "Done",
+    "draft": "Draft",
+    "failed": "Failed",
+    "in_progress": "In progress",
+    "planned": "Planned",
+    "released": "Released",
+    "remaining": "Remaining",
+    "total": "Total"
+  },
+  "crane_column_label": "Quay crane (QC)",
+  "missing": "-",
+  "order_type_fallback": "Other move",
+  "order_type_labels": {
+    "HK": "Housekeeping",
+    "IN": "Discharge",
+    "OT": "Load",
+    "SF": "Shift"
+  },
+  "remaining_from": [
+    "planned",
+    "released",
+    "in_progress"
+  ],
+  "status_labels": {
+    "cancelled": "Cancelled",
+    "complete": "Done",
+    "done": "Done",
+    "draft": "Draft",
+    "failed": "Failed",
+    "in_progress": "In progress",
+    "planned": "Planned",
+    "released": "Released"
+  },
+  "timezone": "Europe/Madrid",
+  "unassigned_crane_label": "Unassigned crane",
+  "when_nonzero_counts": [
+    "draft",
+    "failed",
+    "cancelled"
+  ]
+}

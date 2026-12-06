@@ -1,0 +1,65 @@
+{
+  "visit": {"id": 7, "name": "V-FIX", "vessel_name": "TV Fixture", "voyage_number": "001I", "status": "InOperation", "status_display": "In operation"},
+  "job_counts": {"planned": 1, "released": 1, "in_progress": 1, "done": 1, "draft": 1, "failed": 1, "cancelled": 0, "total": 6},
+  "cranes": [
+    {
+      "crane": {"id": 11, "name": "QC01"},
+      "job_counts": {"planned": 1, "released": 1, "in_progress": 1, "done": 1, "draft": 0, "failed": 1, "cancelled": 0, "total": 5},
+      "queues": [
+        {
+          "id": 21, "name": "V-FIX-QC01", "description": "QC01 <discharge> & load V-FIX", "is_active": true,
+          "job_counts": {"planned": 1, "released": 1, "in_progress": 1, "done": 1, "draft": 0, "failed": 1, "cancelled": 0, "total": 5},
+          "jobs": [
+            {"sequence": 1, "order_id": 101, "priority": 10, "order_type": "IN", "status": "complete", "status_display": "Complete",
+             "container_visit_id": 501, "container_number": "QZXU0000011", "container_number_display": "QZXU0000011", "iso_type": "22G1",
+             "vessel_slot": "0330682", "vessel_slot_display": "330682", "from_position": "V-FIX.330682", "to_position": "BLOCK01.A1",
+             "current_che": "RTG01", "released_at": "2026-12-02T09:15:00+00:00", "completed_at": "2026-12-02T09:55:30+00:00"},
+            {"sequence": 2, "order_id": 102, "priority": 20, "order_type": "IN", "status": "in_progress", "status_display": "In progress",
+             "container_visit_id": 502, "container_number": "QZXU0000022", "container_number_display": "QZXU0000022", "iso_type": "22G1",
+             "vessel_slot": "0330684", "vessel_slot_display": "330684", "from_position": "V-FIX.330684", "to_position": "BLOCK01.A2",
+             "current_che": "TT01", "released_at": "2026-12-02T09:20:00+00:00", "completed_at": null},
+            {"sequence": 3, "order_id": 103, "priority": 30, "order_type": "OT", "status": "released", "status_display": "Released",
+             "container_visit_id": 503, "container_number": "QZXU0000033", "container_number_display": "QZXU0000033", "iso_type": "45G1",
+             "vessel_slot": null, "vessel_slot_display": "-", "from_position": "BLOCK01.B1", "to_position": "V-FIX.040082",
+             "current_che": null, "released_at": "2026-12-02T09:25:00+00:00", "completed_at": null},
+            {"sequence": 4, "order_id": 104, "priority": 40, "order_type": "IN", "status": "planned", "status_display": "Planned",
+             "container_visit_id": 504, "container_number": "QZXU0000044", "container_number_display": "QZXU0000044", "iso_type": null,
+             "vessel_slot": "0330686", "vessel_slot_display": "330686", "from_position": null, "to_position": "BLOCK01.A3",
+             "current_che": null, "released_at": null, "completed_at": null},
+            {"sequence": 5, "order_id": 105, "priority": 50, "order_type": "IN", "status": "failed", "status_display": "Failed",
+             "container_visit_id": 505, "container_number": "QZXU0000055", "container_number_display": "QZXU0000055", "iso_type": "22G1",
+             "vessel_slot": "0330688", "vessel_slot_display": "330688", "from_position": "V-FIX.330688", "to_position": null,
+             "current_che": null, "released_at": "2026-12-02T09:30:00+00:00", "completed_at": null}
+          ]
+        }
+      ]
+    },
+    {
+      "crane": {"id": 12, "name": "QC02"},
+      "job_counts": {"planned": 0, "released": 0, "in_progress": 0, "done": 0, "draft": 0, "failed": 0, "cancelled": 0, "total": 0},
+      "queues": [
+        {
+          "id": 22, "name": "V-FIX-QC02", "description": "", "is_active": false,
+          "job_counts": {"planned": 0, "released": 0, "in_progress": 0, "done": 0, "draft": 0, "failed": 0, "cancelled": 0, "total": 0},
+          "jobs": []
+        }
+      ]
+    },
+    {
+      "crane": null,
+      "job_counts": {"planned": 0, "released": 0, "in_progress": 0, "done": 0, "draft": 1, "failed": 0, "cancelled": 0, "total": 1},
+      "queues": [
+        {
+          "id": 23, "name": "V-FIX-LOOSE", "description": "No crane yet", "is_active": true,
+          "job_counts": {"planned": 0, "released": 0, "in_progress": 0, "done": 0, "draft": 1, "failed": 0, "cancelled": 0, "total": 1},
+          "jobs": [
+            {"sequence": 1, "order_id": 106, "priority": 100, "order_type": "XX", "status": "draft", "status_display": "Draft",
+             "container_visit_id": null, "container_number": null, "container_number_display": "-", "iso_type": null,
+             "vessel_slot": null, "vessel_slot_display": "-", "from_position": null, "to_position": null,
+             "current_che": null, "released_at": null, "completed_at": null}
+          ]
+        }
+      ]
+    }
+  ]
+}
