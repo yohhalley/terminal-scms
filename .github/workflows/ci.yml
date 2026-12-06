@@ -48,6 +48,8 @@ jobs:
           node-version: "22"
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r requirements.txt
+      - name: POL-11 crane plan page JS tests
+        run: node --test minitos_core/static/crane_plan.test.js
       - run: python manage.py makemigrations --check --dry-run
       - name: POL-7 inventory page JS tests
         run: node --test minitos_core/static/inventory_page.test.js

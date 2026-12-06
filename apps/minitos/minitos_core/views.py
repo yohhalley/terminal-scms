@@ -64,7 +64,7 @@ from .services.discharge_release import (
 )
 from .services.vessel_slots import vessel_slots_for
 from .services import crane_plan
-from . import demo_display, demo_nav, manual_etd_ui
+from . import crane_plan_ui, demo_display, demo_nav, manual_etd_ui
 from .services import inventory
 from .permissions import IsMESService, IsOESServiceOrAuthenticated
 from . import berth_plan_window
@@ -335,7 +335,7 @@ def _discharge_list_rows(visit):
             'has_vessel_slot': slots.get(container_visit.pk) is not None,
             'status': container_visit.get_status_display(),
             'current_che': container_visit.current_che.name if container_visit.current_che_id else demo_display.MISSING_VALUE,
-            'order_status': order.get_status_display() if order else demo_display.MISSING_VALUE,
+            'order_status': crane_plan_ui.status_label(order.status, order.get_status_display()) if order else demo_display.MISSING_VALUE,
             'planned_yard_slot': order.to_position.code if order and order.to_position_id else demo_display.MISSING_VALUE,
             # POL-11 (D-098): the job's work queue and that queue's crane.
             'queue': order.work_queue.name if order and order.work_queue_id else demo_display.MISSING_VALUE,

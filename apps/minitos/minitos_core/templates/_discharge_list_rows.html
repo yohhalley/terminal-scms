@@ -9,9 +9,11 @@
                     <td data-field="status">{{ row.status }}</td>
                     <td data-field="order-status">{{ row.order_status }}</td>
                     <td class="mono" data-field="planned-yard-slot">{{ row.planned_yard_slot }}</td>
+                    <td class="mono" data-field="queue">{{ row.queue }}</td>
+                    <td class="mono" data-field="crane">{{ row.crane }}</td>
                     <td data-field="current-che">{{ row.current_che }}</td>
                 </tr>
             {% empty %}
-                <tr data-live-key="empty"><td colspan="8" class="empty">No inbound containers on this visit's discharge list.</td></tr>
+                <tr data-live-key="empty"><td colspan="10" class="empty">No inbound containers on this visit's discharge list.</td></tr>
             {% endfor %}
 </tbody>
