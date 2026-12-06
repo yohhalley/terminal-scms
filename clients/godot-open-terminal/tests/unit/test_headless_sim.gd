@@ -114,6 +114,7 @@ func _initialize():
 	_test_rtg_rules_and_config()
 	_test_assign_handoff_echoes_h2_lane()
 	_test_bootstrap_block_code_drives_rtg_check()
+	_test_rtg_block_mismatch_check_is_inert_repro()
 	# TCL-034: timing profiles, W2/W3 no-shows, leg stall clock, margins.
 	_test_hold_derived_from_cycle()
 	_test_import_spec_cycle_matches_constants()
@@ -1635,6 +1636,72 @@ func _test_bootstrap_block_code_drives_rtg_check():
 	_send(simulator, TT_ID, _command(TT_ID, tt))
 	_assert(simulator._active_commands.has(TT_ID) and str(_last_result(simulator).get("Command/Result/Reason", "")) != "rtg_block_mismatch", "A TT is unaffected by the RTG block check")
 	_free_simulator(simulator)
+
+
+## GD-block-check REPRODUCTION (tests only, no behaviour change). D-011 (one RTG
+## per block) is enforced in exactly one place, `_rtg_leg_rejection`
+## (HeadlessSimulator.gd), which compares the RTG's own block (`block_code`) with
+## the block of `Command/TransferPositionCode` ONLY (the H2 truck-lane code, and
+## only if it ends in "-TL"). It never looks at the destination slot
+## (`Command/DestinationPositionCode`), and it fails open and silently whenever
+## either side is missing, so a pass publishes nothing. These asserts PIN TODAY'S
+## (inert) BEHAVIOUR; when the fix lands they must be inverted, not deleted.
+## Design note: vault "Dev Team Notes/Design/GD-block-check.md".
+func _test_rtg_block_mismatch_check_is_inert_repro():
+	# Control: the one path that IS live. RTG01 serves BLOCK01; a BLOCK02 lane is rejected.
+	var control = _new_chain_simulator(42, QC_LAT)
+	control._ches[RTG_ID]["block_code"] = "BLOCK01"
+	var wrong_lane = _rtg_metrics()
+	wrong_lane["Command/TransferPositionCode"] = "BLOCK02-TL"
+	_send(control, RTG_ID, _command(RTG_ID, wrong_lane))
+	_assert(str(_last_result(control).get("Command/Result/Reason", "")) == "rtg_block_mismatch", "Repro control: a BLOCK02 lane IS rejected (the check only reads the lane)")
+	_free_simulator(control)
+	# (1) Matching lane, destination slot in ANOTHER block: accepted and the whole
+	# chain runs; the box is dropped in BLOCK02 by the BLOCK01 RTG, no mismatch result.
+	var simulator = _new_chain_simulator(42, QC_LAT)
+	simulator._ches[RTG_ID]["block_code"] = "BLOCK01"
+	_run_chain(simulator, false, {"Command/DestinationPositionId": 5012, "Command/DestinationPositionCode": "BLOCK02.7.3.01"})
+	var results = _results(simulator)
+	_assert(simulator._active_commands.is_empty(), "INERT (D-011): the BLOCK01 RTG finishes a hand-off whose destination slot is in BLOCK02")
+	var drop = _find(results, "RTG01", "container_dropped")
+	_assert(str(drop.get("Command/Result/PositionCode", "")) == "BLOCK02.7.3.01", "INERT (D-011): container_dropped puts the box in BLOCK02 (%s)" % drop.get("Command/Result/PositionCode", ""))
+	_assert(not _find(results, "RTG01", "completed").is_empty(), "INERT (D-011): the BLOCK01 RTG reports completed for a BLOCK02 slot")
+	var mismatch := false
+	var block_metric := false
+	for item in results:
+		if str(item.m.get("Command/Result/Reason", "")) == "rtg_block_mismatch" or str(item.m.get("Command/Result/Event", "")) == "failed":
+			mismatch = true
+		for key in item.m.keys():
+			if str(key).to_lower().contains("block"):
+				block_metric = true
+	_assert(not mismatch, "INERT (D-011): no rtg_block_mismatch / failed result for the BLOCK02 destination")
+	_assert(not block_metric, "INERT (D-011): a passed check is not observable, no result metric names the block")
+	_free_simulator(simulator)
+	# (2) Fail-open on the lane code: it must end in "-TL". The position code
+	# (BLOCK02-TL.01), the old pre-0051 code (BLOCK02.TL) and a QC lane yield no block.
+	for lane in ["BLOCK02-TL.01", "BLOCK02.TL", "QC01-L1"]:
+		var open = _new_chain_simulator(42, QC_LAT)
+		open._ches[RTG_ID]["block_code"] = "BLOCK01"
+		var metrics = _rtg_metrics()
+		metrics["Command/TransferPositionCode"] = lane
+		_send(open, RTG_ID, _command(RTG_ID, metrics))
+		_assert(open._active_commands.has(RTG_ID) and str(_last_result(open).get("Command/Result/Reason", "")) != "rtg_block_mismatch", "INERT (D-011): lane code '%s' switches the check off" % lane)
+		_free_simulator(open)
+	# (3) Fail-open on missing data: no lane code at all, or an RTG that names no block
+	# (a session bootstrapped before BL-53c, `current_asset_name` is never sent by OES).
+	var no_lane = _new_chain_simulator(42, QC_LAT)
+	no_lane._ches[RTG_ID]["block_code"] = "BLOCK01"
+	var bare = _rtg_metrics()
+	bare.erase("Command/TransferPositionCode")
+	bare["Command/DestinationPositionCode"] = "BLOCK02.7.3.01"
+	_send(no_lane, RTG_ID, _command(RTG_ID, bare))
+	_assert(no_lane._active_commands.has(RTG_ID), "INERT (D-011): no lane code and a BLOCK02 destination is accepted")
+	_free_simulator(no_lane)
+	var unnamed = _new_chain_simulator(42, QC_LAT)
+	_assert(unnamed._rtg_block_code(unnamed._ches[RTG_ID]) == "", "INERT (D-011): an RTG without block_code serves no block")
+	_send(unnamed, RTG_ID, _command(RTG_ID, wrong_lane))
+	_assert(unnamed._active_commands.has(RTG_ID) and str(_last_result(unnamed).get("Command/Result/Reason", "")) != "rtg_block_mismatch", "INERT (D-011): an RTG without block_code accepts a BLOCK02 lane")
+	_free_simulator(unnamed)
 
 
 # --- TCL-034: timing profiles, no-shows on every side, leg stall clock --------
