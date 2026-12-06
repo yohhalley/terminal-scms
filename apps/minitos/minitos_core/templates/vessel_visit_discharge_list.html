@@ -33,9 +33,10 @@
         <div class="heading">
             <h1>Discharge list · {{ visit.name }}</h1>
             <p><a class="back-link" data-link="vessel-visits" href="{% url 'vessel_visit_panel' location.id %}">← Vessel visits</a></p>
-            <p>{{ location.name }} · times in {{ timezone_name }} (terminal local time) · read-only</p>
+            {% load minitos_demo_controls_tags %}{% discharge_demo_controls user location visit as dc_page %}<p>{{ location.name }} · times in {{ timezone_name }} (terminal local time){% if not dc_page.can_manage %} · read-only{% endif %}</p>
             {% load live_refresh_tags %}<p class="live-status" role="status" aria-live="polite" data-live-status data-live-url="{% url 'vessel_visit_discharge_list_live' location.id visit.id %}">{% live_updated_label location %}</p>
         </div>
+        {% include "_demo_controls.html" %}
         <section class="facts" aria-label="Vessel visit" data-live-facts>
             <div><b>Vessel / voyage</b> <span data-field="vessel">{{ visit.vessel_name|default:missing }}{% if visit.voyage_number %} · {{ visit.voyage_number }}{% endif %}</span></div>
             <div><b>Status</b> <span data-field="visit-status">{{ visit.get_status_display }}</span></div>
