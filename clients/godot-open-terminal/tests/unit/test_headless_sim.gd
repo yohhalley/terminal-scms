@@ -114,6 +114,7 @@ func _initialize():
 	_test_rtg_rules_and_config()
 	_test_assign_handoff_echoes_h2_lane()
 	_test_bootstrap_block_code_drives_rtg_check()
+	_test_rtg_block_mismatch_check_is_inert_repro()
 	# TCL-034: timing profiles, W2/W3 no-shows, leg stall clock, margins.
 	_test_hold_derived_from_cycle()
 	_test_import_spec_cycle_matches_constants()
@@ -195,6 +196,8 @@ func _initialize():
 	_test_stall_skip_not_applicable_keeps_failed()
 	_test_stall_skip_determinism_same_seed_and_order()
 	_test_stall_skip_restart_before_checkpoint_replays_identically()
+	# QA-1 / D-103 #1 (F1): documenting test, today's real-failure path (v0.3 §2.3).
+	_test_d103_f1_real_failure_box_cleared()
 	_cleanup_state_file()
 	if not _failed:
 		print("Headless simulation checks passed")
@@ -1633,6 +1636,72 @@ func _test_bootstrap_block_code_drives_rtg_check():
 	_send(simulator, TT_ID, _command(TT_ID, tt))
 	_assert(simulator._active_commands.has(TT_ID) and str(_last_result(simulator).get("Command/Result/Reason", "")) != "rtg_block_mismatch", "A TT is unaffected by the RTG block check")
 	_free_simulator(simulator)
+
+
+## GD-block-check REPRODUCTION (tests only, no behaviour change). D-011 (one RTG
+## per block) is enforced in exactly one place, `_rtg_leg_rejection`
+## (HeadlessSimulator.gd), which compares the RTG's own block (`block_code`) with
+## the block of `Command/TransferPositionCode` ONLY (the H2 truck-lane code, and
+## only if it ends in "-TL"). It never looks at the destination slot
+## (`Command/DestinationPositionCode`), and it fails open and silently whenever
+## either side is missing, so a pass publishes nothing. These asserts PIN TODAY'S
+## (inert) BEHAVIOUR; when the fix lands they must be inverted, not deleted.
+## Design note: vault "Dev Team Notes/Design/GD-block-check.md".
+func _test_rtg_block_mismatch_check_is_inert_repro():
+	# Control: the one path that IS live. RTG01 serves BLOCK01; a BLOCK02 lane is rejected.
+	var control = _new_chain_simulator(42, QC_LAT)
+	control._ches[RTG_ID]["block_code"] = "BLOCK01"
+	var wrong_lane = _rtg_metrics()
+	wrong_lane["Command/TransferPositionCode"] = "BLOCK02-TL"
+	_send(control, RTG_ID, _command(RTG_ID, wrong_lane))
+	_assert(str(_last_result(control).get("Command/Result/Reason", "")) == "rtg_block_mismatch", "Repro control: a BLOCK02 lane IS rejected (the check only reads the lane)")
+	_free_simulator(control)
+	# (1) Matching lane, destination slot in ANOTHER block: accepted and the whole
+	# chain runs; the box is dropped in BLOCK02 by the BLOCK01 RTG, no mismatch result.
+	var simulator = _new_chain_simulator(42, QC_LAT)
+	simulator._ches[RTG_ID]["block_code"] = "BLOCK01"
+	_run_chain(simulator, false, {"Command/DestinationPositionId": 5012, "Command/DestinationPositionCode": "BLOCK02.7.3.01"})
+	var results = _results(simulator)
+	_assert(simulator._active_commands.is_empty(), "INERT (D-011): the BLOCK01 RTG finishes a hand-off whose destination slot is in BLOCK02")
+	var drop = _find(results, "RTG01", "container_dropped")
+	_assert(str(drop.get("Command/Result/PositionCode", "")) == "BLOCK02.7.3.01", "INERT (D-011): container_dropped puts the box in BLOCK02 (%s)" % drop.get("Command/Result/PositionCode", ""))
+	_assert(not _find(results, "RTG01", "completed").is_empty(), "INERT (D-011): the BLOCK01 RTG reports completed for a BLOCK02 slot")
+	var mismatch := false
+	var block_metric := false
+	for item in results:
+		if str(item.m.get("Command/Result/Reason", "")) == "rtg_block_mismatch" or str(item.m.get("Command/Result/Event", "")) == "failed":
+			mismatch = true
+		for key in item.m.keys():
+			if str(key).to_lower().contains("block"):
+				block_metric = true
+	_assert(not mismatch, "INERT (D-011): no rtg_block_mismatch / failed result for the BLOCK02 destination")
+	_assert(not block_metric, "INERT (D-011): a passed check is not observable, no result metric names the block")
+	_free_simulator(simulator)
+	# (2) Fail-open on the lane code: it must end in "-TL". The position code
+	# (BLOCK02-TL.01), the old pre-0051 code (BLOCK02.TL) and a QC lane yield no block.
+	for lane in ["BLOCK02-TL.01", "BLOCK02.TL", "QC01-L1"]:
+		var open = _new_chain_simulator(42, QC_LAT)
+		open._ches[RTG_ID]["block_code"] = "BLOCK01"
+		var metrics = _rtg_metrics()
+		metrics["Command/TransferPositionCode"] = lane
+		_send(open, RTG_ID, _command(RTG_ID, metrics))
+		_assert(open._active_commands.has(RTG_ID) and str(_last_result(open).get("Command/Result/Reason", "")) != "rtg_block_mismatch", "INERT (D-011): lane code '%s' switches the check off" % lane)
+		_free_simulator(open)
+	# (3) Fail-open on missing data: no lane code at all, or an RTG that names no block
+	# (a session bootstrapped before BL-53c, `current_asset_name` is never sent by OES).
+	var no_lane = _new_chain_simulator(42, QC_LAT)
+	no_lane._ches[RTG_ID]["block_code"] = "BLOCK01"
+	var bare = _rtg_metrics()
+	bare.erase("Command/TransferPositionCode")
+	bare["Command/DestinationPositionCode"] = "BLOCK02.7.3.01"
+	_send(no_lane, RTG_ID, _command(RTG_ID, bare))
+	_assert(no_lane._active_commands.has(RTG_ID), "INERT (D-011): no lane code and a BLOCK02 destination is accepted")
+	_free_simulator(no_lane)
+	var unnamed = _new_chain_simulator(42, QC_LAT)
+	_assert(unnamed._rtg_block_code(unnamed._ches[RTG_ID]) == "", "INERT (D-011): an RTG without block_code serves no block")
+	_send(unnamed, RTG_ID, _command(RTG_ID, wrong_lane))
+	_assert(unnamed._active_commands.has(RTG_ID) and str(_last_result(unnamed).get("Command/Result/Reason", "")) != "rtg_block_mismatch", "INERT (D-011): an RTG without block_code accepts a BLOCK02 lane")
+	_free_simulator(unnamed)
 
 
 # --- TCL-034: timing profiles, no-shows on every side, leg stall clock --------
@@ -4840,3 +4909,64 @@ func _test_stall_skip_restart_before_checkpoint_replays_identically():
 	_tick(restarted, 1)
 	_assert(_skip_digest(restarted) == original, "Stall restart: identical skip after the restart")
 	_free_simulator(restarted)
+
+
+# --- QA-1 / D-103 #1 (F1): real (non-stuck) failure, documenting test --------
+## D-056 design note v0.3 §2.3 and §5 invariant 10. Pins TODAY's Godot side on
+## main 8e24cdf; the recovery is a follow-up card, not this test.
+## Target (D-103 #1 = A): a real failure is not skipped; after the TT pickup
+## the box STAYS on its machine and an operator decides.
+## Today: a real failure is rejected at DCMD receipt (no skip, the TT keeps the
+## box), but OES then sends a cancel DCMD for the counterpart TT leg
+## (abort_handoffs_for_operation, pinned in apps/terminal-oes/execution/
+## test_d103_real_failure.py) and the TT cancel clears the box: it disappears
+## from the simulator while MiniTOS still shows it on the TT
+## (apps/minitos/minitos_core/test_d103_real_failure.py).
+func _test_d103_f1_real_failure_box_cleared():
+	# After the TT pickup: H2, the RTG serves another block (D-011, rtg_block_mismatch).
+	var simulator = _new_chain_simulator(42, QC_LAT)
+	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
+	var tt_leg = _command(TT_ID, _tt_metrics())
+	_send(simulator, TT_ID, tt_leg)
+	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_destination_waiting", 3000), "F1 setup: H1 done, TT waits at the block")
+	_assert(int(simulator._active_commands[TT_ID].get("load_container_visit_id", 0)) == 101, "F1 setup: the TT holds the box")
+	_send(simulator, TT_ID, _command(TT_ID, _assign_metrics()))
+	simulator._ches[RTG_ID]["block_code"] = "BLOCK02"
+	_send(simulator, RTG_ID, _command(RTG_ID, _rtg_metrics()))
+	var rejected = _last_result(simulator)
+	_assert(str(rejected["Command/Result/Event"]) == "failed" and str(rejected["Command/Result/Reason"]) == "rtg_block_mismatch", "F1: real failure is failed/rtg_block_mismatch, not SIMULATOR_FAILURE")
+	_assert(not rejected.has("Command/Result/Synthetic") and simulator._skips_applied == 0, "F1: a real failure is not skipped")
+	_assert(not simulator._active_commands.has(RTG_ID), "F1: the rejected RTG leg is not kept")
+	# Target and today agree up to here: the box is still on the TT.
+	_assert(int(simulator._active_commands[TT_ID].get("load_container_visit_id", 0)) == 101, "F1: right after the failure the TT still holds the box")
+	# TODAY: OES answers leg_failed with a cancel DCMD for the TT leg (B-2).
+	_send(simulator, TT_ID, _cancel(TT_ID, str(tt_leg["Command/Id"])))
+	var cancelled = _last_result(simulator)
+	_assert(str(cancelled["Command/Result/Event"]) == "cancelled" and str(cancelled["Command/Result/CommandId"]) == str(tt_leg["Command/Id"]), "F1 TODAY: the TT leg is cancelled")
+	_assert(int(cancelled["Carrying/ContainerVisitId"]) == 0, "F1 TODAY: the cancelled TT reports Carrying/ContainerVisitId 0 (target: still 101)")
+	_assert(not simulator._active_commands.has(TT_ID) and bool(simulator._ches[TT_ID].is_available), "F1 TODAY: the TT is idle and available (target: held for an operator)")
+	_run_steps(simulator, 400)
+	var holders: Array = []
+	for che_id in simulator._active_commands:
+		if int(simulator._active_commands[che_id].get("load_container_visit_id", 0)) == 101:
+			holders.append(int(che_id))
+	_assert(holders.is_empty(), "F1 TODAY: the box is on no CHE in Godot, it disappeared (%s)" % [holders])
+	var dropped := false
+	for item in _results(simulator):
+		if str(item.m["Command/Result/Event"]) == "container_dropped":
+			dropped = true
+	_assert(not dropped, "F1 TODAY: the box is never dropped anywhere either")
+	_free_simulator(simulator)
+	# Before the TT pickup: the QC rejects its command (container_visit_id_missing).
+	simulator = _new_chain_simulator(42, QC_LAT)
+	var bad_qc = _qc_metrics()
+	bad_qc.erase("Command/ContainerVisitId")
+	_send(simulator, QC_ID, _command(QC_ID, bad_qc))
+	_assert(str(_last_result(simulator)["Command/Result/Reason"]) == "container_visit_id_missing" and not simulator._active_commands.has(QC_ID), "F1 before pickup: the QC rejects at receipt, nothing picked from the vessel")
+	var empty_tt = _command(TT_ID, _tt_metrics())
+	_send(simulator, TT_ID, empty_tt)
+	_send(simulator, TT_ID, _cancel(TT_ID, str(empty_tt["Command/Id"])))
+	cancelled = _last_result(simulator)
+	_assert(str(cancelled["Command/Result/Event"]) == "cancelled" and int(cancelled["Carrying/ContainerVisitId"]) == 0, "F1 before pickup: the empty TT is cancelled, no box lost (target and today agree)")
+	_assert(simulator._active_commands.is_empty(), "F1 before pickup: no CHE holds a command or the box")
+	_free_simulator(simulator)
