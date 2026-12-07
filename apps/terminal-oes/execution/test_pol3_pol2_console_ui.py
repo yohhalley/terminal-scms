@@ -24,6 +24,7 @@ from .services.live_equipment import (
     TAG_CATEGORY,
     action_details_for,
     action_summary_for,
+    no_result_view_for,
 )
 from .templatetags import equipment_live_tags
 
@@ -131,6 +132,13 @@ class ConsoleLiveUiTests(TestCase):
         self.assertNotIn("Complete", section)
         self.assertNotIn(">IN<", section)
         self.assertNotIn(">OT<", section)
+
+    def test_the_hint_has_hidden_slots_in_the_list_and_the_inspector_when_nothing_is_overdue(self):
+        html = self.console(equipment=self.equipment.pk)
+        self.assertEqual(html.count('data-role="no-result-tag" hidden'), 1)
+        self.assertRegex(html, r'<div class="no-result" data-role="no-result" hidden>')
+        self.assertIn('data-role="no-result-tag-detail" hidden', html)
+        self.assertNotIn("No result", re.sub(r"<(script|style)\b.*?</\1>", "", html, flags=re.S))
 
     def test_inspector_shows_the_empty_action_state_when_none_is_reported(self):
         response = self.client.get(reverse("equipment-console-list"), {"equipment": self.equipment.pk})
@@ -309,6 +317,34 @@ class ActionPresentationTests(SimpleTestCase):
         )
         for empty in (None, {}, "x", 1):
             self.assertEqual(action_summary_for(empty), {"tag": "", "summary": "", "category": "idle"})
+
+    def test_no_result_view_matches_the_js_no_result_view(self):
+        words = {
+            "no_result": True,
+            "no_result_badge": "No result",
+            "no_result_summary": "No result since 08:12 UTC",
+            "no_result_detail": "QC01: no result for 3 min on X (order #41), discharging. Last progress 08:12 UTC.",
+        }
+        self.assertEqual(no_result_view_for({"tag": "Discharging", **words}), {
+            "badge": "No result",
+            "summary": "No result since 08:12 UTC",
+            "detail": words["no_result_detail"],
+        })
+        # Only an exact True counts; the JS agrees.
+        for off in (False, None, "true", 1):
+            self.assertIsNone(no_result_view_for({**words, "no_result": off}), off)
+        for empty in (None, {}, "x", 1):
+            self.assertIsNone(no_result_view_for(empty))
+        self.assertIsNone(no_result_view_for({"tag": "Idle"}))  # a payload from before #118
+        self.assertEqual(
+            no_result_view_for({"no_result": True}),
+            {"badge": "No result", "summary": "No result", "detail": ""},
+        )
+        # It is additive: the action summary is not touched by it.
+        self.assertEqual(
+            action_summary_for({"tag": "Discharging", "summary": "S", **words}),
+            {"tag": "Discharging", "summary": "S", "category": "work"},
+        )
 
     def test_action_details_match_the_js_facts(self):
         site = self.Site("Europe/Madrid")

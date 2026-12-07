@@ -299,6 +299,18 @@
         return { tag, summary, category: tagCategory(tag) };
     }
 
+    // OT-1 (b): the read-only "No result" hint on a leg that has reported nothing for a while. The words
+    // (badge, summary, detail) are Rabbid's and come ready-made from the backend; nothing is built here.
+    // It is additive: the current-action tag and summary above stay as they are. null = nothing to show.
+    const NO_RESULT_BADGE = "No result";
+
+    function noResultView(action) {
+        if (!action || typeof action !== "object" || action.no_result !== true) return null;
+        const badge = text(action.no_result_badge) || NO_RESULT_BADGE;
+        const summary = text(action.no_result_summary) || badge;
+        return { badge, summary, detail: text(action.no_result_detail) };
+    }
+
     function actionDetails(action, zone) {
         const details = [];
         if (!action || typeof action !== "object") return details;
@@ -423,6 +435,21 @@
             element.setAttribute("title", title || summary.summary);
         }
 
+        // The alert-coloured "No result" pill under the action pill; hidden when the leg is not overdue.
+        function setNoResultPill(element, view) {
+            if (!element) return;
+            if (!view) {
+                element.hidden = true;
+                element.textContent = "";
+                element.setAttribute("title", "");
+                return;
+            }
+            element.hidden = false;
+            element.className = "action-tag action-alert";
+            element.textContent = view.badge;
+            element.setAttribute("title", view.detail || view.summary);
+        }
+
         function updateRow(row, item) {
             const dot = find("status-dot", row);
             if (dot) {
@@ -435,6 +462,7 @@
             const energy = find("equipment-energy", row);
             if (energy) energy.textContent = energyText(item);
             setPill(find("action-tag", row), actionSummary(item.current_action));
+            setNoResultPill(find("no-result-tag", row), noResultView(item.current_action));
             row.className = item.id === selectedId ? "selected" : "";
         }
 
@@ -459,8 +487,12 @@
             const pill = doc.createElement("span");
             pill.setAttribute("data-role", "action-tag");
             pill.hidden = true;
+            const noResult = doc.createElement("span");
+            noResult.setAttribute("data-role", "no-result-tag");
+            noResult.hidden = true;
             nameCell.appendChild(link);
             nameCell.appendChild(pill);
+            nameCell.appendChild(noResult);
             const energy = doc.createElement("td");
             energy.className = "equipment-energy";
             energy.setAttribute("data-role", "equipment-energy");
@@ -496,6 +528,16 @@
                 setPill(find("action-tag-detail", section), summary);
                 const line = find("action-summary", section);
                 if (line) line.textContent = summary.summary || "No current action reported.";
+                const hint = find("no-result", section);
+                if (hint) {
+                    const view = noResultView(item.current_action);
+                    hint.hidden = !view;
+                    setNoResultPill(find("no-result-tag-detail", hint), view);
+                    const summaryLine = find("no-result-summary", hint);
+                    if (summaryLine) summaryLine.textContent = view ? view.summary : "";
+                    const detailLine = find("no-result-detail", hint);
+                    if (detailLine) detailLine.textContent = view ? view.detail : "";
+                }
                 const list = find("action-details", section);
                 if (list) {
                     list.textContent = "";
@@ -607,6 +649,7 @@
         formatTerminalTime,
         init,
         mapItems,
+        noResultView,
         offsetLabel,
         statusDot,
         tagCategory,
