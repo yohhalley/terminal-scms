@@ -220,9 +220,21 @@ else
 SCENARIO_RESET_EPOCH := $(strip $(RESET_EPOCH))
 endif
 
+# POL-14 m-2: refuse a bad CONTAINERS before any service is wiped. A typo
+# used to reset OES and clear retained MQTT, then fail in MiniTOS, leaving
+# the two services on different runs. Accept only the integers 1..10
+# (no leading zeros, no decimals). Keep in step with import_v1.MAX_CONTAINERS.
+define CHECK_CONTAINERS
+	@case "$(CONTAINERS)" in \
+	  [1-9]|10) ;; \
+	  *) echo "scenario-reset: CONTAINERS must be an integer from 1 to 10 (got '$(CONTAINERS)')." >&2; exit 1;; \
+	esac
+endef
+
 # SIM=1 (Runner, S2): stop the running simulation first and start a fresh session
 # at the end, so the simulator-runner service plays the reseeded scenario.
 scenario-reset: init
+	$(CHECK_CONTAINERS)
 	@echo "scenario-reset: reset epoch $(SCENARIO_RESET_EPOCH)"
 	SIMULATOR_SEED=$(SEED) $(COMPOSE) up --detach --no-deps --wait terminal-oes
 	@if [ '$(SIM)' = '1' ]; then $(COMPOSE) exec -T terminal-oes python manage.py simulation_stop --wait 30; fi
