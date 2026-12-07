@@ -149,9 +149,11 @@ def auto_dispatch_status(site):
     orders waiting for a retry (``will_retry`` true, "equipment not ready").
 
     OT-1 (b), additive and read only: ``no_result`` is true when any CHE of the
-    Site has a dispatched leg with no result for ``STALLED_LEG_HINT_SECONDS`` of
-    sim time, and ``no_result_equipment`` lists ``{code, no_result_summary,
-    no_result_detail}`` for each. It never changes ``state``.
+    Site has a dispatched leg with no result for that kind's limit in
+    ``STALLED_LEG_HINT_SECONDS_BY_KIND`` of sim time (``STALLED_LEG_HINT_SECONDS``
+    is only the fallback for a kind that is not listed), and
+    ``no_result_equipment`` lists ``{code, no_result_summary, no_result_detail}``
+    for each. It never changes ``state``.
     """
     orders = ExecutionOrder.objects.filter(site=site)
     counts = orders.aggregate(

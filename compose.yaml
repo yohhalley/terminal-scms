@@ -53,6 +53,12 @@ x-oes: &oes
     SPARKPLUG_HOST_ID: ${SPARKPLUG_HOST_ID:-TERMINAL-OES}
     SITE_UNS_ROOT: scms/v2
     EQUIPMENT_STALE_SECONDS: "60"
+    # OT-1 (b) / D-021 m-1: "No result" hint. Compose must pass these so a
+    # host .env change is seen by the OES containers. Defaults match
+    # terminal_oes/settings.py; 0 still means off for a kind or the fallback.
+    STALLED_LEG_HINT_SECONDS_BY_KIND: "${STALLED_LEG_HINT_SECONDS_BY_KIND:-QC=180,TT=180,RTG=180}"
+    STALLED_LEG_HINT_SECONDS: "${STALLED_LEG_HINT_SECONDS:-180}"
+    STALLED_LEG_HINT_ON_WAITING: "${STALLED_LEG_HINT_ON_WAITING:-true}"
     # TL review S-7: command TTL is on the sim clock (ExpiresAtMs = Sim/TimeMs + TTL).
     EQUIPMENT_COMMAND_TTL_SIM_SECONDS: ${EQUIPMENT_COMMAND_TTL_SIM_SECONDS:-600}
     # D-015/D-016: device ids are CHE names, and a fixed seed and start epoch
