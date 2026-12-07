@@ -549,6 +549,40 @@ class LiveEquipmentWordingTests(HandoffTestBase):
         )
         self.assertNotIn("BLOCK01-TL.01", after["summary"])
 
+    def test_loaded_travel_stops_for_an_outgoing_handoff_in_any_status(self):
+        """QA M4: the G2 guard is "an outgoing exists", not "a transferred one".
+
+        A non-transferred outgoing (cancelled or exception) leaves the chosen
+        hand-off as the completed incoming receive, so only the existence
+        check keeps the truck off the "Driving ... with {box}" line.
+        """
+        qc_cmd, tt, tt_cmd = self.run_h1()
+        self.transfer_h1(qc_cmd, tt_cmd)
+        loaded_line = f"Driving to BLOCK01-TL.01 with {CONTAINER}"
+        self.assertEqual(self.action(tt.name)["summary"], loaded_line)
+
+        giver_op = self.order.operations.get(sequence=2)
+        receiver_op = self.order.operations.get(sequence=3)
+        for status in (Handoff.CANCELLED, Handoff.EXCEPTION):
+            with self.subTest(outgoing_status=status):
+                outgoing = Handoff.objects.create(
+                    handoff_id=uuid.uuid4(),
+                    simulation_session=self.session,
+                    order=self.order,
+                    giver_operation=giver_op,
+                    receiver_operation=receiver_op,
+                    giver_equipment=tt,
+                    receiver_equipment=self.rtg,
+                    container_number=CONTAINER,
+                    status=status,
+                )
+                try:
+                    self.assertNotEqual(self.action(tt.name)["summary"], loaded_line)
+                finally:
+                    outgoing.delete()
+        # Control: with the outgoing gone, the loaded line is back.
+        self.assertEqual(self.action(tt.name)["summary"], loaded_line)
+
     def test_qc_waiting_for_truck_at_quay_transfer_point(self):
         dispatch_next_operation(self.order.pk)
         tt_name = self.chosen_tt().name

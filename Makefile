@@ -47,7 +47,7 @@ help:
 		'  make sim-start [SITE=test-terminal] [TIME_SCALE=1.0]' \
 		'                      Start a simulation session; the runner service launches Godot' \
 		'  make sim-stop       Stop every active simulation session and wait for the runner' \
-		'  make scenario-reset [SCENARIO=import_v1] [SEED=n] [CONTAINERS=1-5] [SIM=1]' \
+		'  make scenario-reset [SCENARIO=import_v1] [SEED=n] [CONTAINERS=1-10] [SIM=1]' \
 		'                      Wipe OES + MiniTOS data, clear retained MQTT, seed and publish the Site' \
 		'  make scenario-step STEP=visit-in-operation|release-discharge|dispatch-next [ORDER=id]' \
 		'                      Run one scripted demo step (MiniTOS visit/release, OES dispatch)' \

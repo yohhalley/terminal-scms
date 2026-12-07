@@ -26,7 +26,7 @@ class Command(BaseCommand):
                 'ignored. Omit for no fence (pre-M2 behaviour).'
             ),
         )
-        parser.add_argument('--containers', type=int, default=1, help='Import containers to pre-advise (1-5).')
+        parser.add_argument('--containers', type=int, default=1, help='Import containers to pre-advise (1-10).')
         parser.add_argument(
             '--noinput', '--no-input', action='store_false', dest='interactive',
             help='Do not ask for confirmation (used by make scenario-reset).',
