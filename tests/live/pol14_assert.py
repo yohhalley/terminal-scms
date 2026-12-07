@@ -264,8 +264,15 @@ def evaluate_live(collect: dict, stats: list[dict], *, profile: str, containers:
                 skipped.append(f"{order.get('tos_order_id')}#{operation.get('sequence')}")
     report.metrics["legs_per_equipment"] = per_equipment
     trucks = {name: per_equipment.get(name, 0) for name in TRUCKS}
-    report.add("both trucks used", all(count > 0 for count in trucks.values()),
-               f"TT legs {trucks}")
+    both = all(count > 0 for count in trucks.values())
+    if containers >= 2:
+        report.add("both trucks used", both, f"TT legs {trucks}")
+    else:
+        report.add(
+            "both trucks used", True,
+            f"N={containers}: TT legs {trucks} (both trucks required only when N ≥ 2)",
+            info_only=True,
+        )
     report.add("every leg complete, none skipped", not unfinished and not skipped,
                "all legs complete" if not unfinished and not skipped
                else f"unfinished {unfinished[:10]}, skipped {skipped[:10]}")

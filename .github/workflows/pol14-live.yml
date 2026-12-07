@@ -4,8 +4,8 @@ name: POL-14 live 10-box run (manual)
 # `make pol14-live`) on a throwaway GitHub-hosted compose stack.
 # Manual only (workflow_dispatch). It never runs on pull_request or push and is
 # not a required check: the PR gate stays the 1-box `s1-slice` job in e2e.yml.
-# CONTAINERS > 5 needs the POL-14 (a) seed on the dispatched ref.
-# A nightly `schedule:` can be added once (a) is on main (TL call).
+# CONTAINERS is 1–10 (the POL-14 (a) seed is on main, #124).
+# A nightly `schedule:` is a later TL call.
 
 on:
   workflow_dispatch:
@@ -16,7 +16,7 @@ on:
         options: [fast, realistic]
         default: fast
       containers:
-        description: "Boxes to seed (1-10; >5 needs the POL-14 (a) seed)"
+        description: "Boxes to seed (1-10)"
         type: string
         default: "10"
       time_scale:

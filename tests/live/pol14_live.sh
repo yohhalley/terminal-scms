@@ -155,6 +155,8 @@ stats_count() {
 }
 
 ORIGINAL_PROFILE=""
+AUTO_WAS_ENABLED=""
+AUTO_SWITCHED=""
 # shellcheck disable=SC2329  # invoked by the EXIT trap below.
 restore_profile() {
   if [[ "$POL14_RESTORE_PROFILE" != "1" || "$DRY_RUN" == "1" ]]; then
@@ -166,7 +168,31 @@ restore_profile() {
       >> "$LOG" 2>&1 || log "WARNING: could not recreate terminal-oes; check its SIMULATOR_TIMING_PROFILE by hand"
   fi
 }
-trap restore_profile EXIT
+
+# n-3: if the harness is killed after auto-dispatch is switched on, put it back
+# to the state it had just before step 7 (normally off). The normal path also
+# calls disable before this trap runs; repeating it is a no-op.
+# shellcheck disable=SC2329  # invoked by the EXIT trap below.
+restore_auto_dispatch() {
+  if [[ "$AUTO_SWITCHED" != "1" ]]; then
+    return 0
+  fi
+  AUTO_SWITCHED=""
+  if [[ "$AUTO_WAS_ENABLED" == "true" ]]; then
+    oes_probe enable >> "$LOG" || log "WARNING: could not restore auto-dispatch on"
+    log "Restored auto-dispatch to on (its state before this run)"
+  else
+    oes_probe disable >> "$LOG" || log "WARNING: could not switch auto-dispatch off"
+    log "Auto-dispatch restored to off"
+  fi
+}
+
+# shellcheck disable=SC2329  # EXIT trap: Ctrl-C, die, and a normal exit.
+cleanup() {
+  restore_auto_dispatch
+  restore_profile
+}
+trap cleanup EXIT
 
 cd "$REPO_ROOT"
 log "POL-14 (b) live run: PROFILE=$PROFILE CONTAINERS=$CONTAINERS SEED=$SEED TIME_SCALE=$TIME_SCALE SITE=$SITE timeout=${POL14_TIMEOUT_S}s"
@@ -192,7 +218,7 @@ RUN_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 export SIMULATOR_TIMING_PROFILE="$PROFILE"
 run "$MAKE" --no-print-directory scenario-reset SCENARIO=import_v1 SEED="$SEED" CONTAINERS="$CONTAINERS" \
   SIM=1 TIME_SCALE="$TIME_SCALE" SITE="$SITE" COMPOSE="$COMPOSE" \
-  || die "scenario-reset failed (CONTAINERS=$CONTAINERS needs the POL-14 (a) seed when > 5)"
+  || die "scenario-reset failed"
 
 # 3. Session up with the asked profile.
 deadline=$(( $(date +%s) + POL14_SESSION_TIMEOUT_S ))
@@ -238,8 +264,10 @@ if [[ "$DRY_RUN" == "1" ]]; then
 else
   STATS_START="$(stats_count)"
 fi
+AUTO_WAS_ENABLED="$(jget "$status" 'd["auto_dispatch"]["auto_dispatch_enabled"]')"
 T0="$(date +%s.%N)"
 enabled="$(oes_probe enable)"
+AUTO_SWITCHED=1
 echo "$enabled" >> "$LOG"
 log "Auto-dispatch on at $(date -u +%H:%M:%SZ): first sweep dispatched $(jget "$enabled" 'd.get("dispatched_order_ids")') (reason $(jget "$enabled" 'd.get("sweep_reason")'))"
 

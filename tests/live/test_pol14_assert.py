@@ -144,6 +144,33 @@ class LiveTests(unittest.TestCase):
             order["operations"][1]["equipment"] = "TT01"
         self.assertIn("both trucks used", failed_names(live(collect)))
 
+    def test_one_box_does_not_require_both_trucks(self):
+        # S-1: POL14_CONTAINERS=1 uses a single TT; both-trucks is INFO, not FAIL.
+        collect = clean_collect()
+        collect["orders"] = [collect["orders"][1]]  # TT02 only
+        collect["auto_dispatch"]["completed_orders"] = 1
+        collect["oes_orders"] = 1
+        collect["handoffs"] = {"transferred": 2}
+        collect["receipts"]["total"] = 19
+        collect["receipts"]["last_completed_sim_ms"] = collect["receipts"]["first_sim_ms"] + 80_000
+        stats = [{
+            "sim_ms": 120000, "writes": 130, "periodic": 110, "max_gap_ms": 1000,
+            "wall_us": 20000, "last_chars": 20, "chars_total": 2000,
+        }]
+        report = live(collect, stats=stats, containers=1, stats_start_index=0, wall_s=90)
+        self.assertTrue(report.passed, failed_names(report))
+        check = next(c for c in report.checks if c.name == "both trucks used")
+        self.assertTrue(check.info_only and check.ok)
+        self.assertIn("TT02", check.detail)
+        self.assertIn("N ≥ 2", check.detail)
+
+    def test_missing_second_handoff_fails(self):
+        # n-1: 2N-1 transferred, no exception (a missing H2). The exception
+        # case is test_handoff_exception_fails; this one kills a `>= N` mutant.
+        collect = clean_collect()
+        collect["handoffs"] = {"transferred": 19}
+        self.assertIn("H1 and H2 transferred for every box", failed_names(live(collect)))
+
     def test_skipped_or_unfinished_leg_fails(self):
         collect = clean_collect()
         collect["orders"][0]["operations"][1]["skipped_step"] = "W2"

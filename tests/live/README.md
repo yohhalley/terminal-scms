@@ -33,7 +33,7 @@ PASS needs every one of these (INFO rows are recorded, never fail):
 2. All N OES orders `complete`; auto-dispatch shows N completed, 0 failed, 0 cancelled, 0 remaining, 0 active.
 3. No result with event `failed` or `handoff_timed_out`, reason `che_busy` / `handoff_already_active` / `handoff_timed_out`, or a skip.
 4. 2N hand-offs `transferred` (H1 QC01→TT, H2 TT→RTG01), 0 `exception`.
-5. Both TT01 and TT02 ran legs; every leg `complete`, none skipped.
+5. Both TT01 and TT02 ran legs when N ≥ 2 (INFO only when N = 1); every leg `complete`, none skipped.
 6. Realistic only: sim time from the first result to the last `completed` ≤ N·60 + 60 s + N × `POL14_PER_BOX_ALLOWANCE_S` (default 10 s, so 760 s for N = 10; the D-102 figure is 660 s). Fast: recorded only (D-039).
 7. Checkpoint: stats lines present; longest sim gap between writes ≤ 1100 ms (`SIM_TIME_CHECKPOINT_MS` 1000 + one 100 ms step); writes ≤ sim seconds + 2 × results + 10 (write-ahead per result or command plus the 1 s cadence; the pre-#103 scheme wrote about 2.5 times the throttled count); wall-clock write cost < 5 % of sim time (a hard check at `TIME_SCALE=1`, INFO at other scales).
 
@@ -46,10 +46,8 @@ Times below are run time; add 1–2 min of set-up per run. The harness **wipes t
 demo data** (it runs `scenario-reset`), so pick a slot Yael is not using.
 Do not record the server's address, host name or login anywhere.
 
-0. **Prerequisites.** The POL-14 (a) seed is on the checked-out ref (main after
-   it merges, or the seed branch merged locally with this branch), because
-   `CONTAINERS=10` is refused by the seed on `4b0d495`. `make` and `python3` on
-   the host. The stack is up as usual.
+0. **Prerequisites.** The POL-14 (a) 10-box seed is on main (#124). `make` and
+   `python3` on the host. The stack is up as usual.
 
 1. **Check out and rebuild** (the simulator-runner image must be rebuilt so
    the simulator prints the checkpoint stats line):
@@ -68,7 +66,7 @@ Do not record the server's address, host name or login anywhere.
    make pol14-live-selftest
    ```
 
-   Expected: `Ran 32 tests ... OK` (shellcheck is used if installed).
+   Expected: `Ran 34 tests ... OK` (shellcheck is used if installed).
 
 3. **Fast run** (~5 min):
 
@@ -90,7 +88,8 @@ Do not record the server's address, host name or login anywhere.
    against the 760 s bound.
 
 5. **Leave a clean demo seed.** The harness puts `terminal-oes` back on the
-   `.env` profile when it exits, and turns auto-dispatch off; the session it
+   `.env` profile when it exits, and restores auto-dispatch to the state it had
+   before the run (normally off), including on Ctrl-C; the session it
    started keeps the run's profile until the next reset. Then:
 
    ```
@@ -105,7 +104,7 @@ Do not record the server's address, host name or login anywhere.
 
 **If it fails**
 
-- `scenario-reset failed` with `CONTAINERS=10`: the seed on the ref is still capped at 5.
+- `scenario-reset failed`: check `CONTAINERS` is 1–10 and the stack is up.
 - `checkpoint stats present` FAIL: the simulator-runner image was not rebuilt from this branch.
 - `session not ready`: check `make logs-runner COMPOSE="$COMPOSE"`; the runner must claim the new session. If the session reports the wrong profile, something (for example a compose override file) pins `SIMULATOR_TIMING_PROFILE` for `terminal-oes`, so the exported value cannot win.
 - Timeout: default is the sim bound / `TIME_SCALE` + 300 s; `POL14_TIMEOUT_S=...` overrides.
