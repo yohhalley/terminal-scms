@@ -211,6 +211,13 @@ def slot_fill_key(metadata):
     slot's pk: the fill never depends on a random draw (D-016). Malformed entries
     (not a mapping, or no ``bay_label``) are ignored. Labels and rows compare as
     text, so ``7``, ``'7'`` and ``'07'`` are told apart: use the block's own label.
+
+    The fallback for unnamed slots (lowest label first, then row) is the one place
+    the label direction is code here: if the labels run the other way (``bay_order``
+    / ``initial_bay``) or another direction is wanted, ``slot_fill_order`` must list
+    every slot it needs, because the fallback will not follow it. The block asset's
+    ``metadata`` is writable through the layout-asset API; sending ``{}`` drops the
+    switch and the block plans with the seeded random draw again.
     """
     if not isinstance(metadata, dict) or metadata.get(SLOT_FILL_KEY) != SLOT_FILL_COMPACT:
         return None

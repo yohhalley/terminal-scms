@@ -332,6 +332,13 @@ its old slot codes. The OES event fixture is regenerated in the same change.
   order. Without `"slot_fill": "compact"` the draw is the seeded random one
   described above, unchanged. Malformed entries are ignored. Labels are the
   block's own labels (unpadded strings, see Cells).
+  The fallback for slots the order does not name is the one place the label
+  direction is code: lowest label first, rows ascending. If the label direction
+  changes (`bay_order` / `initial_bay`), or a different direction is wanted, the
+  order must list every slot it needs, because the fallback will not follow it.
+  The block asset's `metadata` is writable through the layout-asset API: a PUT or
+  PATCH that sends `metadata: {}` drops the switch and the block goes back to the
+  seeded random draw (a database that is not reset keeps whatever metadata it has).
 * **The demo seed's value is provisional.** `import_v1.SLOT_FILL_METADATA` sets
   bay 7 (rows 1-4), then bay 5 (rows 1-4), then bay 9 (rows 1-2). It is only
   seed data: it is not derived from, and the planner does not assume, any
