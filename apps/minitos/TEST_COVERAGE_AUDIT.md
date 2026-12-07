@@ -361,6 +361,20 @@ network error, non-2xx, login redirect, 10 s timeout or non-inventory body and
 its recovery, row/empty-state rendering and escaping, and the same time format
 as the server (fall-back night, negative and half-hour offsets).
 
+## D-115 yard geometry
+
+`test_yard_geometry.py` covers `services/yard_geometry.yard_grid_geometry`: 40
+piles labelled 1, 3 ... 19 (unpadded strings, physical `bay` 1..10), the 64.18 m
+block, 36 derived even bays (12.516 m, centred on the join of their two cells,
+the 05/06/07 worked example), no even bays on a `NUMBERS` grid, label-based
+`Pile`/`Position` names and slot codes, and the same payload on the layout-assets
+GET (with one piles prefetch) and in the Site snapshot. `test_yard_planning.py`
+keeps the 40'/45' parity rule on a `NUMBERS` grid and asserts that an
+`ODD_NUMBERS` block is 20'-only (a 40' box has no slot until POL-16).
+`test_scenario_import_v1.py` asserts BLOCK01's capacity: 120 slots / 40 ground
+for 20' boxes (the 40' capacity, 60 / 20, is stated in the comment: layout only).
+Not covered: occupancy of a 40' address and its blocking of two cells (POL-16).
+
 ## Residual risks
 
 - `transition_visit_status` and `transition_container_status` still reference

@@ -91,7 +91,22 @@ class DrawnLayoutConsoleTests(TestCase):
         # Yard block and its pile grid.
         self.assertEqual([grid["name"] for grid in layout["storage_grids"]], ["BLOCK01"])
         self.assertEqual(len(layout["piles"]), 40)
-        self.assertEqual(set(layout["piles"][0]), {"id", "storage_grid_id", "bay", "row", "latitude", "longitude"})
+        self.assertEqual(set(layout["piles"][0]), {
+            "id", "storage_grid_id", "bay", "bay_name", "row", "row_name", "latitude", "longitude",
+            "length_m", "width_m", "allows_20", "allows_40", "allows_45",
+        })
+        # D-115: ten 20' cells labelled 1, 3 ... 19, and the 40' addresses 2 ... 18 as payload entries.
+        self.assertEqual(
+            [pile["bay_name"] for pile in layout["piles"] if pile["row"] == 1],
+            [str(number) for number in range(1, 20, 2)],
+        )
+        self.assertEqual(len(layout["even_bays"]), 36)
+        self.assertEqual(
+            sorted({entry["bay_name"] for entry in layout["even_bays"]}, key=int),
+            [str(number) for number in range(2, 19, 2)],
+        )
+        self.assertEqual({entry["length_m"] for entry in layout["even_bays"]}, {12.516})
+        self.assertTrue(all("bay" not in entry and "id" not in entry for entry in layout["even_bays"]))
         # Road centreline with its width, transfer lanes and positions.
         road = next(axis for axis in layout["linear_axes"] if axis["axis_kind"] == "road_centerline")
         self.assertEqual(road["width_m"], 14.0)
@@ -179,9 +194,23 @@ class SiteLayoutHelperTests(SimpleTestCase):
                        "tiers": 3, "allows_20": True}, None, "x", 4],
             "assets": "not a list",
         }}))
-        self.assertEqual(layout["piles"], [{"id": 1, "storage_grid_id": 2, "bay": 1, "row": 1, "latitude": 1.0, "longitude": 2.0}])
+        self.assertEqual(
+            layout["piles"],
+            [{"id": 1, "storage_grid_id": 2, "bay": 1, "row": 1, "latitude": 1.0, "longitude": 2.0, "allows_20": True}],
+        )
         self.assertEqual(layout["assets"], [])
         self.assertEqual(layout["site_id"], 1)
+
+    def test_even_bays_pass_through_with_their_own_extent(self):
+        entry = {"storage_grid_id": 2, "bay_name": "6", "label": "6", "row": 1, "row_name": "1",
+                 "latitude": 1.0, "longitude": 2.0, "length_m": 12.516, "width_m": 2.438,
+                 "spans": ["5", "7"], "allows_20": False, "allows_40": True, "allows_45": True,
+                 "private": "dropped"}
+        layout = equipment_live_tags.site_layout(self.Site({"layout": {
+            "piles": [{"id": 1, "bay": 1, "row": 1, "latitude": 1.0, "longitude": 2.0}],
+            "even_bays": [entry, None, "x"],
+        }}))
+        self.assertEqual(layout["even_bays"], [{key: value for key, value in entry.items() if key != "private"}])
 
     def test_nothing_drawable_is_none(self):
         for payload in (None, 5, "x", [], {}, {"layout": None}, {"layout": {}}, {"layout": {"assets": []}},

@@ -13,6 +13,7 @@ from django.utils.text import slugify
 
 from minitos_core import models as domain
 from minitos_core.services.reset_epoch import stamp as stamp_reset_epoch
+from minitos_core.services.yard_geometry import PILE_FIELDS, yard_grid_geometry
 
 
 DEFAULT_ENTERPRISE_CODE = 'terminal-velocity'
@@ -133,6 +134,31 @@ def _rows(queryset):
     return result
 
 
+def _yard_geometry_rows(grids):
+    """``(piles, even_bays)`` of the snapshot (D-115).
+
+    ``piles`` keeps every raw ``Pile`` row, in pk order, and adds the display
+    label and size keys the shared geometry function produces (``bay_name``,
+    ``row_name``, ``length_m``, ``width_m``). ``even_bays`` is that function's
+    list for every grid. One function, so OES and the layout-assets API never
+    disagree.
+    """
+    geometry = {}
+    even_bays = []
+    for grid in grids:
+        built = yard_grid_geometry(grid)
+        for entry in built['piles']:
+            geometry[entry['id']] = entry
+        even_bays.extend(built['even_bays'])
+    piles = domain.Pile.objects.filter(storage_grid__in=grids).order_by('pk')
+    rows = _rows(piles)
+    for row in rows:
+        entry = geometry.get(row['id'], {})
+        for key in PILE_FIELDS:
+            row[key] = entry.get(key)
+    return rows, even_bays
+
+
 def _canonical_json(payload):
     return json.dumps(
         payload,
@@ -176,6 +202,7 @@ def build_execution_snapshot(site, layout, revision):
     for row in policy_rows:
         row['allowed_che_type_ids'] = policy_types[row['id']]
 
+    pile_rows, even_bay_rows = _yard_geometry_rows(grids)
     location_row = _rows(domain.Location.objects.filter(pk=site.location_id))[0]
     # POL-7: the Inventory departed window is a MiniTOS-only view setting; OES does not
     # need it, so the published snapshot (and its contract) stay as they were.
@@ -211,9 +238,10 @@ def build_execution_snapshot(site, layout, revision):
                 domain.BerthSegment.objects.filter(quay_asset__layout_version=layout).order_by('pk')
             ),
             'storage_grids': _rows(grids),
-            'piles': _rows(
-                domain.Pile.objects.filter(storage_grid__layout_asset__layout_version=layout).order_by('pk')
-            ),
+            'piles': pile_rows,
+            # D-115: 40' addresses over two cells, built by the same function
+            # as the layout-assets payload (additive; OES draws them).
+            'even_bays': even_bay_rows,
             'positions': _rows(
                 domain.Position.objects.filter(
                     pile__storage_grid__layout_asset__layout_version=layout,

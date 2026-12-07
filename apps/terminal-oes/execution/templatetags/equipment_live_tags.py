@@ -104,7 +104,17 @@ LAYOUT_FIELDS = {
         "id", "layout_asset_id", "name", "latitude", "longitude", "heading_deg", "slot_heading_deg",
         "pile_length_m", "pile_width_m", "bay_use_heading_axis", "max_bays", "max_rows",
     ),
-    "piles": ("id", "storage_grid_id", "bay", "row", "latitude", "longitude"),
+    # D-115: the display label and the entry's own size ride along with each pile
+    # (bay stays the physical index); even_bays are the 40' addresses over two
+    # cells, built by MiniTOS and drawn as they come (never derived here).
+    "piles": (
+        "id", "storage_grid_id", "bay", "bay_name", "row", "row_name", "latitude", "longitude",
+        "length_m", "width_m", "allows_20", "allows_40", "allows_45",
+    ),
+    "even_bays": (
+        "storage_grid_id", "bay_name", "label", "row", "row_name", "latitude", "longitude",
+        "length_m", "width_m", "spans", "allows_20", "allows_40", "allows_45",
+    ),
     "transfer_interfaces": (
         "id", "code", "name", "interface_kind", "geometry", "lane_count", "lane_spacing_m", "is_enabled",
     ),

@@ -24,6 +24,7 @@ from minitos_core.models import (
     Order,
     Position,
     ScenarioSeed,
+    StorageGrid,
 )
 from minitos_core.scenarios import reset_scenario, run_step
 from minitos_core.scenarios.base import canonical_checksum, canonical_dump, container_number
@@ -179,8 +180,9 @@ class FreeSlotTests(TestCase):
 
     def test_never_picks_an_occupied_reserved_or_already_targeted_slot(self):
         drop_seeded_orders()
-        # import_v1's containers are 20' (22G1): only odd bays fit them (bay rule).
-        slots = [slot for slot in ground_slots() if slot.pile.bay % 2 == 1]
+        # import_v1's containers are 20' (22G1) and every BLOCK01 cell is a 20' cell
+        # (D-115: ten cells labelled 1, 3 ... 19), so every ground slot fits them.
+        slots = list(ground_slots())
         # One slot of each kind that is not free, then exactly enough free ones.
         Position.objects.filter(pk=slots[0].pk).update(container_visit=self.dwell_container(654321), is_occupied=True)
         Position.objects.filter(pk=slots[1].pk).update(is_occupied=True)
@@ -371,8 +373,8 @@ class UnreachableSlotTests(TestCase):
         self.visit = CarrierVisit.objects.get()
 
     def make_gappy_block(self):
-        # Odd bays only: import_v1's 20' containers fit there (bay rule).
-        keep = [slot for slot in ground_slots() if slot.pile.bay % 2 == 1][:self.containers]
+        # import_v1's 20' containers fit every BLOCK01 cell (all are 20' cells, D-115).
+        keep = list(ground_slots())[:self.containers]
         all_block_slots().exclude(pk__in=[slot.pk for slot in keep]).update(is_reserved=True)
         # A corrupt tier (below ground) is still "free" but never reachable by
         # the tier walk, so len(free) == needed while only needed-1 are reachable.
@@ -432,6 +434,21 @@ class BayLengthTests(TestCase):
         drop_seeded_orders()
         self.visit = CarrierVisit.objects.get()
         self.grid = ground_slots().first().pile.storage_grid
+        self.use_parity_numbering()
+
+    def use_parity_numbering(self):
+        """Test the legacy parity rule on a plain ``NUMBERS`` grid.
+
+        D-115: the seeded BLOCK01 is ten 20' cells labelled ``ODD_NUMBERS``, so it
+        has no 40'/45' pile at all (a 40' address is derived over two cells, and a
+        40' reservation waits for POL-16). The 40'/45' bay rule these tests cover
+        still holds on every grid with ``NUMBERS`` naming, so switch the block to
+        it and retag its piles (``Pile.save``).
+        """
+        StorageGrid.objects.filter(pk=self.grid.pk).update(bay_naming=StorageGrid.NUMBERS)
+        self.grid.refresh_from_db()
+        for pile in self.grid.piles.all():
+            pile.save()
 
     def make_mixed(self):
         """Containers 2 and 4 become 40' (42G1); the rest stay 20' (22G1)."""
@@ -554,8 +571,8 @@ class FloatingGuardTests(TestCase):
         reset_scenario('import_v1', containers=self.containers)
         drop_seeded_orders()
         self.visit = CarrierVisit.objects.get()
-        # An odd (20') bay pile, since import_v1 discharges a 22G1.
-        self.ground = next(slot for slot in ground_slots() if slot.pile.bay % 2 == 1)
+        # A 20' cell (every BLOCK01 cell is one), since import_v1 discharges a 22G1.
+        self.ground = next(iter(ground_slots()))
         self.pile = self.ground.pile
         self.tier2 = Position.objects.get(pile=self.pile, tier=2)
         self.grid = self.pile.storage_grid
@@ -639,3 +656,29 @@ class ResetDeterminismWithPlanningTests(TestCase):
         second = canonical_dump()
 
         self.assertEqual(canonical_checksum(first), canonical_checksum(second))
+
+
+class OddNumberedBlockTests(TestCase):
+    """D-115: the seeded BLOCK01 is ten 20' cells labelled 1, 3 ... 19."""
+
+    def setUp(self):
+        reset_scenario('import_v1', containers=5)
+        drop_seeded_orders()
+        self.visit = CarrierVisit.objects.get()
+        self.grid = ground_slots().first().pile.storage_grid
+
+    def test_every_cell_is_20_foot_only(self):
+        self.assertEqual(self.grid.bay_naming, StorageGrid.ODD_NUMBERS)
+        piles = list(self.grid.piles.all())
+        self.assertEqual(len(piles), 40)
+        self.assertTrue(all(p.allows_20 and not p.allows_40 and not p.allows_45 for p in piles))
+
+    def test_a_40_foot_box_has_no_slot_until_pol_16(self):
+        """The even labels are derived 40' addresses, not piles: nothing to reserve."""
+        forty = ISOType.objects.create(iso_type='42G1', length=ISOType.L40, height=ISOType.HNC)
+        container_visit = list(discharge_container_visits(self.visit))[0]
+        ContainerUnit.objects.filter(pk=container_visit.container_number_id).update(iso_type=forty)
+        with self.assertRaises(DischargePlanningError) as caught:
+            plan_visit_discharge(self.visit)
+        self.assertEqual(caught.exception.planning_code, CODE_NO_FREE_SLOT)
+        self.assertFalse(Order.objects.filter(order_type=Order.MOVE_IN).exists())

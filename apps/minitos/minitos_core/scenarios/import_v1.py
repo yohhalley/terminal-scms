@@ -296,9 +296,13 @@ def _seed_layout(location, types):
         layout_asset=block, name=EXCEPTION_BLOCK_NAME, grid_kind=StorageGrid.MANUAL,
         max_bays=10, max_rows=4, max_tier=3,
         longitude=anchor[0], latitude=anchor[1], heading_deg=0,
-        # Heading north, bays along the east axis: the 10 bays run along the
-        # 90 m side of the polygon and the 4 rows across its 30 m side.
-        bay_use_heading_axis=False, bay_naming=StorageGrid.NUMBERS,
+        # Heading north, bays along the east axis: the 10 cells run along the
+        # 90 m side of the polygon (64.18 m) and the 4 rows across its 30 m side.
+        # D-115: ten physical 20' cells labelled 1, 3 ... 19 (ODD_NUMBERS), end
+        # to end at the 0.4 m clearance: 120 slots / 40 ground for 20' boxes. The
+        # even labels 2 ... 18 are 40' addresses over two cells, published by
+        # services/yard_geometry.py (not piles).
+        bay_use_heading_axis=False, bay_naming=StorageGrid.ODD_NUMBERS,
         row_naming=StorageGrid.NUMBERS, bay_spacing_m=0.4, row_spacing_m=0.3,
     )
     sync_yard_grid(grid)

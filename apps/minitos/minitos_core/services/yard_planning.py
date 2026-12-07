@@ -45,7 +45,9 @@ What "free" means (``free_yard_slots``)
 
     Bay/length (TL + BE, 15 Nov): with the containers passed in, each slot
     must also fit its container by ``Pile.can_accept_container`` (the rule the
-    RTG drop enforces: 20' in odd bays, 40'/45' in even bays). No compatible
+    RTG drop enforces: 20' in odd bays, 40'/45' in even bays on a ``NUMBERS`` grid;
+    on an ``ODD_NUMBERS`` grid, D-115, every pile is a 20' cell and a 40' box has
+    no slot until POL-16). No compatible
     free slot is ``discharge_no_free_slot`` as well.
 
 Releasing a reservation (D-047 / D-063, ``release_reserved_slot``)
@@ -195,7 +197,8 @@ def choose_slots(free, count, rng, containers=None, held_keys=None):
     ``containers`` (optional, one container visit per slot, in order): slot
     ``i`` of the result must fit ``containers[i]`` by the same bay/length rule
     the drop enforces (``Pile.can_accept_container``: 20' in odd bays, 40' and
-    45' in even bays), so planning never reserves a slot the RTG drop would
+    45' in even bays on a ``NUMBERS`` grid; every pile of an ``ODD_NUMBERS`` grid
+    is a 20' cell, D-115), so planning never reserves a slot the RTG drop would
     refuse. Containers are drawn in groups of the same ISO length, in order of
     first appearance, sharing the stacking state.
 

@@ -29,7 +29,7 @@ from .test_handoffs import CONTAINER, HandoffTestBase, TT_TYPE
 
 
 LIVE_URL = "/equipment/live.json"
-SEED_PLACES = {1: "QC01-L1.01", 2: "BLOCK01-TL.01", 3: "BLOCK01.7.3.01"}
+SEED_PLACES = {1: "QC01-L1.01", 2: "BLOCK01-TL.01", 3: "BLOCK01.15.2.01"}
 
 
 def apply_seed_places(order):
@@ -683,7 +683,7 @@ class LiveEquipmentWordingTests(HandoffTestBase):
         )
         self.assertNotIn("Driving", moving["tag"])
         self.assertNotIn("Driving", moving["summary"])
-        self.assertNotIn("BLOCK01.7.3.01", moving["summary"])
+        self.assertNotIn("BLOCK01.15.2.01", moving["summary"])
 
         handoff.status = Handoff.TRANSFERRED
         handoff.save(update_fields=["status"])
@@ -691,7 +691,7 @@ class LiveEquipmentWordingTests(HandoffTestBase):
         self.assertEqual(stacking["tag"], "Stacking")
         self.assertEqual(
             stacking["summary"],
-            f"Stacking {CONTAINER} in BLOCK01.7.3.01",
+            f"Stacking {CONTAINER} in BLOCK01.15.2.01",
         )
         self.assertNotIn("Driving", stacking["tag"])
         self.assertNotIn("Driving", stacking["summary"])
