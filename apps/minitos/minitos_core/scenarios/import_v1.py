@@ -9,7 +9,7 @@ demo steps 1-9):
   (QC01-L1, the QC01 truck lane under the crane, and BLOCK01-TL, the BLOCK01
   truck lane);
 * CHEs QC01 (STS), TT01, TT02 (TT) and RTG01 (RTG);
-* vessel visit V001 (Arrived) with ``containers`` (default 1, max 5)
+* vessel visit V001 (Arrived) with ``containers`` (default 1, max 10, POL-14)
   pre-advised 20' import containers, each with its vessel slot, planned on
   BERTH-01 between bollards 3 and 8 (50 m-175 m) so the berth plan can draw
   it (POL-5).
@@ -55,7 +55,6 @@ NAME = 'import_v1'
 # K7 (docs/scenarios/import_v1.md): SIMULATOR_SEED=1. `make scenario-reset SEED=n`
 # passes the same n to this seed and to the simulator (OES SIMULATOR_SEED).
 DEFAULT_SEED = 1
-MAX_CONTAINERS = 5
 
 LOCATION_NAME = 'Test Terminal'
 # D-096: the map shows a real place. The site's location and map origin are Yael's point,
@@ -76,10 +75,23 @@ WORK_QUEUE_NAME = 'QC01-WQ'
 # the vessel's ATA is sim time 0.
 SIMULATOR_START_EPOCH_MS = 1792886400000
 SCENARIO_EPOCH = datetime.fromtimestamp(SIMULATOR_START_EPOCH_MS / 1000, tz=dt_timezone.utc)
-# Vessel stowage for container n: bay 033, row 06, tier 82 + 2n (ISO 9711,
-# BBBRRTT). The seeded boxes are 20' (22G1), and 20' boxes stow in odd bays;
-# even bays denote 40' slots (SME review of #26, BL-26b).
-VESSEL_BAY, VESSEL_ROW, VESSEL_FIRST_TIER = 33, 6, 82
+# Vessel stowage (POL-14, spec "POL-14 10-box seed" section 3): ISO 9711
+# BBBRRTT, one 20' bay (033; 20' boxes stow in odd bays, even bays denote 40'
+# slots, SME review of #26, BL-26b) and two port-side deck stacks, filled
+# bottom-up, row 06 first. The table is data (SME N2), so a later plan with more
+# bays only swaps the table. Container index n takes ``VESSEL_STOW_SLOTS[n]``:
+# indexes 0-4 keep the slots 0330682..0330690 of the 1-5 box seed (the demo
+# fixture QZXU1234568 stays at 0330682), indexes 5-9 are the row 04 stack
+# 0330482..0330490. No ten-high stack: tier 100 is not a valid BBBRRTT deck tier.
+VESSEL_BAY = 33
+VESSEL_STOW_STACKS = (
+    (6, (82, 84, 86, 88, 90)),
+    (4, (82, 84, 86, 88, 90)),
+)
+VESSEL_STOW_SLOTS = tuple(
+    (row, tier) for row, tiers in VESSEL_STOW_STACKS for tier in tiers
+)
+MAX_CONTAINERS = len(VESSEL_STOW_SLOTS)
 # POL-5: berth_plan.html draws a visit only when berth_start_bollard and
 # berth_end_bollard are set (berthPosition()). BERTH-01 is seeded with 13
 # bollards at 25 m spacing (0..300 m). QC01 sits near 100 m along the quay
@@ -112,6 +124,27 @@ def default_weight_kg(length, *, full, rng):
         return EMPTY_WEIGHT_KG[length]
     low, high = FCL_WEIGHT_KG_RANGE
     return rng.randrange(low, high + 1, WEIGHT_STEP_KG)
+
+
+def _heaviest_at_the_bottom(weights):
+    """POL-14 N1: order the drawn weights so each stack has its heaviest box lowest.
+
+    ``weights[index]`` belongs to the box stowed at ``VESSEL_STOW_SLOTS[index]``.
+    The RNG draws are unchanged (same values, same order); only which box gets
+    which drawn value moves, inside one stack. A single box (``CONTAINERS=1``)
+    is untouched. This is a stow convention, not a stack-weight check: no
+    vessel limit is read or enforced.
+    """
+    ordered = list(weights)
+    for row, _tiers in VESSEL_STOW_STACKS:
+        indexes = [
+            index for index, slot in enumerate(VESSEL_STOW_SLOTS[:len(ordered)]) if slot[0] == row
+        ]
+        # Lowest tier first; the stack's weights sorted heaviest first.
+        indexes.sort(key=lambda index: VESSEL_STOW_SLOTS[index][1])
+        for index, weight in zip(indexes, sorted((ordered[i] for i in indexes), reverse=True)):
+            ordered[index] = weight
+    return ordered
 
 
 def _coordinate(location, x_m, y_m):
@@ -419,6 +452,7 @@ def _seed_discharge(location, types, site_layout, rng, containers, crane=None):
     ]
     # D-077 Q6: the seeded imports are full (FCL) 20' boxes.
     weights = [default_weight_kg(iso_type.length, full=True, rng=rng) for _ in range(containers)]
+    weights = _heaviest_at_the_bottom(weights)
 
     container_visits = []
     for index in range(containers):
@@ -432,8 +466,8 @@ def _seed_discharge(location, types, site_layout, rng, containers, crane=None):
             status=ContainerVisit.PREADVISED,
             bill_of_lading=f'TVL{VISIT_NAME}{index + 1:03d}',
         )
-        tier = VESSEL_FIRST_TIER + 2 * index
-        stow = f'{VESSEL_BAY:03d}{VESSEL_ROW:02d}{tier:02d}'
+        row, tier = VESSEL_STOW_SLOTS[index]
+        stow = f'{VESSEL_BAY:03d}{row:02d}{tier:02d}'
         # ``container_visit_id`` lets discharge planning use this real BBBRRTT
         # slot (D-041) as the order origin instead of its CV<id> placeholder.
         OperationalPosition.objects.create(
@@ -443,7 +477,7 @@ def _seed_discharge(location, types, site_layout, rng, containers, crane=None):
             latitude=_coordinate(location, 150, 268)[1], longitude=_coordinate(location, 150, 268)[0],
             logical_address={
                 'carrier_visit': VISIT_NAME, 'container_visit_id': container_visit.pk,
-                'bay': VESSEL_BAY, 'row': VESSEL_ROW, 'tier': tier, 'stow': stow,
+                'bay': VESSEL_BAY, 'row': row, 'tier': tier, 'stow': stow,
             },
         )
         container_visits.append(container_visit)
