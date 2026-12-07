@@ -130,7 +130,7 @@ class DischargeDemoControlsTests(TestCase):
 
     def test_script_cache_bust_is_pinned(self):
         # m-2: this exact query string is what makes a browser that cached the previous JS pick up the change.
-        self.assertIn('discharge_demo_controls.js?v=20261206-2', self.page())
+        self.assertIn('discharge_demo_controls.js?v=20261207-1', self.page())
 
     def test_page_stays_form_free(self):
         self.assertNotIn('<form', self.page())

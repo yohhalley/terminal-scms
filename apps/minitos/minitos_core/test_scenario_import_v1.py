@@ -614,6 +614,25 @@ class ImportV1TenBoxSeedTests(TestCase):
             self.assertTrue(slot.pile.allows_20)
         self.assertEqual(Position.objects.filter(is_reserved=True).count(), 10)
 
+    def test_seed_turns_on_the_compact_fill_with_its_provisional_order(self):
+        # D-115 PR2: the demo seed's value of the compact-fill data on the block
+        # asset. PROVISIONAL (pending the yard world-model document): this is the
+        # only test that pins the seeded order; the planner tests use their own.
+        reset_scenario('import_v1', containers=10)
+        metadata = LayoutAsset.objects.get(code='BLOCK01').metadata
+        self.assertEqual(metadata, import_v1.SLOT_FILL_METADATA)
+        self.assertEqual(metadata['slot_fill'], 'compact')
+        run_step('import_v1', 'visit-in-operation')
+        codes = [
+            order.to_position.code
+            for order in Order.objects.filter(order_type=Order.MOVE_IN).order_by('priority', 'pk')
+        ]
+        self.assertEqual(codes, [
+            'BLOCK01.7.1.01', 'BLOCK01.7.2.01', 'BLOCK01.7.3.01', 'BLOCK01.7.4.01',
+            'BLOCK01.5.1.01', 'BLOCK01.5.2.01', 'BLOCK01.5.3.01', 'BLOCK01.5.4.01',
+            'BLOCK01.9.1.01', 'BLOCK01.9.2.01',
+        ])
+
     def test_ten_boxes_are_planned_in_the_discharge_order(self):
         # M2: top tier first, then the row nearer the quay, and a box is never
         # planned before the box above it. The planning sequence is the planned

@@ -234,7 +234,9 @@ InOperation (TCL-010: admin panel, API, Django admin or
 `make scenario-step STEP=visit-in-operation`), each new discharge order gets a
 random free BLOCK01 slot drawn from
 `random.Random("TCL-012:<SEED>:<visit id>")`, so the same `SEED` gives the same
-slots after a reset. "Free" means no container (`container_visit` empty,
+slots after a reset. (D-115: the demo seed switches BLOCK01 to the compact fill
+below, which ignores `SEED`; without that switch this draw applies.) "Free"
+means no container (`container_visit` empty,
 `is_occupied` false), not `is_reserved`, and not the destination of an open
 order (not complete, failed or cancelled) or of one of its legs, at any tier up
 to `StorageGrid.max_tier` (import_v1 BLOCK01 is 3). Planning fills ground
@@ -310,8 +312,39 @@ its old slot codes. The OES event fixture is regenerated in the same change.
   labels), `allows_20` (false), `allows_40`, `allows_45` (true). Additive only.
 * **Size rule.** On an `ODD_NUMBERS` grid `Pile.save` makes every pile 20'-only.
   Grids with `NUMBERS` naming keep the parity rule (odd = 20', even = 40'/45').
-* **Compact fill** (planning the first free cells in a configured order, instead of
-  a random draw) is a separate change; the draw stays random here.
+* **Compact fill** (D-115, opt-in, data not code). A block asset's
+  `LayoutAsset.metadata` can switch discharge planning from the seeded random draw
+  to a fill in a configured order:
+
+  ```json
+  {"slot_fill": "compact",
+   "slot_fill_order": [{"bay_label": "7", "rows": [1, 2, 3, 4]},
+                       {"bay_label": "5"},
+                       {"bay_label": "9", "rows": [1, 2]}]}
+  ```
+
+  `yard_planning.slot_fill_key` ranks a slot by its place in `slot_fill_order`
+  (entry, then that entry's `rows`; no `rows` means every row, row 1 first). Slots
+  the order does not name follow, lowest label first (by value), then row; the
+  last tie-break is the slot's pk, so the result never depends on the seed (D-016).
+  Ground (tier 1) is still filled before tier 2, with no floating stacks, held and
+  reserved slots are skipped, and slots are handed to the containers in discharge
+  order. Without `"slot_fill": "compact"` the draw is the seeded random one
+  described above, unchanged. Malformed entries are ignored. Labels are the
+  block's own labels (unpadded strings, see Cells).
+  The fallback for slots the order does not name is the one place the label
+  direction is code: lowest label first, rows ascending. If the label direction
+  changes (`bay_order` / `initial_bay`), or a different direction is wanted, the
+  order must list every slot it needs, because the fallback will not follow it.
+  The block asset's `metadata` is writable through the layout-asset API: a PUT or
+  PATCH that sends `metadata: {}` drops the switch and the block goes back to the
+  seeded random draw (a database that is not reset keeps whatever metadata it has).
+* **The demo seed's value is provisional.** `import_v1.SLOT_FILL_METADATA` sets
+  bay 7 (rows 1-4), then bay 5 (rows 1-4), then bay 9 (rows 1-2). It is only
+  seed data: it is not derived from, and the planner does not assume, any
+  position of the truck lane (`BLOCK01-TL.01`) along the block. The order is open
+  until the yard world-model document is written; change the metadata (here, or
+  on the block asset), not the planner.
 
 ## Migrating a database in place (no reset)
 

@@ -373,6 +373,12 @@ keeps the 40'/45' parity rule on a `NUMBERS` grid and asserts that an
 `ODD_NUMBERS` block is 20'-only (a 40' box has no slot until POL-16).
 `test_scenario_import_v1.py` asserts BLOCK01's capacity: 120 slots / 40 ground
 for 20' boxes (the 40' capacity, 60 / 20, is stated in the comment: layout only).
+Compact fill (PR2): `SlotFillKeyTests` (the key: switch off, configured order, rows,
+unnamed slots by numeric label, malformed entries, pk tie-break) and
+`CompactFillPlanningTests` (synthetic orders: follows the configured order, another
+order, same result for every seed, held slots skipped, ground first then tier 2,
+switch off = the seeded random draw). Only `test_scenario_import_v1` pins the demo
+seed's provisional order.
 Not covered: occupancy of a 40' address and its blocking of two cells (POL-16).
 
 ## Residual risks
