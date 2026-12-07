@@ -578,7 +578,11 @@
             onPayload(payload, at) {
                 const items = view.applyPayload(payload);
                 view.markFresh(at);
-                doc.dispatchEvent(new win.CustomEvent("oes:equipment-live", { detail: { items } }));
+                // generated_at goes with the items so the map can judge a jump against the
+                // real gap between payloads, not the configured 2 s poll interval.
+                doc.dispatchEvent(new win.CustomEvent("oes:equipment-live", {
+                    detail: { items, generated_at: payload && payload.generated_at },
+                }));
             },
             onNotModified: (at) => view.markFresh(at),
             onFailure: (reason) => view.markLost(reason),
