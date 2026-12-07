@@ -28,7 +28,7 @@ function trimmed(snapshot) {
         assets: layout.assets, linear_axes: layout.linear_axes, linear_markers: layout.linear_markers,
         berth_segments: layout.berth_segments, storage_grids: layout.storage_grids, piles: layout.piles,
         transfer_interfaces: layout.transfer_interfaces, interface_positions: layout.interface_positions,
-        route_nodes: layout.route_nodes, route_edges: layout.route_edges,
+        route_nodes: layout.route_nodes, route_edges: layout.route_edges, even_bays: layout.even_bays,
     };
 }
 
@@ -99,6 +99,229 @@ test("extracts the road with its width, the transfer lanes and transfer position
     assert.equal(layout.transferPositions.find((position) => position.code === "QC01-L1.01").heading, 90);
     assert.ok(layout.routeEdges.length > 0, "road route edges link lanes, positions and road");
     assert.ok(layout.routeEdges.every((edge) => edge.from.length === 2 && edge.to.length === 2));
+});
+
+/* ---------- D-115: odd cells from their own size, bay_name labels, even 40' bays ---------- */
+
+const GRID = SNAPSHOT.layout.storage_grids[0];
+const ODD_PILES = SNAPSHOT.layout.piles;
+const EVEN_BAYS = SNAPSHOT.layout.even_bays;
+// What the page embeds before D-115: no labels, no per-entry size, no even bays.
+const LEGACY_LAYOUT = () => ({
+    ...trimmed(SNAPSHOT),
+    even_bays: undefined,
+    piles: SNAPSHOT.layout.piles.map(({ id, storage_grid_id, bay, row, latitude, longitude }) => (
+        { id, storage_grid_id, bay, row, latitude, longitude })),
+});
+const sizeOf = (cell) => ({
+    along: metres(cell.corners[0], cell.corners[3]),
+    across: metres(cell.corners[0], cell.corners[1]),
+});
+const meanOf = (corners) => [corners.reduce((sum, c) => sum + c[0], 0) / 4, corners.reduce((sum, c) => sum + c[1], 0) / 4];
+
+test("the payload carries the fields the map reads (#135's serializer names)", () => {
+    for (const key of ["bay", "bay_name", "row", "row_name", "latitude", "longitude", "length_m", "width_m"]) {
+        assert.ok(key in ODD_PILES[0], `piles.${key}`);
+    }
+    for (const key of ["label", "bay_name", "row", "row_name", "latitude", "longitude", "length_m", "width_m"]) {
+        assert.ok(key in EVEN_BAYS[0], `even_bays.${key}`);
+    }
+});
+
+test("odd cells are sized from their own length_m x width_m and labelled with bay_name", () => {
+    const block = map.extractLayout(SNAPSHOT).blocks[0];
+    assert.equal(block.cells.length, 40);
+    assert.deepEqual([...new Set(block.cells.map((cell) => cell.label))].sort((a, b) => a - b),
+        ["1", "3", "5", "7", "9", "11", "13", "15", "17", "19"]);
+    const cell = block.cells.find((item) => item.bay === 10 && item.row === 4);
+    assert.equal(cell.label, "19", "bay is the physical index 10, the label is 19");
+    assert.equal(cell.rowLabel, "4");
+    // A pile that states its own size is drawn at that size, not the grid's.
+    const [own] = map.pileCells({ ...GRID, pile_length_m: 6.058, pile_width_m: 2.438 }, [
+        { ...ODD_PILES[0], length_m: 9, width_m: 3 },
+    ]);
+    assert.ok(Math.abs(sizeOf(own).along - 9) < 0.01 && Math.abs(sizeOf(own).across - 3) < 0.01);
+    // The cell stays centred on the pile's own latitude / longitude.
+    const centre = meanOf(own.corners);
+    assert.ok(metres(centre, [ODD_PILES[0].longitude, ODD_PILES[0].latitude]) < 0.01);
+    // A missing or unusable length_m / width_m falls back to the grid size, per field.
+    const [half] = map.pileCells(GRID, [{ ...ODD_PILES[0], length_m: null, width_m: 0 }]);
+    assert.ok(Math.abs(sizeOf(half).along - GRID.pile_length_m) < 0.01);
+    assert.ok(Math.abs(sizeOf(half).across - GRID.pile_width_m) < 0.01);
+});
+
+test("even bays are drawn exactly as published: own centre, own length_m, no derived join", () => {
+    const block = map.extractLayout(SNAPSHOT).blocks[0];
+    assert.equal(block.evenCells.length, 36, "9 labels x 4 rows");
+    assert.deepEqual([...new Set(block.evenCells.map((cell) => cell.label))].sort((a, b) => a - b),
+        ["2", "4", "6", "8", "10", "12", "14", "16", "18"]);
+    block.evenCells.forEach((cell, index) => {
+        const item = EVEN_BAYS[index];
+        assert.ok(metres(meanOf(cell.corners), [item.longitude, item.latitude]) < 0.01, `${item.label} is centred on its own point`);
+        assert.ok(Math.abs(sizeOf(cell).along - item.length_m) < 0.01, `${item.label} uses length_m ${item.length_m}`);
+        assert.ok(Math.abs(sizeOf(cell).across - item.width_m) < 0.01);
+    });
+    assert.ok(Math.abs(sizeOf(block.evenCells[0]).along - 12.516) < 0.01);
+    // Moving an even bay's point moves the drawing with it: the map never recomputes a join.
+    const moved = { ...EVEN_BAYS[0], latitude: EVEN_BAYS[0].latitude + 0.0002 };
+    const [shifted] = map.evenBayCells(GRID, [moved]);
+    assert.ok(metres(meanOf(shifted.corners), [moved.longitude, moved.latitude]) < 0.01);
+    // No length_m, or no centre: skipped, nothing is invented.
+    assert.equal(map.evenBayCells(GRID, [{ ...EVEN_BAYS[0], length_m: undefined }]).length, 0);
+    assert.equal(map.evenBayCells(GRID, [{ ...EVEN_BAYS[0], length_m: 0 }]).length, 0);
+    assert.equal(map.evenBayCells(GRID, [{ ...EVEN_BAYS[0], latitude: null }]).length, 0);
+});
+
+test("the view bounds are unchanged by the even bays: they sit inside the odd cells' box", () => {
+    const withEvens = map.extractLayout(SNAPSHOT);
+    const without = map.extractLayout(SNAPSHOT);
+    without.blocks.forEach((block) => { block.evenCells = []; });
+    assert.deepEqual(map.computeBounds(withEvens, CHES), map.computeBounds(without, CHES));
+    const block = withEvens.blocks[0];
+    const odd = block.cells.flatMap((cell) => cell.corners);
+    const box = { minLon: Math.min(...odd.map((c) => c[0])), maxLon: Math.max(...odd.map((c) => c[0])),
+        minLat: Math.min(...odd.map((c) => c[1])), maxLat: Math.max(...odd.map((c) => c[1])) };
+    const slack = 1e-8;
+    block.evenCells.forEach((cell) => cell.corners.forEach((c) => {
+        assert.ok(c[0] >= box.minLon - slack && c[0] <= box.maxLon + slack && c[1] >= box.minLat - slack && c[1] <= box.maxLat + slack,
+            `even ${cell.label} stays inside the odd cells' box`);
+    }));
+    // The block is the 64.18 m of ten 20' cells.
+    assert.ok(Math.abs(metres([box.minLon, box.minLat], [box.maxLon, box.minLat]) - 64.18) < 0.05);
+});
+
+test("without the D-115 fields the map draws as before: grid-sized cells, no labels, no even bays", () => {
+    const block = map.extractLayout(LEGACY_LAYOUT()).blocks[0];
+    assert.equal(block.cells.length, 40);
+    assert.equal(block.evenCells.length, 0);
+    assert.ok(block.cells.every((cell) => cell.label === "" && cell.rowLabel === ""));
+    block.cells.forEach((cell) => {
+        assert.ok(Math.abs(sizeOf(cell).along - GRID.pile_length_m) < 0.01);
+        assert.ok(Math.abs(sizeOf(cell).across - GRID.pile_width_m) < 0.01);
+    });
+    const legacy = map.extractLayout(LEGACY_LAYOUT());
+    const ctx = new FakeContext();
+    const { projection } = map.drawScene(ctx, { width: 900, height: 600, layout: legacy, ches: CHES, selectedId: 1 });
+    assert.deepEqual(map.bayLabelPlan(legacy.blocks[0], (point) => projection.project(point)), { odd: [], even: [] }, "no bay labels");
+    const bare = map.extractLayout(LEGACY_LAYOUT());
+    bare.blocks.forEach((item) => { item.cells = []; });
+    const bareCtx = new FakeContext();
+    map.drawScene(bareCtx, { width: 900, height: 600, layout: bare, ches: CHES, selectedId: 1 });
+    const textCount = (c) => c.calls.filter((call) => call[0] === "fillText").length;
+    assert.equal(textCount(ctx), textCount(bareCtx), "the cells add no text");
+    assert.equal(ctx.calls.some((call) => call[0] === "setLineDash" && JSON.stringify(call[1][0]) === "[3,2]"), false, "no dashed even-bay stroke");
+    // Same cells as the grid-sized drawing of the full payload's odd piles.
+    const full = map.extractLayout(SNAPSHOT).blocks[0].cells;
+    block.cells.forEach((cell, index) => {
+        assert.ok(metres(cell.centre, full[index].centre) < 1e-6);
+        assert.ok(metres(cell.corners[0], full[index].corners[0]) < 0.01, "6.058 x 2.438 from the grid equals the entry's own size");
+    });
+});
+
+test("drawScene: dashed outline-only even bays under the labels and the CHEs; bay_name labels drawn", () => {
+    const ctx = new FakeContext();
+    const layout = map.extractLayout(SNAPSHOT);
+    const { points } = map.drawScene(ctx, { width: 3000, height: 2000, layout, ches: CHES, selectedId: 1 });
+    // One dashed pass, reset afterwards, 36 outlines, no fill of the even bays.
+    const evenDash = (call) => call[0] === "setLineDash" && JSON.stringify(call[1][0]) === "[3,2]";
+    assert.equal(ctx.calls.filter(evenDash).length, 1, "one dashed pass");
+    const start = ctx.calls.findIndex(evenDash);
+    const end = ctx.calls.findIndex((call, index) => index > start && call[0] === "setLineDash" && call[1][0].length === 0);
+    assert.ok(start > 0 && end > start);
+    const span = ctx.calls.slice(start, end);
+    assert.equal(span.filter((call) => call[0] === "stroke").length, 36);
+    assert.equal(span.some((call) => call[0] === "fill" || call[0] === "fillRect"), false, "the fill never hides the cells, labels or CHEs under it");
+    // Labels: every odd and even bay name shows (the block is wide enough on this canvas), after all cell strokes.
+    const texts = ctx.calls.filter((call) => call[0] === "fillText").map((call) => call[1][0]);
+    const lastStroke = ctx.calls.map((call) => call[0]).lastIndexOf("stroke");
+    const firstLabel = ctx.calls.findIndex((call) => call[0] === "fillText");
+    assert.ok(firstLabel >= 0 && lastStroke > start, "labels come after the layout strokes");
+    for (const name of ["1", "19", "2", "18"]) assert.ok(texts.includes(name), `label ${name}`);
+    assert.equal(points.length, 4, "the CHEs are still drawn on top");
+    // Every CHE is drawn after the dashed pass, so an even bay never covers equipment.
+    const firstChe = ctx.calls.findIndex((call, index) => index > end && call[0] === "rotate");
+    assert.ok(firstChe > end);
+});
+
+test("bay labels sit outside the block: odd past the first row, even past the last, never on a cell", () => {
+    const layout = map.extractLayout(SNAPSHOT);
+    const ctx = new FakeContext();
+    const { projection } = map.drawScene(ctx, { width: 3000, height: 2000, layout, ches: CHES, selectedId: 1 });
+    const project = (point) => projection.project(point);
+    const block = layout.blocks[0];
+    const plan = map.bayLabelPlan(block, project);
+    assert.ok(plan.odd.length > 0 && plan.even.length > 0);
+    const rects = block.cells.concat(block.evenCells).map((cell) => {
+        const xs = cell.corners.map((c) => project(c).x);
+        const ys = cell.corners.map((c) => project(c).y);
+        return { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) };
+    });
+    const inside = (item) => rects.some((r) => item.x > r.x0 && item.x < r.x1 && item.y > r.y0 && item.y < r.y1);
+    plan.odd.concat(plan.even).forEach((item) => assert.equal(inside(item), false, `label ${item.text} is clear of every cell`));
+    const oddY = plan.odd.map((item) => item.y);
+    const evenY = plan.even.map((item) => item.y);
+    // Row 1 is the south row of this seed (north is up): odd labels go past it, below the block,
+    // even labels past the last row, above it.
+    const cellYs = block.cells.flatMap((cell) => cell.corners.map((c) => project(c).y));
+    assert.ok(Math.min(...oddY) > Math.max(...cellYs), "odd labels are below the block");
+    assert.ok(Math.max(...evenY) < Math.min(...cellYs), "even labels are above the block");
+    // The canvas is wide enough for every label here; a narrow one shows every second.
+    assert.equal(plan.odd.length, 10);
+    assert.equal(plan.even.length, 9);
+});
+
+test("a bay number never lands on the block's own name", () => {
+    const avoid = { x0: 90, x1: 150, y0: 42, y1: 58 };
+    assert.equal(map.bayLabelClearOf(avoid, { text: "10", x: 120, y: 50 }), false, "on the name");
+    assert.equal(map.bayLabelClearOf(avoid, { text: "10", x: 152, y: 50 }), false, "its edge overlaps");
+    assert.equal(map.bayLabelClearOf(avoid, { text: "10", x: 170, y: 50 }), true, "beside it");
+    assert.equal(map.bayLabelClearOf(avoid, { text: "10", x: 120, y: 70 }), true, "below it");
+    assert.equal(map.bayLabelClearOf(null, { text: "10", x: 120, y: 50 }), true, "no name, nothing to avoid");
+    // And in a real drawing: no bay number is drawn inside the block name's box.
+    const ctx = new FakeContext();
+    const layout = map.extractLayout(SNAPSHOT);
+    const { projection } = map.drawScene(ctx, { width: 900, height: 600, layout, ches: CHES, selectedId: 1 });
+    const at = projection.project(layout.blocks[0].labelAt);
+    const half = "BLOCK01".length * 4 + 3;
+    const bay = new Set(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19"]);
+    ctx.calls.filter((call) => call[0] === "fillText" && bay.has(call[1][0])).forEach((call) => {
+        const [, x, y] = call[1];
+        const hits = x > at.x - half && x < at.x + half && Math.abs(y - at.y) < 8;
+        assert.equal(hits, false, `bay number ${call[1][0]} stays off the block name`);
+    });
+});
+
+test("a crowded block thins its labels instead of smearing them; a rotated view keeps them outside", () => {
+    const layout = map.extractLayout(SNAPSHOT);
+    const block = layout.blocks[0];
+    const ctx = new FakeContext();
+    const { projection } = map.drawScene(ctx, { width: 900, height: 600, layout, ches: CHES, selectedId: 1 });
+    // Shrink the picture: the same plan, a quarter of the pixels per metre.
+    const centre = projection.project([block.cells[0].centre[0], block.cells[0].centre[1]]);
+    const tiny = (point) => {
+        const at = projection.project(point);
+        return { x: centre.x + (at.x - centre.x) * 0.25, y: centre.y + (at.y - centre.y) * 0.25 };
+    };
+    const thin = map.bayLabelPlan(block, tiny);
+    assert.ok(thin.odd.length < 10 && thin.odd.length >= 1, `odd thinned to ${thin.odd.length}`);
+    for (let i = 1; i < thin.odd.length; i += 1) {
+        assert.ok(Math.hypot(thin.odd[i].x - thin.odd[i - 1].x, thin.odd[i].y - thin.odd[i - 1].y) >= 12, "labels keep their room");
+    }
+    // A view turned a quarter (west up, like the base-map default): labels follow the row axis.
+    const turned = (point) => {
+        const at = projection.project(point);
+        return { x: -(at.y - centre.y) + centre.x, y: (at.x - centre.x) + centre.y };
+    };
+    const plan = map.bayLabelPlan(block, turned);
+    const rects = block.cells.concat(block.evenCells).map((cell) => {
+        const xs = cell.corners.map((c) => turned(c).x);
+        const ys = cell.corners.map((c) => turned(c).y);
+        return { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) };
+    });
+    plan.odd.concat(plan.even).forEach((item) => {
+        assert.equal(rects.some((r) => item.x > r.x0 && item.x < r.x1 && item.y > r.y0 && item.y < r.y1), false, `label ${item.text} clear when turned`);
+    });
+    assert.ok(Math.max(...plan.odd.map((item) => item.x)) < Math.min(...plan.even.map((item) => item.x)), "still opposite sides when turned (south, row 1, is now left)");
 });
 
 test("the trimmed per-Site layout the page embeds gives the same drawing as the whole snapshot", () => {

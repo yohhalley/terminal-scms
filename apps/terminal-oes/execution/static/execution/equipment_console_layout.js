@@ -287,6 +287,13 @@
             if (!pilesByGrid.has(key)) pilesByGrid.set(key, []);
             pilesByGrid.get(key).push(pile);
         });
+        // D-115: even 40' bays are their own list (no Pile rows), also grouped by grid.
+        const evensByGrid = new Map();
+        list(source.even_bays).forEach((bay) => {
+            const key = bay.storage_grid_id;
+            if (!evensByGrid.has(key)) evensByGrid.set(key, []);
+            evensByGrid.get(key).push(bay);
+        });
         const blockFor = (grid, asset) => {
             const outline = asset ? geometryLines(asset.geometry) : { lines: [], closed: false };
             const ring = outline.closed && outline.lines.length ? outline.lines[0] : null;
@@ -297,6 +304,7 @@
                 outline: ring,
                 labelAt: (ring && centroid(ring)) || anchor,
                 cells: grid ? pileCells(grid, pilesByGrid.get(grid.id) || []) : [],
+                evenCells: grid ? evenBayCells(grid, evensByGrid.get(grid.id) || []) : [],
             };
         };
         assets.filter((asset) => text(asset.asset_kind) === "yard_block").forEach((asset) => {
@@ -356,23 +364,65 @@
         return !layout || layoutPoints(layout).length === 0;
     }
 
-    // One pile cell: centred on the pile, sized and turned like MiniTOS yardGridGuides.
-    function pileCells(grid, piles) {
-        const length = num(grid.pile_length_m) || 6.058;
-        const width = num(grid.pile_width_m) || 2.438;
+    function positive(value) {
+        const number = num(value);
+        return number !== null && number > 0 ? number : null;
+    }
+
+    // The four corners of one yard rectangle: centred on the item's own latitude/longitude, turned
+    // like MiniTOS yardGridGuides. length runs along the bay axis, width across it. Both come from
+    // the caller; nothing about a centre or an extent is derived here.
+    function yardCorners(grid, centre, length, width) {
         const bayUsesHeading = grid.bay_use_heading_axis === true || String(grid.bay_use_heading_axis) === "true";
         const forwardSize = bayUsesHeading ? length : width;
         const rightSize = bayUsesHeading ? width : length;
         const vectors = headingVectors((num(grid.heading_deg) || 0) + (num(grid.slot_heading_deg) || 0));
+        return [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([f, r]) => offsetLonLat(
+            centre,
+            vectors.forward[0] * f * forwardSize / 2 + vectors.right[0] * r * rightSize / 2,
+            vectors.forward[1] * f * forwardSize / 2 + vectors.right[1] * r * rightSize / 2,
+        ));
+    }
+
+    // One cell per pile (an odd 20' cell on a D-115 grid): centred on the pile, sized from the
+    // pile's own length_m x width_m when it has them (D-115), else from the grid's pile size, as
+    // before. bay_name / row_name are the display labels; bay / row stay the physical indexes.
+    function pileCells(grid, piles) {
+        const gridLength = num(grid.pile_length_m) || 6.058;
+        const gridWidth = num(grid.pile_width_m) || 2.438;
         return piles.map((pile) => {
             const centre = pointOf(pile.latitude, pile.longitude);
             if (!centre) return null;
-            const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([f, r]) => offsetLonLat(
+            const length = positive(pile.length_m) || gridLength;
+            const width = positive(pile.width_m) || gridWidth;
+            return {
+                bay: num(pile.bay),
+                row: num(pile.row),
+                label: text(pile.bay_name),
+                rowLabel: text(pile.row_name),
                 centre,
-                vectors.forward[0] * f * forwardSize / 2 + vectors.right[0] * r * rightSize / 2,
-                vectors.forward[1] * f * forwardSize / 2 + vectors.right[1] * r * rightSize / 2,
-            ));
-            return { bay: num(pile.bay), row: num(pile.row), centre, corners };
+                corners: yardCorners(grid, centre, length, width),
+            };
+        }).filter(Boolean);
+    }
+
+    // D-115: the even 40' bays. MiniTOS publishes each one with its own centre and length_m
+    // (two cells plus the gap) and width_m; they are drawn exactly as given. An entry without a
+    // usable centre or length_m is skipped: its geometry is not ours to invent.
+    function evenBayCells(grid, bays) {
+        const gridWidth = num(grid.pile_width_m) || 2.438;
+        return bays.map((bay) => {
+            const centre = pointOf(bay.latitude, bay.longitude);
+            const length = positive(bay.length_m);
+            if (!centre || length === null) return null;
+            const width = positive(bay.width_m) || gridWidth;
+            return {
+                label: text(bay.label) || text(bay.bay_name),
+                row: num(bay.row),
+                rowLabel: text(bay.row_name),
+                centre,
+                corners: yardCorners(grid, centre, length, width),
+            };
         }).filter(Boolean);
     }
 
@@ -667,6 +717,7 @@
         roadCentre: "#ffffff",
         block: "#586663",
         cell: "#c3cbc8",
+        evenBay: "#7f9a96",
         berth: "#1f5f8b",
         bollard: "#1d2b2a",
         lane: "#f3d98b",
@@ -698,6 +749,12 @@
         ctx.fillText(value, x, y);
     }
 
+    // Even 40' bays (D-115) are drawn as dashed outlines only, over the odd 20' cells.
+    const EVEN_BAY_DASH = [3, 2];
+    // Yard bay labels (D-115): a label needs about this much room along the block, so a crowded
+    // block shows every second (third...) label rather than a smear.
+    const BAY_LABEL_GAP_PX = 13;
+    const BAY_LABEL_PAD_PX = 7;
     // Over a base map (Map on) the fills are see-through so the streets or the
     // satellite picture show; outlines, cells, roads and labels stay readable.
     const OVERLAY_ALPHA = { terminal: 0.1, land: 0.12, yard: 0.3, parking: 0.3, water: 0.28, quay: 0.4, road: 0.55, other: 0.3 };
@@ -765,6 +822,18 @@
                 ctx.lineWidth = 1;
                 ctx.stroke();
             });
+            // D-115: the even 40' bays overlap the odd cells on purpose. Outline only, dashed and
+            // lighter, so nothing underneath (cells, labels, equipment drawn later) is covered.
+            if (block.evenCells.length) {
+                ctx.setLineDash(EVEN_BAY_DASH);
+                ctx.strokeStyle = COLOURS.evenBay;
+                ctx.lineWidth = 1;
+                block.evenCells.forEach((cell) => {
+                    tracePath(ctx, cell.corners, project, true);
+                    ctx.stroke();
+                });
+                ctx.setLineDash([]);
+            }
             if (block.outline) {
                 tracePath(ctx, block.outline, project, true);
                 ctx.strokeStyle = COLOURS.block;
@@ -807,6 +876,67 @@
     }
 
     // Labels go on after the CHE-free layer, so lane and block names stay readable.
+    // Where each bay label goes, in screen pixels (presentation only: the cells' own centres and
+    // corners are projected, nothing is derived). Odd labels sit past the row-1 end of the block and
+    // even labels past the last-row end, so the two sets never meet and neither covers a cell.
+    // The row axis is read from the cells' screen positions, so it follows a rotated base map.
+    function bayLabelPlan(block, project) {
+        const odd = block.cells.filter((cell) => cell.label);
+        const even = block.evenCells.filter((cell) => cell.label);
+        const all = odd.concat(even).filter((cell) => cell.row !== null);
+        if (!all.length) return { odd: [], even: [] };
+        const rows = all.map((cell) => cell.row);
+        const firstRow = Math.min(...rows);
+        const lastRow = Math.max(...rows);
+        const centreAt = (cells) => {
+            const points = cells.map((cell) => project(cell.centre));
+            return { x: points.reduce((sum, p) => sum + p.x, 0) / points.length, y: points.reduce((sum, p) => sum + p.y, 0) / points.length };
+        };
+        const first = centreAt(all.filter((cell) => cell.row === firstRow));
+        const last = centreAt(all.filter((cell) => cell.row === lastRow));
+        let dx = first.x - last.x;
+        let dy = first.y - last.y;
+        const size = Math.hypot(dx, dy);
+        if (size < 1e-6) { dx = 0; dy = -1; } else { dx /= size; dy /= size; }
+        const place = (cells, row, sign) => {
+            const byLabel = new Map();
+            cells.filter((cell) => cell.row === row).forEach((cell) => {
+                if (!byLabel.has(cell.label)) byLabel.set(cell.label, cell);
+            });
+            const placed = [...byLabel.values()].map((cell) => {
+                const at = project(cell.centre);
+                const reach = Math.max(...cell.corners.map((corner) => {
+                    const point = project(corner);
+                    return Math.abs((point.x - at.x) * dx + (point.y - at.y) * dy);
+                }));
+                const distance = reach + BAY_LABEL_PAD_PX;
+                return { text: cell.label, order: num(cell.label), x: at.x + sign * dx * distance, y: at.y + sign * dy * distance, at };
+            });
+            placed.sort((a, b) => (a.order === null || b.order === null ? 0 : a.order - b.order));
+            let pitch = Infinity;
+            for (let i = 1; i < placed.length; i += 1) {
+                pitch = Math.min(pitch, Math.hypot(placed[i].at.x - placed[i - 1].at.x, placed[i].at.y - placed[i - 1].at.y));
+            }
+            const every = Number.isFinite(pitch) && pitch > 0 ? Math.max(1, Math.ceil(BAY_LABEL_GAP_PX / pitch)) : 1;
+            return placed.filter((item, index) => index % every === 0);
+        };
+        return { odd: place(odd, firstRow, 1), even: place(even, lastRow, -1) };
+    }
+
+    // A bay number never lands on the block's own name: `avoid` is that name's box.
+    function clearOf(avoid, item) {
+        if (!avoid) return true;
+        const half = item.text.length * 2.6 + 2;
+        return item.x + half < avoid.x0 || item.x - half > avoid.x1 || item.y + 6 < avoid.y0 || item.y - 6 > avoid.y1;
+    }
+
+    function drawBayLabels(ctx, block, project, avoid) {
+        if (!block.cells.length && !block.evenCells.length) return;
+        const plan = bayLabelPlan(block, project);
+        plan.odd.filter((item) => clearOf(avoid, item)).forEach((item) => label(ctx, item.text, item.x, item.y, { font: "600 9px system-ui, sans-serif", colour: COLOURS.block }));
+        plan.even.filter((item) => clearOf(avoid, item)).forEach((item) => label(ctx, item.text, item.x, item.y, { font: "9px system-ui, sans-serif", colour: COLOURS.evenBay }));
+    }
+
     function drawLayoutLabels(ctx, layout, projection) {
         const project = projection.project;
         layout.areas.filter((area) => area.kind === "quay" || area.kind === "water").forEach((area) => {
@@ -815,11 +945,18 @@
             const { x, y } = project(at);
             label(ctx, area.code, x, y, { colour: COLOURS.muted, font: "10px system-ui, sans-serif" });
         });
+        const nameBoxes = new Map();
         layout.blocks.forEach((block) => {
             if (!block.labelAt) return;
             const { x, y } = project(block.labelAt);
-            label(ctx, block.name || block.code, x, y, { font: "700 12px system-ui, sans-serif", colour: COLOURS.block });
+            const name = block.name || block.code;
+            label(ctx, name, x, y, { font: "700 12px system-ui, sans-serif", colour: COLOURS.block });
+            if (name) {
+                const half = String(name).length * 4 + 3;
+                nameBoxes.set(block, { x0: x - half, x1: x + half, y0: y - 8, y1: y + 8 });
+            }
         });
+        layout.blocks.forEach((block) => drawBayLabels(ctx, block, project, nameBoxes.get(block)));
         layout.berths.forEach((berth) => {
             const start = project(berth.points[0]);
             const end = project(berth.points[berth.points.length - 1]);
@@ -1302,6 +1439,9 @@
         mapViewProjection,
         mercatorProjection,
         pileCells,
+        evenBayCells,
+        bayLabelPlan,
+        bayLabelClearOf: clearOf,
         viewPadding,
         viewProjection,
         slicePolyline,
