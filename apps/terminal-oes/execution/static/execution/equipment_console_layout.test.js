@@ -411,28 +411,65 @@ test("interpolation: position by ratio, heading the short way round (350 to 10 p
 });
 
 test("the jump threshold: a speed ceiling per machine kind times a time-scale headroom times the poll interval", () => {
-    assert.deepEqual({ ...map.GLIDE_SPEED_CEILING_MPS }, { qc: 1, rtg: 2, tt: 10, other: 10 });
+    assert.deepEqual({ ...map.GLIDE_SPEED_CEILING_MPS }, { qc: 4, rtg: 4, tt: 10, other: 10 });
     assert.equal(map.GLIDE_TIME_SCALE_HEADROOM, 5);
     assert.equal(map.maxGlideStepM("tt", 2000), 100);
-    assert.equal(map.maxGlideStepM("rtg", 2000), 20);
-    assert.equal(map.maxGlideStepM("qc", 2000), 10);
+    assert.equal(map.maxGlideStepM("rtg", 2000), 40);
+    assert.equal(map.maxGlideStepM("qc", 2000), 40);
     assert.equal(map.maxGlideStepM("tt", 1000), 50, "it follows the interval");
-    // Every simulator profile speed stays under its ceiling, with room for the time scale.
-    assert.ok(7 * 2 * 5 > map.maxGlideStepM("tt", 2000) / 2);
     const items = [
         { id: 1, type: "STS", name: "QC01", latitude: 18, longitude: -102 },
         { id: 2, type: "TT", name: "TT01", latitude: 18, longitude: -102 },
         { id: 3, type: "RTG", name: "RTG01", latitude: 18, longitude: -102 },
     ];
     const moved = (metres) => items.map((item) => eastOf(item, metres));
-    assert.deepEqual([...map.glideSnapIds(items, moved(9), 2000)], [], "9 m is a QC walking pace");
-    assert.deepEqual([...map.glideSnapIds(items, moved(11), 2000)], [1], "11 m is a QC skip");
-    assert.deepEqual([...map.glideSnapIds(items, moved(19), 2000)], [1]);
-    assert.deepEqual([...map.glideSnapIds(items, moved(21), 2000)], [1, 3], "an RTG over 20 m");
-    assert.deepEqual([...map.glideSnapIds(items, moved(99), 2000)], [1, 3]);
-    assert.deepEqual([...map.glideSnapIds(items, moved(101), 2000)], [1, 2, 3], "a TT over 100 m");
+    assert.deepEqual([...map.glideSnapIds(items, moved(39), 2000)], [], "39 m is under the QC/RTG limit");
+    assert.deepEqual([...map.glideSnapIds(items, moved(41), 2000)].sort(), [1, 3], "41 m is a QC/RTG skip");
+    assert.deepEqual([...map.glideSnapIds(items, moved(99), 2000)].sort(), [1, 3]);
+    assert.deepEqual([...map.glideSnapIds(items, moved(101), 2000)].sort(), [1, 2, 3], "a TT over 100 m");
     assert.deepEqual([...map.glideSnapIds(items, [{ id: 9, type: "TT", latitude: 1, longitude: 1 }], 2000)], [], "a new CHE is not a jump");
     assert.equal(map.interpolate(items, moved(101), 0.5, new Set([2]))[1].longitude, moved(101)[1].longitude);
+});
+
+test("a 4 m/s machine at x5 still glides for QC and RTG; a step above the limit jumps", () => {
+    // Headless sim (testing server): SIMULATOR_DEFAULT_SPEED_MPS = 4. At x5 a 2 s poll moves 40 m,
+    // which is the QC/RTG limit (4 m/s × 5 × 2 s). A 39 m step (1 m under, so lon/lat rounding
+    // cannot trip the strict greater-than check) must still glide; 41 m must jump.
+    const intervalMs = 2000;
+    const atX5 = 4 * map.GLIDE_TIME_SCALE_HEADROOM * (intervalMs / 1000);
+    assert.equal(atX5, 40);
+    assert.equal(map.maxGlideStepM("qc", intervalMs), 40);
+    assert.equal(map.maxGlideStepM("rtg", intervalMs), 40);
+    const under = atX5 - 1;
+    const over = atX5 + 1;
+
+    const startQc = CHES.find((item) => item.name === "QC01");
+    const startRtg = CHES.find((item) => item.name === "RTG01");
+    const page = fakePage({ intervalMs });
+    const atLimit = CHES.map((item) => (
+        item.id === startQc.id || item.id === startRtg.id ? eastOf(item, under) : item
+    ));
+    push(page, atLimit);
+    assert.ok(page.handle.state.tween, "gliding at the x5 step");
+    assert.equal(page.handle.state.drawn.find((item) => item.id === startQc.id).longitude, startQc.longitude, "QC starts from where it was drawn");
+    assert.equal(page.handle.state.drawn.find((item) => item.id === startRtg.id).longitude, startRtg.longitude, "RTG starts from where it was drawn");
+    page.tick(1000);
+    assert.ok(page.handle.state.drawn.find((item) => item.id === startQc.id).longitude > startQc.longitude, "QC mid-glide");
+    assert.ok(page.handle.state.drawn.find((item) => item.id === startRtg.id).longitude > startRtg.longitude, "RTG mid-glide");
+    page.tick(1000);
+    assert.equal(page.handle.state.tween, null);
+    assert.equal(page.handle.state.ches.find((item) => item.id === startQc.id).longitude, eastOf(startQc, under).longitude);
+    assert.equal(page.handle.state.ches.find((item) => item.id === startRtg.id).longitude, eastOf(startRtg, under).longitude);
+
+    const jump = fakePage({ intervalMs });
+    const overLimit = CHES.map((item) => (
+        item.id === startQc.id || item.id === startRtg.id ? eastOf(item, over) : item
+    ));
+    push(jump, overLimit);
+    assert.equal(jump.handle.state.drawn.find((item) => item.id === startQc.id).longitude, eastOf(startQc, over).longitude, "QC jumps");
+    assert.equal(jump.handle.state.drawn.find((item) => item.id === startRtg.id).longitude, eastOf(startRtg, over).longitude, "RTG jumps");
+    const startTt = TT();
+    assert.equal(jump.handle.state.drawn.find((item) => item.id === startTt.id).longitude, startTt.longitude, "an unmoved TT is not jumped");
 });
 
 test("a live poll glides each machine over one poll interval, read from the live config", () => {

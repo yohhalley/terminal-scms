@@ -69,10 +69,14 @@
     // (the poller's own constant, read from the live config; see glideDuration). A step longer than
     // the farthest a machine can really travel between two polls is a snap (a simulator skip, a bad
     // fix, a reset), and the marker jumps instead of flying across the terminal. The limit is a
-    // speed ceiling per machine kind (m/s, above the simulator profiles: TT 7, RTG 1.5, QC rail 0.75;
-    // the import_v1 seed drives everything at 18 km/h = 5 m/s) times GLIDE_TIME_SCALE_HEADROOM (the sim time scale a demo
-    // can run at while still gliding) times the poll interval.
-    const GLIDE_SPEED_CEILING_MPS = Object.freeze({ qc: 1, rtg: 2, tt: 10, other: 10 });
+    // speed ceiling per machine kind (m/s) times GLIDE_TIME_SCALE_HEADROOM (the sim time scale a
+    // demo can run at while still gliding) times the poll interval.
+    // QC and RTG use 4 m/s: the headless simulator (testing server and compose) drives every
+    // machine at SIMULATOR_DEFAULT_SPEED_MPS, default 4.0 (HeadlessSimulator.gd reads the env;
+    // compose.yaml and .env.example set 4.0). import_v1 does not set driving_speed_empty_kmh, so
+    // that default applies. TT stays 10 m/s (above the 7 m/s 3D truck profile). The x5 headroom
+    // lets a 4 m/s machine still glide at a realistic demo time scale.
+    const GLIDE_SPEED_CEILING_MPS = Object.freeze({ qc: 4, rtg: 4, tt: 10, other: 10 });
     const GLIDE_TIME_SCALE_HEADROOM = 5;
     const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
