@@ -10,6 +10,10 @@ View level (``StalledLegHintTests``): ``GET /equipment/live.json`` and
 * the sim clock, never the wall clock; a paused or stopped sim;
 * separate from Stale, the no-show and the stall skip;
 * Waiting lines are hinted by default (and the flag that turns that off);
+* a parked truck (arrived, next step still planned) gets no hint, but the
+  inverse cases still do: no later step, a later step that is not planned,
+  a later planned step of another order, only an earlier planned step, or
+  an arrival that is not the latest receipt (QA #127 S-1 / probes P2–P6);
 * the setting and the per-kind override;
 * additive JSON keys only; read only (no writes, no events, no state change).
 """
@@ -30,6 +34,7 @@ from .models import (
     DispatchAssignment,
     EquipmentCommand,
     EquipmentState,
+    ExecutionOperation,
     ExecutionOrder,
     Handoff,
     OutboxEvent,
@@ -415,6 +420,67 @@ class StalledLegHintTests(StalledLegBase):
         # Not in the auto-run status either.
         self.assertFalse(self.auto()["no_result"])
         self.assertEqual(self.auto()["no_result_equipment"], [])
+
+    def _arrive_at_the_block(self):
+        """TT has reported arrived_at_destination; H2 is still planned."""
+        qc_cmd, tt, tt_cmd = self.run_h1()
+        self.transfer_h1(qc_cmd, tt_cmd)
+        self.result(tt_cmd, "arrived_at_destination", 30_000)
+        return tt, tt_cmd
+
+    # --- suppression is only for a truly parked truck (QA #127 S-1, P2–P6) --
+    def test_an_arrived_truck_with_no_later_step_is_hinted(self):
+        # P2: the TT leg is made the last leg of the order.
+        tt, _ = self._arrive_at_the_block()
+        self.order.operations.filter(sequence=3).update(sequence=0)
+        self.set_sim(30_000 + THREE_MINUTES_MS)
+        self.assertTrue(self.action(tt.name)["no_result"])
+
+    def _arrived_with_later_step_status(self, status):
+        tt, _ = self._arrive_at_the_block()
+        self.order.operations.filter(sequence=3).update(status=status)
+        self.set_sim(30_000 + THREE_MINUTES_MS)
+        self.assertTrue(self.action(tt.name)["no_result"], status)
+
+    def test_an_arrived_truck_is_hinted_when_the_later_step_is_dispatched(self):
+        # P3a
+        self._arrived_with_later_step_status(ExecutionOperation.DISPATCHED)
+
+    def test_an_arrived_truck_is_hinted_when_the_later_step_is_working(self):
+        # P3b
+        self._arrived_with_later_step_status(ExecutionOperation.WORKING)
+
+    def test_an_arrived_truck_is_hinted_when_the_later_step_is_blocked(self):
+        # P3c
+        self._arrived_with_later_step_status(ExecutionOperation.BLOCKED)
+
+    def test_an_arrived_truck_is_hinted_when_the_later_step_is_complete(self):
+        # P3d
+        self._arrived_with_later_step_status(ExecutionOperation.COMPLETE)
+
+    def test_a_later_planned_step_of_another_order_does_not_suppress_the_hint(self):
+        # P4: this truck's own later step is not planned; another order still is.
+        tt, _ = self._arrive_at_the_block()
+        other = self.release(42)
+        self.assertTrue(other.operations.filter(sequence=3, status="planned").exists())
+        self.order.operations.filter(sequence=3).update(status=ExecutionOperation.DISPATCHED)
+        self.set_sim(30_000 + THREE_MINUTES_MS)
+        self.assertTrue(self.action(tt.name)["no_result"])
+
+    def test_only_an_earlier_planned_step_does_not_suppress_the_hint(self):
+        # P5
+        tt, _ = self._arrive_at_the_block()
+        self.order.operations.filter(sequence=3).update(status=ExecutionOperation.DISPATCHED)
+        self.order.operations.filter(sequence=1).update(status=ExecutionOperation.PLANNED)
+        self.set_sim(30_000 + THREE_MINUTES_MS)
+        self.assertTrue(self.action(tt.name)["no_result"])
+
+    def test_an_arrival_that_is_not_the_latest_receipt_is_hinted(self):
+        # P6: a later, non-arrival receipt means the truck has not finished reporting.
+        tt, tt_cmd = self._arrive_at_the_block()
+        self.result(tt_cmd, "waiting_for_handoff", 40_000)
+        self.set_sim(40_000 + THREE_MINUTES_MS)
+        self.assertTrue(self.action(tt.name)["no_result"])
 
     # --- settings ---------------------------------------------------------
     def test_the_setting_moves_n(self):
