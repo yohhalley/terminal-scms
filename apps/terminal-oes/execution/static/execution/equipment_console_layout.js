@@ -65,7 +65,16 @@
     // points up on the screen, so -92.8 puts west (267.2 deg) at the top and north on the right.
     const DEFAULT_VIEW = Object.freeze({ center: Object.freeze([-102.16437, 17.96939]), zoom: 16.37, bearing: -92.8 });
     const HIT_RADIUS_PX = 16;
-    const TWEEN_MS = 450;
+    // Live glide: a CHE slides from where it is drawn to its newest point over one poll interval
+    // (the poller's own constant, read from the live config; see glideDuration). A step longer than
+    // the farthest a machine can really travel between two polls is a snap (a simulator skip, a bad
+    // fix, a reset), and the marker jumps instead of flying across the terminal. The limit is a
+    // speed ceiling per machine kind (m/s, above the simulator profiles: TT 7, RTG 1.5, QC rail 0.75;
+    // the import_v1 seed drives everything at 18 km/h = 5 m/s) times GLIDE_TIME_SCALE_HEADROOM (the sim time scale a demo
+    // can run at while still gliding) times the poll interval.
+    const GLIDE_SPEED_CEILING_MPS = Object.freeze({ qc: 1, rtg: 2, tt: 10, other: 10 });
+    const GLIDE_TIME_SCALE_HEADROOM = 5;
+    const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
     /* ---------- small helpers ---------- */
 
@@ -1031,13 +1040,34 @@
         return ((to - from + 540) % 360) - 180;
     }
 
-    // Positions and headings between two polls, for a short tween.
-    function interpolate(previous, next, ratio) {
+    // The farthest (metres) a machine of this kind can plausibly move between two polls.
+    function maxGlideStepM(kind, intervalMs) {
+        const ceiling = GLIDE_SPEED_CEILING_MPS[kind] || GLIDE_SPEED_CEILING_MPS.other;
+        return ceiling * GLIDE_TIME_SCALE_HEADROOM * (intervalMs / 1000);
+    }
+
+    // Ids whose step from the previous reported point to the next one is too long to glide.
+    function glideSnapIds(previous, next, intervalMs) {
+        const before = new Map((previous || []).map((item) => [item.id, item]));
+        const snapped = new Set();
+        (next || []).forEach((item) => {
+            const from = chePoint(before.get(item.id));
+            const to = chePoint(item);
+            if (!from || !to) return;
+            if (distanceM(from, to) > maxGlideStepM(classifyChe(item.type, item.name), intervalMs)) snapped.add(item.id);
+        });
+        return snapped;
+    }
+
+    // Positions and headings between two polls, for a glide. A CHE that is new is drawn where it is,
+    // and one in snapIds jumps to its new point.
+    function interpolate(previous, next, ratio, snapIds) {
         const before = new Map((previous || []).map((item) => [item.id, item]));
         const t = Math.min(Math.max(ratio, 0), 1);
         return next.map((item) => {
             const old = before.get(item.id);
             if (!old || !chePoint(old) || !chePoint(item)) return item;
+            if (snapIds && snapIds.has(item.id)) return item;
             const from = normalizeHeading(old.rotation);
             return {
                 ...item,
@@ -1081,6 +1111,8 @@
             width: 0,
             height: 0,
             tween: null,
+            framePending: false,
+            snapNext: false,
         };
         let basemap = null;
         const now = options.now || (() => (win.performance && win.performance.now ? win.performance.now() : Date.now()));
@@ -1127,33 +1159,80 @@
             }
         }
 
+        // The glide lasts one poll interval: the live config carries the poller's own interval, else
+        // the live script's constant. With neither there is nothing to glide over, so markers snap.
+        function glideDuration() {
+            const live = win.EquipmentConsoleLive;
+            const ms = [options.glideMs, config.interval_ms, live && live.INTERVAL_MS].map(num).find((value) => value !== null);
+            return ms > 0 ? ms : 0;
+        }
+
+        function reducedMotion() {
+            try {
+                return Boolean(win.matchMedia && win.matchMedia(REDUCED_MOTION_QUERY).matches);
+            } catch (error) {
+                return false;
+            }
+        }
+
+        // Stop gliding: the markers sit on their newest points.
+        function settle() {
+            state.tween = null;
+            state.drawn = null;
+        }
+
+        function schedule() {
+            if (state.framePending || !raf) return;
+            state.framePending = true;
+            raf(() => {
+                state.framePending = false;
+                step();
+            });
+        }
+
         function step() {
             const tween = state.tween;
             if (!tween) return;
-            const ratio = (now() - tween.start) / TWEEN_MS;
+            const ratio = (now() - tween.start) / tween.duration;
             if (ratio >= 1) {
-                state.tween = null;
-                state.drawn = null;
+                settle();
                 render();
                 return;
             }
-            state.drawn = interpolate(tween.from, state.ches, ratio);
+            state.drawn = interpolate(tween.from, state.ches, ratio, tween.snapIds);
             render();
-            raf(step);
+            schedule();
         }
 
         function update(items) {
             if (!Array.isArray(items)) return;
+            const previousTargets = state.ches;
+            // A newer point while gliding starts from where the marker is drawn now: no snap back.
             const from = state.drawn || state.ches;
             state.ches = items;
             if (basemap) basemap.setGeo(hasGeo());
-            if (raf) {
-                state.tween = { from, start: now() };
-                state.drawn = interpolate(from, items, 0);
-                raf(step);
+            const duration = glideDuration();
+            const snap = state.snapNext || doc.hidden === true || reducedMotion() || !raf || duration <= 0;
+            state.snapNext = false;
+            if (snap) {
+                settle();
+                render();
+                return;
             }
+            const snapIds = glideSnapIds(previousTargets, items, duration);
+            state.tween = { from, start: now(), duration, snapIds };
+            state.drawn = interpolate(from, items, 0, snapIds);
+            schedule();
             render();
         }
+
+        // A hidden tab does not animate; coming back, the markers snap to the newest point and the
+        // first poll after the return snaps too (the old position says nothing about the new one).
+        doc.addEventListener("visibilitychange", () => {
+            settle();
+            if (doc.hidden !== true) state.snapNext = true;
+            render();
+        });
 
         function select(id) {
             state.selectedId = id;
@@ -1197,6 +1276,8 @@
     return {
         DEFAULT_VIEW,
         FALLBACK_PADDING_PX,
+        GLIDE_SPEED_CEILING_MPS,
+        GLIDE_TIME_SCALE_HEADROOM,
         PADDING_PX,
         STATE_STYLE,
         classifyChe,
@@ -1210,6 +1291,8 @@
         hitTest,
         iconSize,
         interpolate,
+        glideSnapIds,
+        maxGlideStepM,
         isEmptyLayout,
         layoutPoints,
         mapViewProjection,
