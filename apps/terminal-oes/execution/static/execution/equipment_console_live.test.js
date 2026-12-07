@@ -798,12 +798,13 @@ test("init wires the poll, the map event, the stamp and the visibility handler",
         addEventListener: () => {},
     };
     const mapEvents = [];
-    p.doc.addEventListener("oes:equipment-live", (event) => mapEvents.push(event.detail.items));
+    p.doc.addEventListener("oes:equipment-live", (event) => mapEvents.push(event.detail));
     const poller = live.init(win, p.doc);
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(requests[0][0], "/equipment/live.json?site_id=3");
     assert.equal(mapEvents.length, 1);
-    assert.equal(mapEvents[0][0].latitude, 18);
+    assert.equal(mapEvents[0].items[0].latitude, 18);
+    assert.equal(mapEvents[0].generated_at, "2026-12-01T08:15:00.123456Z");
     assert.match(p.stamp.textContent, /^Updated \d\d:\d\d:\d\d UTC\+01:00$/);
     assert.equal(p.lost.hidden, true);
     assert.equal(p.facts.children[0].children[1].textContent, "18.0000000");
