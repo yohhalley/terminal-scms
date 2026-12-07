@@ -24,6 +24,7 @@ from minitos_core.models import (
     Order,
     Position,
     ScenarioSeed,
+    StorageGrid,
 )
 from minitos_core.scenarios import reset_scenario, run_step
 from minitos_core.scenarios.base import canonical_checksum, canonical_dump, container_number
@@ -432,6 +433,21 @@ class BayLengthTests(TestCase):
         drop_seeded_orders()
         self.visit = CarrierVisit.objects.get()
         self.grid = ground_slots().first().pile.storage_grid
+        self.use_parity_numbering()
+
+    def use_parity_numbering(self):
+        """Test the legacy parity rule on a plain ``NUMBERS`` grid.
+
+        D-115: the seeded BLOCK01 is ten 20' cells labelled ``ODD_NUMBERS``, so it
+        has no 40'/45' pile at all (a 40' address is derived over two cells, and a
+        40' reservation waits for POL-16). The 40'/45' bay rule these tests cover
+        still holds on every grid with ``NUMBERS`` naming, so switch the block to
+        it and retag its piles (``Pile.save``).
+        """
+        StorageGrid.objects.filter(pk=self.grid.pk).update(bay_naming=StorageGrid.NUMBERS)
+        self.grid.refresh_from_db()
+        for pile in self.grid.piles.all():
+            pile.save()
 
     def make_mixed(self):
         """Containers 2 and 4 become 40' (42G1); the rest stay 20' (22G1)."""
@@ -639,3 +655,29 @@ class ResetDeterminismWithPlanningTests(TestCase):
         second = canonical_dump()
 
         self.assertEqual(canonical_checksum(first), canonical_checksum(second))
+
+
+class OddNumberedBlockTests(TestCase):
+    """D-115: the seeded BLOCK01 is ten 20' cells labelled 1, 3 ... 19."""
+
+    def setUp(self):
+        reset_scenario('import_v1', containers=5)
+        drop_seeded_orders()
+        self.visit = CarrierVisit.objects.get()
+        self.grid = ground_slots().first().pile.storage_grid
+
+    def test_every_cell_is_20_foot_only(self):
+        self.assertEqual(self.grid.bay_naming, StorageGrid.ODD_NUMBERS)
+        piles = list(self.grid.piles.all())
+        self.assertEqual(len(piles), 40)
+        self.assertTrue(all(p.allows_20 and not p.allows_40 and not p.allows_45 for p in piles))
+
+    def test_a_40_foot_box_has_no_slot_until_pol_16(self):
+        """The even labels are derived 40' addresses, not piles: nothing to reserve."""
+        forty = ISOType.objects.create(iso_type='42G1', length=ISOType.L40, height=ISOType.HNC)
+        container_visit = list(discharge_container_visits(self.visit))[0]
+        ContainerUnit.objects.filter(pk=container_visit.container_number_id).update(iso_type=forty)
+        with self.assertRaises(DischargePlanningError) as caught:
+            plan_visit_discharge(self.visit)
+        self.assertEqual(caught.exception.planning_code, CODE_NO_FREE_SLOT)
+        self.assertFalse(Order.objects.filter(order_type=Order.MOVE_IN).exists())

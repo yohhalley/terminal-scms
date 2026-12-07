@@ -86,7 +86,7 @@ def _yard_slot(visit):
     except ContainerVisit.position.RelatedObjectDoesNotExist:
         return None
     pile = position.pile
-    return f'{pile.storage_grid.name}-{pile.bay}-{pile.row}-{position.tier}'
+    return f'{pile.storage_grid.name}-{pile.get_bay_name()}-{pile.get_row_name()}-{position.tier}'
 
 
 def _carrier_visit_row(carrier_visit):

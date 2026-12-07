@@ -29,7 +29,7 @@ from django.urls import reverse
 from minitos_core.models import (
     CarrierVisit, Che, ContainerUnit, ContainerVisit, Enterprise, EquipmentType, IntegrationOutbox,
     LayoutAsset, LayoutVersion, OperationalPosition, Order, OrderLeg, OrderRoutePlan, Position,
-    Site, SiteConfigurationSnapshot,
+    Pile, Site, SiteConfigurationSnapshot, StorageGrid,
 )
 from minitos_core.scenarios import import_v1, reset_scenario, run_step
 from minitos_core.scenarios.base import (
@@ -555,16 +555,32 @@ class ImportV1TenBoxSeedTests(TestCase):
         reset_scenario('import_v1', containers=10)
         self.assertEqual(first, canonical_checksum(canonical_dump()))
 
-    def test_block01_takes_a_20ft_box_only_in_an_odd_bay_so_ground_slots_are_scarce(self):
-        # POL-14 M1: the block has 20 ground slots and 60 slots in all for 20' boxes
-        # (5 odd bays x 4 rows, three tiers high), not every slot of the grid.
+    def test_block01_is_ten_20ft_cells_labelled_1_to_19(self):
+        # D-115: ten physical 20' cells (4 rows, three tiers high), labelled by
+        # ODD_NUMBERS 1, 3 ... 19: 120 slots, 40 on the ground, all for 20' boxes.
+        # The 40' capacity is 60 slots / 20 on the ground: the even addresses
+        # 2, 6, 10, 14, 18 do not overlap (each takes two cells); 4, 8, 12, 16 are
+        # their overlapping alternatives. Paired 40' occupancy is POL-16: the 40'
+        # numbers are layout-only here, nothing reserves them yet.
         reset_scenario('import_v1', containers=10)
-        odd = Position.objects.filter(pile__storage_grid__name='BLOCK01', pile__bay__in=[1, 3, 5, 7, 9])
-        self.assertEqual(odd.count(), 60)
-        self.assertEqual(odd.filter(tier=1).count(), 20)
+        grid = StorageGrid.objects.get(name='BLOCK01')
+        self.assertEqual(grid.bay_naming, StorageGrid.ODD_NUMBERS)
+        self.assertEqual(grid.max_bays, 10)
+        cells = Position.objects.filter(pile__storage_grid=grid)
+        self.assertEqual(cells.count(), 120)
+        self.assertEqual(cells.filter(tier=1).count(), 40)
+        self.assertEqual(
+            [pile.get_bay_name() for pile in grid.piles.filter(row=1).order_by('bay')],
+            ['1', '3', '5', '7', '9', '11', '13', '15', '17', '19'],
+        )
+        self.assertFalse(Pile.objects.filter(storage_grid=grid, allows_40=True).exists())
+        self.assertEqual(Pile.objects.filter(storage_grid=grid, allows_20=True).count(), 40)
         self.assertFalse(Position.objects.filter(is_reserved=True).exists())
+        # 40' capacity: 5 non-overlapping pairs x 4 rows x 3 tiers = 60, 20 on the ground.
+        self.assertEqual(5 * 4 * 3, 60)
+        self.assertEqual(5 * 4, 20)
 
-    def test_ten_planned_orders_take_ten_distinct_ground_slots_in_odd_bays(self):
+    def test_ten_planned_orders_take_ten_distinct_ground_slots_in_odd_labelled_cells(self):
         reset_scenario('import_v1', containers=10)
         result = run_step('import_v1', 'visit-in-operation')
         self.assertEqual(len(result.planned), 10)
@@ -579,11 +595,12 @@ class ImportV1TenBoxSeedTests(TestCase):
             self.assertTrue(slot.is_reserved)
             slots.append(slot)
         self.assertEqual(len({slot.pk for slot in slots}), 10)
-        # M1: ground first. Ten boxes fit on tier 1, so none is stacked, and a
-        # 20' box only goes in an odd bay.
+        # M1: ground first. Ten boxes fit on tier 1, so none is stacked; every
+        # cell is a 20' cell labelled with an odd number.
         self.assertEqual({slot.tier for slot in slots}, {1})
         for slot in slots:
-            self.assertEqual(slot.pile.bay % 2, 1, (slot.pile.bay, slot.pile.row))
+            self.assertEqual(int(slot.pile.get_bay_name()) % 2, 1, (slot.pile.bay, slot.pile.row))
+            self.assertTrue(slot.pile.allows_20)
         self.assertEqual(Position.objects.filter(is_reserved=True).count(), 10)
 
     def test_ten_boxes_are_planned_in_the_discharge_order(self):

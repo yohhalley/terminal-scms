@@ -27,6 +27,7 @@ from .services.layout import (
     geometry_bounds_center, move_asset_dependents, resolved_interface_point,
     resolved_route_node_point, sync_block_crane_rail, polyline_length_m,
 )
+from .services.yard_geometry import yard_grid_geometry
 from .services.che_rails import (
     align_che_pose, assign_che_to_rail, che_rail_assignment, che_rail_motion,
     validate_che_rail_assignment,
@@ -1410,6 +1411,11 @@ class StorageGridSummarySerializer(serializers.ModelSerializer):
     layout_asset = serializers.PrimaryKeyRelatedField(read_only=True)
     pile_count = serializers.IntegerField(source='piles.count', read_only=True)
     position_count = serializers.SerializerMethodField()
+    # D-115: the drawable yard geometry, built once by services/yard_geometry.py
+    # (the same function feeds the OES Site snapshot). The Godot terminal sandbox
+    # reads these from the layout-assets GET.
+    piles = serializers.SerializerMethodField()
+    even_bays = serializers.SerializerMethodField()
 
     class Meta:
         model = StorageGrid
@@ -1421,12 +1427,25 @@ class StorageGridSummarySerializer(serializers.ModelSerializer):
             'bay_naming', 'row_naming', 'bay_use_heading_axis',
             'padding_top_m', 'padding_bottom_m', 'padding_left_m',
             'padding_right_m', 'bay_spacing_m', 'row_spacing_m', 'is_heapzone',
-            'pile_count', 'position_count',
+            'pile_count', 'position_count', 'piles', 'even_bays',
         ]
         extra_kwargs = {'layout_asset': {'required': False}, 'name': {'required': False}}
 
     def get_position_count(self, obj):
         return Position.objects.filter(pile__storage_grid=obj).count()
+
+    def _geometry(self, obj):
+        cached = getattr(obj, '_yard_geometry_payload', None)
+        if cached is None:
+            cached = yard_grid_geometry(obj)
+            obj._yard_geometry_payload = cached
+        return cached
+
+    def get_piles(self, obj):
+        return self._geometry(obj)['piles']
+
+    def get_even_bays(self, obj):
+        return self._geometry(obj)['even_bays']
 
 
 class LayoutAssetSerializer(GeoJSONGeometryMixin, serializers.ModelSerializer):
