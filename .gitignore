@@ -5,3 +5,5 @@ historian/timebase/runtime/
 integrations/flowfuse/runtime/
 __pycache__/
 *.pyc
+# POL-14 (b) live harness reports (make pol14-live)
+pol14-report/

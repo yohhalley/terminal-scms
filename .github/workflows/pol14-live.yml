@@ -1,0 +1,103 @@
+name: POL-14 live 10-box run (manual)
+
+# POL-14 (b): the live compose 10-box auto run (tests/live/pol14_live.sh,
+# `make pol14-live`) on a throwaway GitHub-hosted compose stack.
+# Manual only (workflow_dispatch). It never runs on pull_request or push and is
+# not a required check: the PR gate stays the 1-box `s1-slice` job in e2e.yml.
+# CONTAINERS > 5 needs the POL-14 (a) seed on the dispatched ref.
+# A nightly `schedule:` can be added once (a) is on main (TL call).
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Timing profile (fast ~5 min, realistic ~11 min of run time at x1)"
+        type: choice
+        options: [fast, realistic]
+        default: fast
+      containers:
+        description: "Boxes to seed (1-10; >5 needs the POL-14 (a) seed)"
+        type: string
+        default: "10"
+      time_scale:
+        description: "Simulator TIME_SCALE (the 5 % checkpoint target applies at 1)"
+        type: string
+        default: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pol14-live-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  pol14-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      COMPOSE_PROJECT_NAME: terminal-scms
+      RUNNER_IDENTITY: ci-pol14
+      POL14_REPORT_DIR: pol14-report/ci
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Harness self-test (no Docker)
+        run: |
+          bash -n tests/live/pol14_live.sh
+          python -m unittest discover -v -s tests/live -p 'test_*.py'
+
+      - name: Create a throwaway .env (generated per run, never uploaded)
+        run: |
+          cp .env.example .env
+          runner_token="$(openssl rand -hex 32)"
+          oes_token="$(openssl rand -hex 32)"
+          echo "::add-mask::$runner_token"
+          echo "::add-mask::$oes_token"
+          sed -i \
+            -e "s/^SIMULATOR_RUNNER_TOKEN=.*/SIMULATOR_RUNNER_TOKEN=$runner_token/" \
+            -e "s/^OES_API_TOKEN=.*/OES_API_TOKEN=$oes_token/" \
+            -e "s/^RUNNER_IDENTITY=.*/RUNNER_IDENTITY=ci-pol14/" \
+            -e "s/^RUNNER_POLL_INTERVAL=.*/RUNNER_POLL_INTERVAL=1/" .env
+          docker compose config --quiet
+
+      - name: Build images (incl. the simulator-runner Godot import)
+        run: |
+          docker compose build
+          docker compose --profile simulation build simulator-runner
+
+      - name: Start the stack and the simulator-runner
+        run: |
+          docker compose up --detach --wait --wait-timeout 300
+          docker compose --profile simulation up --detach --wait --wait-timeout 300 simulator-runner
+
+      - name: Live 10-box auto run
+        env:
+          PROFILE: ${{ inputs.profile }}
+          POL14_CONTAINERS: ${{ inputs.containers }}
+          POL14_TIME_SCALE: ${{ inputs.time_scale }}
+        run: make pol14-live PROFILE="$PROFILE" POL14_CONTAINERS="$POL14_CONTAINERS" TIME_SCALE="$POL14_TIME_SCALE"
+
+      - name: Collect logs
+        if: always()
+        run: |
+          mkdir -p "$POL14_REPORT_DIR/logs"
+          docker compose --profile simulation ps --all > "$POL14_REPORT_DIR/logs/compose-ps.txt" 2>&1 || true
+          docker compose --profile simulation logs --timestamps --no-color > "$POL14_REPORT_DIR/logs/compose.log" 2>&1 || true
+          rm -f .env
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pol14-live-${{ inputs.profile }}
+          path: ${{ env.POL14_REPORT_DIR }}/
+          if-no-files-found: warn
+
+      - name: Tear down
+        if: always()
+        run: docker compose --profile simulation down --volumes --remove-orphans || true
