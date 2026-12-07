@@ -45,7 +45,9 @@ What "free" means (``free_yard_slots``)
 
     Bay/length (TL + BE, 15 Nov): with the containers passed in, each slot
     must also fit its container by ``Pile.can_accept_container`` (the rule the
-    RTG drop enforces: 20' in odd bays, 40'/45' in even bays). No compatible
+    RTG drop enforces: 20' in odd bays, 40'/45' in even bays on a ``NUMBERS`` grid;
+    on an ``ODD_NUMBERS`` grid, D-115, every pile is a 20' cell and a 40' box has
+    no slot until POL-16). No compatible
     free slot is ``discharge_no_free_slot`` as well.
 
 Releasing a reservation (D-047 / D-063, ``release_reserved_slot``)

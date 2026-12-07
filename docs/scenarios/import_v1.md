@@ -49,7 +49,7 @@
 
 ## 1. Seeded known state (precondition for step 1)
 
-The seed and reset are built: TCL-006 (FE) merged in #24 and provides `make scenario-reset SCENARIO=import_v1` (plus `scenario-step` and `scenario-dump`). The S1 sprint note sets the target: 1 quay, 1 block, roads, 1 QC, 2 TT, 1 RTG, and 1 vessel visit with 1 pre-advised container (room for 5). It also requires deterministic UUIDs, a seeded RNG, and `make scenario-reset SCENARIO=import_v1`, which resets both DBs, clears retained MQTT and publishes the Site. Every check below starts from this state (the seed's known gaps, e.g. F2, are noted where they apply):
+The seed and reset are built: TCL-006 (FE) merged in #24 and provides `make scenario-reset SCENARIO=import_v1` (plus `scenario-step` and `scenario-dump`). The S1 sprint note sets the target: 1 quay, 1 block, roads, 1 QC, 2 TT, 1 RTG, and 1 vessel visit with 1 pre-advised container (room for 10). It also requires deterministic UUIDs, a seeded RNG, and `make scenario-reset SCENARIO=import_v1`, which resets both DBs, clears retained MQTT and publishes the Site. Every check below starts from this state (the seed's known gaps, e.g. F2, are noted where they apply):
 
 | ID | State | Where it lives |
 |---|---|---|
