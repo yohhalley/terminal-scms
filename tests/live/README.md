@@ -66,7 +66,7 @@ Do not record the server's address, host name or login anywhere.
    make pol14-live-selftest
    ```
 
-   Expected: `Ran 34 tests ... OK` (shellcheck is used if installed).
+   Expected: `Ran 35 tests ... OK` (shellcheck is used if installed).
 
 3. **Fast run** (~5 min):
 
@@ -89,8 +89,8 @@ Do not record the server's address, host name or login anywhere.
 
 5. **Leave a clean demo seed.** The harness puts `terminal-oes` back on the
    `.env` profile when it exits, and restores auto-dispatch to the state it had
-   before the run (normally off), including on Ctrl-C; the session it
-   started keeps the run's profile until the next reset. Then:
+   before the run (normally off), including on Ctrl-C during a poll wait;
+   the session it started keeps the run's profile until the next reset. Then:
 
    ```
    make scenario-reset SIM=1 COMPOSE="$COMPOSE"      # add CONTAINERS=10 once Yael wants it on stage

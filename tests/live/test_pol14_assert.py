@@ -7,9 +7,11 @@ Fixtures under fixtures/ are SYNTHETIC (built for these tests), not measured.
 import copy
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -322,6 +324,58 @@ class DryRunTests(unittest.TestCase):
             result = self.run_script({"DRY_RUN": "1", "PROFILE": "fast", "POL14_REPORT_DIR": tmp})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("skipping the assert step", (Path(tmp) / "harness.log").read_text())
+
+    def test_sigint_during_poll_runs_cleanup_once(self):
+        # S-2: SIGINT in the 5 s poll must run cleanup once, restore auto-dispatch
+        # and the profile, and exit 130. DRY_RUN, no Docker: HOLD_POLL keeps
+        # status incomplete so the script is blocked in poll_sleep.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("POL14_", "PROFILE", "CONTAINERS"))}
+            env.update({
+                "DRY_RUN": "1",
+                "PROFILE": "fast",
+                "POL14_REPORT_DIR": tmp,
+                "POL14_POLL_S": "30",
+                "POL14_TEST_HOLD_POLL": "1",
+                "POL14_TEST_ORIGINAL_PROFILE": "realistic",
+                "COMPOSE": "docker compose",
+            })
+            proc = subprocess.Popen(
+                ["bash", str(self.SCRIPT)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            log_path = Path(tmp) / "harness.log"
+            deadline = time.time() + 15
+            in_poll = False
+            while time.time() < deadline:
+                if log_path.exists() and "progress:" in log_path.read_text():
+                    in_poll = True
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            if not in_poll:
+                proc.kill()
+                out, err = proc.communicate()
+                self.fail("script never reached the poll loop: rc=%s\n%s\n%s" % (
+                    proc.returncode, err, log_path.read_text() if log_path.exists() else ""))
+            time.sleep(0.2)
+            proc.send_signal(signal.SIGINT)
+            try:
+                stdout, stderr = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                self.fail("script did not exit after SIGINT")
+            self.assertEqual(proc.returncode, 130, "stdout=%r stderr=%r log=%r" % (
+                stdout, stderr, log_path.read_text() if log_path.exists() else ""))
+            log = log_path.read_text()
+            self.assertEqual(log.count("cleanup: ran"), 1, log)
+            self.assertIn("Auto-dispatch restored to off", log)
+            self.assertIn("Restoring terminal-oes to the .env timing profile (realistic)", log)
 
 
 if __name__ == "__main__":

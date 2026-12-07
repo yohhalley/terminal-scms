@@ -96,6 +96,12 @@ run() {
 # Canned probe answers for DRY_RUN, so the whole flow can be walked without Docker.
 fake_json() {
   local action="$1"
+  # POL14_TEST_HOLD_POLL: after auto-dispatch is on, status stays incomplete so
+  # the poll loop sleeps; the SIGINT unit test can interrupt that wait.
+  if [[ "$action" == "status" && "${POL14_TEST_HOLD_POLL:-}" == "1" && "$AUTO_SWITCHED" == "1" ]]; then
+    echo "POL14_JSON {\"ok\": true, \"action\": \"status\", \"oes_orders\": $CONTAINERS, \"oes_released_orders\": $CONTAINERS, \"session\": {\"actual_state\": \"running\", \"node_connected\": true, \"timing_profile\": \"$PROFILE\", \"time_scale\": $TIME_SCALE}, \"auto_dispatch\": {\"state\": \"running\", \"auto_dispatch_enabled\": true, \"completed_orders\": 0, \"remaining_orders\": $CONTAINERS, \"active_orders\": 1, \"failed_orders\": 0, \"cancelled_orders\": 0, \"simulation_running\": true}}"
+    return 0
+  fi
   case "$action" in
     release-all) echo "POL14_JSON {\"ok\": true, \"released_count\": $CONTAINERS, \"remaining_planned\": 0, \"visit\": \"V001\", \"visit_status\": \"InOperation\"}" ;;
     status|enable|collect)
@@ -154,16 +160,30 @@ stats_count() {
   echo "${count:-0}"
 }
 
-ORIGINAL_PROFILE=""
+# Sleep that a SIGINT/SIGTERM can interrupt immediately. A foreground `sleep`
+# in a `while` loop only kills the sleep; the loop would start the next poll
+# (S-2). `wait` is a shell builtin, so the trap runs at once.
+poll_sleep() {
+  sleep "$1" &
+  _poll_sleep_pid=$!
+  wait "$_poll_sleep_pid" || true
+  _poll_sleep_pid=""
+}
+
+ORIGINAL_PROFILE="${POL14_TEST_ORIGINAL_PROFILE:-}"
 AUTO_WAS_ENABLED=""
 AUTO_SWITCHED=""
+CLEANED=""
 # shellcheck disable=SC2329  # invoked by the EXIT trap below.
 restore_profile() {
-  if [[ "$POL14_RESTORE_PROFILE" != "1" || "$DRY_RUN" == "1" ]]; then
+  if [[ "$POL14_RESTORE_PROFILE" != "1" ]]; then
     return 0
   fi
   if [[ -n "$ORIGINAL_PROFILE" && "$ORIGINAL_PROFILE" != "$PROFILE" ]]; then
     log "Restoring terminal-oes to the .env timing profile ($ORIGINAL_PROFILE); the running session keeps $PROFILE until the next reset"
+    if [[ "$DRY_RUN" == "1" ]]; then
+      return 0
+    fi
     env -u SIMULATOR_TIMING_PROFILE SIMULATOR_SEED="$SEED" "${COMPOSE_CMD[@]}" up --detach --no-deps --wait terminal-oes \
       >> "$LOG" 2>&1 || log "WARNING: could not recreate terminal-oes; check its SIMULATOR_TIMING_PROFILE by hand"
   fi
@@ -187,12 +207,24 @@ restore_auto_dispatch() {
   fi
 }
 
-# shellcheck disable=SC2329  # EXIT trap: Ctrl-C, die, and a normal exit.
+# shellcheck disable=SC2329  # EXIT / INT / TERM traps.
 cleanup() {
+  if [[ "$CLEANED" == "1" ]]; then
+    return 0
+  fi
+  CLEANED=1
+  if [[ -n "${_poll_sleep_pid:-}" ]]; then
+    kill "$_poll_sleep_pid" 2>/dev/null || true
+    wait "$_poll_sleep_pid" 2>/dev/null || true
+    _poll_sleep_pid=""
+  fi
   restore_auto_dispatch
   restore_profile
+  log "cleanup: ran"
 }
 trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 cd "$REPO_ROOT"
 log "POL-14 (b) live run: PROFILE=$PROFILE CONTAINERS=$CONTAINERS SEED=$SEED TIME_SCALE=$TIME_SCALE SITE=$SITE timeout=${POL14_TIMEOUT_S}s"
@@ -232,7 +264,7 @@ while :; do
     break
   fi
   (( $(date +%s) < deadline )) || die "session not ready after ${POL14_SESSION_TIMEOUT_S}s (state=$state connected=$connected profile=$session_profile)"
-  sleep "$POL14_POLL_S"
+  poll_sleep "$POL14_POLL_S"
 done
 
 # 4. In Operation.
@@ -254,7 +286,7 @@ while :; do
   have="$(jget "$status" 'd["oes_released_orders"]')"
   [[ "$have" == "$CONTAINERS" ]] && break
   (( $(date +%s) < deadline )) || die "OES has ${have:-0} released orders after 60 s, expected $CONTAINERS"
-  sleep 2
+  poll_sleep 2
 done
 log "OES has $CONTAINERS released orders"
 
@@ -290,7 +322,7 @@ while :; do
     outcome="failed"; break
   fi
   (( $(date +%s) < deadline )) || break
-  sleep "$POL14_POLL_S"
+  poll_sleep "$POL14_POLL_S"
 done
 T1="$(date +%s.%N)"
 WALL_S="$(python3 -c "import sys; print(round(float(sys.argv[2]) - float(sys.argv[1]), 1))" "$T0" "$T1")"
@@ -301,7 +333,7 @@ if [[ "$DRY_RUN" != "1" ]]; then
   done_count="$(stats_count)"
   wait_s="$(python3 -c "import sys; print(int(75 / float(sys.argv[1])) + 15)" "$TIME_SCALE")"
   deadline=$(( $(date +%s) + wait_s ))
-  while (( $(stats_count) <= done_count )) && (( $(date +%s) < deadline )); do sleep 2; done
+  while (( $(stats_count) <= done_count )) && (( $(date +%s) < deadline )); do poll_sleep 2; done
 fi
 oes_probe collect > "$REPORT_DIR/collect.json"
 if [[ -n "$POL14_FAKE_COLLECT" && "$DRY_RUN" == "1" ]]; then
