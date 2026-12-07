@@ -178,6 +178,14 @@ class LayoutAssetApiTests(LayoutTestCase):
             format='json',
         )
         self.assertEqual(update.status_code, status.HTTP_200_OK, update.data)
+        # The response describes the grid after the edit, not the piles the list
+        # view prefetched before it (D-115 S-1): 4 x 3 piles, and the 3 even bays
+        # between the 4 cells in each of the 3 rows.
+        saved = update.data['storage_grid']
+        self.assertEqual(saved['pile_count'], 12)
+        self.assertEqual(len(saved['piles']), 12)
+        self.assertEqual(len(saved['even_bays']), 9)
+        self.assertEqual(saved['latitude'], 40.0004)
         grid.refresh_from_db()
         self.assertEqual(grid.piles.count(), 12)
         self.assertEqual(Position.objects.filter(pile__storage_grid=grid).count(), 36)

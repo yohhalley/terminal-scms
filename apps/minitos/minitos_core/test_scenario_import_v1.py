@@ -38,6 +38,7 @@ from minitos_core.scenarios.base import (
     iso6346_check_digit, scenario_uuid,
 )
 from minitos_core.scenarios.export import scenario_events
+from minitos_core.services.yard_geometry import yard_grid_geometry
 from minitos_core.scenarios.mqtt_reset import clear_retained
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -576,9 +577,19 @@ class ImportV1TenBoxSeedTests(TestCase):
         self.assertFalse(Pile.objects.filter(storage_grid=grid, allows_40=True).exists())
         self.assertEqual(Pile.objects.filter(storage_grid=grid, allows_20=True).count(), 40)
         self.assertFalse(Position.objects.filter(is_reserved=True).exists())
-        # 40' capacity: 5 non-overlapping pairs x 4 rows x 3 tiers = 60, 20 on the ground.
-        self.assertEqual(5 * 4 * 3, 60)
-        self.assertEqual(5 * 4, 20)
+        # 40' capacity from the published even bays: take them left to right and
+        # keep each one whose two cells are still free (no cell used twice in a row).
+        even_bays = yard_grid_geometry(grid)['even_bays']
+        bookable = {row: [] for row in (1, 2, 3, 4)}
+        for row in bookable:
+            used = set()
+            for entry in sorted((e for e in even_bays if e['row'] == row), key=lambda e: int(e['bay_name'])):
+                if not used.intersection(entry['spans']):
+                    used.update(entry['spans'])
+                    bookable[row].append(entry['bay_name'])
+            self.assertEqual(bookable[row], ['2', '6', '10', '14', '18'])
+        ground_40 = sum(len(labels) for labels in bookable.values())
+        self.assertEqual((ground_40, ground_40 * grid.max_tier), (20, 60))
 
     def test_ten_planned_orders_take_ten_distinct_ground_slots_in_odd_labelled_cells(self):
         reset_scenario('import_v1', containers=10)
