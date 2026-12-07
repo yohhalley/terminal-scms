@@ -19,6 +19,7 @@ from rest_framework.test import APIClient
 from minitos_core.models import (
     CarrierVisit,
     ContainerVisit,
+    LayoutAsset,
     Order,
     OrderLeg,
     OrderRoutePlan,
@@ -144,6 +145,8 @@ class CreatesOrdersTests(DischargePlanningTestBase):
         self.assertEqual([order.to_position.code for order in self.discharge_orders()], first)
 
     def test_rng_is_injectable_and_draws_from_the_free_slots(self):
+        # The demo seed turns the compact fill on (D-115 PR2); this is the random draw.
+        LayoutAsset.objects.filter(code='BLOCK01').update(metadata={})
         free = list(discharge_planning.free_yard_slots(block_slots().first().pile.storage_grid))
         expected = yard_planning.choose_slots(
             free, self.containers, random.Random(42),
