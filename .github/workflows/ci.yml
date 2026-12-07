@@ -141,6 +141,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m unittest discover -v -s apps/simulator-runner -p 'test_*.py'
+      - name: POL-14 live harness unit tests
+        run: python -m unittest discover -v -s tests/live -p 'test_*.py'
 
   # Builds the simulator-runner image (amd64). The build imports the Godot
   # project as the godot user and fails if any imported file is missing; the
