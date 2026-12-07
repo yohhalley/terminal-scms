@@ -27,7 +27,7 @@ from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
 
 from minitos_core.models import (
-    CarrierVisit, Che, ContainerVisit, Enterprise, EquipmentType, IntegrationOutbox,
+    CarrierVisit, Che, ContainerUnit, ContainerVisit, Enterprise, EquipmentType, IntegrationOutbox,
     LayoutAsset, LayoutVersion, OperationalPosition, Order, OrderLeg, OrderRoutePlan, Position,
     Site, SiteConfigurationSnapshot,
 )
@@ -432,6 +432,208 @@ class ImportV1PlanningAtInOperationTests(TestCase):
         self.assertIn('visit V001 (Arrived) with 1 pre-advised import container(s): QZXU1234568', out.getvalue())
         self.assertIn('visit-in-operation', out.getvalue())
 
+
+TEN_BOX_STOW = [
+    '0330682', '0330684', '0330686', '0330688', '0330690',
+    '0330482', '0330484', '0330486', '0330488', '0330490',
+]
+# POL-14 M2 (SME review d): the planning sequence for ten boxes, top tier first,
+# then the row nearest the quay (row 06 before row 04 with the vessel port side to).
+TEN_BOX_DISCHARGE_ORDER = [
+    '0330690', '0330490', '0330688', '0330488', '0330686',
+    '0330486', '0330684', '0330484', '0330682', '0330482',
+]
+
+
+class ImportV1TenBoxSeedTests(TestCase):
+    """POL-14 (a): ``CONTAINERS=1..10`` stows in bay 033, two rows, five deck tiers."""
+
+    @staticmethod
+    def stows():
+        return [
+            slot.logical_address['stow']
+            for slot in OperationalPosition.objects.filter(
+                position_kind=OperationalPosition.VESSEL_SLOT,
+            ).order_by('logical_address__container_visit_id')
+        ]
+
+    def test_the_limit_is_ten_and_the_stow_table_is_data(self):
+        self.assertEqual(import_v1.MAX_CONTAINERS, 10)
+        self.assertEqual(len(import_v1.VESSEL_STOW_SLOTS), 10)
+        self.assertEqual(
+            import_v1.VESSEL_STOW_STACKS,
+            ((6, (82, 84, 86, 88, 90)), (4, (82, 84, 86, 88, 90))),
+        )
+
+    def test_zero_and_eleven_boxes_are_refused_and_nothing_is_seeded(self):
+        for containers in (0, 11):
+            with self.subTest(containers=containers):
+                with self.assertRaisesMessage(ValueError, 'supports 1..10 containers'):
+                    reset_scenario('import_v1', containers=containers)
+                self.assertFalse(CarrierVisit.objects.exists())
+        with self.assertRaises(CommandError):
+            call_command('scenario_reset', 'import_v1', '--noinput', '--containers', '11', stdout=io.StringIO())
+
+    def test_one_and_five_boxes_keep_the_slots_they_always_had(self):
+        reset_scenario('import_v1', containers=1)
+        self.assertEqual(self.stows(), ['0330682'])
+        self.assertEqual(ContainerVisit.objects.get().container_number_id, 'QZXU1234568')
+        reset_scenario('import_v1', containers=5)
+        self.assertEqual(self.stows(), TEN_BOX_STOW[:5])
+        self.assertEqual(ContainerVisit.objects.order_by('pk').first().container_number_id, 'QZXU1234568')
+
+    def test_ten_boxes_fill_bay_033_row_06_then_row_04_bottom_up(self):
+        result = reset_scenario('import_v1', containers=10)
+        self.assertEqual(len(result['container_visits']), 10)
+        self.assertEqual(self.stows(), TEN_BOX_STOW)
+        slots = list(OperationalPosition.objects.filter(position_kind=OperationalPosition.VESSEL_SLOT))
+        self.assertEqual(len({slot.code for slot in slots}), 10)
+        for slot in slots:
+            address = slot.logical_address
+            self.assertEqual(address['bay'], 33)
+            self.assertEqual(address['bay'] % 2, 1)  # 20' boxes stow in odd bays
+            self.assertIn(address['row'], (4, 6))
+            self.assertIn(address['tier'], (82, 84, 86, 88, 90))
+            self.assertLessEqual(address['tier'], 90)
+            self.assertEqual(address['stow'], f"{address['bay']:03d}{address['row']:02d}{address['tier']:02d}")
+        first = ContainerVisit.objects.order_by('pk').first()
+        self.assertEqual(first.container_number_id, 'QZXU1234568')
+        self.assertEqual(
+            OperationalPosition.objects.get(
+                logical_address__container_visit_id=first.pk,
+            ).logical_address['stow'],
+            '0330682',
+        )
+        visit = CarrierVisit.objects.get()
+        self.assertEqual((visit.moves_in, visit.moves_import, visit.total_moves), (10, 10, 10))
+        self.assertEqual(ContainerUnit.objects.count(), 10)
+
+    def test_ten_boxes_have_distinct_valid_numbers_and_keep_the_fixture_first(self):
+        result = reset_scenario('import_v1', containers=10)
+        numbers = [cv.container_number_id for cv in result['container_visits']]
+        self.assertEqual(len(set(numbers)), 10)
+        self.assertEqual(numbers[0], 'QZXU1234568')
+        for number in numbers:
+            self.assertEqual(int(number[-1]), iso6346_check_digit(number[:-1]), number)
+
+    def test_the_heaviest_box_is_at_the_bottom_of_each_stack(self):
+        for containers in (2, 5, 10):
+            with self.subTest(containers=containers):
+                reset_scenario('import_v1', containers=containers)
+                weights = {
+                    slot.logical_address['stow']: ContainerVisit.objects.get(
+                        pk=slot.logical_address['container_visit_id'],
+                    ).weight
+                    for slot in OperationalPosition.objects.filter(
+                        position_kind=OperationalPosition.VESSEL_SLOT,
+                    )
+                }
+                for row in ('06', '04'):
+                    stack = [weights[stow] for stow in sorted(weights) if stow[3:5] == row]
+                    self.assertEqual(stack, sorted(stack, reverse=True), (containers, row))
+
+    def test_sorting_the_stacks_only_moves_the_drawn_weights_between_boxes(self):
+        # The RNG draws are unchanged: the same ten values, in the same draw order.
+        rng = random.Random(import_v1.DEFAULT_SEED)
+        rng.sample(range(100000, 999999), 9)
+        drawn = [import_v1.default_weight_kg('20', full=True, rng=rng) for _ in range(10)]
+        reset_scenario('import_v1', containers=10)
+        seeded = list(ContainerVisit.objects.order_by('pk').values_list('weight', flat=True))
+        self.assertEqual(sorted(seeded), sorted(drawn))
+        self.assertEqual(import_v1._heaviest_at_the_bottom([5000]), [5000])
+        self.assertEqual(
+            import_v1._heaviest_at_the_bottom([1, 9, 5, 3, 7, 2, 8, 4, 6, 10]),
+            [9, 7, 5, 3, 1, 10, 8, 6, 4, 2],
+        )
+
+    def test_reset_with_ten_boxes_is_deterministic(self):
+        reset_scenario('import_v1', containers=10)
+        first = canonical_checksum(canonical_dump())
+        reset_scenario('import_v1', containers=10)
+        self.assertEqual(first, canonical_checksum(canonical_dump()))
+        reset_scenario('import_v1', containers=1)
+        reset_scenario('import_v1', containers=10)
+        self.assertEqual(first, canonical_checksum(canonical_dump()))
+
+    def test_block01_takes_a_20ft_box_only_in_an_odd_bay_so_ground_slots_are_scarce(self):
+        # POL-14 M1: the block has 20 ground slots and 60 slots in all for 20' boxes
+        # (5 odd bays x 4 rows, three tiers high), not every slot of the grid.
+        reset_scenario('import_v1', containers=10)
+        odd = Position.objects.filter(pile__storage_grid__name='BLOCK01', pile__bay__in=[1, 3, 5, 7, 9])
+        self.assertEqual(odd.count(), 60)
+        self.assertEqual(odd.filter(tier=1).count(), 20)
+        self.assertFalse(Position.objects.filter(is_reserved=True).exists())
+
+    def test_ten_planned_orders_take_ten_distinct_ground_slots_in_odd_bays(self):
+        reset_scenario('import_v1', containers=10)
+        result = run_step('import_v1', 'visit-in-operation')
+        self.assertEqual(len(result.planned), 10)
+        self.assertIn('(10 created, 0 adopted)', result.summary())
+        orders = list(Order.objects.order_by('pk'))
+        self.assertEqual(len(orders), 10)
+        slots = []
+        for order in orders:
+            self.assertEqual((order.order_type, order.status), (Order.MOVE_IN, Order.PLANNED))
+            slot = order.to_position.stack_position
+            self.assertEqual(slot.pile.storage_grid.name, 'BLOCK01')
+            self.assertTrue(slot.is_reserved)
+            slots.append(slot)
+        self.assertEqual(len({slot.pk for slot in slots}), 10)
+        # M1: ground first. Ten boxes fit on tier 1, so none is stacked, and a
+        # 20' box only goes in an odd bay.
+        self.assertEqual({slot.tier for slot in slots}, {1})
+        for slot in slots:
+            self.assertEqual(slot.pile.bay % 2, 1, (slot.pile.bay, slot.pile.row))
+        self.assertEqual(Position.objects.filter(is_reserved=True).count(), 10)
+
+    def test_ten_boxes_are_planned_in_the_discharge_order(self):
+        # M2: top tier first, then the row nearer the quay, and a box is never
+        # planned before the box above it. The planning sequence is the planned
+        # list and the order priority (release and dispatch follow it).
+        reset_scenario('import_v1', containers=10)
+        result = run_step('import_v1', 'visit-in-operation')
+        self.assertEqual(
+            [item.order.from_position.logical_address['stow'] for item in result.planned],
+            TEN_BOX_DISCHARGE_ORDER,
+        )
+        by_priority = list(Order.objects.order_by('priority', 'pk'))
+        self.assertEqual(
+            [order.from_position.logical_address['stow'] for order in by_priority],
+            TEN_BOX_DISCHARGE_ORDER,
+        )
+        self.assertEqual(len({order.priority for order in by_priority}), 10)
+        position = {stow: index for index, stow in enumerate(TEN_BOX_DISCHARGE_ORDER)}
+        for stow in TEN_BOX_DISCHARGE_ORDER:
+            above = stow[:5] + f'{int(stow[5:]) + 2:02d}'
+            if above in position:
+                self.assertLess(position[above], position[stow], (above, stow))
+        # The fixture box is the ninth of ten, not the first.
+        fixture = by_priority[8].container_number
+        self.assertEqual(fixture.container_number_id, 'QZXU1234568')
+
+    def test_a_rerun_with_the_same_seed_plans_the_same_vessel_and_yard_slots(self):
+        def plan():
+            reset_scenario('import_v1', containers=10)
+            run_step('import_v1', 'visit-in-operation')
+            return [
+                (
+                    order.from_position.logical_address['stow'],
+                    (slot.pile.bay, slot.pile.row, slot.tier),
+                )
+                for order in Order.objects.order_by('priority', 'pk')
+                for slot in [order.to_position.stack_position]
+            ]
+
+        self.assertEqual(plan(), plan())
+
+    def test_release_follows_the_discharge_order(self):
+        reset_scenario('import_v1', containers=10)
+        run_step('import_v1', 'visit-in-operation')
+        released = [run_step('import_v1', 'release-discharge') for _ in range(3)]
+        self.assertEqual(
+            [order.from_position.logical_address['stow'] for order in released],
+            TEN_BOX_DISCHARGE_ORDER[:3],
+        )
 
 
 class ImportV1BerthPlanSeedTests(TestCase):

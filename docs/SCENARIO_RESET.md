@@ -9,7 +9,7 @@ states and order, not byte-identical messages).
 
 | What | Make | Without Make |
 | --- | --- | --- |
-| Reset and seed | `make scenario-reset` (`SCENARIO=import_v1`, `SEED=n` default 1, `CONTAINERS=1..5`, `RESET_EPOCH=` optional) | see the steps below; pass the same `--reset-epoch` to both services, **OES first** |
+| Reset and seed | `make scenario-reset` (`SCENARIO=import_v1`, `SEED=n` default 1, `CONTAINERS=1..10`, `RESET_EPOCH=` optional) | see the steps below; pass the same `--reset-epoch` to both services, **OES first** |
 | Move V001 to InOperation (plans the discharge orders, TCL-010/TCL-010b) | `make scenario-step STEP=visit-in-operation` | `docker compose exec -T minitos python manage.py scenario_step import_v1 visit-in-operation` |
 | Release the discharge order | `make scenario-step STEP=release-discharge [ORDER=id]` | `docker compose exec -T minitos python manage.py scenario_step import_v1 release-discharge` |
 | Dispatch the next step | `make scenario-step STEP=dispatch-next [ORDER=tos-id]` | `docker compose exec -T terminal-oes python manage.py scenario_step import_v1 dispatch-next` |
@@ -170,11 +170,17 @@ If `simulation_stop` times out, check `make logs-runner`; as a last resort run
   available and not dispatched (spec K3); work queue `QC01-WQ` (D-098: it belongs
   to crane `QC01` and vessel visit `V001`). OES marks them
   available after each CHE's DBIRTH.
-- Vessel visit `V001` (Arrived), and 1 (up to 5) pre-advised import container(s)
-  owned by `QZXU` with a valid ISO 6346 check digit, all 20' (`22G1`), in vessel
-  slot `0330682` (then `0330684`, ...; BBBRRTT, odd bay because 20' boxes stow in
-  odd bays). The first container is always `QZXU1234568`; any extra containers
-  get seeded serials.
+- Vessel visit `V001` (Arrived), and 1 (up to 10, POL-14) pre-advised import container(s)
+  owned by `QZXU` with a valid ISO 6346 check digit, all 20' (`22G1`, 8'6"), all in
+  vessel bay `033` (BBBRRTT, odd bay because 20' boxes stow in odd bays). The slots
+  fill bottom-up in two port-side stacks of five deck tiers: `0330682`, `0330684`,
+  `0330686`, `0330688`, `0330690` in row 06 (boxes 1-5, as before), then `0330482` ...
+  `0330490` in row 04 (boxes 6-10). The first container is always `QZXU1234568`
+  in `0330682`; any extra containers get seeded serials. Within each stack the
+  heaviest box is stowed lowest (a stow convention only: no stack-weight limit is
+  read or checked). `make scenario-reset CONTAINERS=n` accepts n = 1..10; 0 and 11
+  are refused. A box's weight changes with `CONTAINERS`, so quote the fixture's
+  weight only together with the container count.
 - **No discharge orders and no yard reservations** (TCL-010b, D-048). Orders
   are created by TCL-010 discharge planning when V001 goes InOperation
   (`make scenario-step STEP=visit-in-operation`, or the vessel visit panel / API
