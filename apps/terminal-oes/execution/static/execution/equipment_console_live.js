@@ -441,6 +441,7 @@
             if (!view) {
                 element.hidden = true;
                 element.textContent = "";
+                element.setAttribute("title", "");
                 return;
             }
             element.hidden = false;

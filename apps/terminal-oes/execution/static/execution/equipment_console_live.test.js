@@ -496,6 +496,7 @@ test("the No result badge clears on the next poll when the leg reports again", (
     const pill = p.tbody.children[0].querySelector('[data-role="no-result-tag"]');
     assert.equal(pill.hidden, true);
     assert.equal(pill.textContent, "");
+    assert.equal(pill.getAttribute("title"), "");
     const block = p.inspector.querySelector('[data-role="no-result"]');
     assert.equal(block.hidden, true);
     assert.equal(block.querySelector('[data-role="no-result-summary"]').textContent, "");
