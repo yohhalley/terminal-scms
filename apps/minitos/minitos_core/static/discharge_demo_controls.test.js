@@ -451,6 +451,46 @@ test("S-1: after a 409, a later facts-line flip back to In Operation re-enables 
     page.root.querySelectorAll("[data-dc-action]").forEach((button) => assert.equal(button.disabled, false));
 });
 
+test("m-1: after a stale 409, the facts line shows the adopted status, then a live In Operation update re-enables the buttons", async () => {
+    const page = factsPage({ status: "InOperation", label: "In Operation" });
+    const controls = attach(page, async () => jsonResponse(409, {
+        released_count: 0, order_ids: [], reason: "visit_not_in_operation", visit_status: "Arrived",
+        detail: "Visit V1 is Arrived; discharge orders can only be released while the visit is In Operation.",
+        remaining_planned: 10,
+    }));
+    assert.equal(page.field.textContent, "In Operation");
+    await controls.run("release-all");
+    assert.equal(controls.isReleasable(), false);
+    // The residual: facts must change to Arrived so a later live In Operation is a real rewrite.
+    assert.equal(page.field.textContent, "Arrived");
+    assert.equal(page.root.getAttribute("data-dc-visit-status"), "Arrived");
+    assert.equal(page.root.getAttribute("data-dc-visit-status-label"), "Arrived");
+    page.root.querySelectorAll("[data-dc-action]").forEach((button) => {
+        assert.equal(button.disabled, true);
+        assert.match(button.getAttribute("title"), /^Visit is Arrived\./);
+    });
+
+    page.field.textContent = "In Operation";
+    page.observed.observer.fire();
+    assert.equal(controls.isReleasable(), true);
+    assert.equal(page.root.getAttribute("data-dc-visit-status"), "InOperation");
+    page.root.querySelectorAll("[data-dc-action]").forEach((button) => {
+        assert.equal(button.disabled, false);
+        assert.equal(button.getAttribute("title"), button.getAttribute("data-dc-title"));
+    });
+});
+
+test("m-1: a 409 without visit_status leaves the facts line unchanged", async () => {
+    const page = factsPage({ status: "InOperation", label: "In Operation" });
+    const controls = attach(page, async () => jsonResponse(409, {
+        released_count: 0, order_ids: [], reason: "visit_not_in_operation", remaining_planned: 10,
+    }));
+    await controls.run("release-all");
+    assert.equal(page.field.textContent, "In Operation");
+    assert.equal(page.root.getAttribute("data-dc-visit-status"), "InOperation");
+    assert.equal(controls.isReleasable(), true);
+});
+
 test("S-1: statusFromLabel maps the facts-line display back to the stored status", () => {
     assert.equal(dc.statusFromLabel("In Operation"), "InOperation");
     assert.equal(dc.statusFromLabel("  Arrived  "), "Arrived");
