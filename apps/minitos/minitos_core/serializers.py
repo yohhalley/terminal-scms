@@ -1510,6 +1510,11 @@ class LayoutAssetSerializer(GeoJSONGeometryMixin, serializers.ModelSerializer):
             sync_yard_grid(grid)
         except DjangoValidationError as exc:
             raise serializers.ValidationError({'storage_grid_settings': exc.messages})
+        # The list view prefetches ``storage_grid__piles`` and the summary caches its
+        # geometry; the sync just rewrote the piles, so drop both or the PUT/PATCH
+        # response would describe the grid as it was before the edit (D-115 S-1).
+        getattr(grid, '_prefetched_objects_cache', {}).pop('piles', None)
+        grid.__dict__.pop('_yard_geometry_payload', None)
 
     def _sync_terminal_origin(self, asset):
         if asset.asset_kind != LayoutAsset.TERMINAL:

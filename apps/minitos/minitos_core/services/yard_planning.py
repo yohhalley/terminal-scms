@@ -261,7 +261,8 @@ def choose_slots(free, count, rng, containers=None, held_keys=None, fill_key=Non
     ``containers`` (optional, one container visit per slot, in order): slot
     ``i`` of the result must fit ``containers[i]`` by the same bay/length rule
     the drop enforces (``Pile.can_accept_container``: 20' in odd bays, 40' and
-    45' in even bays), so planning never reserves a slot the RTG drop would
+    45' in even bays on a ``NUMBERS`` grid; every pile of an ``ODD_NUMBERS`` grid
+    is a 20' cell, D-115), so planning never reserves a slot the RTG drop would
     refuse. Containers are drawn in groups of the same ISO length, in order of
     first appearance, sharing the stacking state.
 

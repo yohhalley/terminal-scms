@@ -193,8 +193,9 @@ class FreeSlotTests(TestCase):
 
     def test_never_picks_an_occupied_reserved_or_already_targeted_slot(self):
         drop_seeded_orders()
-        # import_v1's containers are 20' (22G1): only odd bays fit them (bay rule).
-        slots = [slot for slot in ground_slots() if slot.pile.bay % 2 == 1]
+        # import_v1's containers are 20' (22G1) and every BLOCK01 cell is a 20' cell
+        # (D-115: ten cells labelled 1, 3 ... 19), so every ground slot fits them.
+        slots = list(ground_slots())
         # One slot of each kind that is not free, then exactly enough free ones.
         Position.objects.filter(pk=slots[0].pk).update(container_visit=self.dwell_container(654321), is_occupied=True)
         Position.objects.filter(pk=slots[1].pk).update(is_occupied=True)
@@ -385,8 +386,8 @@ class UnreachableSlotTests(TestCase):
         self.visit = CarrierVisit.objects.get()
 
     def make_gappy_block(self):
-        # Odd bays only: import_v1's 20' containers fit there (bay rule).
-        keep = [slot for slot in ground_slots() if slot.pile.bay % 2 == 1][:self.containers]
+        # import_v1's 20' containers fit every BLOCK01 cell (all are 20' cells, D-115).
+        keep = list(ground_slots())[:self.containers]
         all_block_slots().exclude(pk__in=[slot.pk for slot in keep]).update(is_reserved=True)
         # A corrupt tier (below ground) is still "free" but never reachable by
         # the tier walk, so len(free) == needed while only needed-1 are reachable.
@@ -583,8 +584,8 @@ class FloatingGuardTests(TestCase):
         reset_scenario('import_v1', containers=self.containers)
         drop_seeded_orders()
         self.visit = CarrierVisit.objects.get()
-        # An odd (20') bay pile, since import_v1 discharges a 22G1.
-        self.ground = next(slot for slot in ground_slots() if slot.pile.bay % 2 == 1)
+        # A 20' cell (every BLOCK01 cell is one), since import_v1 discharges a 22G1.
+        self.ground = next(iter(ground_slots()))
         self.pile = self.ground.pile
         self.tier2 = Position.objects.get(pile=self.pile, tier=2)
         self.grid = self.pile.storage_grid
