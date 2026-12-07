@@ -17,13 +17,17 @@ from django.core.exceptions import ValidationError
 from django.test import Client, TestCase
 from django.urls import reverse
 
-from minitos_core.models import CarrierVisit, Location, Order
+from minitos_core.models import CarrierVisit, ContainerVisit, Location, Order
+from minitos_core.views import OPEN_WORK_INSTRUCTIONS, open_discharge_order_count
 from minitos_core.scenarios import reset_scenario
 
 ORDER = list(CarrierVisit.STATUS_ORDER)
 FORM_RE = re.compile(
-    r'<form method="post" action="(?P<action>[^"]+)">.*?name="status" value="(?P<status>[^"]+)"',
+    r'<form method="post" action="(?P<action>[^"]+)"[^>]*>.*?name="status" value="(?P<status>[^"]+)"',
     re.DOTALL,
+)
+BUTTON_RE = re.compile(
+    r'<button type="submit" class="button primary"(?P<attrs>[^>]*)>(?P<label>[^<]*)</button>',
 )
 
 
@@ -46,8 +50,7 @@ def row_html(html, visit_name):
     """The panel row for one visit (from its data-visit marker to the next row)."""
     start = html.index(f'data-visit="{visit_name}"')
     following = html.find('class="visit-row"', start)
-    end = following if following != -1 else html.index("</section>", start)
-    return html[start:end]
+    return html[start:following] if following != -1 else html[start:]
 
 
 def offered_statuses(html, visit_name):
@@ -63,6 +66,14 @@ class PanelTestCase(TestCase):
     def make_visit(self, name, status=CarrierVisit.PLANNED, **extra):
         return CarrierVisit.objects.create(
             name=name, status=status, location=extra.pop("location", self.location), **extra,
+        )
+
+    def add_discharge_order(self, visit, status=Order.PLANNED):
+        container_visit = ContainerVisit.objects.create(
+            ib_carrier=visit, location=visit.location,
+        )
+        return Order.objects.create(
+            order_type=Order.MOVE_IN, status=status, container_number=container_visit,
         )
 
 
@@ -340,3 +351,120 @@ class SeededDemoPanelTests(TestCase):
         self.assertEqual(
             Order.objects.filter(container_number__ib_carrier=self.visit, order_type=Order.MOVE_IN).count(), 1,
         )
+
+
+def complete_button(html, visit_name):
+    """The Complete submit button in one visit row, or None."""
+    row = row_html(html, visit_name)
+    for match in BUTTON_RE.finditer(row):
+        # Match the hidden status input that belongs to the same form.
+        start = row.rfind("<form", 0, match.start())
+        chunk = row[start:match.end()]
+        if 'name="status" value="Complete"' in chunk:
+            return match
+    return None
+
+
+class CompleteGuardTests(PanelTestCase):
+    """Refuse In Operation -> Complete while any discharge order is not Done."""
+
+    def test_complete_is_disabled_while_discharge_orders_are_not_done(self):
+        visit = self.make_visit("TCL009-OPEN", status=CarrierVisit.IN_OPERATION)
+        self.add_discharge_order(visit, Order.PLANNED)
+        self.add_discharge_order(visit, Order.RELEASED)
+        html = self.client.get(panel_url(self.location)).content.decode()
+        button = complete_button(html, "TCL009-OPEN")
+        self.assertIsNotNone(button)
+        self.assertIn(" disabled", button["attrs"])
+        self.assertIn('aria-disabled="true"', button["attrs"])
+        self.assertEqual(button["label"], "Complete")
+        self.assertIn("Cannot record work complete while 2 discharge orders are not Done.", html)
+        # The same guard is in the live-refresh fragment.
+        live = self.client.get(reverse("vessel_visit_panel_live", args=[self.location.pk])).content.decode()
+        live_button = complete_button(live, "TCL009-OPEN")
+        self.assertIsNotNone(live_button)
+        self.assertIn(" disabled", live_button["attrs"])
+        self.assertIn("Cannot record work complete while 2 discharge orders are not Done.", live)
+
+    def test_complete_is_enabled_when_every_discharge_order_is_done(self):
+        visit = self.make_visit("TCL009-DONE", status=CarrierVisit.IN_OPERATION)
+        self.add_discharge_order(visit, Order.COMPLETE)
+        self.add_discharge_order(visit, Order.COMPLETE)
+        html = self.client.get(panel_url(self.location)).content.decode()
+        button = complete_button(html, "TCL009-DONE")
+        self.assertIsNotNone(button)
+        self.assertNotIn("disabled", button["attrs"])
+        self.assertEqual(button["label"], "Complete")
+        self.assertNotIn("Cannot record work complete", row_html(html, "TCL009-DONE"))
+
+    def test_cancelled_or_failed_orders_still_disable_complete(self):
+        # Conservative: only Order.COMPLETE ("Done") is closed for this guard.
+        visit = self.make_visit("TCL009-FAIL", status=CarrierVisit.IN_OPERATION)
+        self.add_discharge_order(visit, Order.CANCELLED)
+        self.add_discharge_order(visit, Order.FAILED)
+        html = self.client.get(panel_url(self.location)).content.decode()
+        button = complete_button(html, "TCL009-FAIL")
+        self.assertIsNotNone(button)
+        self.assertIn(" disabled", button["attrs"])
+        self.assertIn("Cannot record work complete while 2 discharge orders are not Done.", html)
+        self.assertEqual(open_discharge_order_count(visit), 2)
+
+    def test_a_housekeeping_order_is_not_counted(self):
+        visit = self.make_visit("TCL009-HK", status=CarrierVisit.IN_OPERATION)
+        Order.objects.create(order_type=Order.HOUSEKEEPING, status=Order.PLANNED)
+        html = self.client.get(panel_url(self.location)).content.decode()
+        button = complete_button(html, "TCL009-HK")
+        self.assertIsNotNone(button)
+        self.assertNotIn("disabled", button["attrs"])
+
+    def test_transition_to_complete_is_409_while_work_is_open(self):
+        visit = self.make_visit("TCL009-409", status=CarrierVisit.IN_OPERATION)
+        self.add_discharge_order(visit, Order.PLANNED)
+        self.add_discharge_order(visit, Order.IN_PROGRESS)
+        self.add_discharge_order(visit, Order.COMPLETE)
+        response = self.client.post(transition_url(self.location, visit), {"status": "Complete"})
+        self.assertEqual(response.status_code, 409)
+        html = response.content.decode()
+        self.assertIn('role="alert"', html)
+        self.assertIn(f'data-error-code="{OPEN_WORK_INSTRUCTIONS}"', html)
+        self.assertIn('data-open-work-count="2"', html)
+        self.assertIn(
+            "Visit TCL009-409 cannot move to Complete while 2 discharge orders are not Done "
+            f"({OPEN_WORK_INSTRUCTIONS}).",
+            html,
+        )
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, CarrierVisit.IN_OPERATION)
+
+    def test_transition_to_complete_succeeds_when_every_order_is_done(self):
+        visit = self.make_visit("TCL009-OKC", status=CarrierVisit.IN_OPERATION)
+        self.add_discharge_order(visit, Order.COMPLETE)
+        response = self.client.post(transition_url(self.location, visit), {"status": "Complete"})
+        self.assertRedirects(response, panel_url(self.location), fetch_redirect_response=False)
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, CarrierVisit.COMPLETE)
+
+    def test_transition_to_complete_succeeds_when_the_visit_has_no_orders(self):
+        visit = self.make_visit("TCL009-NONE", status=CarrierVisit.IN_OPERATION)
+        response = self.client.post(transition_url(self.location, visit), {"status": "Complete"})
+        self.assertEqual(response.status_code, 302)
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, CarrierVisit.COMPLETE)
+
+    def test_in_operation_and_departed_are_not_blocked_by_open_work(self):
+        arrived = self.make_visit("TCL009-ARR", status=CarrierVisit.ARRIVED)
+        response = self.client.post(transition_url(self.location, arrived), {"status": "InOperation"})
+        self.assertEqual(response.status_code, 302)
+        arrived.refresh_from_db()
+        self.assertEqual(arrived.status, CarrierVisit.IN_OPERATION)
+
+        completed = self.make_visit("TCL009-DEP", status=CarrierVisit.COMPLETE)
+        self.add_discharge_order(completed, Order.PLANNED)
+        html = self.client.get(panel_url(self.location)).content.decode()
+        row = row_html(html, "TCL009-DEP")
+        self.assertIn(">Departed</button>", row)
+        self.assertNotIn(" disabled", row)
+        response = self.client.post(transition_url(self.location, completed), {"status": "Departed"})
+        self.assertEqual(response.status_code, 302)
+        completed.refresh_from_db()
+        self.assertEqual(completed.status, CarrierVisit.DEPARTED)

@@ -26,7 +26,10 @@
                             <form method="post" action="{% url 'vessel_visit_transition' location.id row.visit.id %}">
                                 {% csrf_token %}
                                 <input type="hidden" name="status" value="{{ next.value }}">
-                                <button type="submit" class="button primary">{{ next.label }}</button>
+                                <span class="action-button"{% if next.disabled_reason %} title="{{ next.disabled_reason }}"{% endif %}>
+                                    <button type="submit" class="button primary"{% if next.disabled %} disabled aria-disabled="true"{% endif %}>{{ next.label }}</button>
+                                    {% if next.disabled_reason %}<span class="action-tip" role="tooltip">{{ next.disabled_reason }}</span>{% endif %}
+                                </span>
                             </form>
                         {% empty %}
                             <span class="final">Final status</span>

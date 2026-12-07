@@ -231,6 +231,36 @@ def _berth_plan_window_context(request, location, visits):
 # the status change back and is shown as the refusal message.
 VESSEL_VISIT_PANEL_TYPES = (CarrierVisit.VESSEL,)
 
+# Demo-safety guard for In Operation -> Complete (Rabbid G1 / G15).
+# "Done" is the crane-plan display label for Order.COMPLETE; there is no
+# Done or Skipped status on Order. A simulator skip (D-056) still lands in
+# COMPLETE. Cancelled and Failed are in yard_planning.CLOSED_ORDER_STATUSES
+# but are not Done, so they still block this transition (conservative).
+OPEN_WORK_INSTRUCTIONS = 'open_work_instructions'
+
+
+def open_discharge_order_count(visit):
+    """Discharge (MOVE_IN) orders of this visit that are not Done."""
+    return Order.objects.filter(
+        container_number__ib_carrier=visit,
+        order_type=Order.MOVE_IN,
+    ).exclude(status=Order.COMPLETE).count()
+
+
+def _open_work_reason(count):
+    noun = 'discharge order' if count == 1 else 'discharge orders'
+    verb = 'is' if count == 1 else 'are'
+    return f'Cannot record work complete while {count} {noun} {verb} not Done.'
+
+
+def _open_work_error_message(visit, count):
+    noun = 'discharge order' if count == 1 else 'discharge orders'
+    verb = 'is' if count == 1 else 'are'
+    return (
+        f'Visit {visit.name} cannot move to Complete while {count} {noun} '
+        f'{verb} not Done ({OPEN_WORK_INSTRUCTIONS}).'
+    )
+
 
 def _visit_error_message(error):
     for attribute in ('transition_message', 'planning_message'):
@@ -238,6 +268,23 @@ def _visit_error_message(error):
         if message:
             return message
     return '; '.join(error.messages)
+
+
+def _next_status_actions(visit, open_count):
+    labels = dict(CarrierVisit.STATUS_CHOICES)
+    actions = []
+    for value in CarrierVisit.allowed_next_statuses(visit.status):
+        action = {
+            'value': value,
+            'label': labels.get(value, value),
+            'disabled': False,
+            'disabled_reason': '',
+        }
+        if value == CarrierVisit.COMPLETE and open_count:
+            action['disabled'] = True
+            action['disabled_reason'] = _open_work_reason(open_count)
+        actions.append(action)
+    return actions
 
 
 def _vessel_visit_rows(location):
@@ -250,22 +297,27 @@ def _vessel_visit_rows(location):
             filter=models.Q(ib_carrier__container_visit__order_type=Order.MOVE_IN),
             distinct=True,
         ),
+        open_discharge_order_count=models.Count(
+            'ib_carrier__container_visit',
+            filter=models.Q(ib_carrier__container_visit__order_type=Order.MOVE_IN)
+            & ~models.Q(ib_carrier__container_visit__status=Order.COMPLETE),
+            distinct=True,
+        ),
     ).order_by('eta', 'name')
-    labels = dict(CarrierVisit.STATUS_CHOICES)
     rows = []
     for visit in visits:
         rows.append({
             'visit': visit,
             'etd': manual_etd_ui.etd_state(visit, location),
-            'next_statuses': [
-                {'value': value, 'label': labels.get(value, value)}
-                for value in CarrierVisit.allowed_next_statuses(visit.status)
-            ],
+            'next_statuses': _next_status_actions(visit, visit.open_discharge_order_count),
         })
     return rows
 
 
-def _render_vessel_visit_panel(request, location, *, error=None, status_code=200):
+def _render_vessel_visit_panel(
+    request, location, *, error=None, status_code=200,
+    error_code=None, open_work_count=None,
+):
     return render(request, 'vessel_visit_panel.html', {
         'location': location,
         'demo_nav': demo_nav.demo_nav(request, location, demo_nav.VESSEL_VISITS),
@@ -276,6 +328,8 @@ def _render_vessel_visit_panel(request, location, *, error=None, status_code=200
             dict(CarrierVisit.STATUS_CHOICES).get(value, value) for value in CarrierVisit.STATUS_ORDER
         ],
         'panel_error': error,
+        'panel_error_code': error_code,
+        'open_work_count': open_work_count,
     }, status=status_code)
 
 
@@ -438,8 +492,10 @@ def vessel_visit_transition_view(request, location_id, visit_id):
 
     - 302 back to the panel: changed (or already at that status, no-op).
     - 400 panel with a message: missing or unknown status.
-    - 409 panel with a message: refused by D-025 (backward or skipped) or by a
-      save hook (e.g. TCL-010 discharge planning); nothing is saved.
+    - 409 panel with a message: refused by D-025 (backward or skipped), by a
+      save hook (e.g. TCL-010 discharge planning), or by open discharge
+      orders on an In Operation to Complete transition (error code
+      open_work_instructions, with the open count); nothing is saved.
     - 404: unknown visit, or not a vessel visit of this terminal.
     """
     location = _panel_location(request, location_id)
@@ -467,6 +523,16 @@ def vessel_visit_transition_view(request, location_id, visit_id):
             refusal = CarrierVisit.status_transition_error(visit.name, old_status, new_status)
             if refusal is not None:
                 raise refusal
+            if new_status == CarrierVisit.COMPLETE:
+                open_count = open_discharge_order_count(visit)
+                if open_count:
+                    return _render_vessel_visit_panel(
+                        request, location,
+                        error=_open_work_error_message(visit, open_count),
+                        status_code=409,
+                        error_code=OPEN_WORK_INSTRUCTIONS,
+                        open_work_count=open_count,
+                    )
             visit.status = new_status
             visit.save()
     except DjangoValidationError as error:
