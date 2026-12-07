@@ -457,7 +457,10 @@ def _choose_slots(visit, grid, free, pending, rng):
     of leaking a ValueError (500)."""
     needed = len(pending)
     try:
-        return yard_planning.choose_slots(free, needed, rng, containers=pending)
+        # D-115 PR2: an opt-in compact fill, configured on the block asset's
+        # metadata (off: the seeded random draw, as before).
+        fill_key = yard_planning.slot_fill_key(grid.layout_asset.metadata)
+        return yard_planning.choose_slots(free, needed, rng, containers=pending, fill_key=fill_key)
     except ValueError as exc:
         available = getattr(exc, 'available', 0)
         if getattr(exc, 'size_mismatch', False):
