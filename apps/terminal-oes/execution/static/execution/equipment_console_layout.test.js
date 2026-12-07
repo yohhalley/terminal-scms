@@ -281,7 +281,9 @@ test("live updates tween positions and take the short way round for headings", (
 
 /* ---------- the page: createMap ---------- */
 
-function fakePage({ selected = 1, layout = [trimmed(SNAPSHOT)], ches = CHES, siteId = "" } = {}) {
+function fakePage({
+    selected = 1, layout = [trimmed(SNAPSHOT)], ches = CHES, siteId = "", intervalMs, reducedMotion = false,
+} = {}) {
     const listeners = {};
     const docListeners = {};
     const ctx = new FakeContext();
@@ -298,7 +300,7 @@ function fakePage({ selected = 1, layout = [trimmed(SNAPSHOT)], ches = CHES, sit
         "equipment-map": canvas,
         "equipment-map-data": script(ches),
         "equipment-layout-data": script(layout),
-        "equipment-live-config": script({ site_id: siteId }),
+        "equipment-live-config": script(intervalMs === undefined ? { site_id: siteId } : { site_id: siteId, interval_ms: intervalMs }),
     };
     const rows = ches.map((item) => ({
         tagName: "TR", className: item.id === selected ? "selected" : "",
@@ -310,18 +312,23 @@ function fakePage({ selected = 1, layout = [trimmed(SNAPSHOT)], ches = CHES, sit
             ? { getAttribute: () => String(selected) } : null),
         querySelectorAll: () => rows,
         addEventListener: (name, fn) => { docListeners[name] = fn; },
+        hidden: false,
     };
     const frames = [];
     let clock = 0;
     const navigations = [];
-    const win = { devicePixelRatio: 2, addEventListener: (name, fn) => { listeners[name] = fn; } };
+    const win = {
+        devicePixelRatio: 2,
+        addEventListener: (name, fn) => { listeners[name] = fn; },
+        matchMedia: (query) => ({ matches: reducedMotion && query.includes("prefers-reduced-motion") }),
+    };
     const handle = map.createMap(win, doc, {
         navigate: (url) => navigations.push(url),
         requestAnimationFrame: (fn) => frames.push(fn),
         now: () => clock,
     });
     return {
-        handle, ctx, canvas, rows, navigations, frames, canvasListeners, docListeners,
+        handle, ctx, canvas, rows, navigations, frames, canvasListeners, docListeners, doc, win,
         tick(ms) { clock += ms; const pending = frames.splice(0); pending.forEach((fn) => fn()); },
     };
 }
@@ -374,6 +381,228 @@ test("a live poll moves and recolours CHEs on the canvas without losing the layo
     assert.equal(page.navigations.length, 0, "a live update never navigates");
     // Hit-testing follows the new spot.
     assert.equal(map.hitTest(page.handle.state.points, after.x, after.y), 2);
+});
+
+/* ---------- glide between polls ---------- */
+
+const eastOf = (item, metresEast, extra = {}) => ({
+    ...item, longitude: item.longitude + metresEast / (M_LON * Math.cos(item.latitude * Math.PI / 180)), ...extra,
+});
+const TT = (items = CHES) => items.find((item) => item.id === 2);
+const withTT = (change) => CHES.map((item) => (item.id === 2 ? change(item) : item));
+const push = (page, items) => page.docListeners["oes:equipment-live"]({ detail: { items } });
+const drawnTT = (page) => (page.handle.state.drawn || page.handle.state.ches).find((item) => item.id === 2);
+const progress = (page, item, target) => (drawnTT(page).longitude - item.longitude) / (target.longitude - item.longitude);
+
+test("interpolation: position by ratio, heading the short way round (350 to 10 passes through 0)", () => {
+    const before = [{ id: 1, latitude: 10, longitude: 20, rotation: 350 }];
+    const after = [{ id: 1, latitude: 12, longitude: 22, rotation: 10 }];
+    const at = (ratio) => map.interpolate(before, after, ratio)[0];
+    assert.equal(at(0.25).latitude, 10.5);
+    assert.equal(at(0.25).longitude, 20.5);
+    assert.ok(Math.abs(at(0.25).rotation - 355) < 1e-9);
+    assert.ok(Math.abs(at(0.5).rotation % 360) < 1e-9, "halfway is north");
+    assert.ok(Math.abs(at(0.75).rotation - 5) < 1e-9);
+    assert.equal(at(1).rotation, 10);
+    const back = map.interpolate(after, before, 0.25)[0];
+    assert.ok(Math.abs(back.rotation - 5) < 1e-9, "10 to 350 turns 20 degrees, not 340");
+    assert.equal(map.interpolate(before, after, -1)[0].latitude, 10, "ratio is clamped");
+    assert.equal(map.interpolate(before, after, 7)[0].latitude, 12);
+});
+
+test("the jump threshold: a speed ceiling per machine kind times a time-scale headroom times the poll interval", () => {
+    assert.deepEqual({ ...map.GLIDE_SPEED_CEILING_MPS }, { qc: 4, rtg: 4, tt: 10, other: 10 });
+    assert.equal(map.GLIDE_TIME_SCALE_HEADROOM, 5);
+    assert.equal(map.maxGlideStepM("tt", 2000), 100);
+    assert.equal(map.maxGlideStepM("rtg", 2000), 40);
+    assert.equal(map.maxGlideStepM("qc", 2000), 40);
+    assert.equal(map.maxGlideStepM("tt", 1000), 50, "it follows the interval");
+    const items = [
+        { id: 1, type: "STS", name: "QC01", latitude: 18, longitude: -102 },
+        { id: 2, type: "TT", name: "TT01", latitude: 18, longitude: -102 },
+        { id: 3, type: "RTG", name: "RTG01", latitude: 18, longitude: -102 },
+    ];
+    const moved = (metres) => items.map((item) => eastOf(item, metres));
+    assert.deepEqual([...map.glideSnapIds(items, moved(39), 2000)], [], "39 m is under the QC/RTG limit");
+    assert.deepEqual([...map.glideSnapIds(items, moved(41), 2000)].sort(), [1, 3], "41 m is a QC/RTG skip");
+    assert.deepEqual([...map.glideSnapIds(items, moved(99), 2000)].sort(), [1, 3]);
+    assert.deepEqual([...map.glideSnapIds(items, moved(101), 2000)].sort(), [1, 2, 3], "a TT over 100 m");
+    assert.deepEqual([...map.glideSnapIds(items, [{ id: 9, type: "TT", latitude: 1, longitude: 1 }], 2000)], [], "a new CHE is not a jump");
+    assert.equal(map.interpolate(items, moved(101), 0.5, new Set([2]))[1].longitude, moved(101)[1].longitude);
+});
+
+test("a 4 m/s machine at x5 still glides for QC and RTG; a step above the limit jumps", () => {
+    // Headless sim (testing server): SIMULATOR_DEFAULT_SPEED_MPS = 4. At x5 a 2 s poll moves 40 m,
+    // which is the QC/RTG limit (4 m/s × 5 × 2 s). A 39 m step (1 m under, so lon/lat rounding
+    // cannot trip the strict greater-than check) must still glide; 41 m must jump.
+    const intervalMs = 2000;
+    const atX5 = 4 * map.GLIDE_TIME_SCALE_HEADROOM * (intervalMs / 1000);
+    assert.equal(atX5, 40);
+    assert.equal(map.maxGlideStepM("qc", intervalMs), 40);
+    assert.equal(map.maxGlideStepM("rtg", intervalMs), 40);
+    const under = atX5 - 1;
+    const over = atX5 + 1;
+
+    const startQc = CHES.find((item) => item.name === "QC01");
+    const startRtg = CHES.find((item) => item.name === "RTG01");
+    const page = fakePage({ intervalMs });
+    const atLimit = CHES.map((item) => (
+        item.id === startQc.id || item.id === startRtg.id ? eastOf(item, under) : item
+    ));
+    push(page, atLimit);
+    assert.ok(page.handle.state.tween, "gliding at the x5 step");
+    assert.equal(page.handle.state.drawn.find((item) => item.id === startQc.id).longitude, startQc.longitude, "QC starts from where it was drawn");
+    assert.equal(page.handle.state.drawn.find((item) => item.id === startRtg.id).longitude, startRtg.longitude, "RTG starts from where it was drawn");
+    page.tick(1000);
+    assert.ok(page.handle.state.drawn.find((item) => item.id === startQc.id).longitude > startQc.longitude, "QC mid-glide");
+    assert.ok(page.handle.state.drawn.find((item) => item.id === startRtg.id).longitude > startRtg.longitude, "RTG mid-glide");
+    page.tick(1000);
+    assert.equal(page.handle.state.tween, null);
+    assert.equal(page.handle.state.ches.find((item) => item.id === startQc.id).longitude, eastOf(startQc, under).longitude);
+    assert.equal(page.handle.state.ches.find((item) => item.id === startRtg.id).longitude, eastOf(startRtg, under).longitude);
+
+    const jump = fakePage({ intervalMs });
+    const overLimit = CHES.map((item) => (
+        item.id === startQc.id || item.id === startRtg.id ? eastOf(item, over) : item
+    ));
+    push(jump, overLimit);
+    assert.equal(jump.handle.state.drawn.find((item) => item.id === startQc.id).longitude, eastOf(startQc, over).longitude, "QC jumps");
+    assert.equal(jump.handle.state.drawn.find((item) => item.id === startRtg.id).longitude, eastOf(startRtg, over).longitude, "RTG jumps");
+    const startTt = TT();
+    assert.equal(jump.handle.state.drawn.find((item) => item.id === startTt.id).longitude, startTt.longitude, "an unmoved TT is not jumped");
+});
+
+test("a live poll glides each machine over one poll interval, read from the live config", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const start = TT();
+    const target = eastOf(start, 20, { rotation: 10 });
+    assert.equal(start.rotation, 90);
+    push(page, withTT(() => target));
+    assert.equal(page.handle.state.tween.duration, 2000);
+    assert.ok(Math.abs(progress(page, start, target)) < 1e-9, "starts where it was drawn");
+    page.tick(500);
+    assert.ok(Math.abs(progress(page, start, target) - 0.25) < 1e-6, "a quarter of the way");
+    page.tick(500);
+    assert.ok(Math.abs(progress(page, start, target) - 0.5) < 1e-6, "halfway at 1 s");
+    assert.ok(Math.abs(drawnTT(page).rotation - 50) < 1e-6, "heading 90 to 10 turns the short way");
+    page.tick(1000);
+    assert.equal(page.handle.state.tween, null);
+    assert.equal(page.handle.state.drawn, null);
+    assert.equal(page.handle.state.ches.find((item) => item.id === 2).longitude, target.longitude);
+    // The duration is the config's interval, not a copy: a 3 s poll glides over 3 s.
+    const slow = fakePage({ intervalMs: 3000 });
+    push(slow, withTT(() => target));
+    slow.tick(2000);
+    assert.ok(Math.abs(progress(slow, start, target) - 2 / 3) < 1e-6);
+    // Without the config the live script's INTERVAL_MS is the source; with neither, markers snap.
+    const live = fakePage();
+    live.win.EquipmentConsoleLive = { INTERVAL_MS: 1000 };
+    push(live, withTT(() => target));
+    assert.equal(live.handle.state.tween.duration, 1000);
+    const none = fakePage();
+    push(none, withTT(() => target));
+    assert.equal(none.handle.state.tween, null);
+    assert.equal(drawnTT(none).longitude, target.longitude);
+});
+
+test("a newer point mid-glide retargets from where the marker is drawn: no snap back", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const start = TT();
+    const first = eastOf(start, 20);
+    push(page, withTT(() => first));
+    page.tick(1000);
+    const drawn = drawnTT(page).longitude;
+    assert.ok(drawn > start.longitude && drawn < first.longitude);
+    const second = eastOf(start, 36);
+    push(page, withTT(() => second));
+    assert.equal(drawnTT(page).longitude, drawn, "no jump at the moment of the new point");
+    assert.equal(page.frames.length, 1, "one frame loop, however many polls");
+    page.tick(1000);
+    assert.ok(Math.abs(drawnTT(page).longitude - (drawn + second.longitude) / 2) < 1e-12, "halfway from there to the new point");
+    page.tick(1000);
+    assert.equal(page.handle.state.drawn, null);
+    assert.equal(page.handle.state.ches.find((item) => item.id === 2).longitude, second.longitude);
+});
+
+test("an implausibly large step jumps instead of gliding; the others still glide", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const start = TT();
+    const skipped = eastOf(start, 150);
+    const other = CHES.find((item) => item.id === 3);
+    const otherTarget = eastOf(other, 6);
+    push(page, CHES.map((item) => (item.id === 2 ? skipped : (item.id === 3 ? otherTarget : item))));
+    assert.equal(drawnTT(page).longitude, skipped.longitude, "the TT is at its new point at once");
+    const drawnOther = page.handle.state.drawn.find((item) => item.id === 3);
+    assert.equal(drawnOther.longitude, other.longitude, "TT02, a plausible step, starts its glide");
+    page.tick(1000);
+    assert.equal(drawnTT(page).longitude, skipped.longitude, "still there");
+    assert.ok(page.handle.state.drawn.find((item) => item.id === 3).longitude > other.longitude);
+    // The step is judged against the last reported point, so a glide that was in flight cannot hide a skip.
+    const mid = fakePage({ intervalMs: 2000 });
+    push(mid, withTT(() => eastOf(start, 40)));
+    mid.tick(1000);
+    push(mid, withTT(() => eastOf(start, 40 + 150)));
+    assert.equal(drawnTT(mid).longitude, eastOf(start, 190).longitude);
+});
+
+test("reduced motion: markers snap to the new point", () => {
+    const page = fakePage({ intervalMs: 2000, reducedMotion: true });
+    const target = eastOf(TT(), 15, { rotation: 90 });
+    push(page, withTT(() => target));
+    assert.equal(page.handle.state.tween, null);
+    assert.equal(page.handle.state.drawn, null);
+    assert.equal(page.frames.length, 0, "no animation frame is requested");
+    const point = page.handle.state.points.find((item) => item.id === 2);
+    const expected = map.drawScene(new FakeContext(), {
+        width: 900, height: 600, layout: map.extractLayout(trimmed(SNAPSHOT)), ches: withTT(() => target), selectedId: 1,
+    }).points.find((item) => item.id === 2);
+    assert.ok(Math.abs(point.x - expected.x) < 1e-6 && Math.abs(point.y - expected.y) < 1e-6);
+});
+
+test("a hidden tab does not glide, and the return snaps to the newest point", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const start = TT();
+    push(page, withTT(() => eastOf(start, 10)));
+    page.tick(500);
+    assert.ok(page.handle.state.tween, "gliding");
+    // The tab is hidden: the glide stops where the data is.
+    page.doc.hidden = true;
+    page.docListeners.visibilitychange();
+    assert.equal(page.handle.state.tween, null);
+    assert.equal(drawnTT(page).longitude, eastOf(start, 10).longitude);
+    page.tick(5000);
+    assert.equal(page.frames.length, 0);
+    // An update that lands while hidden is not animated.
+    push(page, withTT(() => eastOf(start, 12)));
+    assert.equal(page.handle.state.tween, null);
+    // Back on the tab: nothing is in flight, and the first poll after the return snaps even for a small step.
+    page.doc.hidden = false;
+    page.docListeners.visibilitychange();
+    assert.equal(page.handle.state.tween, null);
+    assert.equal(page.handle.state.snapNext, true);
+    push(page, withTT(() => eastOf(start, 18)));
+    assert.equal(page.handle.state.tween, null, "the return snaps");
+    assert.equal(drawnTT(page).longitude, eastOf(start, 18).longitude);
+    // Then gliding is back.
+    push(page, withTT(() => eastOf(start, 26)));
+    assert.ok(page.handle.state.tween);
+});
+
+test("new markers appear in place and removed ones go at once", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const fresh = { id: 9, name: "TT09", type: "TT", latitude: TT().latitude, longitude: eastOf(TT(), 30).longitude, rotation: 0, powered_on: true };
+    push(page, [...withTT((item) => eastOf(item, 5)), fresh]);
+    assert.equal(page.canvas.attrs["data-che-count"], "5");
+    assert.deepEqual(page.handle.state.drawn.find((item) => item.id === 9), fresh, "drawn at its own point, not glided in");
+    page.tick(500);
+    push(page, CHES.filter((item) => item.id !== 1));
+    assert.equal(page.canvas.attrs["data-che-count"], "3", "QC01 is gone immediately");
+});
+
+test("the glide takes its interval from the live config: no second copy of the poll interval in the script", () => {
+    const source = fs.readFileSync(path.join(__dirname, "equipment_console_layout.js"), "utf8");
+    assert.equal(/(?:INTERVAL|TWEEN|GLIDE)_MS\s*=|duration\s*[:=]\s*\d/.test(source), false, "no hard-coded glide time");
+    assert.ok(source.includes("config.interval_ms"), "the live config's interval is the source");
 });
 
 test("createMap without a canvas or with junk JSON does not throw", () => {
