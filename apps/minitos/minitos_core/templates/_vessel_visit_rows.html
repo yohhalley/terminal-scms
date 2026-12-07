@@ -23,7 +23,7 @@
                     </div>
                     <div class="actions">
                         {% for next in row.next_statuses %}
-                            <form method="post" action="{% url 'vessel_visit_transition' location.id row.visit.id %}">
+                            <form method="post" action="{% url 'vessel_visit_transition' location.id row.visit.id %}"{% if next.confirm_message %} onsubmit="return confirm('{{ next.confirm_message|escapejs }}');"{% endif %}>
                                 {% csrf_token %}
                                 <input type="hidden" name="status" value="{{ next.value }}">
                                 <span class="action-button"{% if next.disabled_reason %} title="{{ next.disabled_reason }}"{% endif %}>

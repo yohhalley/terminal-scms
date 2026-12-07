@@ -353,6 +353,15 @@ class SeededDemoPanelTests(TestCase):
         )
 
 
+def confirm_text(html, visit_name):
+    """The confirm() message on the visit row, with escapejs undone."""
+    row = row_html(html, visit_name)
+    match = re.search(r"onsubmit=\"return confirm\('(.*?)'\);\"", row)
+    if not match:
+        return None
+    return match.group(1).encode("utf-8").decode("unicode_escape")
+
+
 def complete_button(html, visit_name):
     """The Complete submit button in one visit row, or None."""
     row = row_html(html, visit_name)
@@ -396,6 +405,10 @@ class CompleteGuardTests(PanelTestCase):
         self.assertNotIn("disabled", button["attrs"])
         self.assertEqual(button["label"], "Complete")
         self.assertNotIn("Cannot record work complete", row_html(html, "TCL009-DONE"))
+        self.assertEqual(
+            confirm_text(html, "TCL009-DONE"),
+            "Record work complete for TCL009-DONE? Open discharge orders: 0.",
+        )
 
     def test_cancelled_or_failed_orders_still_disable_complete(self):
         # Conservative: only Order.COMPLETE ("Done") is closed for this guard.
@@ -468,3 +481,24 @@ class CompleteGuardTests(PanelTestCase):
         self.assertEqual(response.status_code, 302)
         completed.refresh_from_db()
         self.assertEqual(completed.status, CarrierVisit.DEPARTED)
+
+    def test_disabled_complete_has_no_confirm_dialog(self):
+        visit = self.make_visit("TCL009-NOCF", status=CarrierVisit.IN_OPERATION)
+        self.add_discharge_order(visit, Order.PLANNED)
+        row = row_html(self.client.get(panel_url(self.location)).content.decode(), "TCL009-NOCF")
+        self.assertNotIn("onsubmit=", row)
+        self.assertNotIn("Record work complete for TCL009-NOCF?", row)
+
+    def test_confirm_names_the_visit_and_uses_a_zero_open_count(self):
+        visit = self.make_visit("V001", status=CarrierVisit.IN_OPERATION)
+        self.add_discharge_order(visit, Order.COMPLETE)
+        row = row_html(self.client.get(panel_url(self.location)).content.decode(), "V001")
+        self.assertEqual(
+            confirm_text(self.client.get(panel_url(self.location)).content.decode(), "V001"),
+            "Record work complete for V001? Open discharge orders: 0.",
+        )
+        # Other transitions are not confirmed.
+        arrived = self.make_visit("TCL009-CFARR", status=CarrierVisit.ARRIVED)
+        arrived_row = row_html(self.client.get(panel_url(self.location)).content.decode(), "TCL009-CFARR")
+        self.assertIn(">In Operation</button>", arrived_row)
+        self.assertNotIn("onsubmit=", arrived_row)

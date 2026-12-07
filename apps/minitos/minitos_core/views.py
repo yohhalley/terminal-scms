@@ -279,10 +279,17 @@ def _next_status_actions(visit, open_count):
             'label': labels.get(value, value),
             'disabled': False,
             'disabled_reason': '',
+            'confirm_message': '',
         }
-        if value == CarrierVisit.COMPLETE and open_count:
-            action['disabled'] = True
-            action['disabled_reason'] = _open_work_reason(open_count)
+        if value == CarrierVisit.COMPLETE:
+            if open_count:
+                action['disabled'] = True
+                action['disabled_reason'] = _open_work_reason(open_count)
+            else:
+                action['confirm_message'] = (
+                    f'Record work complete for {visit.name}? '
+                    f'Open discharge orders: {open_count}.'
+                )
         actions.append(action)
     return actions
 
