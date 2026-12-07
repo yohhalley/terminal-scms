@@ -401,14 +401,19 @@ class StalledLegHintTests(StalledLegBase):
         self.assertTrue(qc["no_result"])
         self.assertNotEqual(qc["tag"], "Waiting")
 
-    def test_a_truck_parked_at_the_block_lane_before_the_next_dispatch_is_waiting(self):
+    def test_a_truck_parked_at_the_block_lane_before_the_next_dispatch_gets_no_hint(self):
+        # It has reported arrived_at_destination and waits for OES to dispatch
+        # the next leg: "No result" would name the wrong cause (SME D-021).
         qc_cmd, tt, tt_cmd = self.run_h1()
         self.transfer_h1(qc_cmd, tt_cmd)
         self.result(tt_cmd, "arrived_at_destination", 30_000)
         self.set_sim(30_000 + 10 * THREE_MINUTES_MS)  # H2 still not dispatched
-        self.assertTrue(self.action(tt.name)["no_result"])
+        self.assertFalse(self.action(tt.name)["no_result"])
         with override_settings(STALLED_LEG_HINT_ON_WAITING=False):
             self.assertFalse(self.action(tt.name)["no_result"])
+        # Not in the auto-run status either.
+        self.assertFalse(self.auto()["no_result"])
+        self.assertEqual(self.auto()["no_result_equipment"], [])
 
     # --- settings ---------------------------------------------------------
     def test_the_setting_moves_n(self):

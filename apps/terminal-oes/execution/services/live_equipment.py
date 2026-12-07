@@ -449,9 +449,12 @@ def _active_action(item, assignment):
         partner=partner,
         role=role,
     )
-    no_result = _no_result_for(
+    # A truck that has arrived and waits for OES to dispatch its next leg has
+    # reported its result: it gets no "No result" hint (SME D-021 follow-up 4).
+    parked = _parked_for_dispatch(command, operation, item.simulation_session)
+    no_result = None if parked else _no_result_for(
         item, assignment, command, kind=kind, tag=tag, role=role, container=container,
-        waiting=waiting or _parked_for_dispatch(command, operation, item.simulation_session),
+        waiting=waiting,
     )
     return _action_fields(
         status=assignment.status,
@@ -482,7 +485,8 @@ def _parked_for_dispatch(command, operation, session=None):
     A TT that has delivered at the block lane before the next leg (the RTG
     pick) is dispatched is waiting for a dispatch, not for a result of its
     own: that gap is by design (manual stepping, or an RTG still busy). It
-    counts as a Waiting line for the hint.
+    has already reported, so it gets no "No result" hint at all (the hint is
+    for a leg that has not reported).
     """
     if command is None:
         return False
