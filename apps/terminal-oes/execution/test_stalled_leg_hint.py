@@ -14,6 +14,7 @@ View level (``StalledLegHintTests``): ``GET /equipment/live.json`` and
 * additive JSON keys only; read only (no writes, no events, no state change).
 """
 
+import re
 import uuid
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
@@ -685,6 +686,75 @@ class StalledLegHintTests(StalledLegBase):
         self.assertFalse(self.action("QC01")["no_result"])
         self.assertFalse(self.auto()["no_result"])
         self.assertEqual(self.auto()["no_result_equipment"], [])
+
+
+class StalledLegConsoleTests(StalledLegBase):
+    """OT-1 (b) UI: the console page (first paint) shows the backend's hint words."""
+
+    CONSOLE_URL = "/equipment/"
+
+    def console(self, equipment):
+        response = self.client.get(self.CONSOLE_URL, {"equipment": equipment.pk})
+        self.assertEqual(response.status_code, 200)
+        return response.content.decode()
+
+    @staticmethod
+    def visible(html):
+        """The page without its inlined <script> and <style> text."""
+        return re.sub(r"<(script|style)\b.*?</\1>", "", html, flags=re.S)
+
+    def test_a_stalled_leg_shows_the_badge_in_the_list_and_the_words_in_the_inspector(self):
+        self.start_qc()
+        self.set_sim(THREE_MINUTES_MS)
+        qc = self.action("QC01")
+        html = self.console(self.qc)
+        row = html[html.index('data-equipment-id="%d"' % self.qc.pk):]
+        row = row[:row.index("</tr>")]
+        self.assertIn(
+            'class="action-tag action-alert" data-role="no-result-tag" '
+            'title="%s">No result</span>' % qc["no_result_detail"],
+            row,
+        )
+        # The normal action pill is still there beside it.
+        self.assertIn('data-role="action-tag" title="Discharging', row)
+        block = html[html.index('data-role="no-result"'):html.index('data-role="action-details"')]
+        self.assertNotIn(" hidden", block.split(">")[0])
+        self.assertIn('data-role="no-result-tag-detail"', block)
+        self.assertIn('<p class="no-result-summary" data-role="no-result-summary">%s</p>' % qc["no_result_summary"], block)
+        self.assertIn('<p class="no-result-detail" data-role="no-result-detail">%s</p>' % qc["no_result_detail"], block)
+        self.assertIn("Last progress", block)
+        # The job line above it is unchanged, never "Running", never IN/OT or Complete.
+        self.assertIn('<p class="action-summary" data-role="action-summary">Discharging %s from the vessel</p>' % CONTAINER, html)
+        section = html[html.index('data-role="current-action"'):html.index('data-role="live-facts"')]
+        for word in ("Running", "Complete", ">IN<", ">OT<"):
+            self.assertNotIn(word, section)
+
+    def test_no_hint_means_hidden_slots_and_no_stray_words(self):
+        self.start_qc()
+        self.set_sim(THREE_MINUTES_MS - 1)
+        html = self.console(self.qc)
+        self.assertNotIn("No result", self.visible(html))
+        self.assertIn('<span data-role="no-result-tag" hidden></span>', html)
+        self.assertRegex(html, r'<div class="no-result" data-role="no-result" hidden>')
+        self.assertIn('<span data-role="no-result-tag-detail" hidden></span>', html)
+
+    def test_a_truck_parked_for_its_next_dispatch_shows_no_badge_on_the_console(self):
+        qc_cmd, tt, tt_cmd = self.run_h1()
+        self.transfer_h1(qc_cmd, tt_cmd)
+        self.result(tt_cmd, "arrived_at_destination", 30_000)
+        self.set_sim(30_000 + 10 * THREE_MINUTES_MS)  # H2 still not dispatched
+        html = self.console(tt)
+        self.assertNotIn("No result", self.visible(html))
+        self.assertIn('<span data-role="no-result-tag" hidden></span>', html)
+
+    def test_a_late_hand_off_partner_is_still_hinted_on_the_waiting_line(self):
+        qc_cmd, tt, tt_cmd = self.run_h1(tt_ready_ms=12_000)
+        self.set_sim(12_000 + THREE_MINUTES_MS)
+        html = self.console(tt)
+        self.assertIn('data-role="action-tag"', html)
+        self.assertIn(">Waiting</span>", html)
+        self.assertIn('data-role="no-result-tag"', html)
+        self.assertIn(">No result</span>", html)
 
 
 class StalledLegSkipTests(SkipTestBase):

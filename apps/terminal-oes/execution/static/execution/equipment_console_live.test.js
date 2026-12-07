@@ -84,6 +84,11 @@ function page({ selected = 1, rows = [1, 2] } = {}) {
             el("section", { "data-role": "current-action" }, [
                 role("action-tag-detail", { hidden: "" }),
                 el("p", { "data-role": "action-summary" }),
+                el("div", { "data-role": "no-result", hidden: "" }, [
+                    role("no-result-tag-detail", { hidden: "" }),
+                    el("p", { "data-role": "no-result-summary" }),
+                    el("p", { "data-role": "no-result-detail" }),
+                ]),
                 el("dl", { "data-role": "action-details", hidden: "" }),
             ]),
             facts,
@@ -93,7 +98,7 @@ function page({ selected = 1, rows = [1, 2] } = {}) {
     ]);
     const tbody = el("tbody", { "data-role": "equipment-rows" }, rows.map((id) => el("tr", { "data-equipment-id": String(id) }, [
         el("td", {}, [role("status-dot")]),
-        el("td", {}, [role("equipment-name"), role("action-tag", { hidden: "" })]),
+        el("td", {}, [role("equipment-name"), role("action-tag", { hidden: "" }), role("no-result-tag", { hidden: "" })]),
         el("td", { "data-role": "equipment-energy" }),
     ])));
     const nodes = {
@@ -424,6 +429,132 @@ test("raw status, command and hand-off role fields are never read by the script"
     }
     assert.ok(!/<\/script|<!--/i.test(source), "the file is inlined into a <script> element");
     assert.ok(!/https?:\/\//.test(source.replace(/\/\*[\s\S]*?\*\//, "")), "no external URLs");
+});
+
+/* ---------- OT-1 (b): the "No result" hint ---------- */
+
+const NO_RESULT = {
+    no_result: true,
+    no_result_badge: "No result",
+    no_result_summary: "No result since 08:12 UTC",
+    no_result_detail: "QC01: no result for 3 min 20 s on QZXU1234568 (order #41), discharging. Last progress 08:12 UTC.",
+    no_result_for_sim_s: 200,
+    no_result_since_sim_ms: 0,
+    no_result_since: "2026-12-01T08:12:00.000000Z",
+};
+
+test("noResultView: only an overdue leg (no_result === true) has a hint, with the backend's words", () => {
+    assert.deepEqual(live.noResultView({ ...che(1).current_action, ...NO_RESULT }), {
+        badge: "No result",
+        summary: "No result since 08:12 UTC",
+        detail: NO_RESULT.no_result_detail,
+    });
+    // Off, missing, or not exactly true: nothing to show.
+    assert.equal(live.noResultView({ ...che(1).current_action, no_result: false, no_result_badge: null }), null);
+    assert.equal(live.noResultView({ ...che(1).current_action, no_result: "true", no_result_badge: "No result" }), null);
+    for (const empty of [null, undefined, {}, "x", 1]) assert.equal(live.noResultView(empty), null);
+    // A payload that predates #118 (no no_result keys at all) is fine.
+    assert.equal(live.noResultView(che(1).current_action), null);
+    // Missing words fall back to the badge, never to an empty pill.
+    assert.deepEqual(live.noResultView({ no_result: true }), { badge: "No result", summary: "No result", detail: "" });
+});
+
+test("noResultView is additive: the action tag and summary stay as they were", () => {
+    const action = { ...che(1).current_action, ...NO_RESULT };
+    assert.deepEqual(live.actionSummary(action), { tag: "Discharging", summary: "Discharging QZXU1234568 from the vessel", category: "work" });
+    assert.deepEqual(live.actionDetails(action, "Europe/Madrid"), live.actionDetails(che(1).current_action, "Europe/Madrid"));
+});
+
+test("an overdue stalled leg shows the No result badge in the list and the summary and detail in the inspector", () => {
+    const p = page();
+    const view = live.createView(p.doc, CONFIG);
+    view.applyPayload(payload(che(1, { current_action: { ...che(1).current_action, ...NO_RESULT } }), che(2)));
+    const [row1, row2] = p.tbody.children;
+    const pill = row1.querySelector('[data-role="no-result-tag"]');
+    assert.equal(pill.hidden, false);
+    assert.equal(pill.textContent, "No result");
+    assert.equal(pill.className, "action-tag action-alert");
+    assert.equal(pill.getAttribute("title"), NO_RESULT.no_result_detail);
+    // The normal action pill is still there beside it.
+    assert.equal(row1.querySelector('[data-role="action-tag"]').textContent, "Discharging");
+    assert.equal(row2.querySelector('[data-role="no-result-tag"]').hidden, true);
+
+    const block = p.inspector.querySelector('[data-role="no-result"]');
+    assert.equal(block.hidden, false);
+    assert.equal(block.querySelector('[data-role="no-result-tag-detail"]').textContent, "No result");
+    assert.equal(block.querySelector('[data-role="no-result-tag-detail"]').className, "action-tag action-alert");
+    assert.equal(block.querySelector('[data-role="no-result-summary"]').textContent, "No result since 08:12 UTC");
+    assert.equal(block.querySelector('[data-role="no-result-detail"]').textContent, NO_RESULT.no_result_detail);
+    assert.equal(p.inspector.querySelector('[data-role="action-summary"]').textContent, "Discharging QZXU1234568 from the vessel");
+});
+
+test("the No result badge clears on the next poll when the leg reports again", () => {
+    const p = page();
+    const view = live.createView(p.doc, CONFIG);
+    view.applyPayload(payload(che(1, { current_action: { ...che(1).current_action, ...NO_RESULT } }), che(2)));
+    view.applyPayload(payload(che(1), che(2)));
+    const pill = p.tbody.children[0].querySelector('[data-role="no-result-tag"]');
+    assert.equal(pill.hidden, true);
+    assert.equal(pill.textContent, "");
+    const block = p.inspector.querySelector('[data-role="no-result"]');
+    assert.equal(block.hidden, true);
+    assert.equal(block.querySelector('[data-role="no-result-summary"]').textContent, "");
+    assert.equal(block.querySelector('[data-role="no-result-detail"]').textContent, "");
+    assert.equal(block.querySelector('[data-role="no-result-tag-detail"]').hidden, true);
+});
+
+test("a Waiting line can carry the hint, and it stays Waiting, never Running", () => {
+    const p = page();
+    const view = live.createView(p.doc, CONFIG);
+    const waiting = {
+        tag: "Waiting", summary: "Waiting for RTG01 at BLOCK01-TL.01", status: "waiting", ...NO_RESULT,
+        no_result_detail: "TT01: no result for 3 min on QZXU1234568 (order #41), waiting. Last progress 08:12 UTC.",
+    };
+    view.applyPayload(payload(che(1, { current_action: waiting }), che(2)));
+    const row = p.tbody.children[0];
+    assert.equal(row.querySelector('[data-role="action-tag"]').textContent, "Waiting");
+    assert.equal(row.querySelector('[data-role="action-tag"]').className, "action-tag action-wait");
+    assert.equal(row.querySelector('[data-role="no-result-tag"]').textContent, "No result");
+    assert.ok(!/running/i.test(allText(row) + allText(p.inspector)));
+});
+
+test("a truck that has arrived and waits for its next job has no hint (the backend sends no_result false)", () => {
+    const p = page();
+    const view = live.createView(p.doc, CONFIG);
+    const parked = {
+        tag: "Driving", summary: "Driving to BLOCK01-TL.01 with QZXU1234568", status: "executing",
+        order_id: 41, no_result: false, no_result_badge: null, no_result_summary: null, no_result_detail: null,
+        no_result_for_sim_s: null, no_result_since_sim_ms: null, no_result_since: null,
+    };
+    view.applyPayload(payload(che(1, { current_action: parked }), che(2)));
+    assert.equal(p.tbody.children[0].querySelector('[data-role="no-result-tag"]').hidden, true);
+    assert.equal(p.inspector.querySelector('[data-role="no-result"]').hidden, true);
+    assert.ok(!allText(p.tbody).includes("No result"));
+    assert.ok(!allText(p.inspector).includes("No result"));
+});
+
+test("the hint is plain text: markup in the words is never turned into elements", () => {
+    const p = page();
+    const view = live.createView(p.doc, CONFIG);
+    const hostile = { ...NO_RESULT, no_result_summary: "<b>No result</b>", no_result_detail: "<img src=x onerror=1>" };
+    view.applyPayload(payload(che(1, { current_action: { ...che(1).current_action, ...hostile } }), che(2)));
+    assert.equal(p.inspector.querySelector('[data-role="no-result-summary"]').textContent, "<b>No result</b>");
+    assert.ok(!p.doc.createdTags.includes("img") && !p.doc.createdTags.includes("b"));
+});
+
+test("rebuilt list rows get a hidden No result slot and fill it", () => {
+    const p = page({ rows: [1] });
+    const view = live.createView(p.doc, CONFIG);
+    view.applyPayload(payload(che(1), che(3, { current_action: { ...che(3).current_action, ...NO_RESULT } })));
+    const rows = p.tbody.children;
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].querySelector('[data-role="no-result-tag"]').hidden, true);
+    assert.equal(rows[1].querySelector('[data-role="no-result-tag"]').textContent, "No result");
+});
+
+test("the No result hint does not touch the map items", () => {
+    const items = live.mapItems([che(1, { current_action: { ...che(1).current_action, ...NO_RESULT } })]);
+    assert.deepEqual(items, live.mapItems([che(1)]));
 });
 
 /* ---------- the view ---------- */

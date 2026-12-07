@@ -277,6 +277,23 @@ def action_summary_for(action):
     return {"tag": tag, "summary": summary, "category": TAG_CATEGORY.get(tag, "idle")}
 
 
+def no_result_view_for(action):
+    """Same shape the console JS ``noResultView()`` returns for first paint, else ``None``.
+
+    OT-1 (b): the badge, summary and detail are the backend's own words
+    (``stalled_leg.no_result_fields``); the console only shows them.
+    """
+    if not isinstance(action, dict) or action.get("no_result") is not True:
+        return None
+    badge = _action_text(action.get("no_result_badge")) or stalled_leg.BADGE
+    summary = _action_text(action.get("no_result_summary")) or badge
+    return {
+        "badge": badge,
+        "summary": summary,
+        "detail": _action_text(action.get("no_result_detail")),
+    }
+
+
 def action_details_for(action, site):
     """Same facts the console JS ``actionDetails()`` lists, in the same order."""
     if not isinstance(action, dict):
