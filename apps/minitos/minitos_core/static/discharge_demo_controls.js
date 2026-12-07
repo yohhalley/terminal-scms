@@ -299,11 +299,15 @@
             refreshButtons();
         }
 
-        // A 409 visit_not_in_operation means this page is stale: adopt the status the server reports.
+        // A 409 visit_not_in_operation means this page is stale: adopt the status the
+        // server reports (body.visit_status). Also write that label into the facts
+        // line, so a later live In Operation is a real change. live_refresh will not
+        // rewrite identical HTML, and the observer would otherwise never fire.
         function adoptVisitStatus(outcome) {
             if (!outcome || typeof outcome.visitStatus !== "string" || !outcome.visitStatus) return;
-            if (outcome.visitStatus === visitStatus) return;
-            setVisit(outcome.visitStatus, statusLabel(outcome.visitStatus));
+            const shown = statusLabel(outcome.visitStatus);
+            if (outcome.visitStatus !== visitStatus) setVisit(outcome.visitStatus, shown);
+            writeFacts(shown);
         }
 
         // S-1: follow the same live-refresh update that rewrites the facts-line status (no reload).
@@ -311,6 +315,14 @@
             const doc = deps.document;
             if (!doc || typeof doc.querySelector !== "function") return null;
             return doc.querySelector('[data-live-facts] [data-field="visit-status"]');
+        }
+
+        function writeFacts(label) {
+            const field = factsField();
+            if (!field || typeof label !== "string" || !label) return;
+            const current = typeof field.textContent === "string" ? field.textContent.trim() : "";
+            if (current === label) return;
+            field.textContent = label;
         }
 
         function syncFromFacts() {
