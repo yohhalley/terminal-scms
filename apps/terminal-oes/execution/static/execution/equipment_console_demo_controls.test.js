@@ -150,6 +150,89 @@ test("stateView covers all four states and never calls waiting running", () => {
     assert.equal(dc.stateView({}).label, "Unknown");
 });
 
+/* ---------- OT-1 (b): why a run is not moving ---------- */
+
+const STALLED = [
+    { code: "QC01", no_result_summary: "No result since 08:12 UTC", no_result_detail: "QC01: no result for 3 min 20 s on QZXU1234568 (order #41), discharging. Last progress 08:12 UTC." },
+    { code: "TT02", no_result_summary: "No result since 08:13 UTC", no_result_detail: "TT02: ..." },
+];
+
+test("noResultHint names each machine with its own 'No result since' words; Running stays Running", () => {
+    const view = dc.stateView(status({ state: "running", auto_dispatch_enabled: true, no_result: true, no_result_equipment: STALLED }));
+    assert.equal(view.tone, "running");
+    assert.equal(view.label, "Running");
+    assert.equal(view.detail, "Dispatching orders as equipment frees up.");
+    assert.equal(view.hint, "QC01: No result since 08:12 UTC; TT02: No result since 08:13 UTC.");
+    assert.equal(dc.noResultHint(status({ no_result: true, no_result_equipment: [STALLED[0]] })), "QC01: No result since 08:12 UTC.");
+});
+
+test("noResultHint: more than three machines are counted, nothing when off, empty or from an older backend", () => {
+    const many = ["QC01", "TT01", "TT02", "TT03", "RTG01"].map((code) => ({ code, no_result_summary: "No result since 08:12 UTC" }));
+    assert.equal(
+        dc.noResultHint(status({ no_result: true, no_result_equipment: many })),
+        "QC01: No result since 08:12 UTC; TT01: No result since 08:12 UTC; TT02: No result since 08:12 UTC; and 2 more.",
+    );
+    assert.equal(dc.noResultHint(status({ no_result: false, no_result_equipment: STALLED })), "");
+    assert.equal(dc.noResultHint(status({ no_result: true, no_result_equipment: [] })), "");
+    assert.equal(dc.noResultHint(status({ no_result: true })), "");
+    assert.equal(dc.noResultHint(status()), "");
+    for (const bad of [null, undefined, "x", {}]) assert.equal(dc.noResultHint(bad), "");
+    // A row without words still says what it is.
+    assert.equal(dc.noResultHint(status({ no_result: true, no_result_equipment: [{ code: "QC01" }] })), "QC01: No result.");
+});
+
+test("no hint when auto-dispatch is off, and the other views are unchanged without no_result", () => {
+    assert.deepEqual(dc.stateView(status({ state: "off", no_result: true, no_result_equipment: STALLED })), { tone: "off", label: "Off", detail: "" });
+    assert.deepEqual(dc.stateView(status({ state: "idle" })), { tone: "idle", label: "Idle", detail: "Idle \u2014 no pending orders." });
+    assert.ok(!("hint" in dc.stateView(status({ state: "running", auto_dispatch_enabled: true }))));
+});
+
+test("a running scenario with a stalled leg shows the reason in the detail line, in the alert style", async () => {
+    const { root, controls } = controller(async () => jsonResponse(200, status({
+        state: "running", auto_dispatch_enabled: true, simulation_running: true, remaining_orders: 3,
+        no_result: true, no_result_equipment: STALLED,
+    })));
+    controls.start();
+    await flush();
+    assert.equal(role(root, "state").textContent, "Auto-dispatch: Running");
+    const detail = role(root, "state-detail");
+    assert.equal(detail.hidden, false);
+    assert.equal(detail.textContent, "Dispatching orders as equipment frees up. QC01: No result since 08:12 UTC; TT02: No result since 08:13 UTC.");
+    assert.equal(detail.getAttribute("data-dc-hint"), "no-result");
+    controls.stop();
+});
+
+test("the reason disappears on the next poll when the leg reports again", async () => {
+    let stalled = true;
+    const { root, controls, timers } = controller(async () => jsonResponse(200, status({
+        state: "running", auto_dispatch_enabled: true, simulation_running: true, remaining_orders: 3,
+        no_result: stalled, no_result_equipment: stalled ? STALLED : [],
+    })));
+    controls.start();
+    await flush();
+    assert.equal(role(root, "state-detail").getAttribute("data-dc-hint"), "no-result");
+    stalled = false;
+    timers.fire();
+    await flush();
+    const detail = role(root, "state-detail");
+    assert.equal(detail.textContent, "Dispatching orders as equipment frees up.");
+    assert.equal(detail.getAttribute("data-dc-hint"), "");
+    controls.stop();
+});
+
+test("a waiting run keeps its amber 'Waiting' label and its reason, with the hint after it", async () => {
+    const { root, controls } = controller(async () => jsonResponse(200, status({
+        state: "waiting", auto_dispatch_enabled: true, waiting_reason: "no_simulation", simulation_running: false, remaining_orders: 2,
+        no_result: true, no_result_equipment: [STALLED[0]],
+    })));
+    controls.start();
+    await flush();
+    assert.equal(role(root, "state").textContent, "Auto-dispatch: Waiting");
+    assert.equal(role(root, "state").getAttribute("data-dc-tone"), "waiting");
+    assert.match(role(root, "state-detail").textContent, /QC01: No result since 08:12 UTC\.$/);
+    controls.stop();
+});
+
 test("counters: Done label, failures, rejected and cancelled only when non-zero", () => {
     assert.deepEqual(dc.counterItems(status({ remaining_orders: 3, active_orders: 1, completed_orders: 6 })).map((i) => `${i.label}:${i.value}`),
         ["Remaining:3", "Active:1", "Done:6", "Failed:0"]);

@@ -10,10 +10,15 @@ View level (``StalledLegHintTests``): ``GET /equipment/live.json`` and
 * the sim clock, never the wall clock; a paused or stopped sim;
 * separate from Stale, the no-show and the stall skip;
 * Waiting lines are hinted by default (and the flag that turns that off);
+* a parked truck (arrived, next step still planned) gets no hint, but the
+  inverse cases still do: no later step, a later step that is not planned,
+  a later planned step of another order, only an earlier planned step, or
+  an arrival that is not the latest receipt (QA #127 S-1 / probes P2–P6);
 * the setting and the per-kind override;
 * additive JSON keys only; read only (no writes, no events, no state change).
 """
 
+import re
 import uuid
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
@@ -29,6 +34,7 @@ from .models import (
     DispatchAssignment,
     EquipmentCommand,
     EquipmentState,
+    ExecutionOperation,
     ExecutionOrder,
     Handoff,
     OutboxEvent,
@@ -401,14 +407,80 @@ class StalledLegHintTests(StalledLegBase):
         self.assertTrue(qc["no_result"])
         self.assertNotEqual(qc["tag"], "Waiting")
 
-    def test_a_truck_parked_at_the_block_lane_before_the_next_dispatch_is_waiting(self):
+    def test_a_truck_parked_at_the_block_lane_before_the_next_dispatch_gets_no_hint(self):
+        # It has reported arrived_at_destination and waits for OES to dispatch
+        # the next leg: "No result" would name the wrong cause (SME D-021).
         qc_cmd, tt, tt_cmd = self.run_h1()
         self.transfer_h1(qc_cmd, tt_cmd)
         self.result(tt_cmd, "arrived_at_destination", 30_000)
         self.set_sim(30_000 + 10 * THREE_MINUTES_MS)  # H2 still not dispatched
-        self.assertTrue(self.action(tt.name)["no_result"])
+        self.assertFalse(self.action(tt.name)["no_result"])
         with override_settings(STALLED_LEG_HINT_ON_WAITING=False):
             self.assertFalse(self.action(tt.name)["no_result"])
+        # Not in the auto-run status either.
+        self.assertFalse(self.auto()["no_result"])
+        self.assertEqual(self.auto()["no_result_equipment"], [])
+
+    def _arrive_at_the_block(self):
+        """TT has reported arrived_at_destination; H2 is still planned."""
+        qc_cmd, tt, tt_cmd = self.run_h1()
+        self.transfer_h1(qc_cmd, tt_cmd)
+        self.result(tt_cmd, "arrived_at_destination", 30_000)
+        return tt, tt_cmd
+
+    # --- suppression is only for a truly parked truck (QA #127 S-1, P2–P6) --
+    def test_an_arrived_truck_with_no_later_step_is_hinted(self):
+        # P2: the TT leg is made the last leg of the order.
+        tt, _ = self._arrive_at_the_block()
+        self.order.operations.filter(sequence=3).update(sequence=0)
+        self.set_sim(30_000 + THREE_MINUTES_MS)
+        self.assertTrue(self.action(tt.name)["no_result"])
+
+    def _arrived_with_later_step_status(self, status):
+        tt, _ = self._arrive_at_the_block()
+        self.order.operations.filter(sequence=3).update(status=status)
+        self.set_sim(30_000 + THREE_MINUTES_MS)
+        self.assertTrue(self.action(tt.name)["no_result"], status)
+
+    def test_an_arrived_truck_is_hinted_when_the_later_step_is_dispatched(self):
+        # P3a
+        self._arrived_with_later_step_status(ExecutionOperation.DISPATCHED)
+
+    def test_an_arrived_truck_is_hinted_when_the_later_step_is_working(self):
+        # P3b
+        self._arrived_with_later_step_status(ExecutionOperation.WORKING)
+
+    def test_an_arrived_truck_is_hinted_when_the_later_step_is_blocked(self):
+        # P3c
+        self._arrived_with_later_step_status(ExecutionOperation.BLOCKED)
+
+    def test_an_arrived_truck_is_hinted_when_the_later_step_is_complete(self):
+        # P3d
+        self._arrived_with_later_step_status(ExecutionOperation.COMPLETE)
+
+    def test_a_later_planned_step_of_another_order_does_not_suppress_the_hint(self):
+        # P4: this truck's own later step is not planned; another order still is.
+        tt, _ = self._arrive_at_the_block()
+        other = self.release(42)
+        self.assertTrue(other.operations.filter(sequence=3, status="planned").exists())
+        self.order.operations.filter(sequence=3).update(status=ExecutionOperation.DISPATCHED)
+        self.set_sim(30_000 + THREE_MINUTES_MS)
+        self.assertTrue(self.action(tt.name)["no_result"])
+
+    def test_only_an_earlier_planned_step_does_not_suppress_the_hint(self):
+        # P5
+        tt, _ = self._arrive_at_the_block()
+        self.order.operations.filter(sequence=3).update(status=ExecutionOperation.DISPATCHED)
+        self.order.operations.filter(sequence=1).update(status=ExecutionOperation.PLANNED)
+        self.set_sim(30_000 + THREE_MINUTES_MS)
+        self.assertTrue(self.action(tt.name)["no_result"])
+
+    def test_an_arrival_that_is_not_the_latest_receipt_is_hinted(self):
+        # P6: a later, non-arrival receipt means the truck has not finished reporting.
+        tt, tt_cmd = self._arrive_at_the_block()
+        self.result(tt_cmd, "waiting_for_handoff", 40_000)
+        self.set_sim(40_000 + THREE_MINUTES_MS)
+        self.assertTrue(self.action(tt.name)["no_result"])
 
     # --- settings ---------------------------------------------------------
     def test_the_setting_moves_n(self):
@@ -680,6 +752,75 @@ class StalledLegHintTests(StalledLegBase):
         self.assertFalse(self.action("QC01")["no_result"])
         self.assertFalse(self.auto()["no_result"])
         self.assertEqual(self.auto()["no_result_equipment"], [])
+
+
+class StalledLegConsoleTests(StalledLegBase):
+    """OT-1 (b) UI: the console page (first paint) shows the backend's hint words."""
+
+    CONSOLE_URL = "/equipment/"
+
+    def console(self, equipment):
+        response = self.client.get(self.CONSOLE_URL, {"equipment": equipment.pk})
+        self.assertEqual(response.status_code, 200)
+        return response.content.decode()
+
+    @staticmethod
+    def visible(html):
+        """The page without its inlined <script> and <style> text."""
+        return re.sub(r"<(script|style)\b.*?</\1>", "", html, flags=re.S)
+
+    def test_a_stalled_leg_shows_the_badge_in_the_list_and_the_words_in_the_inspector(self):
+        self.start_qc()
+        self.set_sim(THREE_MINUTES_MS)
+        qc = self.action("QC01")
+        html = self.console(self.qc)
+        row = html[html.index('data-equipment-id="%d"' % self.qc.pk):]
+        row = row[:row.index("</tr>")]
+        self.assertIn(
+            'class="action-tag action-alert" data-role="no-result-tag" '
+            'title="%s">No result</span>' % qc["no_result_detail"],
+            row,
+        )
+        # The normal action pill is still there beside it.
+        self.assertIn('data-role="action-tag" title="Discharging', row)
+        block = html[html.index('data-role="no-result"'):html.index('data-role="action-details"')]
+        self.assertNotIn(" hidden", block.split(">")[0])
+        self.assertIn('data-role="no-result-tag-detail"', block)
+        self.assertIn('<p class="no-result-summary" data-role="no-result-summary">%s</p>' % qc["no_result_summary"], block)
+        self.assertIn('<p class="no-result-detail" data-role="no-result-detail">%s</p>' % qc["no_result_detail"], block)
+        self.assertIn("Last progress", block)
+        # The job line above it is unchanged, never "Running", never IN/OT or Complete.
+        self.assertIn('<p class="action-summary" data-role="action-summary">Discharging %s from the vessel</p>' % CONTAINER, html)
+        section = html[html.index('data-role="current-action"'):html.index('data-role="live-facts"')]
+        for word in ("Running", "Complete", ">IN<", ">OT<"):
+            self.assertNotIn(word, section)
+
+    def test_no_hint_means_hidden_slots_and_no_stray_words(self):
+        self.start_qc()
+        self.set_sim(THREE_MINUTES_MS - 1)
+        html = self.console(self.qc)
+        self.assertNotIn("No result", self.visible(html))
+        self.assertIn('<span data-role="no-result-tag" hidden></span>', html)
+        self.assertRegex(html, r'<div class="no-result" data-role="no-result" hidden>')
+        self.assertIn('<span data-role="no-result-tag-detail" hidden></span>', html)
+
+    def test_a_truck_parked_for_its_next_dispatch_shows_no_badge_on_the_console(self):
+        qc_cmd, tt, tt_cmd = self.run_h1()
+        self.transfer_h1(qc_cmd, tt_cmd)
+        self.result(tt_cmd, "arrived_at_destination", 30_000)
+        self.set_sim(30_000 + 10 * THREE_MINUTES_MS)  # H2 still not dispatched
+        html = self.console(tt)
+        self.assertNotIn("No result", self.visible(html))
+        self.assertIn('<span data-role="no-result-tag" hidden></span>', html)
+
+    def test_a_late_hand_off_partner_is_still_hinted_on_the_waiting_line(self):
+        qc_cmd, tt, tt_cmd = self.run_h1(tt_ready_ms=12_000)
+        self.set_sim(12_000 + THREE_MINUTES_MS)
+        html = self.console(tt)
+        self.assertIn('data-role="action-tag"', html)
+        self.assertIn(">Waiting</span>", html)
+        self.assertIn('data-role="no-result-tag"', html)
+        self.assertIn(">No result</span>", html)
 
 
 class StalledLegSkipTests(SkipTestBase):

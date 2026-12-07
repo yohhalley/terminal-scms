@@ -74,7 +74,32 @@
 
     /* ---------- auto-dispatch status ---------- */
 
+    // OT-1 (b): why a run that is "Running" may not be moving. The backend lists each machine whose leg has
+    // reported nothing for a while; this only joins their ready-made summaries ("QC01: No result since 08:12 UTC").
+    // "" = nothing to say. It never changes the state or the label.
+    const NO_RESULT_NAMED = 3;
+
+    function noResultHint(status) {
+        if (!status || status.no_result !== true || !Array.isArray(status.no_result_equipment)) return "";
+        const rows = status.no_result_equipment.filter((row) => row && typeof row === "object");
+        if (!rows.length) return "";
+        const parts = rows.slice(0, NO_RESULT_NAMED).map((row) => {
+            const code = typeof row.code === "string" ? row.code.trim() : "";
+            const summary = typeof row.no_result_summary === "string" && row.no_result_summary.trim()
+                ? row.no_result_summary.trim() : "No result";
+            return code ? `${code}: ${summary}` : summary;
+        });
+        const more = rows.length - parts.length;
+        return sentence(more > 0 ? `${parts.join("; ")}; and ${more} more` : parts.join("; "));
+    }
+
     function stateView(status) {
+        const view = baseStateView(status);
+        const hint = view.tone === "off" ? "" : noResultHint(status);
+        return hint ? { ...view, hint } : view;
+    }
+
+    function baseStateView(status) {
         const state = status && typeof status.state === "string" ? status.state : "";
         if (state === "running") {
             return { tone: "running", label: "Running", detail: "Dispatching orders as equipment frees up." };
@@ -347,9 +372,11 @@
                 pill.textContent = `Auto-dispatch: ${view.label}`;
             }
             if (stateDetail) {
+                const line = view.hint ? joinText(sentence(view.detail), view.hint) : view.detail;
                 stateDetail.setAttribute("data-dc-tone", view.tone);
-                stateDetail.textContent = view.detail;
-                stateDetail.hidden = !view.detail;
+                stateDetail.setAttribute("data-dc-hint", view.hint ? "no-result" : "");
+                stateDetail.textContent = line;
+                stateDetail.hidden = !line;
             }
             if (counters) {
                 counters.textContent = "";
@@ -582,6 +609,7 @@
         isEnabled,
         postJson,
         readCsrfToken,
+        noResultHint,
         stateView,
         statusUrl,
         stepBlockedReason,
