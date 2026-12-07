@@ -74,6 +74,18 @@ WORK_QUEUE_NAME = 'QC01-WQ'
 # are constants on that clock, so a rerun produces the same visit/order data and
 # the vessel's ATA is sim time 0.
 SIMULATOR_START_EPOCH_MS = 1792886400000
+
+# D-115 PR2: the demo seed's compact fill (LayoutAsset.metadata of BLOCK01). The
+# planner only follows this data; the order is PROVISIONAL (pending the yard
+# world-model document) and nothing in the code assumes it.
+SLOT_FILL_METADATA = {
+    'slot_fill': 'compact',
+    'slot_fill_order': [
+        {'bay_label': '7', 'rows': [1, 2, 3, 4]},
+        {'bay_label': '5', 'rows': [1, 2, 3, 4]},
+        {'bay_label': '9', 'rows': [1, 2]},
+    ],
+}
 SCENARIO_EPOCH = datetime.fromtimestamp(SIMULATOR_START_EPOCH_MS / 1000, tz=dt_timezone.utc)
 # Vessel stowage (POL-14, spec "POL-14 10-box seed" section 3): ISO 9711
 # BBBRRTT, one 20' bay (033; 20' boxes stow in odd bays, even bays denote 40'
@@ -291,6 +303,12 @@ def _seed_layout(location, types):
         EXCEPTION_BLOCK_NAME, f'Yard block {EXCEPTION_BLOCK_NAME}', LayoutAsset.YARD_BLOCK,
         _rectangle(location, 100, 172, 90, 30), land,
     )
+    # D-115 PR2: the demo fills the yard compactly, ground first, in this order of
+    # bay labels (4 rows of bay 7, 4 of bay 5, then rows 1-2 of bay 9). The order is
+    # DATA, PROVISIONAL (pending the yard world-model document): change it here, or
+    # on the block asset, without touching the planner (yard_planning.slot_fill_key).
+    block.metadata = SLOT_FILL_METADATA
+    block.save(update_fields=['metadata'])
     anchor = _coordinate(location, 100, 175)
     grid = StorageGrid.objects.create(
         layout_asset=block, name=EXCEPTION_BLOCK_NAME, grid_kind=StorageGrid.MANUAL,

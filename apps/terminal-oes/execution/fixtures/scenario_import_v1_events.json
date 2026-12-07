@@ -44,11 +44,11 @@
        "status": "planned"
       },
       {
-       "destination_inventory_position_id": 88,
-       "destination_latitude": 17.969680698083003,
-       "destination_longitude": -102.1663285035184,
-       "destination_position_code": "BLOCK01.15.2.01",
-       "end_position": 88,
+       "destination_inventory_position_id": 37,
+       "destination_latitude": 17.969656102210525,
+       "destination_longitude": -102.16657245631627,
+       "destination_position_code": "BLOCK01.7.1.01",
+       "end_position": 37,
        "equipment_type": 3,
        "id": 3,
        "leg_kind": "handle",
@@ -69,9 +69,9 @@
       "from_position": 124,
       "id": 1,
       "priority": 10,
-      "released_at": "2026-12-07T10:43:20.028796+00:00",
+      "released_at": "2026-12-07T11:07:19.253231+00:00",
       "status": "released",
-      "to_position": 88
+      "to_position": 37
      }
     },
     "enterprise": {
@@ -79,8 +79,8 @@
      "id": "17c0e9ed-55cb-5728-a164-6687bf17944c",
      "name": "Terminal Velocity"
     },
-    "event_id": "86ac3bcd-b078-4a74-92cc-d67b0cdbeed4",
-    "occurred_at": "2026-12-07T10:43:20.028796+00:00",
+    "event_id": "3ad45003-bf53-4d4d-ba51-4c5f202f1b9b",
+    "occurred_at": "2026-12-07T11:07:19.253231+00:00",
     "schema": "scms.order.released.v1",
     "site": {
      "code": "test-terminal",
@@ -104,7 +104,7 @@
      "layout_version_id": 1,
      "lifecycle_status": "published",
      "simulation_enabled": true,
-     "snapshot_checksum": "0a39f3bd83f7edec1a1ac4b34938046e555ce42499e8e91fc3eac1c9d9102b48",
+     "snapshot_checksum": "85dbda43f7da061a17afd6118fd16651557e4ffaa47ccdb7a69107c558b5f00a",
      "snapshot_path": "/minitos_core/sites/2ae1455e-25a2-575c-88f3-d4b918b0def1/execution-snapshot/?revision=1",
      "snapshot_schema": "scms.site.execution-snapshot.v1"
     },
@@ -113,8 +113,8 @@
      "id": "17c0e9ed-55cb-5728-a164-6687bf17944c",
      "name": "Terminal Velocity"
     },
-    "event_id": "f789d1c6-1f6b-4d40-9a4d-cd804bb21d71",
-    "occurred_at": "2026-12-07T10:43:19.986472+00:00",
+    "event_id": "4107543d-af84-46f0-b149-bae0628399be",
+    "occurred_at": "2026-12-07T11:07:19.208241+00:00",
     "schema": "scms.site.configuration.published.v1",
     "site": {
      "code": "test-terminal",
@@ -138,8 +138,8 @@
      "id": "17c0e9ed-55cb-5728-a164-6687bf17944c",
      "name": "Terminal Velocity"
     },
-    "event_id": "d3215513-5e6a-4329-8bfb-cf4b1f143cc0",
-    "occurred_at": "2026-12-07T10:43:19.521324+00:00",
+    "event_id": "ac04fac3-6e62-43ac-abe2-38dffab91b6a",
+    "occurred_at": "2026-12-07T11:07:18.746772+00:00",
     "schema": "scms.site.created.v1",
     "site": {
      "code": "test-terminal",
@@ -153,7 +153,7 @@
   }
  },
  "snapshot_document": {
-  "checksum": "0a39f3bd83f7edec1a1ac4b34938046e555ce42499e8e91fc3eac1c9d9102b48",
+  "checksum": "85dbda43f7da061a17afd6118fd16651557e4ffaa47ccdb7a69107c558b5f00a",
   "layout_version": 1,
   "payload": {
    "enterprise": {
@@ -179,7 +179,7 @@
       "name": "QC01",
       "powered_on": true,
       "rotation": 0.0,
-      "state_updated_at": "2026-12-07T10:43:19.744283+00:00",
+      "state_updated_at": "2026-12-07T11:07:18.963720+00:00",
       "working": false
      },
      {
@@ -197,7 +197,7 @@
       "name": "TT01",
       "powered_on": true,
       "rotation": 0.0,
-      "state_updated_at": "2026-12-07T10:43:19.800222+00:00",
+      "state_updated_at": "2026-12-07T11:07:19.018619+00:00",
       "working": false
      },
      {
@@ -215,7 +215,7 @@
       "name": "TT02",
       "powered_on": true,
       "rotation": 0.0,
-      "state_updated_at": "2026-12-07T10:43:19.842703+00:00",
+      "state_updated_at": "2026-12-07T11:07:19.063661+00:00",
       "working": false
      },
      {
@@ -233,7 +233,7 @@
       "name": "RTG01",
       "powered_on": true,
       "rotation": 0.0,
-      "state_updated_at": "2026-12-07T10:43:19.884728+00:00",
+      "state_updated_at": "2026-12-07T11:07:19.105900+00:00",
       "working": false
      }
     ],
@@ -1766,7 +1766,7 @@
      }
     ]
    },
-   "generated_at": "2026-12-07T10:43:19.964523+00:00",
+   "generated_at": "2026-12-07T11:07:19.185284+00:00",
    "layout": {
     "access_policies": [
      {
@@ -2022,7 +2022,36 @@
       "is_active": true,
       "is_visible": true,
       "layout_version_id": 1,
-      "metadata": {},
+      "metadata": {
+       "slot_fill": "compact",
+       "slot_fill_order": [
+        {
+         "bay_label": "7",
+         "rows": [
+          1,
+          2,
+          3,
+          4
+         ]
+        },
+        {
+         "bay_label": "5",
+         "rows": [
+          1,
+          2,
+          3,
+          4
+         ]
+        },
+        {
+         "bay_label": "9",
+         "rows": [
+          1,
+          2
+         ]
+        }
+       ]
+      },
       "name": "Yard block BLOCK01",
       "parent_id": 2
      }
@@ -8759,16 +8788,16 @@
     ],
     "version": {
      "based_on_id": null,
-     "created_at": "2026-12-07T10:43:19.523585+00:00",
+     "created_at": "2026-12-07T11:07:18.748872+00:00",
      "created_by_id": null,
      "id": 1,
      "is_current": true,
      "location_id": 1,
      "name": "Working layout",
      "notes": "",
-     "published_at": "2026-12-07T10:43:19.956409+00:00",
+     "published_at": "2026-12-07T11:07:19.176984+00:00",
      "status": "published",
-     "updated_at": "2026-12-07T10:43:19.956473+00:00",
+     "updated_at": "2026-12-07T11:07:19.177052+00:00",
      "version": 1
     }
    },
