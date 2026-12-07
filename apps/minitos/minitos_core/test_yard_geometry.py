@@ -109,8 +109,8 @@ class YardGeometryTests(TestCase):
         self.assertTrue(str(position).endswith('-7-2-1'))
 
     def test_operational_slot_codes_use_the_labels(self):
-        codes = set(Position.objects.filter(pile__storage_grid=self.grid).values_list('pile__bay', flat=True))
-        self.assertEqual(codes, set(range(1, 11)))
+        physical = set(Position.objects.filter(pile__storage_grid=self.grid).values_list('pile__bay', flat=True))
+        self.assertEqual(physical, set(range(1, 11)))
         self.assertTrue(OperationalPosition.objects.filter(code='BLOCK01.19.4.03').exists())
         self.assertTrue(OperationalPosition.objects.filter(code='BLOCK01.7.3.01').exists())
         self.assertFalse(OperationalPosition.objects.filter(code__startswith='BLOCK01.2.').exists())

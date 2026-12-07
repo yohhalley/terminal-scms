@@ -534,6 +534,29 @@ test("a truck that has arrived and waits for its next job has no hint (the backe
     assert.ok(!allText(p.inspector).includes("No result"));
 });
 
+test("a parked truck's 'Waiting for next job since HH:MM' line is Waiting, never Running", () => {
+    const p = page();
+    const view = live.createView(p.doc, CONFIG);
+    const parked = {
+        tag: "Waiting", summary: "Waiting for next job since 09:51", status: "executing",
+        order_id: 41, container_number: "QZXU1234568", step_number: 2, total_steps: 3,
+        no_result: false, no_result_badge: null, no_result_summary: null, no_result_detail: null,
+    };
+    view.applyPayload(payload(che(1, { current_action: parked }), che(2)));
+    const row = p.tbody.children[0];
+    const pill = row.querySelector('[data-role="action-tag"]');
+    assert.equal(pill.textContent, "Waiting");
+    assert.equal(pill.className, "action-tag action-wait");
+    assert.equal(pill.getAttribute("title"), "Waiting for next job since 09:51");
+    assert.equal(p.inspector.querySelector('[data-role="action-summary"]').textContent, "Waiting for next job since 09:51");
+    assert.equal(p.inspector.querySelector('[data-role="action-tag-detail"]').textContent, "Waiting");
+    assert.equal(p.inspector.querySelector('[data-role="action-tag-detail"]').className, "action-tag action-wait");
+    const text = allText(row) + allText(p.inspector);
+    assert.ok(!/running/i.test(text));
+    assert.ok(!/Driving/.test(text));
+    assert.ok(!/Complete/.test(text));
+});
+
 test("the hint is plain text: markup in the words is never turned into elements", () => {
     const p = page();
     const view = live.createView(p.doc, CONFIG);
@@ -798,12 +821,13 @@ test("init wires the poll, the map event, the stamp and the visibility handler",
         addEventListener: () => {},
     };
     const mapEvents = [];
-    p.doc.addEventListener("oes:equipment-live", (event) => mapEvents.push(event.detail.items));
+    p.doc.addEventListener("oes:equipment-live", (event) => mapEvents.push(event.detail));
     const poller = live.init(win, p.doc);
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(requests[0][0], "/equipment/live.json?site_id=3");
     assert.equal(mapEvents.length, 1);
-    assert.equal(mapEvents[0][0].latitude, 18);
+    assert.equal(mapEvents[0].items[0].latitude, 18);
+    assert.equal(mapEvents[0].generated_at, "2026-12-01T08:15:00.123456Z");
     assert.match(p.stamp.textContent, /^Updated \d\d:\d\d:\d\d UTC\+01:00$/);
     assert.equal(p.lost.hidden, true);
     assert.equal(p.facts.children[0].children[1].textContent, "18.0000000");

@@ -87,6 +87,10 @@ const DEFAULT_COMMAND_TTL_S := 600
 ## Sim time is checkpointed at least this often, so a restart loses at most this much.
 const SIM_TIME_CHECKPOINT_MS := 1000
 const RUNTIME_STATE_PATH = "user://simulation_runtime_state.json"
+## POL-14 (b): how often (sim time) the cumulative checkpoint statistics line is
+## printed, so a live compose run can read write count and wall-clock cost from
+## the runner log. Output only; nothing reads it back.
+const CHECKPOINT_STATS_LOG_MS := 60000
 ## S6 checkpoint throttling: the checkpoint is written to this sibling file and
 ## renamed over RUNTIME_STATE_PATH, so a crash mid-write leaves the previous
 ## complete checkpoint instead of a truncated one.
@@ -175,6 +179,14 @@ var _last_checkpoint_sim_ms := 0
 var _checkpoint_writes := 0
 var _checkpoint_last_chars := 0
 var _checkpoint_chars_total := 0
+## POL-14 (b) live measurement (not persisted, no behaviour depends on them):
+## wall-clock microseconds spent in checkpoint writes, writes made by the
+## periodic SIM_TIME_CHECKPOINT_MS cadence with nothing dirty, and the longest
+## sim-time gap between two writes.
+var _checkpoint_wall_us_total := 0
+var _checkpoint_periodic_writes := 0
+var _checkpoint_max_gap_ms := 0
+var _last_checkpoint_stats_log_ms := 0
 ## Serialized journal fragments, re-used while the entry is unchanged (the
 ## journal only grows, and re-serializing all of it on every write was the
 ## O(N^2) cost). Key: result_id / command_id.
@@ -563,6 +575,8 @@ func _simulation_step(step_s: float):
 	_check_leg_stalls(int(round(step_s * 1000.0)), skipped)
 	if _checkpoint_dirty or _clock.now_ms - _last_checkpoint_sim_ms >= SIM_TIME_CHECKPOINT_MS:
 		_save_runtime_state()
+	if _checkpoint_writes > 0 and _clock.now_ms - _last_checkpoint_stats_log_ms >= CHECKPOINT_STATS_LOG_MS:
+		_log_checkpoint_stats()
 
 
 func _load_bootstrap():
@@ -2494,6 +2508,11 @@ func _save_runtime_state():
 		return
 	if _checkpoint_probe.is_valid():
 		_checkpoint_probe.call(_result_outbox.size(), _event_seq)
+	var started_us := Time.get_ticks_usec()
+	if not _checkpoint_dirty:
+		_checkpoint_periodic_writes += 1
+	if _checkpoint_writes > 0:
+		_checkpoint_max_gap_ms = maxi(_checkpoint_max_gap_ms, _clock.now_ms - _last_checkpoint_sim_ms)
 	_last_checkpoint_sim_ms = _clock.now_ms
 	_checkpoint_dirty = false
 	var text := _runtime_state_json()
@@ -2520,6 +2539,17 @@ func _save_runtime_state():
 	_checkpoint_writes += 1
 	_checkpoint_last_chars = text.length()
 	_checkpoint_chars_total += _checkpoint_last_chars
+	_checkpoint_wall_us_total += Time.get_ticks_usec() - started_us
+
+
+## POL-14 (b): one cumulative line for this process, parsed by
+## tests/live/pol14_assert.py from the simulator-runner log. Keep the format.
+func _log_checkpoint_stats():
+	_last_checkpoint_stats_log_ms = _clock.now_ms
+	print("HEADLESS checkpoint stats: sim_ms=%d writes=%d periodic=%d max_gap_ms=%d wall_us=%d last_chars=%d chars_total=%d" % [
+		_clock.now_ms, _checkpoint_writes, _checkpoint_periodic_writes, _checkpoint_max_gap_ms,
+		_checkpoint_wall_us_total, _checkpoint_last_chars, _checkpoint_chars_total,
+	])
 
 
 ## The checkpoint document, byte-identical to JSON.stringify of the state
@@ -2608,6 +2638,8 @@ func _result_outbox_json() -> String:
 
 func _exit_tree():
 	_flush_checkpoint()
+	if _checkpoint_writes > 0:
+		_log_checkpoint_stats()
 
 
 func _che_speed_mps(che: Dictionary) -> float:

@@ -153,6 +153,7 @@ func _initialize():
 	_test_checkpoint_flush_at_end_of_simulation_step()
 	_test_checkpoint_flush_at_end_of_dcmd()
 	_test_checkpoint_flush_on_exit_tree()
+	_test_checkpoint_stats_for_live_runs()
 	# D-056 GD-1 (tcl-002.5): hand-off skip W1 to W4.
 	_test_skip_contract_pins_and_golden_ids()
 	_test_skip_w1_to_w4_switch_on()
@@ -3586,6 +3587,29 @@ func _test_checkpoint_flush_on_exit_tree():
 	_assert(saved is Dictionary and int(saved.get("event_seq", -1)) == seq, "Exit-tree flush: the pending checkpoint is on disk (event_seq %s)" % [saved.get("event_seq") if saved is Dictionary else "n/a"])
 	_free_simulator(simulator)
 
+
+## POL-14 (b): the live-run statistics (output only, never persisted) count the
+## periodic SIM_TIME_CHECKPOINT_MS writes apart from the dirty ones, keep the
+## longest sim-time gap between two writes and the wall-clock cost, and the
+## cumulative line is printed at most once per CHECKPOINT_STATS_LOG_MS.
+func _test_checkpoint_stats_for_live_runs():
+	var simulator = _new_chain_simulator(42, QC_LAT)
+	_assert(simulator._checkpoint_wall_us_total == 0 and simulator._checkpoint_periodic_writes == 0 and simulator._checkpoint_max_gap_ms == 0 and simulator._last_checkpoint_stats_log_ms == 0, "Checkpoint stats start at zero")
+	_tick(simulator, 35)
+	var writes = simulator.checkpoint_write_count()
+	_assert(writes == 3 and simulator._checkpoint_periodic_writes == 3, "Idle 3.5 s: three periodic writes on the 1 s cadence (%s writes, %s periodic)" % [writes, simulator._checkpoint_periodic_writes])
+	_assert(simulator._checkpoint_max_gap_ms == HeadlessSimulator.SIM_TIME_CHECKPOINT_MS, "Longest gap between writes is the 1 s cadence (%s ms)" % simulator._checkpoint_max_gap_ms)
+	_assert(simulator._checkpoint_wall_us_total > 0, "Wall-clock cost of the writes is counted (%s us)" % simulator._checkpoint_wall_us_total)
+	simulator._mark_checkpoint_dirty()
+	simulator._flush_checkpoint()
+	_assert(simulator.checkpoint_write_count() == writes + 1 and simulator._checkpoint_periodic_writes == 3, "A dirty write is not counted as periodic")
+	_assert(simulator._last_checkpoint_stats_log_ms == 0, "No stats line before %s ms of sim time" % HeadlessSimulator.CHECKPOINT_STATS_LOG_MS)
+	_tick(simulator, int(HeadlessSimulator.CHECKPOINT_STATS_LOG_MS / 100) - 35)
+	_assert(simulator._last_checkpoint_stats_log_ms == HeadlessSimulator.CHECKPOINT_STATS_LOG_MS, "Stats line printed at %s ms (%s)" % [HeadlessSimulator.CHECKPOINT_STATS_LOG_MS, simulator._last_checkpoint_stats_log_ms])
+	_tick(simulator, 10)
+	_assert(simulator._last_checkpoint_stats_log_ms == HeadlessSimulator.CHECKPOINT_STATS_LOG_MS, "Not printed again within the interval")
+	_assert(simulator._checkpoint_max_gap_ms == HeadlessSimulator.SIM_TIME_CHECKPOINT_MS, "Idle minute: the gap never exceeds the cadence (%s ms)" % simulator._checkpoint_max_gap_ms)
+	_free_simulator(simulator)
 
 func _assert(condition: bool, message: String):
 	if condition:

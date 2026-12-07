@@ -613,7 +613,7 @@ const eastOf = (item, metresEast, extra = {}) => ({
 });
 const TT = (items = CHES) => items.find((item) => item.id === 2);
 const withTT = (change) => CHES.map((item) => (item.id === 2 ? change(item) : item));
-const push = (page, items) => page.docListeners["oes:equipment-live"]({ detail: { items } });
+const push = (page, items, extra = {}) => page.docListeners["oes:equipment-live"]({ detail: { items, ...extra } });
 const drawnTT = (page) => (page.handle.state.drawn || page.handle.state.ches).find((item) => item.id === 2);
 const progress = (page, item, target) => (drawnTT(page).longitude - item.longitude) / (target.longitude - item.longitude);
 
@@ -654,10 +654,11 @@ test("the jump threshold: a speed ceiling per machine kind times a time-scale he
     assert.equal(map.interpolate(items, moved(101), 0.5, new Set([2]))[1].longitude, moved(101)[1].longitude);
 });
 
-test("a 4 m/s machine at x5 still glides for QC and RTG; a step above the limit jumps", () => {
-    // Headless sim (testing server): SIMULATOR_DEFAULT_SPEED_MPS = 4. At x5 a 2 s poll moves 40 m,
-    // which is the QC/RTG limit (4 m/s × 5 × 2 s). A 39 m step (1 m under, so lon/lat rounding
-    // cannot trip the strict greater-than check) must still glide; 41 m must jump.
+test("a 4 m/s QC or RTG still glides at the ×5 limit (40 m in 2 s); a step above it jumps", () => {
+    // Headless sim (testing server): SIMULATOR_DEFAULT_SPEED_MPS = 4. The time-scale headroom is
+    // exactly ×5: 4 m/s × 5 × 2 s = 40 m. The check is a strict greater-than, so 40 m still
+    // glides when the gap used for the limit is the same 2 s. A 39 m step (1 m under, so lon/lat
+    // rounding cannot trip the check) must still glide; 41 m must jump. There is no margin above ×5.
     const intervalMs = 2000;
     const atX5 = 4 * map.GLIDE_TIME_SCALE_HEADROOM * (intervalMs / 1000);
     assert.equal(atX5, 40);
@@ -826,6 +827,169 @@ test("the glide takes its interval from the live config: no second copy of the p
     const source = fs.readFileSync(path.join(__dirname, "equipment_console_layout.js"), "utf8");
     assert.equal(/(?:INTERVAL|TWEEN|GLIDE)_MS\s*=|duration\s*[:=]\s*\d/.test(source), false, "no hard-coded glide time");
     assert.ok(source.includes("config.interval_ms"), "the live config's interval is the source");
+});
+
+test("elapsed-time clamps: zero, negative or tiny gaps fall back to the nominal interval; huge gaps are capped", () => {
+    assert.equal(map.GLIDE_ELAPSED_MIN_MS, 250);
+    assert.equal(map.GLIDE_ELAPSED_MAX_MS, 12000);
+    assert.equal(map.clampElapsed(null, 2000), 2000);
+    assert.equal(map.clampElapsed(undefined, 2000), 2000);
+    assert.equal(map.clampElapsed(NaN, 2000), 2000);
+    assert.equal(map.clampElapsed(0, 2000), 2000);
+    assert.equal(map.clampElapsed(-500, 2000), 2000);
+    assert.equal(map.clampElapsed(249, 2000), 2000, "below MIN is not a real gap");
+    assert.equal(map.clampElapsed(250, 2000), 250);
+    assert.equal(map.clampElapsed(2021, 2000), 2021, "a slightly late poll keeps its real gap");
+    assert.equal(map.clampElapsed(12000, 2000), 12000);
+    assert.equal(map.clampElapsed(60000, 2000), 12000, "a minute is capped");
+    assert.equal(map.clampElapsed(0, 0), map.GLIDE_ELAPSED_MIN_MS, "no usable nominal either");
+});
+
+test("a jump is judged against the actual gap, preferring the payload's generated_at", () => {
+    const start = TT();
+    // 130 m is a jump at the nominal 2 s (TT limit 100 m) but a glide at 3 s (limit 150 m).
+    const page = fakePage({ intervalMs: 2000 });
+    push(page, withTT(() => start), { generated_at: "2026-12-07T10:00:00.000Z" });
+    page.tick(2000);
+    push(page, withTT(() => eastOf(start, 130)), { generated_at: "2026-12-07T10:00:03.000Z" });
+    assert.equal(page.handle.state.tween.elapsed, 3000, "generated_at delta is 3 s");
+    assert.deepEqual([...page.handle.state.tween.snapIds], [], "130 m in 3 s still glides");
+    assert.equal(drawnTT(page).longitude, start.longitude, "starts from where it was drawn");
+
+    // The local clock barely moved; generated_at still wins.
+    const prefer = fakePage({ intervalMs: 2000 });
+    push(prefer, withTT(() => start), { generated_at: "2026-12-07T10:00:00.000Z" });
+    prefer.tick(50);
+    push(prefer, withTT(() => eastOf(start, 130)), { generated_at: "2026-12-07T10:00:03.000Z" });
+    assert.equal(prefer.handle.state.tween.elapsed, 3000, "payload time beats the 50 ms clock");
+    assert.deepEqual([...prefer.handle.state.tween.snapIds], []);
+
+    // No payload time: the clock between events is the source.
+    const clock = fakePage({ intervalMs: 2000 });
+    push(clock, withTT(() => start));
+    clock.tick(3000);
+    push(clock, withTT(() => eastOf(start, 130)));
+    assert.equal(clock.handle.state.tween.elapsed, 3000);
+    assert.deepEqual([...clock.handle.state.tween.snapIds], []);
+
+    // A 2 s payload gap: the same 130 m jumps.
+    const tight = fakePage({ intervalMs: 2000 });
+    push(tight, withTT(() => start), { generated_at: "2026-12-07T10:00:00.000Z" });
+    tight.tick(2000);
+    push(tight, withTT(() => eastOf(start, 130)), { generated_at: "2026-12-07T10:00:02.000Z" });
+    assert.equal(tight.handle.state.tween.elapsed, 2000);
+    assert.equal(drawnTT(tight).longitude, eastOf(start, 130).longitude, "130 m in 2 s jumps");
+
+    // A backwards or identical generated_at is unusable: fall back to the nominal 2 s, so 130 m jumps.
+    const bad = fakePage({ intervalMs: 2000 });
+    push(bad, withTT(() => start), { generated_at: "2026-12-07T10:00:03.000Z" });
+    bad.tick(2000);
+    push(bad, withTT(() => eastOf(start, 130)), { generated_at: "2026-12-07T10:00:00.000Z" });
+    assert.equal(bad.handle.state.tween.elapsed, 2000);
+    assert.equal(drawnTT(bad).longitude, eastOf(start, 130).longitude);
+
+    // The poller's ~2.02 s overshoot: a 4 m/s QC at ×5 moves 40.4 m and must still glide.
+    const qc = CHES.find((item) => item.name === "QC01");
+    const late = fakePage({ intervalMs: 2000 });
+    const gap = 2020;
+    const step = 4 * 5 * (gap / 1000); // 40.4 m
+    push(late, CHES, { generated_at: "2026-12-07T10:00:00.000Z" });
+    late.tick(gap);
+    push(late, CHES.map((item) => (item.id === qc.id ? eastOf(item, step) : item)), { generated_at: "2026-12-07T10:00:02.020Z" });
+    assert.equal(late.handle.state.tween.elapsed, 2020);
+    assert.deepEqual([...late.handle.state.tween.snapIds], [], "40.4 m in 2.020 s is exactly ×5 against the real gap");
+    assert.equal(late.handle.state.drawn.find((item) => item.id === qc.id).longitude, qc.longitude);
+});
+
+/* ---------- QA proposals (PR #129 review) ---------- */
+
+test("QA: the jump limit is exact to the millimetre, per kind, with the config interval", () => {
+    const items = [
+        { id: 1, type: "STS", name: "QC01", latitude: 18, longitude: -102 },
+        { id: 2, type: "TT", name: "TT01", latitude: 18, longitude: -102 },
+        { id: 3, type: "RTG", name: "RTG01", latitude: 18, longitude: -102 },
+    ];
+    const moved = (metres) => items.map((item) => eastOf(item, metres));
+    const snapped = (metres, interval = 2000) => [...map.glideSnapIds(items, moved(metres), interval)].sort();
+    assert.deepEqual(snapped(39.999), []);
+    assert.deepEqual(snapped(40.001), [1, 3]);
+    assert.deepEqual(snapped(99.999), [1, 3]);
+    assert.deepEqual(snapped(100.001), [1, 2, 3]);
+    assert.deepEqual(snapped(149.999, 3000), [1, 3], "at a 3 s poll the TT limit is 150 m, the cranes' 60 m");
+    assert.deepEqual(snapped(150.001, 3000), [1, 2, 3]);
+});
+
+test("QA: the jump limit follows the interval the page was given (3 s poll: TT 150 m)", () => {
+    const page = fakePage({ intervalMs: 3000 });
+    const start = TT();
+    push(page, withTT(() => eastOf(start, 130)));
+    assert.deepEqual([...page.handle.state.tween.snapIds], [], "130 m at a 3 s poll is a glide");
+    assert.equal(drawnTT(page).longitude, start.longitude, "starts from where it was drawn");
+});
+
+test("QA: a bare CHE type is classified by name for the jump limit", () => {
+    const bare = (name) => [{ id: 1, type: "CHE", name, latitude: 18, longitude: -102 }];
+    assert.deepEqual([...map.glideSnapIds(bare("QC07"), bare("QC07").map((i) => eastOf(i, 60)), 2000)], [1], "QC by name: 60 m jumps");
+    assert.deepEqual([...map.glideSnapIds(bare("AGV3"), bare("AGV3").map((i) => eastOf(i, 60)), 2000)], [], "TT by name: 60 m glides");
+    assert.deepEqual([...map.glideSnapIds(bare("RS01"), bare("RS01").map((i) => eastOf(i, 60)), 2000)], [], "other: 60 m glides");
+});
+
+test("QA: the jump is judged against the last reported point, not where the marker is drawn", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const start = TT();
+    push(page, withTT(() => eastOf(start, 40)));
+    page.tick(1000);
+    // Marker drawn ~20 m east. The new report is 105 m from the last report but only ~85 m from the drawn marker.
+    push(page, withTT(() => eastOf(start, -65)));
+    assert.equal(drawnTT(page).longitude, eastOf(start, -65).longitude, "a 105 m step from the last report is a jump");
+});
+
+test("QA: the reduced-motion query is the exact media query; turning it on mid-glide stops the glide", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const asked = [];
+    page.win.matchMedia = (query) => { asked.push(query); return { matches: query === "(prefers-reduced-motion: reduce)" }; };
+    const start = TT();
+    push(page, withTT(() => eastOf(start, 10)));
+    assert.deepEqual(asked, ["(prefers-reduced-motion: reduce)"]);
+    assert.equal(page.handle.state.tween, null, "snapped");
+    // Mid-glide with motion allowed, then the user turns reduced motion on.
+    const mid = fakePage({ intervalMs: 2000 });
+    push(mid, withTT(() => eastOf(start, 10)));
+    mid.tick(500);
+    assert.ok(mid.handle.state.tween);
+    mid.win.matchMedia = () => ({ matches: true });
+    push(mid, withTT(() => eastOf(start, 18)));
+    assert.equal(mid.handle.state.tween, null);
+    assert.equal(mid.handle.state.drawn, null, "no stale glide state is left behind");
+    mid.tick(500);
+    assert.equal(drawnTT(mid).longitude, eastOf(start, 18).longitude);
+});
+
+test("QA: coming back to the tab redraws at once (no stale marker until the next poll)", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const start = TT();
+    push(page, withTT(() => eastOf(start, 10)));
+    page.tick(500);
+    page.doc.hidden = true;
+    page.docListeners.visibilitychange();
+    const before = page.handle.state.points;
+    page.doc.hidden = false;
+    page.docListeners.visibilitychange();
+    assert.notEqual(page.handle.state.points, before, "render ran on the return");
+});
+
+test("QA: a machine with a missing or NaN position is drawn where it is and does not poison the glide", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const start = TT();
+    const bad = withTT((item) => ({ ...item, latitude: NaN }));
+    push(page, bad);
+    const drawn = page.handle.state.drawn.find((item) => item.id === 2);
+    assert.ok(!Number.isFinite(drawn.latitude) || drawn.latitude === start.latitude, "no invented position");
+    push(page, withTT(() => eastOf(start, 6)));
+    page.tick(1000);
+    assert.ok(Number.isFinite(drawnTT(page).longitude) && Number.isFinite(drawnTT(page).latitude), "recovers with finite numbers");
+    push(page, withTT((item) => ({ ...item, longitude: undefined, latitude: undefined })));
+    assert.ok(page.handle.state.points.every((point) => Number.isFinite(point.x) && Number.isFinite(point.y)), "every drawn point is finite");
 });
 
 test("createMap without a canvas or with junk JSON does not throw", () => {

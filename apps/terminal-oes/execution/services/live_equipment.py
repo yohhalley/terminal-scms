@@ -31,7 +31,7 @@ from execution.services.dispatch import (
     transfer_position_code,
 )
 from execution.services import stalled_leg
-from execution.terminal_time import format_terminal_time
+from execution.terminal_time import format_terminal_time, site_zone
 
 ACTIVE_ASSIGNMENT_STATES = frozenset({
     DispatchAssignment.ASSIGNED,
@@ -468,7 +468,14 @@ def _active_action(item, assignment):
     )
     # A truck that has arrived and waits for OES to dispatch its next leg has
     # reported its result: it gets no "No result" hint (SME D-021 follow-up 4).
-    parked = _parked_for_dispatch(command, operation, item.simulation_session)
+    # When it is not also in a hand-off wait, the line reads "Waiting for next
+    # job since HH:MM" in the Site's zone (QA #127 m-2), not "Driving with {box}".
+    parked_arrival = _parked_arrival(command, operation, item.simulation_session)
+    parked = parked_arrival is not None
+    if parked and not waiting:
+        summary, tag = _waiting_for_next_job_line(
+            parked_arrival.received_at, item.site,
+        )
     no_result = None if parked else _no_result_for(
         item, assignment, command, kind=kind, tag=tag, role=role, container=container,
         waiting=waiting,
@@ -496,28 +503,55 @@ _CLOSED_COMMAND_STATUSES = frozenset({
 })
 
 
-def _parked_for_dispatch(command, operation, session=None):
-    """A machine that reported ``arrived_at_destination`` and waits for OES.
+def _parked_arrival(command, operation, session=None):
+    """The ``arrived_at_destination`` receipt if this machine waits for OES.
 
     A TT that has delivered at the block lane before the next leg (the RTG
     pick) is dispatched is waiting for a dispatch, not for a result of its
     own: that gap is by design (manual stepping, or an RTG still busy). It
     has already reported, so it gets no "No result" hint at all (the hint is
-    for a leg that has not reported).
+    for a leg that has not reported). The receipt's ``received_at`` is the
+    arrival clock for "Waiting for next job since HH:MM".
     """
     if command is None:
-        return False
+        return None
     receipts = stalled_leg.progress_receipts(command, session)
     timed = [r for r in receipts if r.sim_time_ms is not None]
     if not timed:
-        return False
+        return None
     latest = max(timed, key=lambda r: (r.sim_time_ms, r.received_at))
     if latest.event != "arrived_at_destination":
-        return False
-    return any(
+        return None
+    if any(
         row.sequence > operation.sequence and row.status == ExecutionOperation.PLANNED
         for row in operation.order.operations.all()
-    )
+    ):
+        return latest
+    return None
+
+
+def _parked_for_dispatch(command, operation, session=None):
+    return _parked_arrival(command, operation, session) is not None
+
+
+def _site_hhmm(value, site):
+    """``HH:MM`` in the Site's zone, with no zone suffix.
+
+    Uses ``terminal_time.site_zone`` (snapshot ``location.timezone``, else UTC).
+    This is not the F1 / D-114 display-zone work: "Idle since … UTC" is unchanged.
+    """
+    if value is None:
+        return None
+    _, zone, _ = site_zone(site)
+    return value.astimezone(zone).strftime("%H:%M")
+
+
+def _waiting_for_next_job_line(arrived_at, site):
+    """The parked-truck line: tag Waiting, summary with the arrival clock."""
+    clock = _site_hhmm(arrived_at, site)
+    if clock:
+        return f"Waiting for next job since {clock}", TAG_WAITING
+    return "Waiting for next job", TAG_WAITING
 
 
 def _no_result_for(item, assignment, command, *, kind, tag, role, container, waiting):
