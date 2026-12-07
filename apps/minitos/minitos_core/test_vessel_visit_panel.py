@@ -386,7 +386,7 @@ class CompleteGuardTests(PanelTestCase):
         self.assertIsNotNone(button)
         self.assertIn(" disabled", button["attrs"])
         self.assertIn('aria-disabled="true"', button["attrs"])
-        self.assertEqual(button["label"], "Complete")
+        self.assertEqual(button["label"], "Record work complete")
         self.assertIn("Cannot record work complete while 2 discharge orders are not Done.", html)
         # The same guard is in the live-refresh fragment.
         live = self.client.get(reverse("vessel_visit_panel_live", args=[self.location.pk])).content.decode()
@@ -403,7 +403,7 @@ class CompleteGuardTests(PanelTestCase):
         button = complete_button(html, "TCL009-DONE")
         self.assertIsNotNone(button)
         self.assertNotIn("disabled", button["attrs"])
-        self.assertEqual(button["label"], "Complete")
+        self.assertEqual(button["label"], "Record work complete")
         self.assertNotIn("Cannot record work complete", row_html(html, "TCL009-DONE"))
         self.assertEqual(
             confirm_text(html, "TCL009-DONE"),
@@ -475,7 +475,7 @@ class CompleteGuardTests(PanelTestCase):
         self.add_discharge_order(completed, Order.PLANNED)
         html = self.client.get(panel_url(self.location)).content.decode()
         row = row_html(html, "TCL009-DEP")
-        self.assertIn(">Departed</button>", row)
+        self.assertIn(">Record departure (ATD)</button>", row)
         self.assertNotIn(" disabled", row)
         response = self.client.post(transition_url(self.location, completed), {"status": "Departed"})
         self.assertEqual(response.status_code, 302)

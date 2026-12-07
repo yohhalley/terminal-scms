@@ -270,13 +270,20 @@ def _visit_error_message(error):
     return '; '.join(error.messages)
 
 
+# D-113: button labels only. Status enum values and status-pill wording stay.
+TRANSITION_BUTTON_LABELS = {
+    CarrierVisit.COMPLETE: 'Record work complete',
+    CarrierVisit.DEPARTED: 'Record departure (ATD)',
+}
+
+
 def _next_status_actions(visit, open_count):
     labels = dict(CarrierVisit.STATUS_CHOICES)
     actions = []
     for value in CarrierVisit.allowed_next_statuses(visit.status):
         action = {
             'value': value,
-            'label': labels.get(value, value),
+            'label': TRANSITION_BUTTON_LABELS.get(value, labels.get(value, value)),
             'disabled': False,
             'disabled_reason': '',
             'confirm_message': '',
