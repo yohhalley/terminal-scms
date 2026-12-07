@@ -566,13 +566,18 @@ func _yard_build(world, grid: Dictionary) -> Dictionary:
 				points.append(Vector2(even_vertices[index].x, -even_vertices[index].z) / world.map_units_per_meter)
 			cursor += int(count)
 			result["even"].append(points)
+	result["odd_label_at"] = []
+	result["even_label_at"] = []
 	for child in world._content.get_children():
 		if child is Label3D:
 			var bay_label = child.text.split("/")[0]
+			var at = Vector2(child.position.x, -child.position.z) / world.map_units_per_meter
 			if child.name.begins_with("YardEvenLabel"):
 				result["even_labels"].append(bay_label)
+				result["even_label_at"].append(at)
 			else:
 				result["odd_labels"].append(bay_label)
+				result["odd_label_at"].append(at)
 	world._content.free()
 	world._content = null
 	return result
@@ -649,12 +654,37 @@ func _test_yard_even_bays_are_drawn_over_the_joins():
 		"Even bays must stay inside the 64.18 m x 10.652 m footprint, got %s vs %s" % [union.size, footprint_after_cells.size])
 	_assert(abs(footprint_after_cells.size.x - 64.18) <= OUTLINE_TOLERANCE_M, "BLOCK01 stays 64.18 m along the bay axis")
 
-	# Labels: cells 1, 3 ... 19 and evens 2, 4 ... 18, unpadded, from the payload.
-	_assert(built.odd_labels.size() == 40 and built.even_labels.size() == 36, "One label per cell (40) and per even bay (36), got %d and %d" % [built.odd_labels.size(), built.even_labels.size()])
+	# Labels: one per bay number (same convention as the console map, #136),
+	# unpadded, from the payload. Odds sit past the first-row end, evens past
+	# the last-row end, so the two sets never meet and neither covers a cell.
+	_assert(built.odd_labels.size() == 10 and built.even_labels.size() == 9, "One label per odd bay (10) and per even bay (9), got %d and %d" % [built.odd_labels.size(), built.even_labels.size()])
 	_assert(_unique_sorted_labels(built.odd_labels) == [1, 3, 5, 7, 9, 11, 13, 15, 17, 19], "Cell labels must be 1, 3 ... 19, got %s" % [_unique_sorted_labels(built.odd_labels)])
 	_assert(_unique_sorted_labels(built.even_labels) == [2, 4, 6, 8, 10, 12, 14, 16, 18], "Even labels must be 2, 4 ... 18, got %s" % [_unique_sorted_labels(built.even_labels)])
 	for label in built.odd_labels + built.even_labels:
 		_assert(not str(label).begins_with("0"), "Labels stay unpadded, got %s" % label)
+	_assert(built.odd_labels.size() == built.odd_label_at.size() and built.even_labels.size() == built.even_label_at.size(), "Each label has a position")
+	var cell_rects: Array = []
+	for outline in odd + even:
+		cell_rects.append(_bounds(outline))
+	for index in range(built.odd_label_at.size()):
+		var at: Vector2 = built.odd_label_at[index]
+		_assert(at.y < union.position.y - 0.2, "Odd label %s must sit past the first-row (south) end, y=%.3f vs block %.3f" % [built.odd_labels[index], at.y, union.position.y])
+		for cell in cell_rects:
+			_assert(not cell.has_point(at), "Odd label %s at %s must not cover a cell %s" % [built.odd_labels[index], at, cell])
+	for index in range(built.even_label_at.size()):
+		var at: Vector2 = built.even_label_at[index]
+		_assert(at.y > union.end.y + 0.2, "Even label %s must sit past the last-row (north) end, y=%.3f vs block %.3f" % [built.even_labels[index], at.y, union.end.y])
+		for cell in cell_rects:
+			_assert(not cell.has_point(at), "Even label %s at %s must not cover a cell %s" % [built.even_labels[index], at, cell])
+	# Positions never coincide; opposite sides of the 10.652 m block are many
+	# metres apart, so the floor is one cell width (2.438 m).
+	var min_gap := INF
+	for odd_at in built.odd_label_at:
+		for even_at in built.even_label_at:
+			var gap = odd_at.distance_to(even_at)
+			_assert(gap > 0.05, "An even label coincides with an odd label at %s / %s" % [odd_at, even_at])
+			min_gap = min(min_gap, gap)
+	_assert(min_gap >= float(grid.pile_width_m) - OUTLINE_TOLERANCE_M, "Even and odd labels must be at least one cell width (%.3f m) apart, got %.3f" % [grid.pile_width_m, min_gap])
 
 	# The look: a lighter, dashed stroke for the evens; solid for the cells.
 	_assert(built.has_even_node, "Even bays must be drawn as their own mesh")
@@ -691,6 +721,11 @@ func _test_yard_grid_without_even_bays_or_piles():
 	neither["even_bays"] = []
 	built = _yard_build(world, neither)
 	_assert(built.odd.is_empty() and built.even.is_empty() and not built.has_even_node, "A grid with neither piles nor even_bays draws nothing")
+	# Non-array even_bays is coerced to [] (QA mutant M14): the cells still draw.
+	var bad_evens: Dictionary = block.grid.duplicate(true)
+	bad_evens["even_bays"] = "nope"
+	built = _yard_build(world, bad_evens)
+	_assert(built.odd.size() == 40 and not built.has_even_node and built.even_labels.is_empty(), "A non-array even_bays payload still draws the cells and invents no even bays")
 	world.free()
 
 

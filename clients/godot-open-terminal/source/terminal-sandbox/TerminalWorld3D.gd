@@ -22,6 +22,9 @@ const YARD_EVEN_LABEL_COLOR := Color(0.78, 0.93, 1.0)
 const YARD_EVEN_BAY_LIFT := 0.075
 const YARD_EVEN_DASH_M := 1.0
 const YARD_EVEN_GAP_M := 0.7
+# D-115 presentation (#136 on the map): bay labels sit past the cell edge by this
+# much, odd ones past the first-row end and even ones past the last-row end.
+const YARD_BAY_LABEL_PAD_M := 0.7
 const LAND_TEXTURE_PATH := "res://source/terminal-sandbox/assets/terrain/terminal_land.png"
 const CONCRETE_TEXTURE_PATH := "res://source/terminal-sandbox/assets/terrain/terminal_concrete.png"
 const ASPHALT_TEXTURE_PATH := "res://source/terminal-sandbox/assets/terrain/terminal_asphalt.png"
@@ -484,11 +487,11 @@ func _build_yard_grid(data: Dictionary, elevation: float):
 		even_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		even_visual.material_override = even_material
 		_content.add_child(even_visual)
-	var show_all_labels = centers.size() <= 200
-	for entry in centers:
-		var pile: Dictionary = entry.pile
-		if show_all_labels or int(pile.get("bay", 0)) == 1 or int(pile.get("row", 0)) == 1:
-			_build_yard_grid_label(entry.position, pile, min(grid_length_m, grid_width_m) * map_units_per_meter, entry.even)
+	# Presentation only (same convention as the console map's bayLabelPlan, #136):
+	# one label per bay number, odd ones past the first-row end and even ones
+	# past the last-row end, so the two sets never meet and neither covers a cell.
+	# Visibility no longer keys off the physical `bay` field (even_bays have none).
+	_place_yard_bay_labels(centers, grid_length_m, grid_width_m, length_axis, width_axis, uses_heading_axis)
 
 
 ## Corners (terminal frame, world units) of one yard entry. A pile's or an even
@@ -537,10 +540,92 @@ func _bay_uses_heading_axis(config: Dictionary) -> bool:
 	return str(value) == "true"
 
 
-func _build_yard_grid_label(position: Vector3, pile: Dictionary, _cell_width: float, even := false):
+func _yard_row_axis(centers: Array, length_axis: Vector2, width_axis: Vector2, uses_heading_axis: bool) -> Dictionary:
+	# Direction, in the XZ plane, from the last-row mean centre toward the
+	# first-row mean centre. Odd labels travel this way; even labels the other.
+	# When there is only one row, fall back to the geometric row axis.
+	var first_row = 0
+	var last_row = 0
+	var have_row := false
+	for entry in centers:
+		if entry.pile.get("row") == null:
+			continue
+		var row = int(entry.pile.row)
+		if not have_row:
+			first_row = row
+			last_row = row
+			have_row = true
+		first_row = min(first_row, row)
+		last_row = max(last_row, row)
+	if not have_row:
+		return {"axis": Vector2.ZERO, "first_row": 0, "last_row": 0, "ok": false}
+	var first_sum := Vector2.ZERO
+	var last_sum := Vector2.ZERO
+	var first_count := 0
+	var last_count := 0
+	for entry in centers:
+		if entry.pile.get("row") == null:
+			continue
+		var row = int(entry.pile.row)
+		var at = Vector2(entry.position.x, entry.position.z)
+		if row == first_row:
+			first_sum += at
+			first_count += 1
+		if row == last_row:
+			last_sum += at
+			last_count += 1
+	var axis := Vector2.ZERO
+	if first_count > 0 and last_count > 0:
+		axis = first_sum / first_count - last_sum / last_count
+	if axis.length_squared() <= 0.000001:
+		axis = -(length_axis if not uses_heading_axis else width_axis)
+	else:
+		axis = axis.normalized()
+	return {"axis": axis, "first_row": first_row, "last_row": last_row, "ok": true}
+
+
+func _place_yard_bay_labels(centers: Array, grid_length_m: float, grid_width_m: float, length_axis: Vector2, width_axis: Vector2, uses_heading_axis: bool):
+	var plan = _yard_row_axis(centers, length_axis, width_axis, uses_heading_axis)
+	if not plan.ok:
+		return
+	var seen_odd := {}
+	var seen_even := {}
+	for entry in centers:
+		var pile: Dictionary = entry.pile
+		if pile.get("row") == null:
+			continue
+		var row = int(pile.row)
+		var even: bool = entry.even
+		if even and row != plan.last_row:
+			continue
+		if not even and row != plan.first_row:
+			continue
+		var text = str(pile.get("bay_name", pile.get("label", pile.get("bay", ""))))
+		if text.is_empty():
+			continue
+		if even:
+			if seen_even.has(text):
+				continue
+			seen_even[text] = true
+		else:
+			if seen_odd.has(text):
+				continue
+			seen_odd[text] = true
+		var sign = -1.0 if even else 1.0
+		var corners = _yard_entry_corners(entry.position, pile, grid_length_m, grid_width_m, length_axis, width_axis, uses_heading_axis)
+		var at = Vector2(entry.position.x, entry.position.z)
+		var reach := 0.0
+		for corner in corners:
+			reach = max(reach, abs((corner - at).dot(plan.axis)))
+		var distance = reach + YARD_BAY_LABEL_PAD_M * map_units_per_meter
+		var position = Vector3(at.x + sign * plan.axis.x * distance, entry.position.y, at.y + sign * plan.axis.y * distance)
+		_build_yard_grid_label(position, text, even, "%s_%s" % [text, row])
+
+
+func _build_yard_grid_label(position: Vector3, text: String, even := false, name_suffix := ""):
 	var label = Label3D.new()
-	label.name = "%s%s_%s" % ["YardEvenLabel" if even else "YardGridLabel", pile.get("bay_name", pile.get("bay", "x")) if even else pile.get("bay", "x"), pile.get("row", "x")]
-	label.text = "%s/%s" % [pile.get("bay_name", pile.get("label", pile.get("bay", "?"))), pile.get("row_name", pile.get("row", "?"))]
+	label.name = "%s%s" % ["YardEvenLabel" if even else "YardGridLabel", name_suffix if not name_suffix.is_empty() else text]
+	label.text = text
 	label.font_size = 14
 	label.fixed_size = true
 	label.pixel_size = 0.0018
