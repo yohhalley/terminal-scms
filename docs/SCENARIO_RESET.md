@@ -162,8 +162,9 @@ If `simulation_stop` times out, check `make logs-runner`; as a last resort run
   north from it, and every layout and CHE coordinate is derived from it. No operator
   or company is named. After changing it, regenerate the OES event fixture (below).
 - Layout v1 (published): TERMINAL, LAND, WATER; road `ROAD-01`; quay `QUAY-01`
-  with `BERTH-01` and 13 bollards; yard block `BLOCK01` (10 bays x 4 rows x 3 tiers,
-  the D-017 exception block); truck hand-off lanes `QC01-L1` (under the crane)
+  with `BERTH-01` and 13 bollards; yard block `BLOCK01` (D-115: ten 20' cells x 4 rows x
+  3 tiers = 120 slots, 40 on the ground, labelled 1, 3 ... 19; the D-017 exception
+  block, see "Yard block BLOCK01 (D-115)" below); truck hand-off lanes `QC01-L1` (under the crane)
   and `BLOCK01-TL`, both joined to the road (TCL-010c; positions `QC01-L1.01`
   and `BLOCK01-TL.01`, `BLOCK01-TL.02`).
 - CHEs `QC01` (STS), `TT01`, `TT02` (TT), `RTG01` (RTG), all powered on,
@@ -273,6 +274,44 @@ wall-clock copies `state_updated_at`, `created_at`, `updated_at`, `released_at`
 ahead and expect the same dump, so a new wall-clock field fails the test until it
 is added to the list with a reason; shifting `eta`, `ata` or `etd` by three
 days must change the checksum.
+
+## Yard block BLOCK01 (D-115)
+
+Release note: **the testing server must run `make scenario-reset` after this is
+deployed.** The seed changes (BLOCK01 is now labelled `ODD_NUMBERS`, so its piles
+are retagged as 20'-only), and the slot codes of every yard order change with it.
+There is no data migration: a database that is not reset keeps its old layout and
+its old slot codes. The OES event fixture is regenerated in the same change.
+
+* **Cells.** Ten physical 20' cells (`Pile.bay` 1..10) x 4 rows x 3 tiers: 120
+  slots, 40 on the ground, for 20' boxes. They run end to end at the existing
+  pitch (6.058 m + 0.4 m clearance), 64.18 m in all. The cells are labelled by
+  `StorageGrid.ODD_NUMBERS`: **1, 3, 5 ... 19**, unpadded strings
+  (`get_bay_name` = `str(initial_bay + (logical - 1) * 2)`). `Pile.bay` stays the
+  physical index; the label is display only. Slot codes, the inventory slot name
+  and `Pile`/`Position` names use the label (`BLOCK01.7.3.01`, `BLOCK01-7-3-1`).
+* **Even labels.** 2, 4 ... 18 are 40' addresses laid over two neighbouring
+  cells. They are not `Pile` rows and have no occupancy: they are derived by
+  `services/yard_geometry.yard_grid_geometry(grid)` as `even_bays` entries (9 per
+  row, 36 for BLOCK01), centred on the join of their two cells and 12.516 m long
+  (2 x pile length + clearance; a 12.192 m box sits inside). The 40' capacity
+  is 60 slots / 20 on the ground (the pairs 2, 6, 10, 14, 18 do not overlap).
+  Reserving a 40' address, and the blocking between a 40' and its two 20'
+  cells, is POL-16; until then a 40' box has no slot on BLOCK01.
+* **Payload.** The same function feeds two consumers, so no client derives a
+  pile centre or an even-bay extent: the layout-assets GET
+  (`/minitos_core/locations/<id>/layout-assets/`, the yard-block asset's
+  `storage_grid.piles` and `storage_grid.even_bays`, read by the Godot terminal)
+  and the Site snapshot (`layout.piles` with the added keys `bay_name`,
+  `row_name`, `length_m`, `width_m`, and `layout.even_bays`; OES passes both to
+  the equipment console). `even_bays` fields: `storage_grid_id`, `bay_name` and
+  `label` (the same string), `row`, `row_name`, `latitude`, `longitude` (the
+  centre), `length_m` (along the bay axis), `width_m`, `spans` (the two cell
+  labels), `allows_20` (false), `allows_40`, `allows_45` (true). Additive only.
+* **Size rule.** On an `ODD_NUMBERS` grid `Pile.save` makes every pile 20'-only.
+  Grids with `NUMBERS` naming keep the parity rule (odd = 20', even = 40'/45').
+* **Compact fill** (planning the first free cells in a configured order, instead of
+  a random draw) is a separate change; the draw stays random here.
 
 ## Migrating a database in place (no reset)
 
