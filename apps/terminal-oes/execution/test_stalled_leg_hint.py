@@ -14,6 +14,8 @@ View level (``StalledLegHintTests``): ``GET /equipment/live.json`` and
   inverse cases still do: no later step, a later step that is not planned,
   a later planned step of another order, only an earlier planned step, or
   an arrival that is not the latest receipt (QA #127 S-1 / probes P2–P6);
+* a parked truck reads "Waiting for next job since HH:MM" in the Site's
+  zone, not "Driving with {box}" (QA #127 m-2);
 * the setting and the per-kind override;
 * additive JSON keys only; read only (no writes, no events, no state change).
 """
@@ -421,6 +423,85 @@ class StalledLegHintTests(StalledLegBase):
         self.assertFalse(self.auto()["no_result"])
         self.assertEqual(self.auto()["no_result_equipment"], [])
 
+    def _set_site_zone(self, name):
+        self.site.snapshot_payload = {"location": {"id": 1, "name": "T", "timezone": name}}
+        self.site.save(update_fields=["snapshot_payload"])
+
+    def _set_arrival_wall(self, command, when):
+        CommandResultReceipt.objects.filter(
+            command=command, event="arrived_at_destination",
+        ).update(received_at=when)
+
+    def test_a_parked_truck_reads_waiting_for_next_job_since_site_time(self):
+        # QA #127 m-2: not "Driving with {box}". HH:MM is the arrival result
+        # in the Site's zone, with no "UTC" suffix.
+        qc_cmd, tt, tt_cmd = self.run_h1()
+        self.transfer_h1(qc_cmd, tt_cmd)
+        self.result(tt_cmd, "arrived_at_destination", 30_000)
+        arrived_at = datetime(2026, 12, 7, 8, 51, tzinfo=dt_timezone.utc)
+        self._set_arrival_wall(tt_cmd, arrived_at)
+        self._set_site_zone("Europe/Madrid")
+        self.set_sim(30_000 + 10 * THREE_MINUTES_MS)
+        action = self.action(tt.name)
+        self.assertEqual(action["tag"], "Waiting")
+        self.assertEqual(action["summary"], "Waiting for next job since 09:51")
+        self.assertNotIn("UTC", action["summary"])
+        self.assertNotIn("Driving", action["summary"])
+        self.assertNotIn("Running", action["summary"])
+        self.assertFalse(action["no_result"])
+
+    def test_a_parked_truck_uses_the_utc_clock_without_a_utc_suffix_when_the_site_has_no_zone(self):
+        qc_cmd, tt, tt_cmd = self.run_h1()
+        self.transfer_h1(qc_cmd, tt_cmd)
+        self.result(tt_cmd, "arrived_at_destination", 30_000)
+        self._set_arrival_wall(
+            tt_cmd, datetime(2026, 12, 7, 8, 51, tzinfo=dt_timezone.utc),
+        )
+        # HandoffTestBase sites have no snapshot zone, so site_zone falls back to UTC.
+        self.set_sim(30_000 + THREE_MINUTES_MS)
+        action = self.action(tt.name)
+        self.assertEqual(action["summary"], "Waiting for next job since 08:51")
+        self.assertNotIn("UTC", action["summary"])
+
+    def test_the_parked_truck_line_is_the_same_with_auto_dispatch_on_or_off(self):
+        from .models import SiteProjection
+        qc_cmd, tt, tt_cmd = self.run_h1()
+        self.transfer_h1(qc_cmd, tt_cmd)
+        self.result(tt_cmd, "arrived_at_destination", 30_000)
+        self._set_arrival_wall(
+            tt_cmd, datetime(2026, 12, 7, 8, 51, tzinfo=dt_timezone.utc),
+        )
+        self._set_site_zone("Europe/Madrid")
+        self.set_sim(30_000 + THREE_MINUTES_MS)
+        expected = ("Waiting", "Waiting for next job since 09:51")
+        for enabled in (False, True):
+            SiteProjection.objects.filter(pk=self.site.pk).update(auto_dispatch_enabled=enabled)
+            action = self.action(tt.name)
+            self.assertEqual((action["tag"], action["summary"]), expected, enabled)
+
+    def test_a_truck_still_driving_to_the_block_keeps_the_loaded_line(self):
+        qc_cmd, tt, tt_cmd = self.run_h1()
+        self.transfer_h1(qc_cmd, tt_cmd)
+        # Arrived at the quay, not yet at the block: still the G2 loaded line.
+        action = self.action(tt.name)
+        self.assertEqual(action["tag"], "Driving")
+        self.assertIn("Driving", action["summary"])
+        self.assertNotIn("Waiting for next job", action["summary"])
+
+    def test_a_quay_hand_off_wait_is_not_rewritten_as_waiting_for_next_job(self):
+        # arrived_at_destination at the quay, partner not yet there: keep the
+        # hand-off line, even though a later step of the order is still planned.
+        dispatch_next_operation(self.order.pk)
+        tt = self.chosen_tt()
+        tt_cmd = self.command_for(tt)
+        self.result(tt_cmd, "acknowledged", 0)
+        self.result(tt_cmd, "started", 0)
+        self.result(tt_cmd, "arrived_at_destination", 12_000)
+        action = self.action(tt.name)
+        self.assertEqual(action["tag"], "Waiting")
+        self.assertTrue(action["summary"].startswith("Waiting for QC01"), action["summary"])
+        self.assertNotIn("Waiting for next job", action["summary"])
+
     def _arrive_at_the_block(self):
         """TT has reported arrived_at_destination; H2 is still planned."""
         qc_cmd, tt, tt_cmd = self.run_h1()
@@ -808,10 +889,23 @@ class StalledLegConsoleTests(StalledLegBase):
         qc_cmd, tt, tt_cmd = self.run_h1()
         self.transfer_h1(qc_cmd, tt_cmd)
         self.result(tt_cmd, "arrived_at_destination", 30_000)
+        arrived_at = datetime(2026, 12, 7, 8, 51, tzinfo=dt_timezone.utc)
+        CommandResultReceipt.objects.filter(
+            command=tt_cmd, event="arrived_at_destination",
+        ).update(received_at=arrived_at)
+        self.site.snapshot_payload = {"location": {"id": 1, "name": "T", "timezone": "Europe/Madrid"}}
+        self.site.save(update_fields=["snapshot_payload"])
         self.set_sim(30_000 + 10 * THREE_MINUTES_MS)  # H2 still not dispatched
         html = self.console(tt)
         self.assertNotIn("No result", self.visible(html))
         self.assertIn('<span data-role="no-result-tag" hidden></span>', html)
+        line = "Waiting for next job since 09:51"
+        self.assertIn(f'data-role="action-tag" title="{line}">Waiting</span>', html)
+        self.assertIn(f'<p class="action-summary" data-role="action-summary">{line}</p>', html)
+        section = html[html.index('data-role="current-action"'):html.index('data-role="live-facts"')]
+        self.assertIn("action-wait", section)
+        for word in ("Running", "Complete", ">IN<", ">OT<", "Driving"):
+            self.assertNotIn(word, section)
 
     def test_a_late_hand_off_partner_is_still_hinted_on_the_waiting_line(self):
         qc_cmd, tt, tt_cmd = self.run_h1(tt_ready_ms=12_000)
