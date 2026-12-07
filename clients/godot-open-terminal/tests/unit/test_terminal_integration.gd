@@ -85,6 +85,8 @@ func _initialize():
 	_test_che_zero_profile_still_translates()
 	_test_layout_api_adapter()
 	_test_yard_pile_outlines_follow_bay_axis()
+	_test_yard_even_bays_are_drawn_over_the_joins()
+	_test_yard_grid_without_even_bays_or_piles()
 	if _failed:
 		quit(1)
 	else:
@@ -381,11 +383,18 @@ func _test_layout_api_adapter():
 			"type": "Polygon",
 			"coordinates": [[[-3.0, 40.0], [-2.99, 40.0], [-2.99, 40.01], [-3.0, 40.0]]],
 		},
-		"storage_grid": {"id": 8, "max_bays": 10, "max_rows": 6},
+		"storage_grid": {
+			"id": 8, "max_bays": 10, "max_rows": 6,
+			"piles": [{"id": 1, "bay": 1, "bay_name": "1", "row": 1, "row_name": "1", "latitude": 40.0, "longitude": -3.0, "length_m": 6.058, "width_m": 2.438}],
+			"even_bays": [{"bay_name": "2", "label": "2", "row": 1, "row_name": "1", "latitude": 40.0, "longitude": -2.9999, "length_m": 12.516, "width_m": 2.438, "spans": ["1", "3"]}],
+		},
 	}])
 	_assert(assets.size() == 1, "Layout asset adapter must retain polygon assets")
 	_assert(assets[0].area_type == "yard block", "Layout asset kinds must map to existing world area types")
 	_assert(assets[0].block_config.max_bays == 10, "Storage-grid settings must reach TerminalWorld3D")
+	# D-115: the layout-assets summary's piles and even_bays reach block_config untouched.
+	_assert(assets[0].block_config.piles.size() == 1 and assets[0].block_config.piles[0].bay_name == "1", "Storage-grid piles must reach TerminalWorld3D (D-115)")
+	_assert(assets[0].block_config.even_bays.size() == 1 and assets[0].block_config.even_bays[0].label == "2" and assets[0].block_config.even_bays[0].length_m == 12.516, "Storage-grid even_bays must reach TerminalWorld3D (D-115)")
 	var roads = client._linear_axes_as_roads([{
 		"id": 5, "name": "Main road", "axis_kind": "road_centerline",
 		"points": [[-3.0, 40.0], [-2.99, 40.01]], "lane_count": 2,
@@ -400,7 +409,7 @@ func _test_layout_api_adapter():
 
 ## GD-outline: pile outlines follow the bay axis, as the terminal editor draws
 ## them (terminal_editor_map_tools.js yardGridGuides). Uses the import_v1 seed's
-## BLOCK01 (heading 0, bay_use_heading_axis=false: 10 bays east along the 90 m
+## BLOCK01 (heading 0, bay_use_heading_axis=false: 10 cells, labels 1..19, east along the 90 m
 ## side, 4 rows north) from the OES scenario fixture, the layout #51 targeted.
 const IMPORT_V1_FIXTURE := "../../apps/terminal-oes/execution/fixtures/scenario_import_v1_events.json"
 const OUTLINE_TOLERANCE_M := 0.05
@@ -426,7 +435,14 @@ func _import_v1_block01() -> Dictionary:
 		if int(pile["storage_grid_id"]) == int(grid.get("id", -1)):
 			piles.append(pile)
 	grid["piles"] = piles
+	# D-115: the 40' even bays (36: nine per row), published next to the piles.
+	var even_bays: Array = []
+	for bay in layout.get("even_bays", []):
+		if int(bay["storage_grid_id"]) == int(grid.get("id", -1)):
+			even_bays.append(bay)
+	grid["even_bays"] = even_bays
 	_assert(not asset.is_empty() and piles.size() == 40, "import_v1 fixture must hold BLOCK01 with its 40 piles")
+	_assert(even_bays.size() == 36, "import_v1 fixture must hold BLOCK01's 36 even-bay entries (got %d)" % even_bays.size())
 	return {"asset": asset, "grid": grid}
 
 
@@ -515,6 +531,166 @@ func _test_yard_pile_outlines_follow_bay_axis():
 	var heading_cell = _bounds(_yard_outline_corners(world, heading_grid)[0])
 	_assert(abs(heading_cell.size.x - width) <= OUTLINE_TOLERANCE_M and abs(heading_cell.size.y - length) <= OUTLINE_TOLERANCE_M,
 		"bay_use_heading_axis=true must draw the pile length along the heading, got %s" % heading_cell.size)
+	world.free()
+
+
+## D-115: builds the yard grid once and returns what a test needs: the 20' cell
+## outlines (node "YardGrid"), the dashed even-bay outlines (node
+## "YardEvenBays", split by its `outline_vertex_counts` meta), both stroke
+## colours and the label texts. Corners are in terminal metres (x east, y north).
+func _yard_build(world, grid: Dictionary) -> Dictionary:
+	world._content = Node3D.new()
+	world._build_yard_grid({"block_config": grid}, 0.0)
+	var result := {"odd": [], "even": [], "odd_color": Color.BLACK, "even_color": Color.BLACK,
+		"odd_vertices": 0, "even_vertices": 0, "odd_labels": [], "even_labels": [], "has_even_node": false}
+	var odd_node = world._content.get_node_or_null("YardGrid")
+	if odd_node != null:
+		var vertices: PackedVector3Array = odd_node.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+		result["odd_vertices"] = vertices.size()
+		result["odd_color"] = odd_node.material_override.albedo_color
+		for start in range(0, vertices.size(), 8):
+			var corners: Array[Vector2] = []
+			for offset in range(0, 8, 2):
+				corners.append(Vector2(vertices[start + offset].x, -vertices[start + offset].z) / world.map_units_per_meter)
+			result["odd"].append(corners)
+	var even_node = world._content.get_node_or_null("YardEvenBays")
+	if even_node != null:
+		result["has_even_node"] = true
+		var even_vertices: PackedVector3Array = even_node.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+		result["even_vertices"] = even_vertices.size()
+		result["even_color"] = even_node.material_override.albedo_color
+		var cursor := 0
+		for count in even_node.get_meta("outline_vertex_counts"):
+			var points: Array[Vector2] = []
+			for index in range(cursor, cursor + int(count)):
+				points.append(Vector2(even_vertices[index].x, -even_vertices[index].z) / world.map_units_per_meter)
+			cursor += int(count)
+			result["even"].append(points)
+	for child in world._content.get_children():
+		if child is Label3D:
+			var bay_label = child.text.split("/")[0]
+			if child.name.begins_with("YardEvenLabel"):
+				result["even_labels"].append(bay_label)
+			else:
+				result["odd_labels"].append(bay_label)
+	world._content.free()
+	world._content = null
+	return result
+
+
+func _unique_sorted_labels(labels: Array) -> Array:
+	var seen := {}
+	for label in labels:
+		seen[int(label)] = true
+	var numbers: Array = seen.keys()
+	numbers.sort()
+	return numbers
+
+
+## D-115 (Yael, 7 Dec 11:31): the 3D yard draws the even bays. BLOCK01 is ten 20'
+## cells (64.18 m): 120 slots / 40 on the ground for 20' boxes (10 cells x 4 rows
+## x 3 tiers); for 40' boxes 60 slots / 20 on the ground (the five pairs 2, 6, 10,
+## 14, 18 x 4 rows x 3 tiers). The nine even labels per row are all drawn, 4, 8,
+## 12 and 16 included. Centres and lengths come from the payload; this test only
+## compares them with the cells' drawn outlines. No slot literal is pinned: the
+## fill order is PR-2's.
+func _test_yard_even_bays_are_drawn_over_the_joins():
+	var block = _import_v1_block01()
+	if block.is_empty():
+		return
+	var grid: Dictionary = block.grid
+	var world = TerminalWorld3D.new()
+	var ring: Array = block.asset.geometry.coordinates[0]
+	world.map_origin_latitude = float(ring[0][1])
+	world.map_origin_longitude = float(ring[0][0])
+	world.map_units_per_meter = 1.5
+	var built = _yard_build(world, grid)
+
+	# Capacity of the published layout (the 20' cells carry the slots).
+	var slots := 0
+	for pile in grid.piles:
+		slots += int(pile.tiers)
+		_assert(bool(pile.allows_20) and not bool(pile.allows_40), "Cell %s/%s must be a 20' cell" % [pile.bay_name, pile.row_name])
+	_assert(slots == 120 and grid.piles.size() == 40, "BLOCK01 holds 10 cells x 4 rows x 3 tiers = 120 slots, 40 on the ground (got %d / %d)" % [slots, grid.piles.size()])
+
+	# 40 cell outlines still 6.058 x 2.438; 36 even outlines of 12.516 x 2.438.
+	var odd: Array = built.odd
+	var even: Array = built.even
+	_assert(odd.size() == 40, "Still 40 cell outlines (got %d)" % odd.size())
+	_assert(even.size() == 36, "Nine even bays per row x 4 rows = 36 even outlines (got %d)" % even.size())
+	var odd_cells := {}
+	for index in range(odd.size()):
+		odd_cells["%s/%s" % [grid.piles[index].bay_name, grid.piles[index].row_name]] = _bounds(odd[index])
+	var all_points: Array = []
+	for outline in odd:
+		all_points.append_array(outline)
+	var footprint_after_cells = _bounds(all_points)
+	var even_length := 2.0 * float(grid.pile_length_m) + float(grid.bay_spacing_m)
+	_assert(abs(even_length - 12.516) <= 0.0005, "Even bay length is 2L + S = 12.516 m")
+	var even_by_label := {}
+	for index in range(even.size()):
+		var bay: Dictionary = grid.even_bays[index]
+		var cell = _bounds(even[index])
+		even_by_label["%s/%s" % [bay.label, bay.row_name]] = cell
+		all_points.append_array(even[index])
+		_assert(abs(cell.size.x - 12.516) <= OUTLINE_TOLERANCE_M and abs(cell.size.y - float(grid.pile_width_m)) <= OUTLINE_TOLERANCE_M,
+			"Even bay %s/%s must be 12.516 x %.3f m, got %.3f x %.3f" % [bay.label, bay.row_name, grid.pile_width_m, cell.size.x, cell.size.y])
+		# Centred on the join, spanning both neighbours and the gap between them.
+		var left = odd_cells["%s/%s" % [bay.spans[0], bay.row_name]]
+		var right = odd_cells["%s/%s" % [bay.spans[1], bay.row_name]]
+		var join_x = (left.end.x + right.position.x) / 2.0
+		_assert(abs(cell.get_center().x - join_x) <= OUTLINE_TOLERANCE_M and abs(cell.get_center().y - left.get_center().y) <= OUTLINE_TOLERANCE_M,
+			"Even bay %s/%s must sit on the join of cells %s and %s: centre %s, join x %.3f" % [bay.label, bay.row_name, bay.spans[0], bay.spans[1], cell.get_center(), join_x])
+		_assert(abs(cell.position.x - left.position.x) <= OUTLINE_TOLERANCE_M and abs(cell.end.x - right.end.x) <= OUTLINE_TOLERANCE_M,
+			"Even bay %s/%s must span cells %s and %s end to end" % [bay.label, bay.row_name, bay.spans[0], bay.spans[1]])
+	# Drawing the evens does not grow the 64.18 m block.
+	var union = _bounds(all_points)
+	_assert(abs(union.size.x - footprint_after_cells.size.x) <= OUTLINE_TOLERANCE_M and abs(union.size.y - footprint_after_cells.size.y) <= OUTLINE_TOLERANCE_M,
+		"Even bays must stay inside the 64.18 m x 10.652 m footprint, got %s vs %s" % [union.size, footprint_after_cells.size])
+	_assert(abs(footprint_after_cells.size.x - 64.18) <= OUTLINE_TOLERANCE_M, "BLOCK01 stays 64.18 m along the bay axis")
+
+	# Labels: cells 1, 3 ... 19 and evens 2, 4 ... 18, unpadded, from the payload.
+	_assert(built.odd_labels.size() == 40 and built.even_labels.size() == 36, "One label per cell (40) and per even bay (36), got %d and %d" % [built.odd_labels.size(), built.even_labels.size()])
+	_assert(_unique_sorted_labels(built.odd_labels) == [1, 3, 5, 7, 9, 11, 13, 15, 17, 19], "Cell labels must be 1, 3 ... 19, got %s" % [_unique_sorted_labels(built.odd_labels)])
+	_assert(_unique_sorted_labels(built.even_labels) == [2, 4, 6, 8, 10, 12, 14, 16, 18], "Even labels must be 2, 4 ... 18, got %s" % [_unique_sorted_labels(built.even_labels)])
+	for label in built.odd_labels + built.even_labels:
+		_assert(not str(label).begins_with("0"), "Labels stay unpadded, got %s" % label)
+
+	# The look: a lighter, dashed stroke for the evens; solid for the cells.
+	_assert(built.has_even_node, "Even bays must be drawn as their own mesh")
+	_assert(built.odd_vertices == 40 * 8, "Cell outlines stay solid: 8 vertices each (got %d)" % built.odd_vertices)
+	_assert(built.even_vertices > 36 * 8, "Even outlines are dashed: more than 8 vertices each (got %d for 36)" % built.even_vertices)
+	for outline in even:
+		_assert(outline.size() > 8 and outline.size() % 2 == 0, "Each even outline is a dashed line list, got %d vertices" % outline.size())
+	_assert(built.even_color != built.odd_color and built.even_color.get_luminance() > built.odd_color.get_luminance(),
+		"Even stroke %s must differ from, and be lighter than, the cell stroke %s" % [built.even_color, built.odd_color])
+	world.free()
+	print("D-115 BLOCK01: %d cells, %d even bays, footprint %s" % [odd.size(), even.size(), footprint_after_cells.size])
+
+
+## A block without even_bays (or without piles) must not crash the 3D yard and must
+## not invent geometry: only what the payload carries is drawn.
+func _test_yard_grid_without_even_bays_or_piles():
+	var block = _import_v1_block01()
+	if block.is_empty():
+		return
+	var world = TerminalWorld3D.new()
+	var ring: Array = block.asset.geometry.coordinates[0]
+	world.map_origin_latitude = float(ring[0][1])
+	world.map_origin_longitude = float(ring[0][0])
+	var cells_only: Dictionary = block.grid.duplicate(true)
+	cells_only.erase("even_bays")
+	var built = _yard_build(world, cells_only)
+	_assert(built.odd.size() == 40 and not built.has_even_node and built.even_labels.is_empty(), "A grid with piles and no even_bays draws the cells only")
+	var evens_only: Dictionary = block.grid.duplicate(true)
+	evens_only["piles"] = []
+	built = _yard_build(world, evens_only)
+	_assert(built.odd.is_empty() and built.even.size() == 36, "A grid with even_bays and no piles still draws its even bays")
+	var neither: Dictionary = block.grid.duplicate(true)
+	neither["piles"] = []
+	neither["even_bays"] = []
+	built = _yard_build(world, neither)
+	_assert(built.odd.is_empty() and built.even.is_empty() and not built.has_even_node, "A grid with neither piles nor even_bays draws nothing")
 	world.free()
 
 
