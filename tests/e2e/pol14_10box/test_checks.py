@@ -20,9 +20,20 @@ import expected as E  # noqa: E402
 BOXES = [f"QZXU{n:06d}{n % 10}" for n in range(100001, 100011)]  # synthetic numbers
 # Seed index n stows at VESSEL_STOW_SLOTS[n]: row 06 tiers 82..90, then row 04 tiers 82..90.
 STOWS = [f"03306{t}" for t in (82, 84, 86, 88, 90)] + [f"03304{t}" for t in (82, 84, 86, 88, 90)]
-METADATA = {"slot_fill": "compact", "slot_fill_order": [
-    {"bay_label": "7", "rows": [1, 2, 3, 4]}, {"bay_label": "5", "rows": [1, 2, 3, 4]},
-    {"bay_label": "9", "rows": [1, 2]}]}
+
+
+def slot_fill_metadata(slots=None):
+    """BLOCK01 slot-fill metadata built from expected.EXPECTED_YARD_SLOTS (one entry per bay run)."""
+    order = []
+    for slot in (E.EXPECTED_YARD_SLOTS if slots is None else slots):
+        bay, _, row = slot.partition(".")
+        if not order or order[-1]["bay_label"] != bay:
+            order.append({"bay_label": bay, "rows": []})
+        order[-1]["rows"].append(int(row))
+    return {"slot_fill": "compact", "slot_fill_order": order}
+
+
+METADATA = slot_fill_metadata()
 
 
 def _slot(label, reserved=True, occupied=False):
@@ -226,7 +237,8 @@ class DriverDryRun(unittest.TestCase):
         for name in ("seed", "plan", "post"):
             (fake / f"{name}.json").write_text(json.dumps(data[name]))
         (fake / "live" / "report.json").write_text(json.dumps(data["report"]))
-        (fake / "live" / "collect.json").write_text("POL14_JSON " + json.dumps(data["collect"]))
+        if not data.get("drop_collect"):
+            (fake / "live" / "collect.json").write_text("POL14_JSON " + json.dumps(data["collect"]))
         (fake / "live" / "rc").write_text(str(rc))
         proc = subprocess.run([sys.executable, str(HERE / "pol14_10box_e2e.py"), "--profile", "fast",
                                "--fake-dir", str(fake), "--report-dir", str(out)],
@@ -296,6 +308,69 @@ class DriverDryRun(unittest.TestCase):
                               env={"PATH": "/usr/bin:/bin"})
         self.assertEqual(proc.returncode, 2)
         self.assertIn("PROFILE=fast|realistic is required", proc.stderr)
+
+
+class ExpectedDataDrivesNames(unittest.TestCase):
+    """S-1: check names and the unit-test metadata come from expected.py."""
+
+    def names(self):
+        rows = C.seed_checks(seed_probe()) + C.plan_checks(plan_probe()) + C.result_checks(post_probe(), collect())
+        return {c.id: c.name for c in rows}
+
+    def test_names_use_the_expected_values(self):
+        names = self.names()
+        self.assertIn(E.vessel_slots_text(), names["S3"])
+        self.assertIn(E.yard_slots_text(), names["P4"])
+        self.assertIn(E.yard_slots_text(), names["B1"])
+
+    def test_changing_expected_py_changes_the_check_names(self):
+        before = self.names()
+        old_yard, old_m2 = E.EXPECTED_YARD_SLOTS, E.M2_DISCHARGE_ORDER
+        try:
+            E.EXPECTED_YARD_SLOTS = ("9.1", "9.2", "5.1", "5.2")
+            E.M2_DISCHARGE_ORDER = ("0330482", "0330682")
+            after = self.names()
+        finally:
+            E.EXPECTED_YARD_SLOTS, E.M2_DISCHARGE_ORDER = old_yard, old_m2
+        self.assertIn("9.1, 9.2, 5.1, 5.2", after["P4"])
+        self.assertIn("9.1, 9.2, 5.1, 5.2", after["B1"])
+        self.assertNotEqual(before["P4"], after["P4"])
+        self.assertNotEqual(before["B1"], after["B1"])
+        self.assertNotEqual(before["S3"], after["S3"])
+        self.assertEqual(self.names(), before)  # restored
+
+    def test_metadata_is_built_from_expected_slots(self):
+        self.assertEqual(tuple(C.expand_slot_fill(slot_fill_metadata(), 10)), E.EXPECTED_YARD_SLOTS)
+
+
+class A2NotEvaluated(unittest.TestCase):
+    """n-1: a missing or unreadable OES collect file is a warning, not a silent drop."""
+
+    def test_missing_collect_is_a_warning(self):
+        rows = C.result_checks(post_probe(), None)
+        a2 = [c for c in rows if c.id == "A2"]
+        self.assertEqual(len(a2), 1)
+        self.assertFalse(a2[0].ok)
+        self.assertTrue(a2[0].warn_only)
+        self.assertIn("A2 not evaluated", a2[0].detail)
+        self.assertEqual(C.verdict(rows), "PASS")
+
+    def test_driver_reports_missing_collect(self):
+        code, report, md = DriverDryRun.run_driver(self, lambda d: d.update(drop_collect=True))
+        self.assertEqual((code, report["verdict"]), (0, "PASS"), md)
+        self.assertEqual([w["id"] for w in report["warnings"]], ["A2"])
+        self.assertIn("A2 not evaluated", md)
+
+
+class UnexpectedError(unittest.TestCase):
+    """n-2: an unexpected exception writes an ERROR report and exits 2."""
+
+    def test_probe_without_keys_gives_error_report_exit_2(self):
+        code, report, md = DriverDryRun.run_driver(self, lambda d: d.update(seed={"ok": True}))
+        self.assertEqual(code, 2, md)
+        self.assertEqual(report["verdict"], "ERROR")
+        self.assertIn("unexpected error", report["setup_error"])
+        self.assertIn("**Verdict: ERROR**", md)
 
 
 if __name__ == "__main__":

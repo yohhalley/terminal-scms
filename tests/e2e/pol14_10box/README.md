@@ -7,8 +7,8 @@ no `__init__.py`, so that job's `unittest discover -s tests/e2e` does not collec
 and no workflow runs it.
 
 ```
-make pol14-e2e PROFILE=realistic     # ~15 min at TIME_SCALE=1 (the demo profile)
-make pol14-e2e PROFILE=fast          # ~6 min (test-only profile, D-039)
+make pol14-e2e PROFILE=realistic     # ~13 min at TIME_SCALE=1 (measured 741 s; the demo profile)
+make pol14-e2e PROFILE=fast          # ~5.5 min (measured 318 s; test-only profile, D-039)
 make pol14-e2e-selftest              # unit tests + driver dry run, no Docker, ~1 s
 ```
 
@@ -16,24 +16,26 @@ Same knobs as `make pol14-live`: `COMPOSE` (the testing server uses
 `COMPOSE="docker compose -f compose.yaml -f compose.staging.yaml"`), `SEED` (1),
 `TIME_SCALE` (1), `SITE` (`test-terminal`), plus `POL14E_REPORT_DIR`. The stack must
 be up (core services and the `simulator-runner` service). The run **wipes the demo
-data** (it runs `scenario-reset` twice), so pick a slot Yael is not using.
+data** (it runs `scenario-reset` twice), so pick a slot the product owner is not using.
 
 ## What it asserts
 
 | # | Assertion | Source in the DB | Expected (and where it is written down) |
 |---|---|---|---|
-| (a) | M2 discharge order | MiniTOS `Order` (MOVE_IN, V001): planned priority order (P3) and `completed_at` order (A1); OES dispatch `started_at` order as a **warn-only** cross-check (A2) | `0330690, 0330490, 0330688, 0330488, 0330686, 0330486, 0330684, 0330484, 0330682, 0330482` (seed spec §3 and §5a M2; Rabbid's M2) |
-| (b) | Yard fill order | MiniTOS `Position` of each box in discharge order (B1), each box in its planned `to_position` slot (B2); planned slots at In Operation (P4) | `7.1, 7.2, 7.3, 7.4, 5.1, 5.2, 5.3, 5.4, 9.1, 9.2`, tier 1 (seeded `BLOCK01` `LayoutAsset.metadata`, D-115 PR2 / #139; PROVISIONAL in the seed) |
+| (a) | M2 discharge order | MiniTOS `Order` (MOVE_IN, V001): planned priority order (P3) and `completed_at` order (A1); OES dispatch `started_at` order as a **warn-only** cross-check (A2) | the ten vessel slots of `expected.M2_DISCHARGE_ORDER` (seed spec §3 and §5a M2; the ops SME review's M2) |
+| (b) | Yard fill order | MiniTOS `Position` of each box in discharge order (B1), each box in its planned `to_position` slot (B2); planned slots at In Operation (P4) | the seeded fill order, tier 1 (seeded `BLOCK01` `LayoutAsset.metadata`, D-115 PR2 / #139; PROVISIONAL in the seed) |
 | (c) | Every box At Yard | MiniTOS `ContainerVisit.status = AtYard` (C1), off the CHE, in an occupied `BLOCK01` slot, unit in terminal (C2), all ten orders `complete` (C3) | D-012/D-013 end state; seed spec §5e |
 
 **Hard checks vs warning.** The hard checks for (a) are the plan priority order (P3)
 and the MiniTOS completion order (A1). A2 (OES dispatch order) is a cross-check only
-(Owl, 8 Dec 10:06): two trucks can dispatch out of step with completion. If A2 does not
+(agreed in review): two trucks can dispatch out of step with completion. If A2 does not
 hold, the row shows `WARN`, a "Warnings (do not change the verdict)" list appears in
 `report.md`, and `report.json` lists it under `warnings`. The verdict and exit code
 are unchanged. All other 18 checks are hard.
 
-The expected values live in `expected.py`, each with its source. The test does not
+The expected values live in `expected.py`, each with its source. The check names in
+`report.md` (S3, P4, B1) are built from it, and the README and the driver docstring
+do not repeat the orders, so changing either order is a one-file edit. The test does not
 invent an order: if the spec or the seed changes, change `expected.py` in the same PR.
 
 ## Steps
@@ -61,3 +63,8 @@ the verdict in `report.md` / `report.json` (`PASS`, `FAIL` or `ERROR`).
 | `checks.py` | The pass/fail rules (standard library only) |
 | `expected.py` | The expected M2 order and slot order, with sources |
 | `test_checks.py` | Unit tests and a driver dry run on synthetic data (`--fake-dir`) |
+
+## Seed and repeat runs
+
+Only `SEED=1` is validated. Repeat runs of each profile (realistic and fast) are done
+separately on the testing server, by the Tech Lead, not by QA.

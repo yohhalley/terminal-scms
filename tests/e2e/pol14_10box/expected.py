@@ -10,7 +10,7 @@ BLOCK = "BLOCK01"
 
 # (a) M2 discharge order, as vessel slots (ISO 9711 BBBRRTT, bay 033, rows 06 and 04,
 # deck tiers 82-90). Source: vault "Design/POL-14 10-box seed.md" section 3 and the M2
-# test in section 5a (Rabbid's review M2, SME-POL-14d-seed-stowage-yard-2026-12-07);
+# test in section 5a (the ops SME review M2, SME-POL-14d-seed-stowage-yard-2026-12-07);
 # it is what discharge_planning.vessel_slot_discharge_key gives for the seeded stowage
 # (deck before hold, top tier first, then the row nearest the quay, bay as tie-break).
 M2_DISCHARGE_ORDER = (
@@ -34,3 +34,20 @@ AT_YARD = "AtYard"
 PREADVISED = "Preadvised"
 VISIT_ARRIVED = "Arrived"
 VISIT_IN_OPERATION = "InOperation"
+
+
+def yard_slots_text(slots=None):
+    """The expected yard slots as one comma-separated list, e.g. '7.1, 7.2, ..., 9.2'."""
+    return ", ".join(EXPECTED_YARD_SLOTS if slots is None else slots)
+
+
+def vessel_slots_text(slots=None):
+    """The M2 vessel slots (BBBRRTT) as 'bay 033, rows 06/04, tiers 82-90'."""
+    slots = M2_DISCHARGE_ORDER if slots is None else tuple(slots)
+    bays, rows, tiers = [], [], []
+    for slot in slots:
+        for value, bucket in ((slot[0:3], bays), (slot[3:5], rows), (slot[5:7], tiers)):
+            if value not in bucket:
+                bucket.append(value)
+    return (f"bay {'/'.join(bays)}, rows {'/'.join(rows)}, "
+            f"tiers {min(tiers)}-{max(tiers)}")

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """POL-14 (e): opt-in 10-box end-to-end test on a live compose stack (not a PR gate).
 
-    make pol14-e2e PROFILE=realistic        # ~15 min at TIME_SCALE=1
-    make pol14-e2e PROFILE=fast             # ~7 min
+    make pol14-e2e PROFILE=realistic        # ~13 min at TIME_SCALE=1 (measured 741 s)
+    make pol14-e2e PROFILE=fast             # ~5.5 min (measured 318 s)
 
-Asserts, from the MiniTOS DB (minitos_probe.py, read-only):
+Asserts, from the MiniTOS DB (minitos_probe.py, read-only). The expected values are
+in expected.py, with their sources; this file does not repeat them:
   (a) the ten boxes are discharged in the M2 order (expected.M2_DISCHARGE_ORDER);
-  (b) the BLOCK01 slots fill in the seeded order 7.1-7.4, 5.1-5.4, 9.1, 9.2 (tier 1);
+  (b) the BLOCK01 slots fill in the seeded order (expected.EXPECTED_YARD_SLOTS, tier 1);
   (c) every box ends At Yard.
 
 Steps (each starts from the known seeded state, and checks it):
@@ -233,6 +234,16 @@ def main(argv=None):
         return driver.main()
     except SystemExit as stop:
         return stop.code if isinstance(stop.code, int) else 2
+    except Exception as error:  # noqa: BLE001  (n-2: never exit 1 without a report)
+        import traceback
+        detail = f"{type(error).__name__}: {error}"
+        try:
+            driver.log("pol14-e2e: unexpected error, see report: " + detail)
+            (driver.report_dir / "traceback.txt").write_text(traceback.format_exc())
+            return driver.write_report(setup_error=f"unexpected error: {detail}")
+        except Exception:  # the report itself failed
+            print(f"pol14-e2e: unexpected error: {detail}", file=sys.stderr)
+            return 2
 
 
 if __name__ == "__main__":

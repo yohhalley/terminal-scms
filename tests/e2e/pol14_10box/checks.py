@@ -81,7 +81,7 @@ def seed_checks(probe):
         f"{len(cvs)} container visits, statuses {statuses}, placed/in terminal {placed}"))
     stows = [c["stow"] for c in cvs]
     out.append(_check(
-        phase, "S3", "vessel slots are the ten of the seed spec (bay 033, rows 06/04, tiers 82-90)",
+        phase, "S3", f"vessel slots are the ten of the seed spec ({E.vessel_slots_text()})",
         sorted(stows) == sorted(E.M2_DISCHARGE_ORDER) and len(set(stows)) == len(stows),
         f"stows {sorted(s or '?' for s in stows)}"))
     out.append(_check(phase, "S4", "no discharge orders at reset (TCL-010b)",
@@ -126,7 +126,7 @@ def plan_checks(probe):
     reserved = all((o["to"] or {}).get("reserved") for o in orders)
     grids = sorted({(o["to"] or {}).get("grid") for o in orders}, key=str)
     out.append(_check(
-        phase, "P4", "(b) planned yard slots in discharge order = 7.1-7.4, 5.1-5.4, 9.1, 9.2 (tier 1, reserved)",
+        phase, "P4", f"(b) planned yard slots in discharge order = {E.yard_slots_text()} (tier {E.EXPECTED_TIER}, reserved)",
         tuple(slots) == E.EXPECTED_YARD_SLOTS and tiers == [E.EXPECTED_TIER]
         and reserved and grids == [E.BLOCK],
         f"slots {slots}; tiers {tiers}; grids {grids}; all reserved {reserved}"))
@@ -173,7 +173,12 @@ def result_checks(probe, collect=None):
         phase, "A1", "(a) discharge order in the MiniTOS DB (orders by completed_at) = M2",
         len(sequence) == E.CONTAINERS and tuple(done_stows) == E.M2_DISCHARGE_ORDER,
         f"{len(sequence)} completed; by completed_at {done_stows}"))
-    if collect is not None:
+    if collect is None:
+        out.append(_check(
+            phase, "A2", "(a) cross-check only, WARN if not met: OES dispatch order (started_at) = M2",
+            False, "A2 not evaluated: no OES collect data (live/collect.json missing or unreadable)",
+            warn_only=True))
+    else:
         by_tos = {o["id"]: o for o in orders}
         oes = [o for o in collect.get("orders", []) if o.get("started_at")]
         oes.sort(key=lambda o: (o["started_at"], o.get("tos_order_id") or 0))
@@ -187,7 +192,7 @@ def result_checks(probe, collect=None):
     tiers = sorted({((cv_by_id.get(o["container_visit_id"]) or {}).get("position") or {}).get("tier")
                     for o in sequence}, key=str)
     out.append(_check(
-        phase, "B1", "(b) yard slots filled in discharge order = 7.1-7.4, 5.1-5.4, 9.1, 9.2 (tier 1), from the DB",
+        phase, "B1", f"(b) yard slots filled in discharge order = {E.yard_slots_text()} (tier {E.EXPECTED_TIER}), from the DB",
         tuple(landed) == E.EXPECTED_YARD_SLOTS and tiers == [E.EXPECTED_TIER],
         f"landed in completion order {landed}; tiers {tiers}"))
     mismatched = [o["box"] for o in orders
