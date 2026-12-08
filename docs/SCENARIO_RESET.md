@@ -319,7 +319,7 @@ its old slot codes. The OES event fixture is regenerated in the same change.
   ```json
   {"slot_fill": "compact",
    "slot_fill_order": [{"bay_label": "7", "rows": [1, 2, 3, 4]},
-                       {"bay_label": "5"},
+                       {"bay_label": "5", "rows": [1, 2, 3, 4]},
                        {"bay_label": "9", "rows": [1, 2]}]}
   ```
 
@@ -341,8 +341,9 @@ its old slot codes. The OES event fixture is regenerated in the same change.
   `slot_fill` key (`{}`, or a partial value such as `{"editor_generator": ...}`)
   drops the switch and the block goes back to the seeded random draw. A PUT or
   PATCH that omits `metadata` leaves it as it was, and the editor keeps the switch
-  because it sends the existing metadata back (a database that is not reset keeps
-  whatever metadata it has).
+  because it sends the existing metadata back. The dropped switch stays off
+  until the next scenario reset (`make scenario-reset`), which writes the seed's
+  metadata again (a database that is not reset keeps whatever metadata it has).
 * **The demo seed's value is provisional.** `import_v1.SLOT_FILL_METADATA` sets
   bay 7 (rows 1-4), then bay 5 (rows 1-4), then bay 9 (rows 1-2). It is only
   seed data: it is not derived from, and the planner does not assume, any
