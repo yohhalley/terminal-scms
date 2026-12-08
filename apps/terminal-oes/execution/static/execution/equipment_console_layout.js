@@ -924,6 +924,9 @@
     // Text boxes, estimated from the font size (the fake canvas in tests has no measureText).
     const BLOCK_NAME_FONT_PX = 12;
     const BAY_LABEL_FONT_PX = 9;
+    // Spare ends shorter than this are floating-point noise, not a place for the block name.
+    const MIN_SPARE_END_PX = 2;
+    const NAME_INSIDE_PAD_PX = 2;
     const nameHalfWidth = (name) => String(name).length * BLOCK_NAME_FONT_PX * 0.34 + 3;
     const bayHalfWidth = (text) => String(text).length * BAY_LABEL_FONT_PX * 0.3 + 2;
 
@@ -977,21 +980,27 @@
         if (!axes) return result(base.x, base.y);
         const blocked = (box) => obstacles.some((other) => boxesOverlap(box, other));
         const candidates = [base];
+        let ends = [];
+        let oLoAll = 0;
+        let oHiAll = 0;
         const outline = (block.outline || []).map(project);
         const cells = block.cells.concat(block.evenCells).flatMap((cell) => cell.corners).map(project);
         if (outline.length && cells.length) {
             const span = (points, axis) => [Math.min(...points.map((p) => dot(p, axis))), Math.max(...points.map((p) => dot(p, axis)))];
             const [oLo, oHi] = span(outline, axes.bay);
+            oLoAll = oLo;
+            oHiAll = oHi;
             const [cLo, cHi] = span(cells, axes.bay);
             const [rLo, rHi] = span(outline, axes.row);
             const rowMid = (rLo + rHi) / 2;
             const need = boxReach(hw, hh, axes.bay);
-            const ends = [[oHi - cHi, 1, cHi], [cLo - oLo, -1, cLo]].sort((a, b) => b[0] - a[0]);
+            ends = [[oHi - cHi, 1, cHi], [cLo - oLo, -1, cLo]].sort((a, b) => b[0] - a[0]);
             ends.forEach(([spare, sign, edge]) => {
-                if (spare <= 0) return;
-                // Centred in the spare end; if the name is longer than the spare, pushed out until
-                // its inner edge is at the cells' end.
-                const along = edge + sign * Math.max(spare / 2, need + 2);
+                // A spare end counts only from MIN_SPARE_END_PX (a floating-point sliver is not a spare
+                // end), and only when the whole name fits in it along the bay axis, so the name stays
+                // inside the outline. Otherwise the next candidate is tried.
+                if (spare < MIN_SPARE_END_PX || spare < 2 * need + 2 * NAME_INSIDE_PAD_PX) return;
+                const along = edge + sign * spare / 2;
                 const shift = along - dot(base, axes.bay);
                 const rowShift = rowMid - dot(base, axes.row);
                 candidates.push({
@@ -1007,7 +1016,18 @@
             const laneOuter = Math.max(...lane.map((item) => sign * dot(item, axes.row) + boxReach(bayHalfWidth(item.text), BAY_LABEL_FONT_PX / 2 + 1, axes.row)));
             const target = sign * (laneOuter + boxReach(hw, hh, axes.row) + 3);
             const shift = target - dot(base, axes.row);
-            candidates.push({ x: base.x + axes.row.x * shift, y: base.y + axes.row.y * shift });
+            const outside = { x: base.x + axes.row.x * shift, y: base.y + axes.row.y * shift };
+            candidates.push(outside);
+            // The same lane, slid along the bays toward the spare end of the outline: lined up with the
+            // outline's outer end, so the name does not stick out past it, for when a CHE stands on the
+            // labelAt-aligned spot.
+            ends.forEach(([spare, sign2]) => {
+                if (spare < MIN_SPARE_END_PX) return;
+                const outer = sign2 > 0 ? oHiAll : oLoAll;
+                const along = outer - sign2 * (boxReach(hw, hh, axes.bay) + NAME_INSIDE_PAD_PX);
+                const bayShift = along - dot(outside, axes.bay);
+                candidates.push({ x: outside.x + axes.bay.x * bayShift, y: outside.y + axes.bay.y * bayShift });
+            });
         });
         for (const candidate of candidates) {
             if (!blocked(boxAround(candidate.x, candidate.y, hw, hh))) return result(candidate.x, candidate.y);
@@ -1039,8 +1059,19 @@
         return plan.odd.concat(plan.even).map((item) => boxAround(item.x, item.y, bayHalfWidth(item.text), BAY_LABEL_FONT_PX / 2 + 1));
     }
 
-    function blockObstacles(block, project, cheBoxes) {
-        return bayLabelBoxes(bayLabelPlan(block, project)).concat(cheBoxes || [], cellBoxes(block, project));
+    // The transfer-lane labels (BLOCK01-TL ...), placed as drawLayoutLabels places them: the lane's
+    // midpoint, 11 px down the screen.
+    function laneLabelBoxes(layout, project) {
+        return ((layout && layout.transferLanes) || []).map((lane) => {
+            const at = midpoint(lane.points);
+            if (!at || !lane.code) return null;
+            const { x, y } = project(at);
+            return boxAround(x, y + 11, String(lane.code).length * 10 * 0.32 + 2, 6);
+        }).filter(Boolean);
+    }
+
+    function blockObstacles(block, project, cheBoxes, layout) {
+        return bayLabelBoxes(bayLabelPlan(block, project)).concat(cheBoxes || [], cellBoxes(block, project), laneLabelBoxes(layout, project));
     }
 
     // Bay numbers are drawn after the CHEs, so a machine parked on the block (the RTG sits on bay 1
@@ -1064,7 +1095,7 @@
             label(ctx, area.code, x, y, { colour: COLOURS.muted, font: "10px system-ui, sans-serif" });
         });
         layout.blocks.forEach((block) => {
-            const placed = blockNamePlacement(block, project, blockObstacles(block, project, cheBoxes));
+            const placed = blockNamePlacement(block, project, blockObstacles(block, project, cheBoxes, layout));
             if (!placed) return;
             label(ctx, block.name || block.code, placed.x, placed.y, { font: "700 12px system-ui, sans-serif", colour: COLOURS.block });
         });
@@ -1596,6 +1627,7 @@
         blockNamePlacement,
         blockObstacles,
         cheScreenBoxes,
+        laneLabelBoxes,
         viewPadding,
         viewProjection,
         slicePolyline,
