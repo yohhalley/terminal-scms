@@ -336,9 +336,13 @@ its old slot codes. The OES event fixture is regenerated in the same change.
   direction is code: lowest label first, rows ascending. If the label direction
   changes (`bay_order` / `initial_bay`), or a different direction is wanted, the
   order must list every slot it needs, because the fallback will not follow it.
-  The block asset's `metadata` is writable through the layout-asset API: a PUT or
-  PATCH that sends `metadata: {}` drops the switch and the block goes back to the
-  seeded random draw (a database that is not reset keeps whatever metadata it has).
+  The block asset's `metadata` is writable through the layout-asset API, and a PUT
+  or PATCH replaces it as a whole: any `metadata` value that does not contain the
+  `slot_fill` key (`{}`, or a partial value such as `{"editor_generator": ...}`)
+  drops the switch and the block goes back to the seeded random draw. A PUT or
+  PATCH that omits `metadata` leaves it as it was, and the editor keeps the switch
+  because it sends the existing metadata back (a database that is not reset keeps
+  whatever metadata it has).
 * **The demo seed's value is provisional.** `import_v1.SLOT_FILL_METADATA` sets
   bay 7 (rows 1-4), then bay 5 (rows 1-4), then bay 9 (rows 1-2). It is only
   seed data: it is not derived from, and the planner does not assume, any
