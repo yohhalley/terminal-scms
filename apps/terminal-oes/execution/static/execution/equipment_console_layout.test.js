@@ -270,25 +270,84 @@ test("bay labels sit outside the block: odd past the first row, even past the la
     assert.equal(plan.even.length, 9);
 });
 
-test("a bay number never lands on the block's own name", () => {
-    const avoid = { x0: 90, x1: 150, y0: 42, y1: 58 };
-    assert.equal(map.bayLabelClearOf(avoid, { text: "10", x: 120, y: 50 }), false, "on the name");
-    assert.equal(map.bayLabelClearOf(avoid, { text: "10", x: 152, y: 50 }), false, "its edge overlaps");
-    assert.equal(map.bayLabelClearOf(avoid, { text: "10", x: 170, y: 50 }), true, "beside it");
-    assert.equal(map.bayLabelClearOf(avoid, { text: "10", x: 120, y: 70 }), true, "below it");
-    assert.equal(map.bayLabelClearOf(null, { text: "10", x: 120, y: 50 }), true, "no name, nothing to avoid");
-    // And in a real drawing: no bay number is drawn inside the block name's box.
+// Boxes as drawn: text width from the measured system-ui glyphs (about 0.57 em per digit, 0.63 em
+// per capital), height from the font size.
+const BAY_NUMBERS = new Set(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19"]);
+const textBox = (text, x, y, px, em) => {
+    const hw = String(text).length * px * em / 2 + 1;
+    const hh = px / 2 + 1;
+    return { x0: x - hw, x1: x + hw, y0: y - hh, y1: y + hh };
+};
+const overlap = (a, b) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+// The drawn icon of a CHE, from its hit point (r = 0.6 x size): RTG/QC span about 0.67 size ahead
+// (arrow) and 0.45 behind, about 0.31 size to each side; TTs are smaller.
+function iconBox(point) {
+    const size = point.r / 0.6;
+    const ahead = size * 0.67;
+    const behind = size * 0.5;
+    const side = size * (point.kind === "tt" ? 0.3 : 0.36);
+    return { x0: point.x - Math.max(ahead, side), x1: point.x + Math.max(ahead, side), y0: point.y - Math.max(ahead, side), y1: point.y + Math.max(behind, side) };
+}
+function drawnTexts(ctx) {
+    return ctx.calls.filter((call) => call[0] === "fillText").map((call, index) => ({ text: call[1][0], x: call[1][1], y: call[1][2], index: ctx.calls.indexOf(call) }));
+}
+
+for (const [width, height, overlay] of [[590, 708, false], [910, 809, false], [590, 708, true], [910, 809, true]]) {
+    const view = `${width}x${height} ${overlay ? "Street (rotated)" : "Map off"}`;
+    test(`the block name keeps off every bay number, at the default fit and rotated (${view})`, () => {
+        const ctx = new FakeContext();
+        const layout = map.extractLayout(SNAPSHOT);
+        map.drawScene(ctx, { width, height, layout, ches: CHES, basemap: overlay });
+        const texts = drawnTexts(ctx);
+        const name = texts.find((item) => item.text === "BLOCK01");
+        assert.ok(name, "block name drawn");
+        const nameBox = textBox(name.text, name.x, name.y, 12, 0.64);
+        const yard = texts.filter((item) => BAY_NUMBERS.has(item.text));
+        assert.ok(yard.length >= 6, "bay numbers are drawn");
+        yard.forEach((item) => {
+            assert.equal(overlap(nameBox, textBox(item.text, item.x, item.y, 9, 0.58)), false, `bay ${item.text} is clear of the block name`);
+        });
+    });
+
+    test(`bay numbers are drawn after the CHE icons, so a machine on the block cannot cover one (${view})`, () => {
+        const ctx = new FakeContext();
+        const layout = map.extractLayout(SNAPSHOT);
+        const { points } = map.drawScene(ctx, { width, height, layout, ches: CHES, basemap: overlay });
+        const texts = drawnTexts(ctx);
+        const lastChe = ctx.calls.map((call) => call[0]).lastIndexOf("rotate");
+        const yard = texts.filter((item) => BAY_NUMBERS.has(item.text) && item.index > lastChe);
+        assert.ok(yard.length >= 6, "the bay numbers come after the CHEs");
+        // Odd label 1 and the even labels on the RTG's side are among them.
+        assert.ok(yard.some((item) => item.text === "1"));
+        assert.ok(points.length === 4);
+    });
+}
+
+test("at the default fit the block name moves into the spare end of the outline, past the cells", () => {
     const ctx = new FakeContext();
     const layout = map.extractLayout(SNAPSHOT);
-    const { projection } = map.drawScene(ctx, { width: 900, height: 600, layout, ches: CHES, selectedId: 1 });
-    const at = projection.project(layout.blocks[0].labelAt);
-    const half = "BLOCK01".length * 4 + 3;
-    const bay = new Set(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19"]);
-    ctx.calls.filter((call) => call[0] === "fillText" && bay.has(call[1][0])).forEach((call) => {
-        const [, x, y] = call[1];
-        const hits = x > at.x - half && x < at.x + half && Math.abs(y - at.y) < 8;
-        assert.equal(hits, false, `bay number ${call[1][0]} stays off the block name`);
-    });
+    const block = layout.blocks[0];
+    const { projection } = map.drawScene(ctx, { width: 590, height: 708, layout, ches: CHES });
+    const project = (point) => projection.project(point);
+    const base = projection.project(block.labelAt);
+    const placed = map.blockNamePlacement(block, project, map.blockObstacles(block, project, map.cheScreenBoxes(CHES, projection)));
+    assert.ok(placed.x > base.x + 30, "moved along the bays, into the empty eastern end");
+    assert.ok(Math.abs(placed.y - base.y) < 1, "same row-axis position");
+    const cellRight = Math.max(...block.cells.flatMap((cell) => cell.corners).map((c) => project(c).x));
+    assert.ok(placed.box.x0 >= cellRight - 1, "clear of the cells");
+});
+
+test("without labelled bays the block name stays where the payload puts it", () => {
+    const layout = map.extractLayout(SNAPSHOT);
+    const block = layout.blocks[0];
+    const plain = { ...block, cells: block.cells.map((cell) => ({ ...cell, label: "" })), evenCells: [] };
+    const ctx = new FakeContext();
+    const { projection } = map.drawScene(ctx, { width: 590, height: 708, layout, ches: CHES });
+    const project = (point) => projection.project(point);
+    const placed = map.blockNamePlacement(plain, project, []);
+    const base = project(block.labelAt);
+    assert.equal(placed.x, base.x);
+    assert.equal(placed.y, base.y);
 });
 
 test("a crowded block thins its labels instead of smearing them; a rotated view keeps them outside", () => {
