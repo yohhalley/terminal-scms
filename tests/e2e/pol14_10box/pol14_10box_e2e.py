@@ -23,7 +23,8 @@ Steps (each starts from the known seeded state, and checks it):
 Writes report.md / report.json to POL14E_REPORT_DIR (default
 pol14-report/e2e-<profile>-<UTC stamp>/; the harness report is in live/ below it).
 Exit 0 = PASS, 1 = FAIL, 2 = could not run (bad arguments, stack down, a reset or
-step command failed). Never reads .env or prints secrets. Never edits the seed.
+step command failed). Through make, any non-zero exit is make's exit 2:
+read the verdict in report.json. Never reads .env or prints secrets. Never edits the seed.
 
 --fake-dir DIR runs the same flow without a stack: probe answers come from
 DIR/{seed,plan,post}.json, the harness result from DIR/live/{report,collect}.json

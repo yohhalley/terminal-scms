@@ -41,6 +41,10 @@ invent an order: if the spec or the seed changes, change `expected.py` in the sa
 Phase S/P failures do not stop the run, so one report shows everything. A failed
 reset or step command stops it with exit 2 (the state is unknown).
 
+Exit codes of the driver: 0 PASS, 1 FAIL, 2 could not run. Through `make`, any
+non-zero exit shows as make's own exit 2 (`make: *** [pol14-e2e] Error 1`), so read
+the verdict in `report.md` / `report.json` (`PASS`, `FAIL` or `ERROR`).
+
 ## Files
 
 | File | What |
