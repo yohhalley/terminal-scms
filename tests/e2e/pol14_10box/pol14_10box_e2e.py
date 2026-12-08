@@ -176,19 +176,24 @@ class Driver:
                 "expected": {"m2_discharge_order": list(E.M2_DISCHARGE_ORDER),
                              "yard_slots": list(E.EXPECTED_YARD_SLOTS)},
                 "phase_wall_s": self.timings, "live_metrics": live_metrics,
+                "warnings": [{"id": c.id, "name": c.name, "detail": c.detail} for c in C.warnings(self.checks)],
                 "checks": [c.row() for c in self.checks]}
         (self.report_dir / "report.json").write_text(json.dumps(data, indent=1, sort_keys=True))
         lines = [f"# POL-14 (e) 10-box end-to-end ({self.args.profile})", "", f"**Verdict: {verdict}**", ""]
         if setup_error:
             lines += [f"Could not run: {setup_error}", ""]
+        warned = C.warnings(self.checks)
+        if warned:
+            lines += ["Warnings (do not change the verdict):", ""]
+            lines += [f"- {c.id} {c.name}: {c.detail}" for c in warned] + [""]
         lines += ["| Phase | Check | Result | Detail |", "|---|---|---|---|"]
         for c in self.checks:
             detail = c.detail.replace("|", "\\|")
-            lines.append(f"| {c.phase} | {c.id} {c.name} | {'PASS' if c.ok else 'FAIL'} | {detail} |")
+            lines.append(f"| {c.phase} | {c.id} {c.name} | {C.status(c)} | {detail} |")
         lines += ["", f"Phase wall time (s): {self.timings}", ""]
         (self.report_dir / "report.md").write_text("\n".join(lines))
         print("\n".join(lines))
-        self.log(f"Report: {self.report_dir / 'report.md'} (verdict {verdict})")
+        self.log(f"Report: {self.report_dir / 'report.md'} (verdict {verdict}, warnings {len(warned)})")
         return {"PASS": 0, "FAIL": 1}.get(verdict, 2)
 
 

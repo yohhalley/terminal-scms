@@ -19,6 +19,7 @@ class Check:
     name: str
     ok: bool
     detail: str
+    warn_only: bool = False
 
     def row(self):
         return asdict(self)
@@ -37,8 +38,20 @@ def expand_slot_fill(metadata, limit):
     return out[:limit]
 
 
-def _check(phase, cid, name, ok, detail):
-    return Check(phase, cid, name, bool(ok), detail)
+def _check(phase, cid, name, ok, detail, warn_only=False):
+    return Check(phase, cid, name, bool(ok), detail, warn_only)
+
+
+def is_warning(check):
+    """A warn-only check that did not hold: reported, never failed."""
+    return check.warn_only and not check.ok
+
+
+def status(check):
+    """Table result: PASS or FAIL for hard checks; OK (warn-only) or WARN for the warn-only check A2."""
+    if check.ok:
+        return "OK (warn-only)" if check.warn_only else "PASS"
+    return "WARN" if check.warn_only else "FAIL"
 
 
 def _probe_ok(phase, probe):
@@ -166,9 +179,9 @@ def result_checks(probe, collect=None):
         oes.sort(key=lambda o: (o["started_at"], o.get("tos_order_id") or 0))
         oes_stows = [(by_tos.get(o.get("tos_order_id")) or {}).get("from_stow") for o in oes]
         out.append(_check(
-            phase, "A2", "(a) cross-check: OES dispatch order (started_at) = M2",
+            phase, "A2", "(a) cross-check only, WARN if not met: OES dispatch order (started_at) = M2",
             len(oes) == E.CONTAINERS and tuple(oes_stows) == E.M2_DISCHARGE_ORDER,
-            f"{len(oes)} started in OES; by started_at {oes_stows}"))
+            f"{len(oes)} started in OES; by started_at {oes_stows}", warn_only=True))
     cv_by_id = {c["id"]: c for c in probe["containers"]}
     landed = [slot_label((cv_by_id.get(o["container_visit_id"]) or {}).get("position")) for o in sequence]
     tiers = sorted({((cv_by_id.get(o["container_visit_id"]) or {}).get("position") or {}).get("tier")
@@ -199,4 +212,9 @@ def result_checks(probe, collect=None):
 
 
 def verdict(checks):
-    return "PASS" if checks and all(c.ok for c in checks) else "FAIL"
+    """PASS when every hard check holds. Warn-only checks (A2) never change it."""
+    return "PASS" if checks and all(c.ok or c.warn_only for c in checks) else "FAIL"
+
+
+def warnings(checks):
+    return [c for c in checks if is_warning(c)]

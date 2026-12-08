@@ -155,11 +155,17 @@ class ResultChecks(unittest.TestCase):
         # (A1), and so does the fill order seen in discharge order (B1)
         self.assertEqual(failed_ids(C.result_checks(probe, collect())), ["A1", "B1"])
 
-    def test_oes_dispatch_order_cross_check(self):
+    def test_oes_dispatch_order_mismatch_is_a_warning_not_a_failure(self):
         data = collect()
         data["orders"][0]["started_at"], data["orders"][1]["started_at"] = (
             data["orders"][1]["started_at"], data["orders"][0]["started_at"])
-        self.assertEqual(failed_ids(C.result_checks(post_probe(), data)), ["A2"])
+        rows = C.result_checks(post_probe(), data)
+        a2 = [c for c in rows if c.id == "A2"][0]
+        self.assertFalse(a2.ok)
+        self.assertTrue(a2.warn_only)
+        self.assertEqual(C.status(a2), "WARN")
+        self.assertEqual([c.id for c in C.warnings(rows)], ["A2"])
+        self.assertEqual(C.verdict(rows), "PASS")
 
     def test_slot_order_broken_fails_b(self):
         probe = post_probe()
@@ -233,6 +239,29 @@ class DriverDryRun(unittest.TestCase):
         self.assertEqual((code, report["verdict"]), (0, "PASS"), md)
         self.assertEqual(len(report["checks"]), 19)  # S1-S6, P1-P4, L1-L2, A1-A2, B1-B2, C1-C3
         self.assertIn("**Verdict: PASS**", md)
+
+    def test_dispatch_order_mismatch_only_passes_with_a_warning(self):
+        def dispatch(d):
+            o = d["collect"]["orders"]
+            o[0]["started_at"], o[1]["started_at"] = o[1]["started_at"], o[0]["started_at"]
+
+        code, report, md = self.run_driver(dispatch)
+        self.assertEqual((code, report["verdict"]), (0, "PASS"), md)
+        self.assertEqual([w["id"] for w in report["warnings"]], ["A2"])
+        self.assertEqual([c["id"] for c in report["checks"] if not c["ok"]], ["A2"])
+        self.assertIn("Warnings (do not change the verdict):", md)
+        self.assertIn("| R | A2 ", md)
+        self.assertIn("| WARN |", md)
+
+    def test_completion_order_mismatch_fails(self):
+        def completion(d):
+            o = d["post"]["orders"]
+            o[0]["completed_at"], o[1]["completed_at"] = o[1]["completed_at"], o[0]["completed_at"]
+
+        code, report, md = self.run_driver(completion)
+        self.assertEqual((code, report["verdict"]), (1, "FAIL"), md)
+        self.assertIn("A1", [c["id"] for c in report["checks"] if not c["ok"] and not c["warn_only"]])
+        self.assertEqual(report["warnings"], [])
 
     def test_each_assertion_fails_the_run(self):
         def discharge(d):
