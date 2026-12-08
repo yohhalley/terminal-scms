@@ -1,0 +1,273 @@
+"""POL-14 (e) unit tests: the check rules and a dry run of the driver on SYNTHETIC data.
+
+No Docker, no database. Run with ``make pol14-e2e-selftest``. This folder has no
+__init__.py on purpose, so ``unittest discover -s tests/e2e`` (the s1-slice job in
+e2e.yml) does not collect these tests: the required PR gate is unchanged.
+"""
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import checks as C  # noqa: E402
+import expected as E  # noqa: E402
+
+BOXES = [f"QZXU{n:06d}{n % 10}" for n in range(100001, 100011)]  # synthetic numbers
+# Seed index n stows at VESSEL_STOW_SLOTS[n]: row 06 tiers 82..90, then row 04 tiers 82..90.
+STOWS = [f"03306{t}" for t in (82, 84, 86, 88, 90)] + [f"03304{t}" for t in (82, 84, 86, 88, 90)]
+METADATA = {"slot_fill": "compact", "slot_fill_order": [
+    {"bay_label": "7", "rows": [1, 2, 3, 4]}, {"bay_label": "5", "rows": [1, 2, 3, 4]},
+    {"bay_label": "9", "rows": [1, 2]}]}
+
+
+def _slot(label, reserved=True, occupied=False):
+    bay, row = label.split(".")
+    return {"grid": "BLOCK01", "bay": bay, "row": row, "tier": 1, "reserved": reserved, "occupied": occupied}
+
+
+def seed_probe():
+    return {"ok": True, "probe": "seed", "visit": {"name": "V001", "status": "Arrived"},
+            "containers": [{"id": i + 1, "box": BOXES[i], "category": "I", "status": "Preadvised",
+                            "current_che": None, "in_terminal": False, "stow": STOWS[i], "position": None}
+                           for i in range(10)],
+            "orders": [], "block": {"name": "BLOCK01", "metadata": METADATA, "positions": 120,
+                                    "reserved": 0, "occupied": 0}}
+
+
+def _cv_for_stow(stow):
+    return STOWS.index(stow) + 1
+
+
+def plan_probe():
+    probe = seed_probe()
+    probe["probe"] = "plan"
+    probe["visit"]["status"] = "InOperation"
+    probe["orders"] = [{"id": k + 1, "priority": 10 + k, "status": "planned",
+                        "container_visit_id": _cv_for_stow(stow), "box": BOXES[_cv_for_stow(stow) - 1],
+                        "from_stow": stow, "to": _slot(E.EXPECTED_YARD_SLOTS[k]),
+                        "released_at": None, "completed_at": None}
+                       for k, stow in enumerate(E.M2_DISCHARGE_ORDER)]
+    probe["block"]["reserved"] = 10
+    return probe
+
+
+def post_probe():
+    probe = plan_probe()
+    probe["probe"] = "post"
+    for k, order in enumerate(probe["orders"]):
+        order["status"] = "complete"
+        order["released_at"] = "2026-12-08T08:00:00+00:00"
+        order["completed_at"] = f"2026-10-25T00:{2 + k:02d}:06+00:00"
+        order["to"]["occupied"] = True
+        cv = probe["containers"][order["container_visit_id"] - 1]
+        cv.update(status="AtYard", in_terminal=True, position=_slot(E.EXPECTED_YARD_SLOTS[k], occupied=True))
+    probe["block"]["occupied"] = 10
+    return probe
+
+
+def collect():
+    return {"ok": True, "orders": [
+        {"tos_order_id": k + 1, "order_id": k + 1, "status": "complete",
+         "started_at": f"2026-12-08T08:{10 + k:02d}:00+00:00"} for k in range(10)]}
+
+
+def live_report(verdict="PASS"):
+    return {"verdict": verdict, "checks": [{"name": "1 orders complete", "ok": verdict == "PASS", "info_only": False}],
+            "metrics": {"wall_s": 1.0}}
+
+
+def failed_ids(rows):
+    return sorted(c.id for c in rows if not c.ok)
+
+
+class SeedAndPlanChecks(unittest.TestCase):
+    def test_clean_seed_and_plan_pass(self):
+        self.assertEqual(failed_ids(C.seed_checks(seed_probe()) + C.plan_checks(plan_probe())), [])
+
+    def test_seed_with_orders_or_reserved_slots_fails(self):
+        probe = seed_probe()
+        probe["orders"] = plan_probe()["orders"][:1]
+        probe["block"]["reserved"] = 1
+        self.assertEqual(failed_ids(C.seed_checks(probe)), ["S4", "S5"])
+
+    def test_seed_visit_not_arrived_or_box_in_terminal_fails(self):
+        probe = seed_probe()
+        probe["visit"]["status"] = "InOperation"
+        probe["containers"][3]["in_terminal"] = True
+        self.assertEqual(failed_ids(C.seed_checks(probe)), ["S1", "S2"])
+
+    def test_seed_wrong_stowage_fails(self):
+        probe = seed_probe()
+        probe["containers"][0]["stow"] = "0330692"
+        self.assertEqual(failed_ids(C.seed_checks(probe)), ["S3"])
+
+    def test_seed_slot_fill_switched_off_or_reordered_fails(self):
+        for meta in ({}, {"slot_fill": "compact", "slot_fill_order": list(reversed(METADATA["slot_fill_order"]))}):
+            probe = seed_probe()
+            probe["block"]["metadata"] = meta
+            self.assertEqual(failed_ids(C.seed_checks(probe)), ["S6"], meta)
+
+    def test_plan_in_another_discharge_order_fails(self):
+        probe = plan_probe()
+        probe["orders"][0]["from_stow"], probe["orders"][1]["from_stow"] = (
+            probe["orders"][1]["from_stow"], probe["orders"][0]["from_stow"])
+        self.assertEqual(failed_ids(C.plan_checks(probe)), ["P3"])
+
+    def test_plan_in_another_slot_order_fails(self):
+        probe = plan_probe()
+        probe["orders"][3]["to"], probe["orders"][4]["to"] = probe["orders"][4]["to"], probe["orders"][3]["to"]
+        self.assertEqual(failed_ids(C.plan_checks(probe)), ["P4"])
+
+    def test_plan_on_tier_2_fails(self):
+        probe = plan_probe()
+        probe["orders"][9]["to"]["tier"] = 2
+        self.assertEqual(failed_ids(C.plan_checks(probe)), ["P4"])
+
+    def test_probe_error_is_a_failure(self):
+        for fn in (C.seed_checks, C.plan_checks, C.result_checks):
+            rows = fn({"ok": False, "error": "no visit 'V001'"})
+            self.assertEqual(len(rows), 1)
+            self.assertFalse(rows[0].ok)
+
+    def test_expand_slot_fill(self):
+        self.assertEqual(tuple(C.expand_slot_fill(METADATA, 10)), E.EXPECTED_YARD_SLOTS)
+        self.assertEqual(C.expand_slot_fill(None, 10), [])
+
+
+class ResultChecks(unittest.TestCase):
+    def test_clean_result_passes(self):
+        rows = C.live_checks(0, live_report()) + C.same_start_checks(plan_probe(), post_probe()) \
+            + C.result_checks(post_probe(), collect())
+        self.assertEqual(failed_ids(rows), [])
+        self.assertEqual(C.verdict(rows), "PASS")
+
+    def test_discharge_order_broken_fails_a(self):
+        probe = post_probe()
+        # boxes 1 and 2 finish the other way round
+        probe["orders"][0]["completed_at"], probe["orders"][1]["completed_at"] = (
+            probe["orders"][1]["completed_at"], probe["orders"][0]["completed_at"])
+        # each box still lands in its planned slot (B2 holds); the discharge order breaks
+        # (A1), and so does the fill order seen in discharge order (B1)
+        self.assertEqual(failed_ids(C.result_checks(probe, collect())), ["A1", "B1"])
+
+    def test_oes_dispatch_order_cross_check(self):
+        data = collect()
+        data["orders"][0]["started_at"], data["orders"][1]["started_at"] = (
+            data["orders"][1]["started_at"], data["orders"][0]["started_at"])
+        self.assertEqual(failed_ids(C.result_checks(post_probe(), data)), ["A2"])
+
+    def test_slot_order_broken_fails_b(self):
+        probe = post_probe()
+        first = probe["containers"][probe["orders"][0]["container_visit_id"] - 1]
+        fifth = probe["containers"][probe["orders"][4]["container_visit_id"] - 1]
+        first["position"], fifth["position"] = fifth["position"], first["position"]
+        self.assertEqual(failed_ids(C.result_checks(probe, collect())), ["B1", "B2"])
+
+    def test_plan_and_landing_both_reordered_still_fails_b1(self):
+        probe = post_probe()
+        o0, o4 = probe["orders"][0], probe["orders"][4]
+        o0["to"], o4["to"] = o4["to"], o0["to"]
+        c0 = probe["containers"][o0["container_visit_id"] - 1]
+        c4 = probe["containers"][o4["container_visit_id"] - 1]
+        c0["position"], c4["position"] = c4["position"], c0["position"]
+        self.assertEqual(failed_ids(C.result_checks(probe, collect())), ["B1"])
+
+    def test_box_not_at_yard_fails_c(self):
+        probe = post_probe()
+        probe["containers"][2]["status"] = "OnEquipment"
+        self.assertEqual(failed_ids(C.result_checks(probe, collect())), ["C1"])
+
+    def test_box_still_on_che_or_not_in_block_fails_c2(self):
+        probe = post_probe()
+        probe["containers"][2]["current_che"] = 3
+        self.assertEqual(failed_ids(C.result_checks(probe, collect())), ["C2"])
+
+    def test_order_not_complete_fails(self):
+        probe = post_probe()
+        probe["orders"][9]["status"] = "in_progress"
+        probe["orders"][9]["completed_at"] = None
+        self.assertEqual(failed_ids(C.result_checks(probe, collect())), ["A1", "B1", "C3"])
+
+    def test_harness_fail_or_nonzero_exit_fails_l1(self):
+        self.assertFalse(C.live_checks(0, live_report("FAIL"))[0].ok)
+        self.assertFalse(C.live_checks(1, live_report())[0].ok)
+        self.assertFalse(C.live_checks(0, None)[0].ok)
+
+    def test_different_start_fails_l2(self):
+        post = post_probe()
+        post["orders"][0]["box"] = "QZXU9999990"
+        self.assertFalse(C.same_start_checks(plan_probe(), post)[0].ok)
+        self.assertFalse(C.same_start_checks({"orders": []}, {"orders": []})[0].ok)
+
+
+class DriverDryRun(unittest.TestCase):
+    """pol14_10box_e2e.py --fake-dir: the whole flow and the report, no stack."""
+
+    def run_driver(self, mutate=None, rc=0):
+        tmp = Path(tempfile.mkdtemp(prefix="pol14e-test-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        fake, out = tmp / "fake", tmp / "out"
+        (fake / "live").mkdir(parents=True)
+        data = {"seed": seed_probe(), "plan": plan_probe(), "post": post_probe(),
+                "report": live_report(), "collect": collect()}
+        if mutate:
+            mutate(data)
+        for name in ("seed", "plan", "post"):
+            (fake / f"{name}.json").write_text(json.dumps(data[name]))
+        (fake / "live" / "report.json").write_text(json.dumps(data["report"]))
+        (fake / "live" / "collect.json").write_text("POL14_JSON " + json.dumps(data["collect"]))
+        (fake / "live" / "rc").write_text(str(rc))
+        proc = subprocess.run([sys.executable, str(HERE / "pol14_10box_e2e.py"), "--profile", "fast",
+                               "--fake-dir", str(fake), "--report-dir", str(out)],
+                              capture_output=True, text=True)
+        report = json.loads((out / "report.json").read_text())
+        return proc.returncode, report, (out / "report.md").read_text()
+
+    def test_pass(self):
+        code, report, md = self.run_driver()
+        self.assertEqual((code, report["verdict"]), (0, "PASS"), md)
+        self.assertEqual(len(report["checks"]), 19)  # S1-S6, P1-P4, L1-L2, A1-A2, B1-B2, C1-C3
+        self.assertIn("**Verdict: PASS**", md)
+
+    def test_each_assertion_fails_the_run(self):
+        def discharge(d):
+            o = d["post"]["orders"]
+            o[0]["completed_at"], o[1]["completed_at"] = o[1]["completed_at"], o[0]["completed_at"]
+
+        def slots(d):
+            cvs = d["post"]["containers"]
+            cvs[0]["position"], cvs[1]["position"] = cvs[1]["position"], cvs[0]["position"]
+
+        def at_yard(d):
+            d["post"]["containers"][5]["status"] = "OnEquipment"
+
+        for mutate, expect in ((discharge, "A1"), (slots, "B1"), (at_yard, "C1")):
+            code, report, md = self.run_driver(mutate)
+            failed = [c["id"] for c in report["checks"] if not c["ok"]]
+            self.assertEqual((code, report["verdict"]), (1, "FAIL"), md)
+            self.assertIn(expect, failed)
+
+    def test_harness_exit_code_fails_the_run(self):
+        code, report, _md = self.run_driver(rc=1)
+        self.assertEqual(code, 1)
+        self.assertEqual([c["id"] for c in report["checks"] if not c["ok"]], ["L1"])
+
+    def test_missing_probe_fails(self):
+        code, report, _md = self.run_driver(lambda d: d.update(post={"ok": False, "error": "no visit"}))
+        self.assertEqual(code, 1)
+        self.assertIn("R0", [c["id"] for c in report["checks"] if not c["ok"]])
+
+    def test_profile_is_required(self):
+        proc = subprocess.run([sys.executable, str(HERE / "pol14_10box_e2e.py")], capture_output=True, text=True,
+                              env={"PATH": "/usr/bin:/bin"})
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("PROFILE=fast|realistic is required", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

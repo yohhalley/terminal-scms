@@ -18,7 +18,7 @@ GODOT_BIN ?=
 		logs-simulator logs-mqtt diagnose build-simulator test-runner test-godot \
 	scenario-reset scenario-step scenario-dump \
 	up-runner logs-runner sim-start sim-stop \
-	pol14-live pol14-live-selftest pol14-checkpoint-bench
+	pol14-live pol14-live-selftest pol14-checkpoint-bench pol14-e2e pol14-e2e-selftest
 
 help:
 	@printf '%s\n' \
@@ -56,7 +56,10 @@ help:
 		'                      POL-14 (b): live compose 10-box auto run + checkpoint check (not a PR gate)' \
 		'  make pol14-live-selftest  Harness unit tests, shellcheck/bash -n and a dry run (no Docker)' \
 		'  make pol14-checkpoint-bench GODOT_BIN=... [BENCH_PROFILE=realistic|fast] [BENCH_PACE=0|1]' \
-		'                      Headless D-102 10-box checkpoint throttling bench (no Docker)'
+		'                      Headless D-102 10-box checkpoint throttling bench (no Docker)' \
+		'  make pol14-e2e PROFILE=fast|realistic [TIME_SCALE=1]' \
+		'                      POL-14 (e): 10-box e2e, M2 order + BLOCK01 fill order + all At Yard (opt-in, not a PR gate)' \
+		'  make pol14-e2e-selftest  POL-14 (e) unit tests and a dry run of the driver (no Docker)'
 
 init:
 	@test -f .env || cp .env.example .env
@@ -305,6 +308,20 @@ pol14-live-selftest:
 	@if command -v shellcheck >/dev/null 2>&1; then shellcheck tests/live/pol14_live.sh; \
 	else echo 'shellcheck not installed; bash -n only'; fi
 	python3 -m unittest discover -s tests/live -p 'test_*.py'
+
+# POL-14 (e): opt-in 10-box end-to-end test (tests/e2e/pol14_10box/README.md).
+# Runs pol14-live unchanged between a seeded-state/plan check and a MiniTOS DB
+# check of the M2 discharge order, the BLOCK01 fill order and At Yard. Manual
+# only: not in ci.yml, not in e2e.yml (the required s1-slice job stays 1-box).
+POL14E_REPORT_DIR ?=
+
+pol14-e2e:
+	PROFILE='$(PROFILE)' SEED='$(SEED)' TIME_SCALE='$(TIME_SCALE)' SITE='$(SITE)' \
+		COMPOSE='$(COMPOSE)' MAKE='$(MAKE)' POL14E_REPORT_DIR='$(POL14E_REPORT_DIR)' \
+		python3 tests/e2e/pol14_10box/pol14_10box_e2e.py
+
+pol14-e2e-selftest:
+	python3 -m unittest discover -s tests/e2e/pol14_10box -p 'test_*.py'
 
 # Runs tests/perf/bench_checkpoint_d102.gd with a throwaway user:// dir and
 # applies the throttling limits (1 s cadence, cost < 5 % of sim time) with
