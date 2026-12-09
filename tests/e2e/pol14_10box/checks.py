@@ -160,6 +160,13 @@ def _completion_sequence(orders):
     return sorted(done, key=lambda o: (o["completed_at"], o["priority"], o["id"]))
 
 
+A1_FAILURE_NOTE = (
+    ". A1 is hard only because the 10-box seed makes the yard completion order deterministic "
+    "(completed_at is the yard drop, not the crane lift); it should drop to warn-only if the "
+    "seed or the dispatch timing changes. A3 (crane lift order) is the real ops invariant"
+)
+
+
 def _discharge_sequence(orders, cv_by_id):
     """Discharge orders sorted by their container visit's Discharged milestone
     (ContainerVisit.discharged_at: the quay crane -> truck landing, crane lift)."""
@@ -183,12 +190,20 @@ def result_checks(probe, collect=None):
         phase, "A3", "(a) discharge order in the MiniTOS DB (boxes by ContainerVisit.discharged_at, crane lift) = M2",
         len(discharged) == E.CONTAINERS and tuple(lifted_stows) == E.M2_DISCHARGE_ORDER,
         f"{len(discharged)} discharged; by discharged_at {lifted_stows}"))
+    # A1 stays a HARD check only because the 10-box seed (SEED=1, one quay crane, one
+    # yard crane, two trucks) makes the yard completion order deterministic. completed_at
+    # is the yard drop, not the crane lift, so with other trucks, bays or dispatch timing
+    # a box can reach the yard before one lifted ahead of it without anything being wrong.
+    # If the seed or the dispatch timing changes, drop A1 to warn_only=True, like A2.
+    # A3 (above) is the real ops invariant.
     sequence = _completion_sequence(orders)
     done_stows = [o["from_stow"] for o in sequence]
+    a1_ok = len(sequence) == E.CONTAINERS and tuple(done_stows) == E.M2_DISCHARGE_ORDER
     out.append(_check(
         phase, "A1", "(a) yard completion order in the MiniTOS DB (orders by completed_at, yard drop) = M2",
-        len(sequence) == E.CONTAINERS and tuple(done_stows) == E.M2_DISCHARGE_ORDER,
-        f"{len(sequence)} completed; by completed_at {done_stows}"))
+        a1_ok,
+        f"{len(sequence)} completed; by completed_at {done_stows}"
+        + ("" if a1_ok else A1_FAILURE_NOTE)))
     if collect is None:
         out.append(_check(
             phase, "A2", "(a) cross-check only, WARN if not met: OES dispatch order (started_at) = M2",

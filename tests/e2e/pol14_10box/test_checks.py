@@ -405,6 +405,30 @@ class DischargeByCraneLift(unittest.TestCase):
         self.assertFalse(_row(rows, "A3").warn_only)
         self.assertFalse(_row(rows, "A1").warn_only)
 
+    def test_a1_failure_says_why_it_is_hard_and_when_to_relax_it(self):
+        probe = post_probe()
+        o = probe["orders"]
+        o[0]["completed_at"], o[1]["completed_at"] = o[1]["completed_at"], o[0]["completed_at"]
+        a1 = _row(C.result_checks(probe, collect()), "A1")
+        self.assertFalse(a1.ok)
+        for text in ("hard only because the 10-box seed makes the yard completion order deterministic",
+                     "drop to warn-only if the seed or the dispatch timing changes",
+                     "A3 (crane lift order) is the real ops invariant"):
+            self.assertIn(text, a1.detail)
+        # a passing A1 keeps the plain detail
+        ok = _row(C.result_checks(post_probe(), collect()), "A1")
+        self.assertTrue(ok.ok)
+        self.assertNotIn("hard only", ok.detail)
+
+    def test_a1_failure_note_reaches_the_report(self):
+        def drop(d):
+            o = d["post"]["orders"]
+            o[0]["completed_at"], o[1]["completed_at"] = o[1]["completed_at"], o[0]["completed_at"]
+
+        code, report, md = DriverDryRun.run_driver(self, drop)
+        self.assertEqual((code, report["verdict"]), (1, "FAIL"), md)
+        self.assertIn("hard only because the 10-box seed", md)
+
     def test_crane_lift_order_wrong_fails_a3_only(self):
         probe = post_probe()
         _swap_cv_discharge(probe, 0, 1)
