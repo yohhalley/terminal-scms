@@ -131,7 +131,13 @@
   .action-details dt { color: var(--muted); font-size: 11px; text-transform: uppercase; }
   .action-details dd { margin: 1px 0 0; font-variant-numeric: tabular-nums; }
   .connection-lost[hidden], .action-tag[hidden], .equipment-table .action-tag[hidden], .stale-flag[hidden], .action-details[hidden], .empty-state[hidden] { display: none; }
-</style>
+</style>{% if oes_react_console_spike_enabled %}
+<style>
+  /* D-119 React console spike (flag on only): the islands sit above the old list and inspector for comparison. */
+  .react-spike-island { border-bottom: 3px solid #2d678c; }
+  .react-spike-island .section-heading h2::after { content: " \00b7 React"; color: #2d678c; }
+  .react-spike-island .equipment-table tr { cursor: pointer; }
+</style>{% endif %}
 {% endblock %}
 {% block content %}
 <section class="console-toolbar">
@@ -152,7 +158,7 @@
 {% include "execution/_demo_controls.html" %}
 
 <div class="console-grid">
-  <aside class="equipment-list">
+  <aside class="equipment-list">{% if oes_react_console_spike_enabled %}<div id="oes-react-fleet" class="react-spike-island" data-site-id="{{ site_id }}"></div>{% endif %}
     <div class="section-heading"><h2>CHE fleet</h2><span class="count" data-role="equipment-count">{{ equipment|length }}</span></div>
     <table class="equipment-table">
       <tbody data-role="equipment-rows">
@@ -192,7 +198,7 @@
     </div>
   </section>
 
-  <aside class="inspector">
+  <aside class="inspector">{% if oes_react_console_spike_enabled %}<div id="oes-react-detail" class="react-spike-island" data-detail-url="{% url 'equipment-live-detail' 0 %}" data-selected-id="{{ selected.pk|default_if_none:'' }}"></div>{% endif %}
     <div class="section-heading"><h2>Equipment state</h2>{% if selected %}<span class="count">#{{ selected.tos_che_id }}</span>{% endif %}</div>
     {% if selected %}
     <div class="inspector-body" data-role="inspector-live" data-equipment-id="{{ selected.pk }}">
@@ -272,7 +278,11 @@
 {% block scripts %}
 {% equipment_console_basemap_script %}
 {% equipment_console_layout_script %}
-<script>EquipmentConsoleLayout.createMap(window, document);</script>
+<script>EquipmentConsoleLayout.createMap(window, document{% if oes_react_console_spike_enabled %}, {
+  // D-119: a click on a CHE selects it in the React islands instead of reloading the page.
+  navigate: function (url) { if (window.OesReactConsoleSpike) { window.OesReactConsoleSpike.navigate(url); } else { window.location.href = url; } },
+}{% endif %});</script>
 {% equipment_console_live_script %}
-<script>EquipmentConsoleLive.init(window, document);</script>
+<script>EquipmentConsoleLive.init(window, document);</script>{% if oes_react_console_spike_enabled %}
+{% equipment_console_react_spike_script %}{% endif %}
 {% endblock %}
