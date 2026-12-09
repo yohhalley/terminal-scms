@@ -41,13 +41,45 @@ def yard_slots_text(slots=None):
     return ", ".join(EXPECTED_YARD_SLOTS if slots is None else slots)
 
 
+VESSEL_SLOT_BAY_WIDTH = 3  # the project's vessel-slot layout, BBBRRTT (7 digits)
+
+
+def split_vessel_slot(slot):
+    """(bay, row, tier) of a numeric vessel slot, read from the right: the last two
+    digits are the tier, the two before them the row, and what is left is the bay.
+    So BBBRRTT (7 digits) and BBRRTT (6 digits, both accepted by
+    discharge_planning._slot_bay_row_tier) work. None for anything else (empty,
+    placeholder codes, other lengths)."""
+    text = "" if slot is None else str(slot).strip()
+    if not text.isdigit() or len(text) not in (VESSEL_SLOT_BAY_WIDTH + 3, VESSEL_SLOT_BAY_WIDTH + 4):
+        return None
+    return text[:-4], text[-4:-2], text[-2:]
+
+
 def vessel_slots_text(slots=None):
-    """The M2 vessel slots (BBBRRTT) as 'bay 033, rows 06/04, tiers 82-90'."""
+    """The M2 vessel slots as 'bay 033, rows 06/04, tiers 82-90'.
+
+    Slots are read from the right (tier and row are the last four digits), so a
+    6-digit BBRRTT slot is labelled correctly too. Slots that are not a numeric
+    vessel slot are listed as they are ('other: ...'), and an empty order gives
+    'no vessel slots' instead of raising."""
     slots = M2_DISCHARGE_ORDER if slots is None else tuple(slots)
-    bays, rows, tiers = [], [], []
+    if not slots:
+        return "no vessel slots"
+    bays, rows, tiers, others = [], [], [], []
     for slot in slots:
-        for value, bucket in ((slot[0:3], bays), (slot[3:5], rows), (slot[5:7], tiers)):
+        parts = split_vessel_slot(slot)
+        if parts is None:
+            text = "?" if slot is None or str(slot).strip() == "" else str(slot).strip()
+            if text not in others:
+                others.append(text)
+            continue
+        for value, bucket in zip(parts, (bays, rows, tiers)):
             if value not in bucket:
                 bucket.append(value)
-    return (f"bay {'/'.join(bays)}, rows {'/'.join(rows)}, "
-            f"tiers {min(tiers)}-{max(tiers)}")
+    bits = []
+    if tiers:
+        bits += [f"bay {'/'.join(bays)}", f"rows {'/'.join(rows)}", f"tiers {min(tiers)}-{max(tiers)}"]
+    if others:
+        bits.append(f"other: {'/'.join(others)}")
+    return ", ".join(bits)

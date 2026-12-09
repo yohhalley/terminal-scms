@@ -160,6 +160,15 @@ def _completion_sequence(orders):
     return sorted(done, key=lambda o: (o["completed_at"], o["priority"], o["id"]))
 
 
+def _discharge_sequence(orders, cv_by_id):
+    """Discharge orders sorted by their container visit's Discharged milestone
+    (ContainerVisit.discharged_at: the quay crane -> truck landing, crane lift)."""
+    def stamp(order):
+        return (cv_by_id.get(order.get("container_visit_id")) or {}).get("discharged_at")
+    done = [o for o in orders if stamp(o)]
+    return sorted(done, key=lambda o: (stamp(o), o["priority"], o["id"]))
+
+
 def result_checks(probe, collect=None):
     phase = "R"
     bad = _probe_ok(phase, probe)
@@ -167,10 +176,17 @@ def result_checks(probe, collect=None):
         return bad
     out = []
     orders = probe["orders"]
+    cv_by_id = {c["id"]: c for c in probe["containers"]}
+    discharged = _discharge_sequence(orders, cv_by_id)
+    lifted_stows = [o["from_stow"] for o in discharged]
+    out.append(_check(
+        phase, "A3", "(a) discharge order in the MiniTOS DB (boxes by ContainerVisit.discharged_at, crane lift) = M2",
+        len(discharged) == E.CONTAINERS and tuple(lifted_stows) == E.M2_DISCHARGE_ORDER,
+        f"{len(discharged)} discharged; by discharged_at {lifted_stows}"))
     sequence = _completion_sequence(orders)
     done_stows = [o["from_stow"] for o in sequence]
     out.append(_check(
-        phase, "A1", "(a) discharge order in the MiniTOS DB (orders by completed_at) = M2",
+        phase, "A1", "(a) yard completion order in the MiniTOS DB (orders by completed_at, yard drop) = M2",
         len(sequence) == E.CONTAINERS and tuple(done_stows) == E.M2_DISCHARGE_ORDER,
         f"{len(sequence)} completed; by completed_at {done_stows}"))
     if collect is None:
@@ -187,7 +203,6 @@ def result_checks(probe, collect=None):
             phase, "A2", "(a) cross-check only, WARN if not met: OES dispatch order (started_at) = M2",
             len(oes) == E.CONTAINERS and tuple(oes_stows) == E.M2_DISCHARGE_ORDER,
             f"{len(oes)} started in OES; by started_at {oes_stows}", warn_only=True))
-    cv_by_id = {c["id"]: c for c in probe["containers"]}
     landed = [slot_label((cv_by_id.get(o["container_visit_id"]) or {}).get("position")) for o in sequence]
     tiers = sorted({((cv_by_id.get(o["container_visit_id"]) or {}).get("position") or {}).get("tier")
                     for o in sequence}, key=str)
