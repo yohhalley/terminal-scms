@@ -28,6 +28,11 @@
         .status { display: inline-block; padding: 3px 8px; border: 1px solid #a8c7c4; border-radius: 3px; color: var(--teal); background: #eff9f7; font-size: 11px; font-weight: 750; text-transform: uppercase; }
         .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
         .actions form { margin: 0; }
+        .action-button { position: relative; display: inline-flex; }
+        .button:disabled, .button.primary:disabled { opacity: .55; cursor: not-allowed; color: var(--ink); background: #edf2f2; border-color: var(--line); }
+        .button.primary:disabled:hover { color: var(--ink); background: #edf2f2; border-color: var(--line); }
+        .action-tip { display: none; position: absolute; right: 0; bottom: calc(100% + 6px); z-index: 2; width: max-content; max-width: 260px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 4px; background: #17333a; color: #fff; font-size: 11px; font-weight: 600; line-height: 1.35; box-shadow: 0 2px 8px rgba(23, 51, 58, .2); }
+        .action-button:hover .action-tip, .action-button:focus-within .action-tip, .action-button.is-showing-tip .action-tip { display: block; }
         .final { color: var(--muted); font-size: 12px; }
         .empty { padding: 60px 20px; color: var(--muted); text-align: center; }
         .order-note { margin-top: 12px; color: var(--muted); font-size: 12px; }
@@ -55,7 +60,7 @@
             </div>
             {% load live_refresh_tags %}<p class="live-status" role="status" aria-live="polite" data-live-status data-live-url="{% url 'vessel_visit_panel_live' location.id %}">{% live_updated_label location %}</p>
         </div>
-        {% if panel_error %}<div class="notice error" role="alert">{{ panel_error }}</div>{% endif %}
+        {% if panel_error %}<div class="notice error" role="alert"{% if panel_error_code %} data-error-code="{{ panel_error_code }}"{% endif %}{% if open_work %} data-open-work-count="{{ open_work.total }}" data-open-work-open="{{ open_work.open }}" data-open-work-failed="{{ open_work.failed }}" data-open-work-skipped="{{ open_work.skipped }}"{% endif %}>{{ panel_error }}</div>{% endif %}
         {% for message in messages %}<div class="notice{% if message.level_tag == 'error' %} error{% endif %}" role="status">{{ message }}</div>{% endfor %}
         <section class="visit-list" aria-label="Vessel visits">
             <div class="visit-header"><span>Visit</span><span>Status</span><span>Estimated</span><span>Actual</span><span>Cargo</span><span>Move to</span></div>

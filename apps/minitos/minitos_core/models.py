@@ -2809,6 +2809,18 @@ class CarrierVisit(models.Model):
         (COMPLETE, 'Complete'),
         (DEPARTED, 'Departed'),
     ]
+    # Yael's Q4 A (D-113 follow-up): the screens say "Work complete". Display
+    # label only: the stored value stays 'Complete' and STATUS_CHOICES is not
+    # touched, so there is no migration (same approach as ContainerVisit D-032).
+    STATUS_DISPLAY_LABELS = {COMPLETE: 'Work complete'}
+
+    @classmethod
+    def status_label(cls, status):
+        """The label shown for a visit status (pill, footnote, messages, API)."""
+        return cls.STATUS_DISPLAY_LABELS.get(status) or dict(cls.STATUS_CHOICES).get(status, status)
+
+    def get_status_display(self):
+        return self.status_label(self.status)
 
     VESSEL = 'Vessel'
     BARGE = 'Barge'

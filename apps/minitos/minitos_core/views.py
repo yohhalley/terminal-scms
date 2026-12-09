@@ -63,7 +63,7 @@ from .services.discharge_release import (
     ORDER_NOT_FOUND, container_number_for, release_next_planned_discharge,
 )
 from .services.vessel_slots import vessel_slots_for
-from .services import crane_plan
+from .services import crane_plan, visit_completion
 from . import crane_plan_ui, demo_display, demo_nav, manual_etd_ui
 from .services import inventory
 from .permissions import IsMESService, IsOESServiceOrAuthenticated
@@ -231,6 +231,10 @@ def _berth_plan_window_context(request, location, visits):
 # the status change back and is shown as the refusal message.
 VESSEL_VISIT_PANEL_TYPES = (CarrierVisit.VESSEL,)
 
+# Demo-safety guard for Record work complete (Rabbid G1 / G15; Yael's Q1 A and
+# Q2 A): services.visit_completion says which orders block and why. The panel
+# and transition_visit_status share that one check.
+
 
 def _visit_error_message(error):
     for attribute in ('transition_message', 'planning_message'):
@@ -238,6 +242,36 @@ def _visit_error_message(error):
         if message:
             return message
     return '; '.join(error.messages)
+
+
+# D-113: button labels only. Status enum values and status-pill wording stay.
+TRANSITION_BUTTON_LABELS = {
+    CarrierVisit.COMPLETE: 'Record work complete',
+    CarrierVisit.DEPARTED: 'Record departure (ATD)',
+}
+
+
+def _next_status_actions(visit, work):
+    actions = []
+    for value in CarrierVisit.allowed_next_statuses(visit.status):
+        action = {
+            'value': value,
+            'label': TRANSITION_BUTTON_LABELS.get(value, CarrierVisit.status_label(value)),
+            'disabled': False,
+            'disabled_reason': '',
+            'confirm_message': '',
+        }
+        if value == CarrierVisit.COMPLETE:
+            if work.total:
+                action['disabled'] = True
+                action['disabled_reason'] = visit_completion.blocked_reason(work)
+            else:
+                action['confirm_message'] = (
+                    f'Record work complete for {visit.name}? '
+                    f'Open discharge orders: {work.open}.'
+                )
+        actions.append(action)
+    return actions
 
 
 def _vessel_visit_rows(location):
@@ -251,21 +285,22 @@ def _vessel_visit_rows(location):
             distinct=True,
         ),
     ).order_by('eta', 'name')
-    labels = dict(CarrierVisit.STATUS_CHOICES)
+    visits = list(visits)
+    work_by_visit = visit_completion.open_work_for_visits(visits)
     rows = []
     for visit in visits:
         rows.append({
             'visit': visit,
             'etd': manual_etd_ui.etd_state(visit, location),
-            'next_statuses': [
-                {'value': value, 'label': labels.get(value, value)}
-                for value in CarrierVisit.allowed_next_statuses(visit.status)
-            ],
+            'next_statuses': _next_status_actions(visit, work_by_visit[visit.pk]),
         })
     return rows
 
 
-def _render_vessel_visit_panel(request, location, *, error=None, status_code=200):
+def _render_vessel_visit_panel(
+    request, location, *, error=None, status_code=200,
+    error_code=None, open_work=None,
+):
     return render(request, 'vessel_visit_panel.html', {
         'location': location,
         'demo_nav': demo_nav.demo_nav(request, location, demo_nav.VESSEL_VISITS),
@@ -273,9 +308,11 @@ def _render_vessel_visit_panel(request, location, *, error=None, status_code=200
         'missing': demo_display.MISSING_VALUE,
         'rows': _vessel_visit_rows(location),
         'status_order': [
-            dict(CarrierVisit.STATUS_CHOICES).get(value, value) for value in CarrierVisit.STATUS_ORDER
+            CarrierVisit.status_label(value) for value in CarrierVisit.STATUS_ORDER
         ],
         'panel_error': error,
+        'panel_error_code': error_code,
+        'open_work': open_work.as_dict() if open_work is not None else None,
     }, status=status_code)
 
 
@@ -438,13 +475,15 @@ def vessel_visit_transition_view(request, location_id, visit_id):
 
     - 302 back to the panel: changed (or already at that status, no-op).
     - 400 panel with a message: missing or unknown status.
-    - 409 panel with a message: refused by D-025 (backward or skipped) or by a
-      save hook (e.g. TCL-010 discharge planning); nothing is saved.
+    - 409 panel with a message: refused by D-025 (backward or skipped), by a
+      save hook (e.g. TCL-010 discharge planning), or by open work on the
+      way to Complete (error code open_work_instructions, with the open /
+      failed / skipped counts; services.visit_completion); nothing is saved.
     - 404: unknown visit, or not a vessel visit of this terminal.
     """
     location = _panel_location(request, location_id)
     new_status = request.POST.get('status', '')
-    valid_statuses = dict(CarrierVisit.STATUS_CHOICES)
+    valid_statuses = {value: CarrierVisit.status_label(value) for value, _ in CarrierVisit.STATUS_CHOICES}
     if new_status not in valid_statuses:
         get_object_or_404(
             CarrierVisit, pk=visit_id, location=location, visit_type__in=VESSEL_VISIT_PANEL_TYPES,
@@ -467,6 +506,16 @@ def vessel_visit_transition_view(request, location_id, visit_id):
             refusal = CarrierVisit.status_transition_error(visit.name, old_status, new_status)
             if refusal is not None:
                 raise refusal
+            if visit_completion.passes_through_work_complete(old_status, new_status):
+                work = visit_completion.open_work(visit)
+                if work.total:
+                    return _render_vessel_visit_panel(
+                        request, location,
+                        error=visit_completion.refusal_message(visit.name, work),
+                        status_code=409,
+                        error_code=visit_completion.OPEN_WORK_INSTRUCTIONS,
+                        open_work=work,
+                    )
             visit.status = new_status
             visit.save()
     except DjangoValidationError as error:
@@ -1884,6 +1933,11 @@ def transition_visit_status(request, visit_id):
     - 404: unknown visit.
     - 409 {success: false, code, message, from_status, to_status, allowed_next}:
       code ``visit_status_backward`` or ``visit_status_skipped``.
+    - 409 {success: false, code, message, from_status, to_status, open_work}:
+      code ``open_work_instructions``: the move reaches Complete while an order
+      tied to the visit is open, failed or skipped by the simulator
+      (``services.visit_completion``; ``open_work`` has open, failed, skipped,
+      total). The visit keeps its status.
     """
     new_status = request.data.get('status')
     with transaction.atomic():
@@ -1915,6 +1969,17 @@ def transition_visit_status(request, visit_id):
                 'to_status': refusal.to_status,
                 'allowed_next': refusal.allowed_next,
             }, status=status.HTTP_409_CONFLICT)
+        if visit_completion.passes_through_work_complete(old_status, new_status):
+            work = visit_completion.open_work(visit)
+            if work.total:
+                return Response({
+                    'success': False,
+                    'code': visit_completion.OPEN_WORK_INSTRUCTIONS,
+                    'message': visit_completion.refusal_message(visit.name, work),
+                    'from_status': old_status,
+                    'to_status': new_status,
+                    'open_work': work.as_dict(),
+                }, status=status.HTTP_409_CONFLICT)
         serializer = CarrierVisitSerializer(visit, data={'status': new_status}, partial=True)
         if not serializer.is_valid():
             return Response({
