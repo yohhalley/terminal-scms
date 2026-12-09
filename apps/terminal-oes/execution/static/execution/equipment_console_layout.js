@@ -893,11 +893,12 @@
     // corners are projected, nothing is derived). Odd labels sit past the row-1 end of the block and
     // even labels past the last-row end, so the two sets never meet and neither covers a cell.
     // The row axis is read from the cells' screen positions, so it follows a rotated base map.
-    function bayLabelPlan(block, project) {
-        const odd = block.cells.filter((cell) => cell.label);
-        const even = block.evenCells.filter((cell) => cell.label);
-        const all = odd.concat(even).filter((cell) => cell.row !== null);
-        if (!all.length) return { odd: [], even: [] };
+    // Screen-space unit vectors of a block, read from its cells' projected centres (so they follow a
+    // rotated base map): `row` points from the last row to the first row (the odd-label side), `bay`
+    // runs along the bays. Null when the block has no labelled cells.
+    function blockAxes(block, project) {
+        const all = block.cells.concat(block.evenCells).filter((cell) => cell.label && cell.row !== null);
+        if (!all.length) return null;
         const rows = all.map((cell) => cell.row);
         const firstRow = Math.min(...rows);
         const lastRow = Math.max(...rows);
@@ -911,6 +912,32 @@
         let dy = first.y - last.y;
         const size = Math.hypot(dx, dy);
         if (size < 1e-6) { dx = 0; dy = -1; } else { dx /= size; dy /= size; }
+        return { row: { x: dx, y: dy }, bay: { x: -dy, y: dx }, firstRow, lastRow };
+    }
+
+    const dot = (p, axis) => p.x * axis.x + p.y * axis.y;
+    // Half-extent of an axis-aligned box of half-width hw and half-height hh along a unit axis.
+    const boxReach = (hw, hh, axis) => Math.abs(axis.x) * hw + Math.abs(axis.y) * hh;
+    const boxesOverlap = (a, b) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+    const boxAround = (x, y, hw, hh) => ({ x0: x - hw, x1: x + hw, y0: y - hh, y1: y + hh });
+
+    // Text boxes, estimated from the font size (the fake canvas in tests has no measureText).
+    const BLOCK_NAME_FONT_PX = 12;
+    const BAY_LABEL_FONT_PX = 9;
+    // Spare ends shorter than this are floating-point noise, not a place for the block name.
+    const MIN_SPARE_END_PX = 2;
+    const NAME_INSIDE_PAD_PX = 2;
+    const nameHalfWidth = (name) => String(name).length * BLOCK_NAME_FONT_PX * 0.34 + 3;
+    const bayHalfWidth = (text) => String(text).length * BAY_LABEL_FONT_PX * 0.3 + 2;
+
+    function bayLabelPlan(block, project) {
+        const odd = block.cells.filter((cell) => cell.label);
+        const even = block.evenCells.filter((cell) => cell.label);
+        const axes = blockAxes(block, project);
+        if (!axes) return { odd: [], even: [] };
+        const { firstRow, lastRow } = axes;
+        const dx = axes.row.x;
+        const dy = axes.row.y;
         const place = (cells, row, sign) => {
             const byLabel = new Map();
             cells.filter((cell) => cell.row === row).forEach((cell) => {
@@ -936,21 +963,130 @@
         return { odd: place(odd, firstRow, 1), even: place(even, lastRow, -1) };
     }
 
-    // A bay number never lands on the block's own name: `avoid` is that name's box.
-    function clearOf(avoid, item) {
-        if (!avoid) return true;
-        const half = item.text.length * 2.6 + 2;
-        return item.x + half < avoid.x0 || item.x - half > avoid.x1 || item.y + 6 < avoid.y0 || item.y - 6 > avoid.y1;
-    }
-
-    function drawBayLabels(ctx, block, project, avoid) {
-        if (!block.cells.length && !block.evenCells.length) return;
+    // Where the block's own name goes (presentation only). The published labelAt is the middle of the
+    // block outline, which on this yard is on the even-label lane, so the name covered the even
+    // numbers. Candidates, in order: labelAt; the spare end of the outline past the cells along the
+    // bay axis (both ways); just outside the even-label lane; just outside the odd-label lane. The
+    // first whose text box is clear of every bay label, every CHE icon and the block's cells wins.
+    // With no such place the name stays at labelAt.
+    function blockNamePlacement(block, project, obstacles) {
+        const name = block.name || block.code;
+        if (!block.labelAt || !name) return null;
+        const base = project(block.labelAt);
+        const hw = nameHalfWidth(name);
+        const hh = BLOCK_NAME_FONT_PX / 2 + 2;
+        const result = (x, y) => ({ x, y, box: boxAround(x, y, hw, hh) });
+        const axes = blockAxes(block, project);
+        if (!axes) return result(base.x, base.y);
+        const blocked = (box) => obstacles.some((other) => boxesOverlap(box, other));
+        const candidates = [base];
+        let ends = [];
+        let oLoAll = 0;
+        let oHiAll = 0;
+        const outline = (block.outline || []).map(project);
+        const cells = block.cells.concat(block.evenCells).flatMap((cell) => cell.corners).map(project);
+        if (outline.length && cells.length) {
+            const span = (points, axis) => [Math.min(...points.map((p) => dot(p, axis))), Math.max(...points.map((p) => dot(p, axis)))];
+            const [oLo, oHi] = span(outline, axes.bay);
+            oLoAll = oLo;
+            oHiAll = oHi;
+            const [cLo, cHi] = span(cells, axes.bay);
+            const [rLo, rHi] = span(outline, axes.row);
+            const rowMid = (rLo + rHi) / 2;
+            const need = boxReach(hw, hh, axes.bay);
+            ends = [[oHi - cHi, 1, cHi], [cLo - oLo, -1, cLo]].sort((a, b) => b[0] - a[0]);
+            ends.forEach(([spare, sign, edge]) => {
+                // A spare end counts only from MIN_SPARE_END_PX (a floating-point sliver is not a spare
+                // end), and only when the whole name fits in it along the bay axis, so the name stays
+                // inside the outline. Otherwise the next candidate is tried.
+                if (spare < MIN_SPARE_END_PX || spare < 2 * need + 2 * NAME_INSIDE_PAD_PX) return;
+                const along = edge + sign * spare / 2;
+                const shift = along - dot(base, axes.bay);
+                const rowShift = rowMid - dot(base, axes.row);
+                candidates.push({
+                    x: base.x + axes.bay.x * shift + axes.row.x * rowShift,
+                    y: base.y + axes.bay.y * shift + axes.row.y * rowShift,
+                });
+            });
+        }
+        // Just outside each label lane.
         const plan = bayLabelPlan(block, project);
-        plan.odd.filter((item) => clearOf(avoid, item)).forEach((item) => label(ctx, item.text, item.x, item.y, { font: "600 9px system-ui, sans-serif", colour: COLOURS.block }));
-        plan.even.filter((item) => clearOf(avoid, item)).forEach((item) => label(ctx, item.text, item.x, item.y, { font: "9px system-ui, sans-serif", colour: COLOURS.evenBay }));
+        [[plan.even, -1], [plan.odd, 1]].forEach(([lane, sign]) => {
+            if (!lane.length) return;
+            const laneOuter = Math.max(...lane.map((item) => sign * dot(item, axes.row) + boxReach(bayHalfWidth(item.text), BAY_LABEL_FONT_PX / 2 + 1, axes.row)));
+            const target = sign * (laneOuter + boxReach(hw, hh, axes.row) + 3);
+            const shift = target - dot(base, axes.row);
+            const outside = { x: base.x + axes.row.x * shift, y: base.y + axes.row.y * shift };
+            candidates.push(outside);
+            // The same lane, slid along the bays toward the spare end of the outline: lined up with the
+            // outline's outer end, so the name does not stick out past it, for when a CHE stands on the
+            // labelAt-aligned spot.
+            ends.forEach(([spare, sign2]) => {
+                if (spare < MIN_SPARE_END_PX) return;
+                const outer = sign2 > 0 ? oHiAll : oLoAll;
+                const along = outer - sign2 * (boxReach(hw, hh, axes.bay) + NAME_INSIDE_PAD_PX);
+                const bayShift = along - dot(outside, axes.bay);
+                candidates.push({ x: outside.x + axes.bay.x * bayShift, y: outside.y + axes.bay.y * bayShift });
+            });
+        });
+        for (const candidate of candidates) {
+            if (!blocked(boxAround(candidate.x, candidate.y, hw, hh))) return result(candidate.x, candidate.y);
+        }
+        return result(base.x, base.y);
     }
 
-    function drawLayoutLabels(ctx, layout, projection) {
+    // Screen boxes of the CHE icons with their names above them, computed before anything is drawn
+    // so the block name can keep off them.
+    function cheScreenBoxes(ches, projection) {
+        return (ches || []).map((item) => {
+            const at = chePoint(item);
+            if (!at) return null;
+            const { x, y } = projection.project(at);
+            const size = iconSize(classifyChe(item.type, item.name), projection.scale);
+            const half = size * 0.72;
+            return { x0: x - half, x1: x + half, y0: y - size * 0.62 - 16, y1: y + half };
+        }).filter(Boolean);
+    }
+
+    function cellBoxes(block, project) {
+        return block.cells.concat(block.evenCells).map((cell) => {
+            const pts = cell.corners.map(project);
+            return { x0: Math.min(...pts.map((p) => p.x)), x1: Math.max(...pts.map((p) => p.x)), y0: Math.min(...pts.map((p) => p.y)), y1: Math.max(...pts.map((p) => p.y)) };
+        });
+    }
+
+    function bayLabelBoxes(plan) {
+        return plan.odd.concat(plan.even).map((item) => boxAround(item.x, item.y, bayHalfWidth(item.text), BAY_LABEL_FONT_PX / 2 + 1));
+    }
+
+    // The transfer-lane labels (BLOCK01-TL ...), placed as drawLayoutLabels places them: the lane's
+    // midpoint, 11 px down the screen.
+    function laneLabelBoxes(layout, project) {
+        return ((layout && layout.transferLanes) || []).map((lane) => {
+            const at = midpoint(lane.points);
+            if (!at || !lane.code) return null;
+            const { x, y } = project(at);
+            return boxAround(x, y + 11, String(lane.code).length * 10 * 0.32 + 2, 6);
+        }).filter(Boolean);
+    }
+
+    function blockObstacles(block, project, cheBoxes, layout) {
+        return bayLabelBoxes(bayLabelPlan(block, project)).concat(cheBoxes || [], cellBoxes(block, project), laneLabelBoxes(layout, project));
+    }
+
+    // Bay numbers are drawn after the CHEs, so a machine parked on the block (the RTG sits on bay 1
+    // at the default fit) never covers one; the white halo keeps each number readable on the icon.
+    function drawBayLabels(ctx, layout, projection) {
+        const project = projection.project;
+        layout.blocks.forEach((block) => {
+            if (!block.cells.length && !block.evenCells.length) return;
+            const plan = bayLabelPlan(block, project);
+            plan.odd.forEach((item) => label(ctx, item.text, item.x, item.y, { font: "600 9px system-ui, sans-serif", colour: COLOURS.block }));
+            plan.even.forEach((item) => label(ctx, item.text, item.x, item.y, { font: "9px system-ui, sans-serif", colour: COLOURS.evenBay }));
+        });
+    }
+
+    function drawLayoutLabels(ctx, layout, projection, cheBoxes) {
         const project = projection.project;
         layout.areas.filter((area) => area.kind === "quay" || area.kind === "water").forEach((area) => {
             const at = centroid(area.rings[0]);
@@ -958,18 +1094,11 @@
             const { x, y } = project(at);
             label(ctx, area.code, x, y, { colour: COLOURS.muted, font: "10px system-ui, sans-serif" });
         });
-        const nameBoxes = new Map();
         layout.blocks.forEach((block) => {
-            if (!block.labelAt) return;
-            const { x, y } = project(block.labelAt);
-            const name = block.name || block.code;
-            label(ctx, name, x, y, { font: "700 12px system-ui, sans-serif", colour: COLOURS.block });
-            if (name) {
-                const half = String(name).length * 4 + 3;
-                nameBoxes.set(block, { x0: x - half, x1: x + half, y0: y - 8, y1: y + 8 });
-            }
+            const placed = blockNamePlacement(block, project, blockObstacles(block, project, cheBoxes, layout));
+            if (!placed) return;
+            label(ctx, block.name || block.code, placed.x, placed.y, { font: "700 12px system-ui, sans-serif", colour: COLOURS.block });
         });
-        layout.blocks.forEach((block) => drawBayLabels(ctx, block, project, nameBoxes.get(block)));
         layout.berths.forEach((berth) => {
             const start = project(berth.points[0]);
             const end = project(berth.points[berth.points.length - 1]);
@@ -1174,7 +1303,7 @@
             if (!overlay) drawFallbackGrid(ctx, width, height, padding);
         } else {
             drawLayout(ctx, layout, projection, overlay);
-            drawLayoutLabels(ctx, layout, projection);
+            drawLayoutLabels(ctx, layout, projection, cheScreenBoxes(ches, projection));
         }
         const points = [];
         // The selected CHE goes last so its halo and label sit on top.
@@ -1184,6 +1313,7 @@
             const point = drawChe(ctx, item, projection, item.id === scene.selectedId);
             if (point) points.push(point);
         });
+        if (!empty) drawBayLabels(ctx, layout, projection);
         drawScaleBar(ctx, projection, width, height, overlay);
         return { points, projection };
     }
@@ -1494,7 +1624,10 @@
         pileCells,
         evenBayCells,
         bayLabelPlan,
-        bayLabelClearOf: clearOf,
+        blockNamePlacement,
+        blockObstacles,
+        cheScreenBoxes,
+        laneLabelBoxes,
         viewPadding,
         viewProjection,
         slicePolyline,

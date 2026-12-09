@@ -270,25 +270,174 @@ test("bay labels sit outside the block: odd past the first row, even past the la
     assert.equal(plan.even.length, 9);
 });
 
-test("a bay number never lands on the block's own name", () => {
-    const avoid = { x0: 90, x1: 150, y0: 42, y1: 58 };
-    assert.equal(map.bayLabelClearOf(avoid, { text: "10", x: 120, y: 50 }), false, "on the name");
-    assert.equal(map.bayLabelClearOf(avoid, { text: "10", x: 152, y: 50 }), false, "its edge overlaps");
-    assert.equal(map.bayLabelClearOf(avoid, { text: "10", x: 170, y: 50 }), true, "beside it");
-    assert.equal(map.bayLabelClearOf(avoid, { text: "10", x: 120, y: 70 }), true, "below it");
-    assert.equal(map.bayLabelClearOf(null, { text: "10", x: 120, y: 50 }), true, "no name, nothing to avoid");
-    // And in a real drawing: no bay number is drawn inside the block name's box.
+// Boxes as drawn: text width from the measured system-ui glyphs (about 0.57 em per digit, 0.63 em
+// per capital), height from the font size.
+const BAY_NUMBERS = new Set(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19"]);
+const textBox = (text, x, y, px, em) => {
+    const hw = String(text).length * px * em / 2 + 1;
+    const hh = px / 2 + 1;
+    return { x0: x - hw, x1: x + hw, y0: y - hh, y1: y + hh };
+};
+const overlap = (a, b) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+function drawnTexts(ctx) {
+    return ctx.calls.filter((call) => call[0] === "fillText").map((call, index) => ({ text: call[1][0], x: call[1][1], y: call[1][2], index: ctx.calls.indexOf(call) }));
+}
+
+for (const [width, height, overlay] of [[590, 708, false], [910, 809, false], [590, 708, true], [910, 809, true]]) {
+    const view = `${width}x${height} ${overlay ? "Street (rotated)" : "Map off"}`;
+    test(`the block name keeps off every bay number, at the default fit and rotated (${view})`, () => {
+        const ctx = new FakeContext();
+        const layout = map.extractLayout(SNAPSHOT);
+        map.drawScene(ctx, { width, height, layout, ches: CHES, basemap: overlay });
+        const texts = drawnTexts(ctx);
+        const name = texts.find((item) => item.text === "BLOCK01");
+        assert.ok(name, "block name drawn");
+        const nameBox = textBox(name.text, name.x, name.y, 12, 0.64);
+        const yard = texts.filter((item) => BAY_NUMBERS.has(item.text));
+        assert.ok(yard.length >= 6, "bay numbers are drawn");
+        yard.forEach((item) => {
+            assert.equal(overlap(nameBox, textBox(item.text, item.x, item.y, 9, 0.58)), false, `bay ${item.text} is clear of the block name`);
+        });
+    });
+
+    test(`bay numbers are drawn after the CHE icons, so a machine on the block cannot cover one (${view})`, () => {
+        const ctx = new FakeContext();
+        const layout = map.extractLayout(SNAPSHOT);
+        const { points } = map.drawScene(ctx, { width, height, layout, ches: CHES, basemap: overlay });
+        const texts = drawnTexts(ctx);
+        const lastChe = ctx.calls.map((call) => call[0]).lastIndexOf("rotate");
+        const yard = texts.filter((item) => BAY_NUMBERS.has(item.text) && item.index > lastChe);
+        assert.ok(yard.length >= 6, "the bay numbers come after the CHEs");
+        // Odd label 1 and the even labels on the RTG's side are among them.
+        assert.ok(yard.some((item) => item.text === "1"));
+        assert.ok(points.length === 4);
+    });
+}
+
+// The bay numbers drawn in the bay-label pass: numeric texts drawn after the last CHE icon. The
+// bollard numbers are numeric too, but they are drawn with the layout labels, before the CHEs.
+function drawnBayNumbers(ctx) {
+    const lastChe = ctx.calls.map((call) => call[0]).lastIndexOf("rotate");
+    return ctx.calls.slice(lastChe + 1)
+        .filter((call) => call[0] === "fillText" && BAY_NUMBERS.has(call[1][0]))
+        .map((call) => call[1][0]);
+}
+const sortedNumbers = (list) => list.slice().sort((x, y) => Number(x) - Number(y));
+const EVERY_ODD = ["1", "3", "5", "7", "9", "11", "13", "15", "17", "19"];
+const EVERY_EVEN = ["2", "4", "6", "8", "10", "12", "14", "16", "18"];
+const THINNED_ODD = ["1", "5", "9", "13", "17"];
+const THINNED_EVEN = ["2", "6", "10", "14", "18"];
+
+for (const [width, height, overlay, expected] of [
+    [590, 708, false, THINNED_ODD.concat(THINNED_EVEN)],
+    [590, 708, true, THINNED_ODD.concat(THINNED_EVEN)],
+    [910, 809, false, EVERY_ODD.concat(EVERY_EVEN)],
+    [910, 809, true, THINNED_ODD.concat(THINNED_EVEN)],
+    [1280, 900, false, EVERY_ODD.concat(EVERY_EVEN)],
+]) {
+    const view = `${width}x${height} ${overlay ? "Street (rotated)" : "Map off"}`;
+    test(`the exact set of bay numbers drawn (${view})`, () => {
+        const ctx = new FakeContext();
+        const layout = map.extractLayout(SNAPSHOT);
+        map.drawScene(ctx, { width, height, layout, ches: CHES, basemap: overlay });
+        assert.deepEqual(sortedNumbers(drawnBayNumbers(ctx)), sortedNumbers(expected));
+    });
+}
+
+const outlineBox = (block, project) => {
+    const pts = block.outline.map(project);
+    return { x0: Math.min(...pts.map((p) => p.x)), x1: Math.max(...pts.map((p) => p.x)), y0: Math.min(...pts.map((p) => p.y)), y1: Math.max(...pts.map((p) => p.y)) };
+};
+
+test("at the default 590 px fit the BLOCK01 name does not straddle the east outline", () => {
     const ctx = new FakeContext();
     const layout = map.extractLayout(SNAPSHOT);
-    const { projection } = map.drawScene(ctx, { width: 900, height: 600, layout, ches: CHES, selectedId: 1 });
-    const at = projection.project(layout.blocks[0].labelAt);
-    const half = "BLOCK01".length * 4 + 3;
-    const bay = new Set(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19"]);
-    ctx.calls.filter((call) => call[0] === "fillText" && bay.has(call[1][0])).forEach((call) => {
-        const [, x, y] = call[1];
-        const hits = x > at.x - half && x < at.x + half && Math.abs(y - at.y) < 8;
-        assert.equal(hits, false, `bay number ${call[1][0]} stays off the block name`);
+    const block = layout.blocks[0];
+    const { projection } = map.drawScene(ctx, { width: 590, height: 708, layout, ches: CHES });
+    const project = (point) => projection.project(point);
+    const placed = map.blockNamePlacement(block, project, map.blockObstacles(block, project, map.cheScreenBoxes(CHES, projection), layout));
+    const outline = outlineBox(block, project);
+    // Along the bays (east-west here) the whole name is inside the outline's span ...
+    assert.ok(placed.box.x1 <= outline.x1, `name right ${placed.box.x1.toFixed(1)} <= outline east ${outline.x1.toFixed(1)}`);
+    assert.ok(placed.box.x0 >= outline.x0, "name left inside the outline");
+    // ... and it sits just outside the even-label lane, north of the outline, clear of the bay numbers.
+    assert.ok(placed.box.y1 <= outline.y0 + 8, "the name is at the north edge, not inside the label lanes");
+    const plan = map.bayLabelPlan(block, project);
+    plan.odd.concat(plan.even).forEach((item) => {
+        const box = textBox(item.text, item.x, item.y, 9, 0.58);
+        assert.equal(overlap(placed.box, box), false, `bay ${item.text} clear of the name`);
     });
+});
+
+test("a wide canvas keeps the name in the spare east end, fully inside the outline", () => {
+    const ctx = new FakeContext();
+    const layout = map.extractLayout(SNAPSHOT);
+    const block = layout.blocks[0];
+    const { projection } = map.drawScene(ctx, { width: 1280, height: 900, layout, ches: CHES });
+    const project = (point) => projection.project(point);
+    const placed = map.blockNamePlacement(block, project, map.blockObstacles(block, project, map.cheScreenBoxes(CHES, projection), layout));
+    const outline = outlineBox(block, project);
+    assert.ok(placed.box.x1 <= outline.x1 && placed.box.x0 >= outline.x0 && placed.box.y0 >= outline.y0 && placed.box.y1 <= outline.y1, "inside the outline");
+    const cellRight = Math.max(...block.cells.flatMap((cell) => cell.corners).map((c) => project(c).x));
+    assert.ok(placed.box.x0 >= cellRight - 1, "past the cells, in the spare end");
+});
+
+test("a floating-point sliver of spare end is not a candidate for the block name", () => {
+    const ctx = new FakeContext();
+    const layout = map.extractLayout(SNAPSHOT);
+    const block = layout.blocks[0];
+    const { projection } = map.drawScene(ctx, { width: 590, height: 708, layout, ches: CHES });
+    const project = (point) => projection.project(point);
+    // Outline = the cells' own extent: no real spare end on either side (only rounding noise).
+    const cs = block.cells.flatMap((cell) => cell.corners);
+    const xs = cs.map((c) => c[0]);
+    const ys = cs.map((c) => c[1]);
+    const shrunk = { ...block, outline: [[Math.min(...xs), Math.min(...ys)], [Math.max(...xs), Math.min(...ys)], [Math.max(...xs), Math.max(...ys)], [Math.min(...xs), Math.max(...ys)], [Math.min(...xs), Math.min(...ys)]] };
+    const obstacles = map.blockObstacles(shrunk, project, [], layout);
+    const placed = map.blockNamePlacement(shrunk, project, obstacles);
+    const outline = outlineBox(shrunk, project);
+    // It must not be pushed out past the west end of the outline along the bays.
+    assert.ok(placed.x >= outline.x0 - 1, `name x ${placed.x.toFixed(1)} is not west of the outline (${outline.x0.toFixed(1)})`);
+});
+
+test("the block name keeps off the transfer-lane labels", () => {
+    const ctx = new FakeContext();
+    const layout = map.extractLayout(SNAPSHOT);
+    const block = layout.blocks[0];
+    for (const [width, height, overlay] of [[590, 708, false], [910, 809, false], [590, 708, true], [910, 809, true]]) {
+        const { projection } = map.drawScene(ctx, { width, height, layout, ches: CHES, basemap: overlay });
+        const project = (point) => projection.project(point);
+        const placed = map.blockNamePlacement(block, project, map.blockObstacles(block, project, map.cheScreenBoxes(CHES, projection), layout));
+        map.laneLabelBoxes(layout, project).forEach((lane) => {
+            assert.equal(overlap(placed.box, lane), false, `${width}x${height} ${overlay ? "street" : "off"}: name clear of a lane label`);
+        });
+    }
+});
+
+test("the odd bay numbers are drawn in weight 600 at 9 px, the even ones regular 9 px", () => {
+    const ctx = new FakeContext();
+    const layout = map.extractLayout(SNAPSHOT);
+    map.drawScene(ctx, { width: 910, height: 809, layout, ches: CHES });
+    const lastChe = ctx.calls.map((call) => call[0]).lastIndexOf("rotate");
+    const bayCalls = ctx.calls.slice(lastChe + 1).filter((call) => call[0] === "fillText" && BAY_NUMBERS.has(call[1][0]));
+    const odd = bayCalls.filter((call) => Number(call[1][0]) % 2 === 1);
+    const even = bayCalls.filter((call) => Number(call[1][0]) % 2 === 0);
+    assert.ok(odd.length > 0 && even.length > 0);
+    odd.forEach((call) => assert.equal(call[3], "600 9px system-ui, sans-serif", `odd ${call[1][0]}`));
+    even.forEach((call) => assert.equal(call[3], "9px system-ui, sans-serif", `even ${call[1][0]}`));
+});
+
+test("without labelled bays the block name stays where the payload puts it", () => {
+    const layout = map.extractLayout(SNAPSHOT);
+    const block = layout.blocks[0];
+    const plain = { ...block, cells: block.cells.map((cell) => ({ ...cell, label: "" })), evenCells: [] };
+    const ctx = new FakeContext();
+    const { projection } = map.drawScene(ctx, { width: 590, height: 708, layout, ches: CHES });
+    const project = (point) => projection.project(point);
+    const placed = map.blockNamePlacement(plain, project, []);
+    const base = project(block.labelAt);
+    assert.equal(placed.x, base.x);
+    assert.equal(placed.y, base.y);
 });
 
 test("a crowded block thins its labels instead of smearing them; a rotated view keeps them outside", () => {
@@ -452,7 +601,7 @@ class FakeContext {
 for (const name of ["clearRect", "fillRect", "strokeRect", "beginPath", "moveTo", "lineTo", "closePath", "arc", "fill",
     "stroke", "save", "restore", "translate", "rotate", "fillText", "strokeText", "setLineDash", "setTransform"]) {
     FakeContext.prototype[name] = function (...args) {
-        this.calls.push([name, args, name === "fillText" || name === "fill" || name === "fillRect" ? this.fillStyle : undefined]);
+        this.calls.push([name, args, name === "fillText" || name === "fill" || name === "fillRect" ? this.fillStyle : undefined, name === "fillText" ? this.font : undefined]);
     };
 }
 
