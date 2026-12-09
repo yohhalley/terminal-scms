@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from datetime import timezone as datetime_timezone
 
 from django.conf import settings
-from django.db.models import F, Prefetch
+from django.db.models import F, OuterRef, Prefetch, Q, Subquery
 from django.utils import timezone
 
 from execution.models import (
@@ -24,6 +24,7 @@ from execution.models import (
     EquipmentState,
     ExecutionOperation,
     Handoff,
+    SiteProjection,
 )
 from execution.services.dispatch import (
     COMMAND_CANCEL,
@@ -143,7 +144,23 @@ def prefetched_equipment_queryset(site_id=None):
     active_operations = DispatchAssignment.objects.filter(
         status__in=ACTIVE_ASSIGNMENT_STATES,
     ).values("operation_id")
-    assignment_qs = DispatchAssignment.objects.select_related(
+    # Of the finished ones, ``current_action_for`` reads only the CHE's latest
+    # assignment (failed / cancelled line) and its latest completed one (idle
+    # since). Load those two plus the active ones, not the whole history.
+    newest_first = ("-assigned_at", "-pk")
+    latest_pk = DispatchAssignment.objects.filter(
+        equipment_id=OuterRef("equipment_id"),
+    ).order_by(*newest_first).values("pk")[:1]
+    latest_complete_pk = DispatchAssignment.objects.filter(
+        equipment_id=OuterRef("equipment_id"),
+        status=DispatchAssignment.COMPLETE,
+        completed_at__isnull=False,
+    ).order_by(*newest_first).values("pk")[:1]
+    assignment_qs = DispatchAssignment.objects.filter(
+        Q(status__in=ACTIVE_ASSIGNMENT_STATES)
+        | Q(pk=Subquery(latest_pk))
+        | Q(pk=Subquery(latest_complete_pk)),
+    ).select_related(
         "operation__order",
         "operation",
         "equipment",
@@ -183,16 +200,21 @@ def prefetched_equipment_queryset(site_id=None):
                 "receiver_operation",
             ),
         ),
-    ).order_by("-assigned_at")
+    ).order_by(*newest_first)
     # POL-14 (c): a Site snapshot and a session bootstrap are ~150 KB JSON
-    # each, and every joined row would decode its own copy on each poll. The
-    # session's bootstrap is never read here (defer it); the Site is joined
-    # once per CHE and shared with its hand-offs (``_share_site``).
+    # each, and a join decodes its own copy per row. The session's bootstrap is
+    # never read here (defer it). The Site (with its snapshot, read for the
+    # terminal zone and the hand-off lane codes) is fetched once per request by
+    # a prefetch, shared by every CHE, and by ``_share_site`` with the hand-offs.
     queryset = EquipmentState.objects.select_related(
-        "site__enterprise", "simulation_session",
+        "simulation_session",
     ).defer(
         "simulation_session__bootstrap_payload",
     ).prefetch_related(
+        Prefetch(
+            "site",
+            queryset=SiteProjection.objects.select_related("enterprise"),
+        ),
         Prefetch("assignments", queryset=assignment_qs),
     ).order_by("site__enterprise__code", "site__code", "name")
     if site_id is not None:

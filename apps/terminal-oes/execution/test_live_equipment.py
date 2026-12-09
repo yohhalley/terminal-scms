@@ -26,7 +26,9 @@ from .models import (
     SiteProjection,
 )
 from .services.dispatch import dispatch_next_operation
-from .services.live_equipment import action_details_for, action_summary_for
+from .services.live_equipment import (
+    action_details_for, action_summary_for, prefetched_equipment_queryset,
+)
 from .test_handoffs import CONTAINER, HandoffTestBase, TT_TYPE
 
 
@@ -454,6 +456,10 @@ class LiveEquipmentCurrentActionTests(HandoffTestBase):
             self.assertNotIn("execution_siteprojection", sql)
         for sql in statements:
             self.assertNotIn("bootstrap_payload", sql)
+        # The Site (and its snapshot) is fetched once for all CHEs.
+        snapshot_loads = [sql for sql in statements if "snapshot_payload" in sql]
+        self.assertEqual(len(snapshot_loads), 1)
+        self.assertIn('FROM "execution_siteprojection"', snapshot_loads[0])
         # Finished legs only give their status and time: commands, receipts and
         # hand-offs load for the active assignments alone.
         for sql in handoff_selects:
@@ -469,6 +475,55 @@ class LiveEquipmentCurrentActionTests(HandoffTestBase):
             if row["name"] == self.chosen_tt().name
         )
         self.assertEqual(tt["handoff_role"], Handoff.RECEIVER)
+
+    def _history(self, che, statuses, base):
+        for index, status in enumerate(statuses):
+            number = 900 + che.pk * 10 + index
+            order = ExecutionOrder.objects.create(
+                tos_order_id=number, site=self.site, released_at=timezone.now(),
+                container_number=CONTAINER,
+            )
+            operation = ExecutionOperation.objects.create(
+                order=order, tos_leg_id=number * 10, sequence=1,
+                kind=ExecutionOperation.MOVE,
+            )
+            assignment = DispatchAssignment.objects.create(
+                operation=operation, equipment=che, status=status,
+                completed_at=(
+                    base + timedelta(minutes=index)
+                    if status == DispatchAssignment.COMPLETE else None
+                ),
+                failure_reason="boom" if status == DispatchAssignment.FAILED else "",
+            )
+            DispatchAssignment.objects.filter(pk=assignment.pk).update(
+                assigned_at=base + timedelta(minutes=index),
+            )
+
+    def test_poll_loads_only_the_assignments_it_reads(self):
+        """POL-14 (c): the latest and the latest completed assignment, not the history."""
+        complete, failed = DispatchAssignment.COMPLETE, DispatchAssignment.FAILED
+        base = timezone.now().replace(microsecond=0) - timedelta(hours=2)
+        dispatch_next_operation(self.order.pk)
+        chosen = self.chosen_tt()
+        other_tt = next(tt for tt in self.tts if tt.pk != chosen.pk)
+        self._history(self.rtg, [complete, complete, complete, failed], base)
+        self._history(other_tt, [complete, complete, complete], base)
+        loaded = {
+            item.name: [row.status for row in item.assignments.all()]
+            for item in prefetched_equipment_queryset(self.site.pk)
+        }
+        # latest failed + latest completed; latest completed alone; the active leg.
+        self.assertEqual(loaded["RTG01"], [failed, complete])
+        self.assertEqual(loaded[other_tt.name], [complete])
+        self.assertEqual(loaded[chosen.name], [DispatchAssignment.ASSIGNED])
+        rows = self.live_by_name()
+        self.assertEqual(rows["RTG01"]["current_action"]["status"], "failed")
+        self.assertEqual(rows["RTG01"]["current_action"]["summary"], "Job failed: boom")
+        expected = (base + timedelta(minutes=2)).astimezone(datetime_timezone.utc)
+        self.assertEqual(
+            rows[other_tt.name]["current_action"]["summary"],
+            f"Idle since {expected:%H:%M} UTC",
+        )
 
     def test_started_assignment_and_etag_change_when_action_progresses(self):
         first = self.client.get(LIVE_URL)
