@@ -434,6 +434,42 @@ class LiveEquipmentCurrentActionTests(HandoffTestBase):
         self.assertIsNone(rtg["idle_since"])
         self.assertIsNone(rtg["order_id"])
 
+    def test_poll_skips_large_json_and_finished_leg_history(self):
+        """POL-14 (c): the Site snapshot and the session bootstrap are ~150 KB JSON.
+
+        The poll reads the snapshot for the lane code of each hand-off from the
+        CHE's own Site, so no hand-off query joins the Site and none selects the
+        session bootstrap; finished legs do not load their commands or hand-offs.
+        """
+        dispatch_next_operation(self.order.pk)
+        self.assertEqual(self.client.get(LIVE_URL).status_code, 200)
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get(LIVE_URL)
+        self.assertEqual(response.status_code, 200)
+        statements = [row["sql"] for row in queries.captured_queries]
+        handoff_selects = [sql for sql in statements if 'FROM "execution_handoff"' in sql]
+        self.assertTrue(handoff_selects)
+        for sql in handoff_selects:
+            self.assertNotIn("snapshot_payload", sql)
+            self.assertNotIn("execution_siteprojection", sql)
+        for sql in statements:
+            self.assertNotIn("bootstrap_payload", sql)
+        # Finished legs only give their status and time: commands, receipts and
+        # hand-offs load for the active assignments alone.
+        for sql in handoff_selects:
+            self.assertIn('FROM "execution_dispatchassignment" U0 WHERE U0."status" IN', sql)
+        command_selects = [
+            sql for sql in statements if 'FROM "execution_equipmentcommand"' in sql
+        ]
+        self.assertTrue(command_selects)
+        for sql in command_selects:
+            self.assertIn('"execution_dispatchassignment"."status" IN', sql)
+        tt = next(
+            row["current_action"] for row in response.json()["equipment"]
+            if row["name"] == self.chosen_tt().name
+        )
+        self.assertEqual(tt["handoff_role"], Handoff.RECEIVER)
+
     def test_started_assignment_and_etag_change_when_action_progresses(self):
         first = self.client.get(LIVE_URL)
         idle_etag = first["ETag"]

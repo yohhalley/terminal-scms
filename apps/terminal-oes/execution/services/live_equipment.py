@@ -136,6 +136,13 @@ def prefetched_equipment_queryset(site_id=None):
         "command_id", "event", "status", "sim_time_ms", "received_at",
         "simulation_session_id",
     )
+    # POL-14 (c): only an active assignment reads its commands, receipts and
+    # hand-offs (``_active_action``); the finished ones only give their status,
+    # order and completion time. Load those three for the active legs alone, so
+    # a poll costs the same on the tenth box as on the first.
+    active_operations = DispatchAssignment.objects.filter(
+        status__in=ACTIVE_ASSIGNMENT_STATES,
+    ).values("operation_id")
     assignment_qs = DispatchAssignment.objects.select_related(
         "operation__order",
         "operation",
@@ -143,7 +150,9 @@ def prefetched_equipment_queryset(site_id=None):
     ).prefetch_related(
         Prefetch(
             "commands",
-            queryset=EquipmentCommand.objects.exclude(
+            queryset=EquipmentCommand.objects.filter(
+                assignment__status__in=ACTIVE_ASSIGNMENT_STATES,
+            ).exclude(
                 command_type=COMMAND_CANCEL,
             ).prefetch_related(
                 Prefetch("result_receipts", queryset=receipts),
@@ -152,27 +161,37 @@ def prefetched_equipment_queryset(site_id=None):
         "operation__order__operations",
         Prefetch(
             "operation__outgoing_handoffs",
-            queryset=Handoff.objects.select_related(
+            queryset=Handoff.objects.filter(
+                giver_operation_id__in=active_operations,
+            ).select_related(
                 "receiver_equipment",
                 "giver_equipment",
-                "order__site",
+                "order",
                 "giver_operation",
                 "receiver_operation",
             ),
         ),
         Prefetch(
             "operation__incoming_handoffs",
-            queryset=Handoff.objects.select_related(
+            queryset=Handoff.objects.filter(
+                receiver_operation_id__in=active_operations,
+            ).select_related(
                 "giver_equipment",
                 "receiver_equipment",
-                "order__site",
+                "order",
                 "giver_operation",
                 "receiver_operation",
             ),
         ),
     ).order_by("-assigned_at")
+    # POL-14 (c): a Site snapshot and a session bootstrap are ~150 KB JSON
+    # each, and every joined row would decode its own copy on each poll. The
+    # session's bootstrap is never read here (defer it); the Site is joined
+    # once per CHE and shared with its hand-offs (``_share_site``).
     queryset = EquipmentState.objects.select_related(
         "site__enterprise", "simulation_session",
+    ).defer(
+        "simulation_session__bootstrap_payload",
     ).prefetch_related(
         Prefetch("assignments", queryset=assignment_qs),
     ).order_by("site__enterprise__code", "site__code", "name")
@@ -358,9 +377,29 @@ def _parse_action_time(value):
         return None
 
 
+def _share_site(item, assignments):
+    """Point each prefetched hand-off's order at the CHE's own Site object.
+
+    ``transfer_position_code`` reads ``handoff.order.site.snapshot_payload``.
+    Joining ``order__site`` per hand-off decoded the whole Site snapshot once
+    per hand-off row on every poll; the CHE's Site is the same row, already
+    loaded, so reuse it (POL-14 (c)). A hand-off of another Site keeps its own.
+    """
+    for assignment in assignments:
+        operation = assignment.operation
+        for handoff in (
+            *operation.outgoing_handoffs.all(),
+            *operation.incoming_handoffs.all(),
+        ):
+            order = handoff.order
+            if order.site_id == item.site_id:
+                order.site = item.site
+
+
 def current_action_for(item):
     """Structured current action for one CHE, always a complete object."""
     assignments = list(item.assignments.all())
+    _share_site(item, assignments)
     active = next(
         (row for row in assignments if row.status in ACTIVE_ASSIGNMENT_STATES),
         None,
