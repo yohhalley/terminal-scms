@@ -17,8 +17,9 @@ from django.core.exceptions import ValidationError
 from django.test import Client, TestCase
 from django.urls import reverse
 
-from minitos_core.models import CarrierVisit, ContainerVisit, Location, Order
-from minitos_core.views import OPEN_WORK_INSTRUCTIONS, open_discharge_order_count
+from minitos_core.models import CarrierVisit, ContainerVisit, Location, Order, WorkQueue
+from minitos_core.services import visit_completion
+from minitos_core.services.visit_completion import OPEN_WORK_INSTRUCTIONS
 from minitos_core.scenarios import reset_scenario
 
 ORDER = list(CarrierVisit.STATUS_ORDER)
@@ -375,9 +376,9 @@ def complete_button(html, visit_name):
 
 
 class CompleteGuardTests(PanelTestCase):
-    """Refuse In Operation -> Complete while any discharge order is not Done."""
+    """Refuse In Operation -> Complete while an order tied to the visit is open, failed or skipped."""
 
-    def test_complete_is_disabled_while_discharge_orders_are_not_done(self):
+    def test_complete_is_disabled_while_orders_are_not_done(self):
         visit = self.make_visit("TCL009-OPEN", status=CarrierVisit.IN_OPERATION)
         self.add_discharge_order(visit, Order.PLANNED)
         self.add_discharge_order(visit, Order.RELEASED)
@@ -387,13 +388,13 @@ class CompleteGuardTests(PanelTestCase):
         self.assertIn(" disabled", button["attrs"])
         self.assertIn('aria-disabled="true"', button["attrs"])
         self.assertEqual(button["label"], "Record work complete")
-        self.assertIn("Cannot record work complete while 2 discharge orders are not Done.", html)
+        self.assertIn("Cannot record work complete while 2 orders are not Done (2 open).", html)
         # The same guard is in the live-refresh fragment.
         live = self.client.get(reverse("vessel_visit_panel_live", args=[self.location.pk])).content.decode()
         live_button = complete_button(live, "TCL009-OPEN")
         self.assertIsNotNone(live_button)
         self.assertIn(" disabled", live_button["attrs"])
-        self.assertIn("Cannot record work complete while 2 discharge orders are not Done.", live)
+        self.assertIn("Cannot record work complete while 2 orders are not Done (2 open).", live)
 
     def test_complete_is_enabled_when_every_discharge_order_is_done(self):
         visit = self.make_visit("TCL009-DONE", status=CarrierVisit.IN_OPERATION)
@@ -410,17 +411,56 @@ class CompleteGuardTests(PanelTestCase):
             "Record work complete for TCL009-DONE? Open discharge orders: 0.",
         )
 
-    def test_cancelled_or_failed_orders_still_disable_complete(self):
-        # Conservative: only Order.COMPLETE ("Done") is closed for this guard.
-        visit = self.make_visit("TCL009-FAIL", status=CarrierVisit.IN_OPERATION)
+    def test_cancelled_orders_are_closed(self):
+        visit = self.make_visit("TCL009-CANC", status=CarrierVisit.IN_OPERATION)
         self.add_discharge_order(visit, Order.CANCELLED)
+        self.add_discharge_order(visit, Order.COMPLETE)
+        html = self.client.get(panel_url(self.location)).content.decode()
+        button = complete_button(html, "TCL009-CANC")
+        self.assertIsNotNone(button)
+        self.assertNotIn("disabled", button["attrs"])
+
+    def test_failed_and_skipped_orders_disable_complete_with_a_reason_count(self):
+        visit = self.make_visit("TCL009-FAIL", status=CarrierVisit.IN_OPERATION)
         self.add_discharge_order(visit, Order.FAILED)
+        skipped = self.add_discharge_order(visit, Order.COMPLETE)
+        Order.objects.filter(pk=skipped.pk).update(skipped_by_simulator=True)
+        self.add_discharge_order(visit, Order.PLANNED)
+        self.add_discharge_order(visit, Order.CANCELLED)
         html = self.client.get(panel_url(self.location)).content.decode()
         button = complete_button(html, "TCL009-FAIL")
         self.assertIsNotNone(button)
         self.assertIn(" disabled", button["attrs"])
-        self.assertIn("Cannot record work complete while 2 discharge orders are not Done.", html)
-        self.assertEqual(open_discharge_order_count(visit), 2)
+        self.assertIn(
+            "Cannot record work complete while 3 orders are not Done "
+            "(1 open, 1 failed, 1 skipped by simulator).",
+            html,
+        )
+        self.assertEqual(visit_completion.open_work(visit).total, 3)
+
+    def test_load_queue_and_restow_orders_disable_complete(self):
+        visit = self.make_visit("TCL009-TIED", status=CarrierVisit.IN_OPERATION)
+        Order.objects.create(
+            order_type=Order.MOVE_OUT, status=Order.PLANNED,
+            container_number=ContainerVisit.objects.create(ob_carrier=visit, location=self.location),
+        )
+        queue = WorkQueue.objects.create(name="QC-TIED", carrier_visit=visit, location=self.location)
+        Order.objects.create(order_type=Order.SHIFT, status=Order.RELEASED, work_queue=queue)
+        html = self.client.get(panel_url(self.location)).content.decode()
+        self.assertIn(" disabled", complete_button(html, "TCL009-TIED")["attrs"])
+        self.assertIn("Cannot record work complete while 2 orders are not Done (2 open).", html)
+
+    def test_one_panel_render_does_not_query_orders_per_visit(self):
+        for index in range(3):
+            visit = self.make_visit(f"TCL009-Q{index}", status=CarrierVisit.IN_OPERATION)
+            self.add_discharge_order(visit, Order.PLANNED)
+        self.client.get(panel_url(self.location))  # warm up
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        with CaptureQueriesContext(connection) as queries:
+            self.client.get(panel_url(self.location))
+        order_queries = [q for q in queries if 'FROM "minitos_core_order"' in q["sql"]]
+        self.assertEqual(len(order_queries), 1, [q["sql"] for q in order_queries])
 
     def test_a_housekeeping_order_is_not_counted(self):
         visit = self.make_visit("TCL009-HK", status=CarrierVisit.IN_OPERATION)
@@ -435,17 +475,19 @@ class CompleteGuardTests(PanelTestCase):
         self.add_discharge_order(visit, Order.PLANNED)
         self.add_discharge_order(visit, Order.IN_PROGRESS)
         self.add_discharge_order(visit, Order.COMPLETE)
+        self.add_discharge_order(visit, Order.CANCELLED)
         response = self.client.post(transition_url(self.location, visit), {"status": "Complete"})
         self.assertEqual(response.status_code, 409)
         html = response.content.decode()
         self.assertIn('role="alert"', html)
         self.assertIn(f'data-error-code="{OPEN_WORK_INSTRUCTIONS}"', html)
         self.assertIn('data-open-work-count="2"', html)
+        self.assertIn('data-open-work-open="2"', html)
         self.assertIn(
-            "Visit TCL009-409 cannot move to Complete while 2 discharge orders are not Done "
-            f"({OPEN_WORK_INSTRUCTIONS}).",
+            "Visit TCL009-409 cannot move to Work complete while 2 orders are not Done (2 open).",
             html,
         )
+        self.assertNotIn(f"({OPEN_WORK_INSTRUCTIONS})", html)
         visit.refresh_from_db()
         self.assertEqual(visit.status, CarrierVisit.IN_OPERATION)
 
@@ -502,3 +544,41 @@ class CompleteGuardTests(PanelTestCase):
         arrived_row = row_html(self.client.get(panel_url(self.location)).content.decode(), "TCL009-CFARR")
         self.assertIn(">In Operation</button>", arrived_row)
         self.assertNotIn("onsubmit=", arrived_row)
+
+    def test_the_panel_and_the_api_share_one_check(self):
+        from rest_framework.test import APIClient
+        visit = self.make_visit("TCL009-SHARED", status=CarrierVisit.IN_OPERATION)
+        self.add_discharge_order(visit, Order.PLANNED)
+        with mock.patch.object(visit_completion, "open_work", wraps=visit_completion.open_work) as shared:
+            panel = self.client.post(transition_url(self.location, visit), {"status": "Complete"})
+            api_client = APIClient()
+            api_client.force_authenticate(user=self.user)
+            api = api_client.post(
+                reverse("minitos_core:transition_visit_status", args=[visit.pk]), {"status": "Complete"}, format="json",
+            )
+        self.assertEqual((panel.status_code, api.status_code), (409, 409))
+        self.assertEqual(shared.call_count, 2)
+        self.assertIn(OPEN_WORK_INSTRUCTIONS, panel.content.decode())
+        self.assertEqual(api.data["code"], OPEN_WORK_INSTRUCTIONS)
+
+
+class WorkCompleteLabelPanelTests(PanelTestCase):
+    """Q4 A: the screens say Work complete; the posted value stays Complete."""
+
+    def test_pill_footnote_and_flash_say_work_complete(self):
+        visit = self.make_visit("TCL009-LBL", status=CarrierVisit.COMPLETE)
+        html = self.client.get(panel_url(self.location)).content.decode()
+        self.assertIn(">Work complete<", row_html(html, "TCL009-LBL"))
+        self.assertIn("In Operation → Work complete → Departed", html)
+        self.assertNotIn(">Complete<", row_html(html, "TCL009-LBL"))
+
+        running = self.make_visit("TCL009-LBL2", status=CarrierVisit.IN_OPERATION)
+        response = self.client.post(transition_url(self.location, running), {"status": "Complete"}, follow=True)
+        messages = [str(message) for message in response.context["messages"]]
+        self.assertIn("Visit TCL009-LBL2 status changed from In Operation to Work complete.", messages)
+        self.assertEqual(response.status_code, 200)
+        # The wire value is still Complete.
+        running_html = row_html(self.client.get(panel_url(self.location)).content.decode(), "TCL009-LBL2")
+        self.assertIn(">Work complete<", running_html)
+        running.refresh_from_db()
+        self.assertEqual(running.status, "Complete")

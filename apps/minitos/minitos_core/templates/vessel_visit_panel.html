@@ -60,7 +60,7 @@
             </div>
             {% load live_refresh_tags %}<p class="live-status" role="status" aria-live="polite" data-live-status data-live-url="{% url 'vessel_visit_panel_live' location.id %}">{% live_updated_label location %}</p>
         </div>
-        {% if panel_error %}<div class="notice error" role="alert"{% if panel_error_code %} data-error-code="{{ panel_error_code }}"{% endif %}{% if open_work_count != None %} data-open-work-count="{{ open_work_count }}"{% endif %}>{{ panel_error }}</div>{% endif %}
+        {% if panel_error %}<div class="notice error" role="alert"{% if panel_error_code %} data-error-code="{{ panel_error_code }}"{% endif %}{% if open_work %} data-open-work-count="{{ open_work.total }}" data-open-work-open="{{ open_work.open }}" data-open-work-failed="{{ open_work.failed }}" data-open-work-skipped="{{ open_work.skipped }}"{% endif %}>{{ panel_error }}</div>{% endif %}
         {% for message in messages %}<div class="notice{% if message.level_tag == 'error' %} error{% endif %}" role="status">{{ message }}</div>{% endfor %}
         <section class="visit-list" aria-label="Vessel visits">
             <div class="visit-header"><span>Visit</span><span>Status</span><span>Estimated</span><span>Actual</span><span>Cargo</span><span>Move to</span></div>
