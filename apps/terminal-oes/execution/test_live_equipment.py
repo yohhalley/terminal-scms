@@ -525,6 +525,120 @@ class LiveEquipmentCurrentActionTests(HandoffTestBase):
             f"Idle since {expected:%H:%M} UTC",
         )
 
+    def _leg(self, che, status, assigned_at, completed_at=None, reason=""):
+        """One assignment for ``che`` with its own order; returns the assignment."""
+        LiveEquipmentCurrentActionTests._seq = getattr(
+            LiveEquipmentCurrentActionTests, "_seq", 9000,
+        ) + 1
+        number = LiveEquipmentCurrentActionTests._seq
+        order = ExecutionOrder.objects.create(
+            tos_order_id=number, site=self.site, released_at=timezone.now(),
+            container_number=CONTAINER,
+        )
+        operation = ExecutionOperation.objects.create(
+            order=order, tos_leg_id=number * 10, sequence=1,
+            kind=ExecutionOperation.MOVE,
+        )
+        assignment = DispatchAssignment.objects.create(
+            operation=operation, equipment=che, status=status,
+            completed_at=completed_at, failure_reason=reason,
+        )
+        DispatchAssignment.objects.filter(pk=assignment.pk).update(
+            assigned_at=assigned_at,
+        )
+        return assignment
+
+    def _loaded(self):
+        return {
+            item.name: list(item.assignments.all())
+            for item in prefetched_equipment_queryset(self.site.pk)
+        }
+
+    def _poll_query_count(self):
+        self.client.get(LIVE_URL)  # warm the session and user
+        with CaptureQueriesContext(connection) as queries:
+            self.assertEqual(self.client.get(LIVE_URL).status_code, 200)
+        return len(queries)
+
+    def test_poll_query_count_does_not_grow_with_the_history(self):
+        base = timezone.now().replace(microsecond=0) - timedelta(hours=6)
+        dispatch_next_operation(self.order.pk)
+        for index in range(2):
+            self._leg(self.rtg, DispatchAssignment.COMPLETE, base + timedelta(minutes=index),
+                      completed_at=base + timedelta(minutes=index))
+        small = self._poll_query_count()
+        for che in (self.rtg, self.qc, *self.tts):
+            for index in range(40):
+                status = (DispatchAssignment.COMPLETE, DispatchAssignment.FAILED,
+                          DispatchAssignment.CANCELLED)[index % 3]
+                at = base + timedelta(minutes=10 + index)
+                self._leg(che, status, at,
+                          completed_at=at if status == DispatchAssignment.COMPLETE else None)
+        self.assertEqual(self._poll_query_count(), small)
+        self.assertGreaterEqual(DispatchAssignment.objects.count(), 160)
+
+    def test_active_leg_older_than_the_newest_finished_row_is_still_loaded(self):
+        base = timezone.now().replace(microsecond=0) - timedelta(hours=2)
+        dispatch_next_operation(self.order.pk)
+        chosen = self.chosen_tt()
+        self._leg(chosen, DispatchAssignment.FAILED, timezone.now() + timedelta(minutes=30), reason="later")
+        loaded = {row.status for row in self._loaded()[chosen.name]}
+        self.assertIn(DispatchAssignment.ASSIGNED, loaded)
+        self.assertIn(DispatchAssignment.FAILED, loaded)
+        self.assertEqual(
+            self.live_by_name()[chosen.name]["current_action"]["status"],
+            DispatchAssignment.ASSIGNED,
+        )
+
+    def test_complete_row_without_completed_at_falls_back_to_the_older_timed_one(self):
+        base = timezone.now().replace(microsecond=0) - timedelta(hours=2)
+        timed = self._leg(self.rtg, DispatchAssignment.COMPLETE, base,
+                          completed_at=base + timedelta(minutes=1))
+        untimed = self._leg(self.rtg, DispatchAssignment.COMPLETE, base + timedelta(minutes=5))
+        loaded = {row.pk for row in self._loaded()["RTG01"]}
+        self.assertEqual(loaded, {timed.pk, untimed.pk})
+        expected = (base + timedelta(minutes=1)).astimezone(datetime_timezone.utc)
+        self.assertEqual(
+            self.live_by_name()["RTG01"]["current_action"]["summary"],
+            f"Idle since {expected:%H:%M} UTC",
+        )
+
+    def test_assigned_at_tie_is_broken_by_the_highest_pk(self):
+        base = timezone.now().replace(microsecond=0) - timedelta(hours=2)
+        first = self._leg(self.rtg, DispatchAssignment.COMPLETE, base,
+                          completed_at=base + timedelta(minutes=5))
+        second = self._leg(self.rtg, DispatchAssignment.COMPLETE, base,
+                           completed_at=base + timedelta(minutes=15))
+        self.assertGreater(second.pk, first.pk)
+        self.assertEqual({row.pk for row in self._loaded()["RTG01"]}, {second.pk})
+        expected = (base + timedelta(minutes=15)).astimezone(datetime_timezone.utc)
+        self.assertEqual(
+            self.live_by_name()["RTG01"]["current_action"]["summary"],
+            f"Idle since {expected:%H:%M} UTC",
+        )
+
+    def test_failed_row_with_completed_at_is_not_the_idle_since_row(self):
+        base = timezone.now().replace(microsecond=0) - timedelta(hours=2)
+        done = self._leg(self.rtg, DispatchAssignment.COMPLETE, base,
+                         completed_at=base + timedelta(minutes=1))
+        failed = self._leg(self.rtg, DispatchAssignment.FAILED, base + timedelta(minutes=9),
+                           completed_at=base + timedelta(minutes=9), reason="boom")
+        self.assertEqual({row.pk for row in self._loaded()["RTG01"]}, {done.pk, failed.pk})
+        self.assertEqual(
+            self.live_by_name()["RTG01"]["current_action"]["summary"], "Job failed: boom",
+        )
+
+    def test_assigned_at_tie_between_a_failed_and_a_complete_row_orders_by_pk(self):
+        base = timezone.now().replace(microsecond=0) - timedelta(hours=2)
+        done = self._leg(self.rtg, DispatchAssignment.COMPLETE, base,
+                         completed_at=base + timedelta(minutes=5))
+        failed = self._leg(self.rtg, DispatchAssignment.FAILED, base, reason="boom")
+        self.assertGreater(failed.pk, done.pk)
+        self.assertEqual([row.pk for row in self._loaded()["RTG01"]], [failed.pk, done.pk])
+        action = self.live_by_name()["RTG01"]["current_action"]
+        self.assertEqual(action["status"], "failed")
+        self.assertEqual(action["summary"], "Job failed: boom")
+
     def test_started_assignment_and_etag_change_when_action_progresses(self):
         first = self.client.get(LIVE_URL)
         idle_etag = first["ETag"]

@@ -14,7 +14,8 @@ from datetime import datetime, timedelta
 from datetime import timezone as datetime_timezone
 
 from django.conf import settings
-from django.db.models import F, OuterRef, Prefetch, Q, Subquery
+from django.db.models import F, Prefetch, Q, Subquery, Window
+from django.db.models.functions import RowNumber
 from django.utils import timezone
 
 from execution.models import (
@@ -140,26 +141,41 @@ def prefetched_equipment_queryset(site_id=None):
     # POL-14 (c): only an active assignment reads its commands, receipts and
     # hand-offs (``_active_action``); the finished ones only give their status,
     # order and completion time. Load those three for the active legs alone, so
-    # a poll costs the same on the tenth box as on the first.
     active_operations = DispatchAssignment.objects.filter(
         status__in=ACTIVE_ASSIGNMENT_STATES,
     ).values("operation_id")
     # Of the finished ones, ``current_action_for`` reads only the CHE's latest
     # assignment (failed / cancelled line) and its latest completed one (idle
     # since). Load those two plus the active ones, not the whole history.
-    newest_first = ("-assigned_at", "-pk")
-    latest_pk = DispatchAssignment.objects.filter(
-        equipment_id=OuterRef("equipment_id"),
-    ).order_by(*newest_first).values("pk")[:1]
-    latest_complete_pk = DispatchAssignment.objects.filter(
-        equipment_id=OuterRef("equipment_id"),
+    #
+    # The two "latest" rows are picked by ROW_NUMBER() over the CHE's
+    # assignments, ordered newest first (``-assigned_at``, ties by ``-pk``),
+    # once for all rows and once for the completed rows that have a
+    # ``completed_at``. The window is computed once per poll; a correlated
+    # ``pk = (SELECT ... LIMIT 1)`` was re-sorted for every assignment row
+    # (QA S-1, quadratic in the history).
+    newest_first = (F("assigned_at").desc(), F("pk").desc())
+
+    def newest_pk(queryset):
+        ranked = queryset.annotate(
+            newest_rank=Window(
+                expression=RowNumber(),
+                partition_by=[F("equipment_id")],
+                order_by=newest_first,
+            ),
+        ).values("pk", "newest_rank")
+        return DispatchAssignment.objects.filter(
+            pk__in=Subquery(ranked.filter(newest_rank=1).values("pk")),
+        ).values("pk")
+    latest_pk = newest_pk(DispatchAssignment.objects.all())
+    latest_complete_pk = newest_pk(DispatchAssignment.objects.filter(
         status=DispatchAssignment.COMPLETE,
         completed_at__isnull=False,
-    ).order_by(*newest_first).values("pk")[:1]
+    ))
     assignment_qs = DispatchAssignment.objects.filter(
         Q(status__in=ACTIVE_ASSIGNMENT_STATES)
-        | Q(pk=Subquery(latest_pk))
-        | Q(pk=Subquery(latest_complete_pk)),
+        | Q(pk__in=Subquery(latest_pk))
+        | Q(pk__in=Subquery(latest_complete_pk)),
     ).select_related(
         "operation__order",
         "operation",
@@ -200,7 +216,7 @@ def prefetched_equipment_queryset(site_id=None):
                 "receiver_operation",
             ),
         ),
-    ).order_by(*newest_first)
+    ).order_by(F("assigned_at").desc(), F("pk").desc())
     # POL-14 (c): a Site snapshot and a session bootstrap are ~150 KB JSON
     # each, and a join decodes its own copy per row. The session's bootstrap is
     # never read here (defer it). The Site (with its snapshot, read for the
@@ -405,7 +421,10 @@ def _share_site(item, assignments):
     ``transfer_position_code`` reads ``handoff.order.site.snapshot_payload``.
     Joining ``order__site`` per hand-off decoded the whole Site snapshot once
     per hand-off row on every poll; the CHE's Site is the same row, already
-    loaded, so reuse it (POL-14 (c)). A hand-off of another Site keeps its own.
+    loaded, so reuse it (POL-14 (c)). A hand-off of another Site keeps its own: that
+    costs up to two extra queries and a snapshot read per such hand-off (the
+    outgoing and the incoming list), which is by design and does not occur
+    with today's data, since dispatch only assigns CHEs of the order's Site.
     """
     for assignment in assignments:
         operation = assignment.operation
