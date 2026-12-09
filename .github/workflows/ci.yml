@@ -76,11 +76,31 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/terminal-oes/frontend/package-lock.json
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r requirements.txt
       - run: python manage.py makemigrations --check --dry-run
       - run: python manage.py test
       - run: node --test execution/static/execution/equipment_console_live.test.js execution/static/execution/equipment_console_layout.test.js execution/static/execution/equipment_console_geo.test.js execution/static/execution/equipment_console_basemap.test.js
+      # D-119 React console spike (flag off by default): rebuild the committed
+      # bundle, fail on drift, then run the component tests. Same job, so CI
+      # stays at 8 checks.
+      - name: React spike - install
+        working-directory: apps/terminal-oes/frontend
+        run: npm ci
+      - name: React spike - build
+        working-directory: apps/terminal-oes/frontend
+        run: npm run build
+      - name: React spike - committed bundle matches the build
+        working-directory: apps/terminal-oes/frontend
+        run: |
+          git diff --exit-code -- ../execution/static/execution/react_console_spike.js
+          test -z "$(git status --porcelain -- ../execution/static/execution)"
+          npm run check:bundle
+      - name: React spike - vitest
+        working-directory: apps/terminal-oes/frontend
+        run: npm test
 
   # Same suite on the Postgres that compose.yaml runs (same image tag as the
   # oes-db service), with the same DATABASE_URL shape as compose. SQLite (the job
