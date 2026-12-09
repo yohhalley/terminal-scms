@@ -203,6 +203,60 @@ class TiedOrdersTests(OrderFixtureMixin, TestCase):
         self.discharge(Order.PLANNED, work_queue=queue, from_position=self.vessel_slot("V001.A"))
         self.assertEqual(self.work(), OpenWork(open=1))
 
+    def test_an_order_that_only_ends_in_a_vessel_slot_of_the_visit_blocks(self):
+        # QA S-1 (L5): the to_position side of the vessel-slot link, on its own.
+        Order.objects.create(
+            order_type=Order.SHIFT, status=Order.PLANNED, to_position=self.vessel_slot("V001.B"),
+        )
+        self.assertEqual(self.work(), OpenWork(open=1))
+
+    def test_an_order_from_a_yard_slot_to_a_vessel_slot_of_the_visit_blocks(self):
+        # QA S-1 (L5): a load from the yard onto the vessel, tied only by its to_position.
+        Order.objects.create(
+            order_type=Order.SHIFT, status=Order.PLANNED,
+            from_position=self.yard_slot("BLOCK01.3"), to_position=self.vessel_slot("V001.C"),
+        )
+        self.assertEqual(self.work(), OpenWork(open=1))
+        self.assertEqual(self.work(self.other_visit), OpenWork())
+
+    def test_two_visits_in_one_call_each_get_only_their_own_orders(self):
+        # QA S-1 (L9, V8): per-visit attribution when several visits are counted together.
+        third = CarrierVisit.objects.create(
+            name="V003", status=CarrierVisit.IN_OPERATION, location=self.location,
+        )
+        self.discharge(Order.PLANNED)                                   # V001
+        self.load(Order.FAILED, visit=self.other_visit)                 # V002
+        self.discharge(Order.COMPLETE, visit=self.other_visit, skipped_by_simulator=True)  # V002
+        Order.objects.create(                                           # V003, to side only
+            order_type=Order.SHIFT, status=Order.RELEASED,
+            to_position=self.vessel_slot("V003.A", visit_name="V003"),
+        )
+        Order.objects.create(                                           # V001 by slot, V002 never
+            order_type=Order.SHIFT, status=Order.PLANNED,
+            from_position=self.vessel_slot("V001.A"),
+        )
+        result = visit_completion.open_work_for_visits([self.visit, self.other_visit, third])
+        self.assertEqual(result[self.visit.pk], OpenWork(open=2))
+        self.assertEqual(result[self.other_visit.pk], OpenWork(failed=1, skipped=1))
+        self.assertEqual(result[third.pk], OpenWork(open=1))
+
+    def test_yard_orders_on_an_export_box_booked_on_the_visit_do_not_block(self):
+        # QA S-1 (C2): a yard Shift or Housekeeping of a box whose ob_carrier is the visit is
+        # still yard-only. Only the box's Move Out ties it to the visit.
+        yard_a, yard_b = self.yard_slot("BLOCK01.4"), self.yard_slot("BLOCK01.5")
+        export_box = self.container(ob=self.visit)
+        Order.objects.create(
+            order_type=Order.SHIFT, status=Order.PLANNED, container_number=export_box,
+            from_position=yard_a, to_position=yard_b,
+        )
+        Order.objects.create(
+            order_type=Order.HOUSEKEEPING, status=Order.FAILED, container_number=export_box,
+            from_position=yard_b, to_position=yard_a,
+        )
+        self.assertEqual(self.work(), OpenWork())
+        Order.objects.create(order_type=Order.MOVE_OUT, status=Order.PLANNED, container_number=export_box)
+        self.assertEqual(self.work(), OpenWork(open=1))
+
     def test_one_order_query_for_any_number_of_visits(self):
         for index in range(3):
             self.discharge(Order.PLANNED)
@@ -289,6 +343,28 @@ class TransitionApiGuardTests(OrderFixtureMixin, APITestCase):
         self.assertEqual(response.data["code"], OPEN_WORK_INSTRUCTIONS)
         self.visit.refresh_from_db()
         self.assertEqual(self.visit.status, CarrierVisit.IN_OPERATION)
+
+    def test_a_refused_jump_to_departed_names_departed_not_work_complete(self):
+        # QA m-2 / TL n-2: the refusal text names the status the caller asked for.
+        self.discharge(Order.PLANNED)
+        with mock.patch.object(CarrierVisit, "REFUSE_SKIPPED_STEPS", False):
+            response = self.post("Departed")
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(response.data["code"], OPEN_WORK_INSTRUCTIONS)
+        self.assertEqual(response.data["to_status"], "Departed")
+        self.assertEqual(
+            response.data["message"],
+            "Visit V001 cannot move to Departed while 1 order is not Done (1 open).",
+        )
+
+    def test_a_refused_complete_still_reads_work_complete(self):
+        self.discharge(Order.PLANNED)
+        response = self.post("Complete")
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(
+            response.data["message"],
+            "Visit V001 cannot move to Work complete while 1 order is not Done (1 open).",
+        )
 
     def test_d025_refusals_keep_their_own_codes(self):
         self.discharge(Order.PLANNED)

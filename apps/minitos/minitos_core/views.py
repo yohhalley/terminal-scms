@@ -244,7 +244,9 @@ def _visit_error_message(error):
     return '; '.join(error.messages)
 
 
-# D-113: button labels only. Status enum values and status-pill wording stay.
+# D-113: button labels only. Status enum values stay. The status pill shows the
+# display label instead: Complete reads "Work complete" (Yael's Q4 A, see
+# CarrierVisit.STATUS_DISPLAY_LABELS).
 TRANSITION_BUTTON_LABELS = {
     CarrierVisit.COMPLETE: 'Record work complete',
     CarrierVisit.DEPARTED: 'Record departure (ATD)',
@@ -495,6 +497,11 @@ def vessel_visit_transition_view(request, location_id, visit_id):
         )
     try:
         with transaction.atomic():
+            # Row lock (PostgreSQL; SQLite ignores it): concurrent posts for this
+            # visit queue here, so the second one reads the status the first one
+            # saved and neither the D-025 check nor the open-work guard runs on a
+            # stale status. Without it two requests can both save Complete and
+            # emit two Complete events (QA m-1, race probe on PG).
             visit = get_object_or_404(
                 CarrierVisit.objects.select_for_update(),
                 pk=visit_id, location=location, visit_type__in=VESSEL_VISIT_PANEL_TYPES,
@@ -511,7 +518,9 @@ def vessel_visit_transition_view(request, location_id, visit_id):
                 if work.total:
                     return _render_vessel_visit_panel(
                         request, location,
-                        error=visit_completion.refusal_message(visit.name, work),
+                        error=visit_completion.refusal_message(
+                            visit.name, work, to_label=CarrierVisit.status_label(new_status),
+                        ),
                         status_code=409,
                         error_code=visit_completion.OPEN_WORK_INSTRUCTIONS,
                         open_work=work,
@@ -1941,6 +1950,10 @@ def transition_visit_status(request, visit_id):
     """
     new_status = request.data.get('status')
     with transaction.atomic():
+        # Row lock (PostgreSQL; SQLite ignores it), as in the panel view: a
+        # concurrent transition of this visit waits until this one commits, so
+        # the D-025 check and the open-work guard see the stored status and one
+        # Complete is saved and announced once (QA m-1).
         try:
             visit = CarrierVisit.objects.select_for_update().get(id=visit_id)
         except CarrierVisit.DoesNotExist:
@@ -1975,7 +1988,9 @@ def transition_visit_status(request, visit_id):
                 return Response({
                     'success': False,
                     'code': visit_completion.OPEN_WORK_INSTRUCTIONS,
-                    'message': visit_completion.refusal_message(visit.name, work),
+                    'message': visit_completion.refusal_message(
+                        visit.name, work, to_label=CarrierVisit.status_label(new_status),
+                    ),
                     'from_status': old_status,
                     'to_status': new_status,
                     'open_work': work.as_dict(),
