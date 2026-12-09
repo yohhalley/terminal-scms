@@ -14,7 +14,8 @@ from datetime import datetime, timedelta
 from datetime import timezone as datetime_timezone
 
 from django.conf import settings
-from django.db.models import F, Prefetch
+from django.db.models import F, Prefetch, Q, Subquery, Window
+from django.db.models.functions import RowNumber
 from django.utils import timezone
 
 from execution.models import (
@@ -24,6 +25,7 @@ from execution.models import (
     EquipmentState,
     ExecutionOperation,
     Handoff,
+    SiteProjection,
 )
 from execution.services.dispatch import (
     COMMAND_CANCEL,
@@ -136,14 +138,54 @@ def prefetched_equipment_queryset(site_id=None):
         "command_id", "event", "status", "sim_time_ms", "received_at",
         "simulation_session_id",
     )
-    assignment_qs = DispatchAssignment.objects.select_related(
+    # POL-14 (c): only an active assignment reads its commands, receipts and
+    # hand-offs (``_active_action``); the finished ones only give their status,
+    # order and completion time. Load those three for the active legs alone, so
+    active_operations = DispatchAssignment.objects.filter(
+        status__in=ACTIVE_ASSIGNMENT_STATES,
+    ).values("operation_id")
+    # Of the finished ones, ``current_action_for`` reads only the CHE's latest
+    # assignment (failed / cancelled line) and its latest completed one (idle
+    # since). Load those two plus the active ones, not the whole history.
+    #
+    # The two "latest" rows are picked by ROW_NUMBER() over the CHE's
+    # assignments, ordered newest first (``-assigned_at``, ties by ``-pk``),
+    # once for all rows and once for the completed rows that have a
+    # ``completed_at``. The window is computed once per poll; a correlated
+    # ``pk = (SELECT ... LIMIT 1)`` was re-sorted for every assignment row
+    # (QA S-1, quadratic in the history).
+    newest_first = (F("assigned_at").desc(), F("pk").desc())
+
+    def newest_pk(queryset):
+        ranked = queryset.annotate(
+            newest_rank=Window(
+                expression=RowNumber(),
+                partition_by=[F("equipment_id")],
+                order_by=newest_first,
+            ),
+        ).values("pk", "newest_rank")
+        return DispatchAssignment.objects.filter(
+            pk__in=Subquery(ranked.filter(newest_rank=1).values("pk")),
+        ).values("pk")
+    latest_pk = newest_pk(DispatchAssignment.objects.all())
+    latest_complete_pk = newest_pk(DispatchAssignment.objects.filter(
+        status=DispatchAssignment.COMPLETE,
+        completed_at__isnull=False,
+    ))
+    assignment_qs = DispatchAssignment.objects.filter(
+        Q(status__in=ACTIVE_ASSIGNMENT_STATES)
+        | Q(pk__in=Subquery(latest_pk))
+        | Q(pk__in=Subquery(latest_complete_pk)),
+    ).select_related(
         "operation__order",
         "operation",
         "equipment",
     ).prefetch_related(
         Prefetch(
             "commands",
-            queryset=EquipmentCommand.objects.exclude(
+            queryset=EquipmentCommand.objects.filter(
+                assignment__status__in=ACTIVE_ASSIGNMENT_STATES,
+            ).exclude(
                 command_type=COMMAND_CANCEL,
             ).prefetch_related(
                 Prefetch("result_receipts", queryset=receipts),
@@ -152,28 +194,43 @@ def prefetched_equipment_queryset(site_id=None):
         "operation__order__operations",
         Prefetch(
             "operation__outgoing_handoffs",
-            queryset=Handoff.objects.select_related(
+            queryset=Handoff.objects.filter(
+                giver_operation_id__in=active_operations,
+            ).select_related(
                 "receiver_equipment",
                 "giver_equipment",
-                "order__site",
+                "order",
                 "giver_operation",
                 "receiver_operation",
             ),
         ),
         Prefetch(
             "operation__incoming_handoffs",
-            queryset=Handoff.objects.select_related(
+            queryset=Handoff.objects.filter(
+                receiver_operation_id__in=active_operations,
+            ).select_related(
                 "giver_equipment",
                 "receiver_equipment",
-                "order__site",
+                "order",
                 "giver_operation",
                 "receiver_operation",
             ),
         ),
-    ).order_by("-assigned_at")
+    ).order_by(F("assigned_at").desc(), F("pk").desc())
+    # POL-14 (c): a Site snapshot and a session bootstrap are ~150 KB JSON
+    # each, and a join decodes its own copy per row. The session's bootstrap is
+    # never read here (defer it). The Site (with its snapshot, read for the
+    # terminal zone and the hand-off lane codes) is fetched once per request by
+    # a prefetch, shared by every CHE, and by ``_share_site`` with the hand-offs.
     queryset = EquipmentState.objects.select_related(
-        "site__enterprise", "simulation_session",
+        "simulation_session",
+    ).defer(
+        "simulation_session__bootstrap_payload",
     ).prefetch_related(
+        Prefetch(
+            "site",
+            queryset=SiteProjection.objects.select_related("enterprise"),
+        ),
         Prefetch("assignments", queryset=assignment_qs),
     ).order_by("site__enterprise__code", "site__code", "name")
     if site_id is not None:
@@ -358,9 +415,32 @@ def _parse_action_time(value):
         return None
 
 
+def _share_site(item, assignments):
+    """Point each prefetched hand-off's order at the CHE's own Site object.
+
+    ``transfer_position_code`` reads ``handoff.order.site.snapshot_payload``.
+    Joining ``order__site`` per hand-off decoded the whole Site snapshot once
+    per hand-off row on every poll; the CHE's Site is the same row, already
+    loaded, so reuse it (POL-14 (c)). A hand-off of another Site keeps its own: that
+    costs up to two extra queries and a snapshot read per such hand-off (the
+    outgoing and the incoming list), which is by design and does not occur
+    with today's data, since dispatch only assigns CHEs of the order's Site.
+    """
+    for assignment in assignments:
+        operation = assignment.operation
+        for handoff in (
+            *operation.outgoing_handoffs.all(),
+            *operation.incoming_handoffs.all(),
+        ):
+            order = handoff.order
+            if order.site_id == item.site_id:
+                order.site = item.site
+
+
 def current_action_for(item):
     """Structured current action for one CHE, always a complete object."""
     assignments = list(item.assignments.all())
+    _share_site(item, assignments)
     active = next(
         (row for row in assignments if row.status in ACTIVE_ASSIGNMENT_STATES),
         None,
