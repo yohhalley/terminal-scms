@@ -1,8 +1,10 @@
 """POL-1: ``GET /equipment/live.json`` session-auth snapshot and ETag polls."""
 
+import json
 import uuid
 from datetime import timedelta
 from datetime import timezone as datetime_timezone
+from pathlib import Path
 
 from django.contrib.auth import get_user_model
 from django.db import connection
@@ -29,7 +31,20 @@ from .test_handoffs import CONTAINER, HandoffTestBase, TT_TYPE
 
 
 LIVE_URL = "/equipment/live.json"
-SEED_PLACES = {1: "QC01-L1.01", 2: "BLOCK01-TL.01", 3: "BLOCK01.7.3.01"}
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "scenario_import_v1_events.json"
+
+
+def seed_yard_slot():
+    """The yard slot the import seed plans for its box, read from the shared event
+    fixture (the last leg's destination). It is whatever the seed's fill gives, so
+    a change of the fill order only regenerates the fixture, not this file."""
+    released = json.loads(FIXTURE.read_text())["events"]["scms.order.released.v1"]
+    legs = released["payload"]["data"]["legs"]
+    return max(legs, key=lambda leg: leg["sequence"])["destination_position_code"]
+
+
+SEED_YARD_SLOT = seed_yard_slot()
+SEED_PLACES = {1: "QC01-L1.01", 2: "BLOCK01-TL.01", 3: SEED_YARD_SLOT}
 
 
 def apply_seed_places(order):
@@ -683,7 +698,7 @@ class LiveEquipmentWordingTests(HandoffTestBase):
         )
         self.assertNotIn("Driving", moving["tag"])
         self.assertNotIn("Driving", moving["summary"])
-        self.assertNotIn("BLOCK01.7.3.01", moving["summary"])
+        self.assertNotIn(SEED_YARD_SLOT, moving["summary"])
 
         handoff.status = Handoff.TRANSFERRED
         handoff.save(update_fields=["status"])
@@ -691,7 +706,7 @@ class LiveEquipmentWordingTests(HandoffTestBase):
         self.assertEqual(stacking["tag"], "Stacking")
         self.assertEqual(
             stacking["summary"],
-            f"Stacking {CONTAINER} in BLOCK01.7.3.01",
+            f"Stacking {CONTAINER} in {SEED_YARD_SLOT}",
         )
         self.assertNotIn("Driving", stacking["tag"])
         self.assertNotIn("Driving", stacking["summary"])

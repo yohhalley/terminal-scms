@@ -12,7 +12,7 @@ import random
 from types import SimpleNamespace
 
 from django.db import IntegrityError, transaction
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 
 from minitos_core.models import (
     CarrierVisit,
@@ -20,10 +20,12 @@ from minitos_core.models import (
     ContainerUnit,
     ContainerVisit,
     ISOType,
+    LayoutAsset,
     OperationalPosition,
     Order,
     Position,
     ScenarioSeed,
+    StorageGrid,
 )
 from minitos_core.scenarios import reset_scenario, run_step
 from minitos_core.scenarios.base import canonical_checksum, canonical_dump, container_number
@@ -56,14 +58,25 @@ def all_block_slots():
     return Position.objects.filter(pile__storage_grid__name='BLOCK01').order_by('pk')
 
 
-def planned_slot_codes(seed, containers=CONTAINERS):
-    """Reset with ``seed``, plan at InOperation, return the slot codes in order."""
+def set_slot_fill(metadata):
+    """Replace the BLOCK01 asset's metadata (the compact-fill switch and order)."""
+    LayoutAsset.objects.filter(code='BLOCK01').update(metadata=metadata)
+
+
+def planned_slot_codes(seed, containers=CONTAINERS, metadata=None, by_priority=False):
+    """Reset with ``seed``, plan at InOperation, return the slot codes in order.
+
+    The demo seed turns the compact fill on (D-115 PR2); these tests are about the
+    seeded random draw, so the switch is cleared unless ``metadata`` is given."""
     reset_scenario('import_v1', seed=seed, containers=containers)
+    set_slot_fill(metadata or {})
     drop_seeded_orders()
     run_step('import_v1', 'visit-in-operation')
     return [
         order.to_position.code
-        for order in Order.objects.filter(order_type=Order.MOVE_IN).order_by('container_number_id')
+        for order in Order.objects.filter(order_type=Order.MOVE_IN).order_by(
+            'priority' if by_priority else 'container_number_id', 'pk',
+        )
     ]
 
 
@@ -90,6 +103,7 @@ class SeededSlotTests(TestCase):
 
     def test_reset_stores_the_scenario_seed_and_the_draw_uses_it(self):
         reset_scenario('import_v1', seed=7, containers=CONTAINERS)
+        set_slot_fill({})
         drop_seeded_orders()
         visit = CarrierVisit.objects.get()
         self.assertEqual(list(ScenarioSeed.objects.values_list('scenario', 'seed')), [('import_v1', 7)])
@@ -179,8 +193,9 @@ class FreeSlotTests(TestCase):
 
     def test_never_picks_an_occupied_reserved_or_already_targeted_slot(self):
         drop_seeded_orders()
-        # import_v1's containers are 20' (22G1): only odd bays fit them (bay rule).
-        slots = [slot for slot in ground_slots() if slot.pile.bay % 2 == 1]
+        # import_v1's containers are 20' (22G1) and every BLOCK01 cell is a 20' cell
+        # (D-115: ten cells labelled 1, 3 ... 19), so every ground slot fits them.
+        slots = list(ground_slots())
         # One slot of each kind that is not free, then exactly enough free ones.
         Position.objects.filter(pk=slots[0].pk).update(container_visit=self.dwell_container(654321), is_occupied=True)
         Position.objects.filter(pk=slots[1].pk).update(is_occupied=True)
@@ -371,8 +386,8 @@ class UnreachableSlotTests(TestCase):
         self.visit = CarrierVisit.objects.get()
 
     def make_gappy_block(self):
-        # Odd bays only: import_v1's 20' containers fit there (bay rule).
-        keep = [slot for slot in ground_slots() if slot.pile.bay % 2 == 1][:self.containers]
+        # import_v1's 20' containers fit every BLOCK01 cell (all are 20' cells, D-115).
+        keep = list(ground_slots())[:self.containers]
         all_block_slots().exclude(pk__in=[slot.pk for slot in keep]).update(is_reserved=True)
         # A corrupt tier (below ground) is still "free" but never reachable by
         # the tier walk, so len(free) == needed while only needed-1 are reachable.
@@ -432,6 +447,21 @@ class BayLengthTests(TestCase):
         drop_seeded_orders()
         self.visit = CarrierVisit.objects.get()
         self.grid = ground_slots().first().pile.storage_grid
+        self.use_parity_numbering()
+
+    def use_parity_numbering(self):
+        """Test the legacy parity rule on a plain ``NUMBERS`` grid.
+
+        D-115: the seeded BLOCK01 is ten 20' cells labelled ``ODD_NUMBERS``, so it
+        has no 40'/45' pile at all (a 40' address is derived over two cells, and a
+        40' reservation waits for POL-16). The 40'/45' bay rule these tests cover
+        still holds on every grid with ``NUMBERS`` naming, so switch the block to
+        it and retag its piles (``Pile.save``).
+        """
+        StorageGrid.objects.filter(pk=self.grid.pk).update(bay_naming=StorageGrid.NUMBERS)
+        self.grid.refresh_from_db()
+        for pile in self.grid.piles.all():
+            pile.save()
 
     def make_mixed(self):
         """Containers 2 and 4 become 40' (42G1); the rest stay 20' (22G1)."""
@@ -554,8 +584,8 @@ class FloatingGuardTests(TestCase):
         reset_scenario('import_v1', containers=self.containers)
         drop_seeded_orders()
         self.visit = CarrierVisit.objects.get()
-        # An odd (20') bay pile, since import_v1 discharges a 22G1.
-        self.ground = next(slot for slot in ground_slots() if slot.pile.bay % 2 == 1)
+        # A 20' cell (every BLOCK01 cell is one), since import_v1 discharges a 22G1.
+        self.ground = next(iter(ground_slots()))
         self.pile = self.ground.pile
         self.tier2 = Position.objects.get(pile=self.pile, tier=2)
         self.grid = self.pile.storage_grid
@@ -639,3 +669,164 @@ class ResetDeterminismWithPlanningTests(TestCase):
         second = canonical_dump()
 
         self.assertEqual(canonical_checksum(first), canonical_checksum(second))
+
+
+class OddNumberedBlockTests(TestCase):
+    """D-115: the seeded BLOCK01 is ten 20' cells labelled 1, 3 ... 19."""
+
+    def setUp(self):
+        reset_scenario('import_v1', containers=5)
+        drop_seeded_orders()
+        self.visit = CarrierVisit.objects.get()
+        self.grid = ground_slots().first().pile.storage_grid
+
+    def test_every_cell_is_20_foot_only(self):
+        self.assertEqual(self.grid.bay_naming, StorageGrid.ODD_NUMBERS)
+        piles = list(self.grid.piles.all())
+        self.assertEqual(len(piles), 40)
+        self.assertTrue(all(p.allows_20 and not p.allows_40 and not p.allows_45 for p in piles))
+
+    def test_a_40_foot_box_has_no_slot_until_pol_16(self):
+        """The even labels are derived 40' addresses, not piles: nothing to reserve."""
+        forty = ISOType.objects.create(iso_type='42G1', length=ISOType.L40, height=ISOType.HNC)
+        container_visit = list(discharge_container_visits(self.visit))[0]
+        ContainerUnit.objects.filter(pk=container_visit.container_number_id).update(iso_type=forty)
+        with self.assertRaises(DischargePlanningError) as caught:
+            plan_visit_discharge(self.visit)
+        self.assertEqual(caught.exception.planning_code, CODE_NO_FREE_SLOT)
+        self.assertFalse(Order.objects.filter(order_type=Order.MOVE_IN).exists())
+
+
+def fake_slot(label, row, pk):
+    pile = SimpleNamespace(get_bay_name=lambda: label, get_row_name=lambda: row)
+    return SimpleNamespace(pile=pile, pk=pk)
+
+
+class SlotFillKeyTests(SimpleTestCase):
+    """D-115 PR2: the compact fill is configured data, not code."""
+
+    def ordered(self, metadata, slots):
+        return [(s.pile.get_bay_name(), s.pile.get_row_name()) for s in sorted(slots, key=yard_planning.slot_fill_key(metadata))]
+
+    def test_off_unless_the_switch_is_compact(self):
+        for metadata in (None, {}, [], 'x', {'slot_fill': 'random'}, {'slot_fill': ''},
+                         {'slot_fill_order': [{'bay_label': '3'}]}):
+            with self.subTest(metadata=metadata):
+                self.assertIsNone(yard_planning.slot_fill_key(metadata))
+
+    def test_follows_the_configured_order_then_rows_then_the_rest_by_label(self):
+        slots = [fake_slot(b, r, i) for i, (b, r) in enumerate(
+            [('1', '1'), ('3', '1'), ('3', '2'), ('9', '1'), ('11', '1'), ('11', '2'), ('5', '1')])]
+        metadata = {'slot_fill': 'compact', 'slot_fill_order': [
+            {'bay_label': '11', 'rows': [2, 1]},
+            {'bay_label': 3},
+        ]}
+        self.assertEqual(self.ordered(metadata, slots), [
+            ('11', '2'), ('11', '1'),    # entry 1, rows in the configured order
+            ('3', '1'), ('3', '2'),      # entry 2, no rows: every row, row 1 first
+            ('1', '1'), ('5', '1'), ('9', '1'),   # unnamed: lower label first (9 before 11 by value)
+        ])
+
+    def test_no_order_is_lowest_label_first_by_value(self):
+        slots = [fake_slot(b, '1', i) for i, b in enumerate(['11', '3', '9', '1'])]
+        self.assertEqual(
+            self.ordered({'slot_fill': 'compact'}, slots),
+            [('1', '1'), ('3', '1'), ('9', '1'), ('11', '1')],
+        )
+
+    def test_malformed_entries_are_ignored_and_the_first_mention_wins(self):
+        slots = [fake_slot('3', '1', 1), fake_slot('5', '1', 2), fake_slot('5', '2', 3)]
+        metadata = {'slot_fill': 'compact', 'slot_fill_order': [
+            None, 'x', {'rows': [1]}, {'bay_label': ''},
+            {'bay_label': '5', 'rows': [2]}, {'bay_label': '5', 'rows': [1, 2]},
+        ]}
+        self.assertEqual(self.ordered(metadata, slots), [('5', '2'), ('5', '1'), ('3', '1')])
+
+    def test_the_last_tie_is_the_pk_never_a_draw(self):
+        slots = [fake_slot('3', '1', 9), fake_slot('3', '1', 4)]
+        key = yard_planning.slot_fill_key({'slot_fill': 'compact'})
+        self.assertEqual([s.pk for s in sorted(slots, key=key)], [4, 9])
+
+
+class CompactFillPlanningTests(TestCase):
+    """The planner follows whatever order the block's metadata configures (synthetic
+    orders here; the seed's own value is checked in test_scenario_import_v1)."""
+
+    ORDER = {'slot_fill': 'compact', 'slot_fill_order': [
+        {'bay_label': '13', 'rows': [3, 1]},
+        {'bay_label': '3', 'rows': [4]},
+    ]}
+
+    def plan(self, metadata, containers=6, seed=1):
+        # In planning (discharge) order: the fill hands its slots out in sequence.
+        return planned_slot_codes(seed, containers=containers, metadata=metadata, by_priority=True)
+
+    def test_follows_the_configured_order(self):
+        self.assertEqual(self.plan(self.ORDER), [
+            'BLOCK01.13.3.01', 'BLOCK01.13.1.01', 'BLOCK01.3.4.01',
+            'BLOCK01.1.1.01', 'BLOCK01.1.2.01', 'BLOCK01.1.3.01',
+        ])
+
+    def test_another_order_gives_another_fill(self):
+        other = {'slot_fill': 'compact', 'slot_fill_order': [{'bay_label': '19', 'rows': [4, 3]}]}
+        self.assertEqual(self.plan(other, containers=3), ['BLOCK01.19.4.01', 'BLOCK01.19.3.01', 'BLOCK01.1.1.01'])
+
+    def test_is_deterministic_whatever_the_seed(self):
+        first = self.plan(self.ORDER, seed=1)
+        for seed in (2, 7, 99):
+            self.assertEqual(self.plan(self.ORDER, seed=seed), first)
+
+    def test_no_order_fills_from_the_lowest_label(self):
+        self.assertEqual(
+            self.plan({'slot_fill': 'compact'}, containers=5),
+            ['BLOCK01.1.1.01', 'BLOCK01.1.2.01', 'BLOCK01.1.3.01', 'BLOCK01.1.4.01', 'BLOCK01.3.1.01'],
+        )
+
+    def test_a_held_slot_is_skipped_and_the_fill_goes_on(self):
+        reset_scenario('import_v1', seed=1, containers=3)
+        set_slot_fill(self.ORDER)
+        drop_seeded_orders()
+        first = Position.objects.get(pile__storage_grid__name='BLOCK01', pile__bay=7, pile__row=3, tier=1)
+        self.assertEqual(first.pile.get_bay_name(), '13')
+        hold_slots([first])
+        run_step('import_v1', 'visit-in-operation')
+        codes = [
+            o.to_position.code for o in Order.objects.filter(order_type=Order.MOVE_IN).order_by('priority', 'pk')
+        ]
+        self.assertEqual(codes, ['BLOCK01.13.1.01', 'BLOCK01.3.4.01', 'BLOCK01.1.1.01'])
+
+    def test_ground_first_then_the_same_order_on_tier_2(self):
+        reset_scenario('import_v1', seed=1, containers=1)
+        grid = ground_slots().first().pile.storage_grid
+        free = list(yard_planning.free_yard_slots(grid))
+        key = yard_planning.slot_fill_key(self.ORDER)
+        chosen = yard_planning.choose_slots(free, 42, random.Random(0), fill_key=key)
+        self.assertEqual({slot.tier for slot in chosen[:40]}, {1})
+        self.assertEqual([slot.tier for slot in chosen[40:]], [2, 2])
+        self.assertEqual(
+            [slot.operational_position.code for slot in chosen[40:]],
+            ['BLOCK01.13.3.02', 'BLOCK01.13.1.02'],
+        )
+
+    def test_switch_off_falls_back_to_the_seeded_random_draw(self):
+        # The order alone, without the switch, is ignored: same slots as the plain draw.
+        ignored = {'slot_fill_order': self.ORDER['slot_fill_order']}
+        for metadata in ({}, ignored, {'slot_fill': 'random', 'slot_fill_order': self.ORDER['slot_fill_order']}):
+            with self.subTest(metadata=metadata):
+                reset_scenario('import_v1', seed=7, containers=CONTAINERS)
+                set_slot_fill(metadata)
+                drop_seeded_orders()
+                visit = CarrierVisit.objects.get()
+                free = list(yard_planning.free_yard_slots(ground_slots().first().pile.storage_grid))
+                expected = yard_planning.choose_slots(
+                    free, CONTAINERS, random.Random(f'TCL-012:7:{visit.pk}'),
+                    containers=list(discharge_container_visits(visit)),
+                )
+                planned = plan_visit_discharge(visit)
+                self.assertEqual(
+                    [item.order.to_position_id for item in planned],
+                    [slot.operational_position.pk for slot in expected],
+                )
+        self.assertNotEqual(
+            planned_slot_codes(seed=1, metadata={}), planned_slot_codes(seed=2, metadata={}),
+        )

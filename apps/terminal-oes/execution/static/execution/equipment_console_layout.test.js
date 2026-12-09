@@ -28,7 +28,7 @@ function trimmed(snapshot) {
         assets: layout.assets, linear_axes: layout.linear_axes, linear_markers: layout.linear_markers,
         berth_segments: layout.berth_segments, storage_grids: layout.storage_grids, piles: layout.piles,
         transfer_interfaces: layout.transfer_interfaces, interface_positions: layout.interface_positions,
-        route_nodes: layout.route_nodes, route_edges: layout.route_edges,
+        route_nodes: layout.route_nodes, route_edges: layout.route_edges, even_bays: layout.even_bays,
     };
 }
 
@@ -99,6 +99,229 @@ test("extracts the road with its width, the transfer lanes and transfer position
     assert.equal(layout.transferPositions.find((position) => position.code === "QC01-L1.01").heading, 90);
     assert.ok(layout.routeEdges.length > 0, "road route edges link lanes, positions and road");
     assert.ok(layout.routeEdges.every((edge) => edge.from.length === 2 && edge.to.length === 2));
+});
+
+/* ---------- D-115: odd cells from their own size, bay_name labels, even 40' bays ---------- */
+
+const GRID = SNAPSHOT.layout.storage_grids[0];
+const ODD_PILES = SNAPSHOT.layout.piles;
+const EVEN_BAYS = SNAPSHOT.layout.even_bays;
+// What the page embeds before D-115: no labels, no per-entry size, no even bays.
+const LEGACY_LAYOUT = () => ({
+    ...trimmed(SNAPSHOT),
+    even_bays: undefined,
+    piles: SNAPSHOT.layout.piles.map(({ id, storage_grid_id, bay, row, latitude, longitude }) => (
+        { id, storage_grid_id, bay, row, latitude, longitude })),
+});
+const sizeOf = (cell) => ({
+    along: metres(cell.corners[0], cell.corners[3]),
+    across: metres(cell.corners[0], cell.corners[1]),
+});
+const meanOf = (corners) => [corners.reduce((sum, c) => sum + c[0], 0) / 4, corners.reduce((sum, c) => sum + c[1], 0) / 4];
+
+test("the payload carries the fields the map reads (#135's serializer names)", () => {
+    for (const key of ["bay", "bay_name", "row", "row_name", "latitude", "longitude", "length_m", "width_m"]) {
+        assert.ok(key in ODD_PILES[0], `piles.${key}`);
+    }
+    for (const key of ["label", "bay_name", "row", "row_name", "latitude", "longitude", "length_m", "width_m"]) {
+        assert.ok(key in EVEN_BAYS[0], `even_bays.${key}`);
+    }
+});
+
+test("odd cells are sized from their own length_m x width_m and labelled with bay_name", () => {
+    const block = map.extractLayout(SNAPSHOT).blocks[0];
+    assert.equal(block.cells.length, 40);
+    assert.deepEqual([...new Set(block.cells.map((cell) => cell.label))].sort((a, b) => a - b),
+        ["1", "3", "5", "7", "9", "11", "13", "15", "17", "19"]);
+    const cell = block.cells.find((item) => item.bay === 10 && item.row === 4);
+    assert.equal(cell.label, "19", "bay is the physical index 10, the label is 19");
+    assert.equal(cell.rowLabel, "4");
+    // A pile that states its own size is drawn at that size, not the grid's.
+    const [own] = map.pileCells({ ...GRID, pile_length_m: 6.058, pile_width_m: 2.438 }, [
+        { ...ODD_PILES[0], length_m: 9, width_m: 3 },
+    ]);
+    assert.ok(Math.abs(sizeOf(own).along - 9) < 0.01 && Math.abs(sizeOf(own).across - 3) < 0.01);
+    // The cell stays centred on the pile's own latitude / longitude.
+    const centre = meanOf(own.corners);
+    assert.ok(metres(centre, [ODD_PILES[0].longitude, ODD_PILES[0].latitude]) < 0.01);
+    // A missing or unusable length_m / width_m falls back to the grid size, per field.
+    const [half] = map.pileCells(GRID, [{ ...ODD_PILES[0], length_m: null, width_m: 0 }]);
+    assert.ok(Math.abs(sizeOf(half).along - GRID.pile_length_m) < 0.01);
+    assert.ok(Math.abs(sizeOf(half).across - GRID.pile_width_m) < 0.01);
+});
+
+test("even bays are drawn exactly as published: own centre, own length_m, no derived join", () => {
+    const block = map.extractLayout(SNAPSHOT).blocks[0];
+    assert.equal(block.evenCells.length, 36, "9 labels x 4 rows");
+    assert.deepEqual([...new Set(block.evenCells.map((cell) => cell.label))].sort((a, b) => a - b),
+        ["2", "4", "6", "8", "10", "12", "14", "16", "18"]);
+    block.evenCells.forEach((cell, index) => {
+        const item = EVEN_BAYS[index];
+        assert.ok(metres(meanOf(cell.corners), [item.longitude, item.latitude]) < 0.01, `${item.label} is centred on its own point`);
+        assert.ok(Math.abs(sizeOf(cell).along - item.length_m) < 0.01, `${item.label} uses length_m ${item.length_m}`);
+        assert.ok(Math.abs(sizeOf(cell).across - item.width_m) < 0.01);
+    });
+    assert.ok(Math.abs(sizeOf(block.evenCells[0]).along - 12.516) < 0.01);
+    // Moving an even bay's point moves the drawing with it: the map never recomputes a join.
+    const moved = { ...EVEN_BAYS[0], latitude: EVEN_BAYS[0].latitude + 0.0002 };
+    const [shifted] = map.evenBayCells(GRID, [moved]);
+    assert.ok(metres(meanOf(shifted.corners), [moved.longitude, moved.latitude]) < 0.01);
+    // No length_m, or no centre: skipped, nothing is invented.
+    assert.equal(map.evenBayCells(GRID, [{ ...EVEN_BAYS[0], length_m: undefined }]).length, 0);
+    assert.equal(map.evenBayCells(GRID, [{ ...EVEN_BAYS[0], length_m: 0 }]).length, 0);
+    assert.equal(map.evenBayCells(GRID, [{ ...EVEN_BAYS[0], latitude: null }]).length, 0);
+});
+
+test("the view bounds are unchanged by the even bays: they sit inside the odd cells' box", () => {
+    const withEvens = map.extractLayout(SNAPSHOT);
+    const without = map.extractLayout(SNAPSHOT);
+    without.blocks.forEach((block) => { block.evenCells = []; });
+    assert.deepEqual(map.computeBounds(withEvens, CHES), map.computeBounds(without, CHES));
+    const block = withEvens.blocks[0];
+    const odd = block.cells.flatMap((cell) => cell.corners);
+    const box = { minLon: Math.min(...odd.map((c) => c[0])), maxLon: Math.max(...odd.map((c) => c[0])),
+        minLat: Math.min(...odd.map((c) => c[1])), maxLat: Math.max(...odd.map((c) => c[1])) };
+    const slack = 1e-8;
+    block.evenCells.forEach((cell) => cell.corners.forEach((c) => {
+        assert.ok(c[0] >= box.minLon - slack && c[0] <= box.maxLon + slack && c[1] >= box.minLat - slack && c[1] <= box.maxLat + slack,
+            `even ${cell.label} stays inside the odd cells' box`);
+    }));
+    // The block is the 64.18 m of ten 20' cells.
+    assert.ok(Math.abs(metres([box.minLon, box.minLat], [box.maxLon, box.minLat]) - 64.18) < 0.05);
+});
+
+test("without the D-115 fields the map draws as before: grid-sized cells, no labels, no even bays", () => {
+    const block = map.extractLayout(LEGACY_LAYOUT()).blocks[0];
+    assert.equal(block.cells.length, 40);
+    assert.equal(block.evenCells.length, 0);
+    assert.ok(block.cells.every((cell) => cell.label === "" && cell.rowLabel === ""));
+    block.cells.forEach((cell) => {
+        assert.ok(Math.abs(sizeOf(cell).along - GRID.pile_length_m) < 0.01);
+        assert.ok(Math.abs(sizeOf(cell).across - GRID.pile_width_m) < 0.01);
+    });
+    const legacy = map.extractLayout(LEGACY_LAYOUT());
+    const ctx = new FakeContext();
+    const { projection } = map.drawScene(ctx, { width: 900, height: 600, layout: legacy, ches: CHES, selectedId: 1 });
+    assert.deepEqual(map.bayLabelPlan(legacy.blocks[0], (point) => projection.project(point)), { odd: [], even: [] }, "no bay labels");
+    const bare = map.extractLayout(LEGACY_LAYOUT());
+    bare.blocks.forEach((item) => { item.cells = []; });
+    const bareCtx = new FakeContext();
+    map.drawScene(bareCtx, { width: 900, height: 600, layout: bare, ches: CHES, selectedId: 1 });
+    const textCount = (c) => c.calls.filter((call) => call[0] === "fillText").length;
+    assert.equal(textCount(ctx), textCount(bareCtx), "the cells add no text");
+    assert.equal(ctx.calls.some((call) => call[0] === "setLineDash" && JSON.stringify(call[1][0]) === "[3,2]"), false, "no dashed even-bay stroke");
+    // Same cells as the grid-sized drawing of the full payload's odd piles.
+    const full = map.extractLayout(SNAPSHOT).blocks[0].cells;
+    block.cells.forEach((cell, index) => {
+        assert.ok(metres(cell.centre, full[index].centre) < 1e-6);
+        assert.ok(metres(cell.corners[0], full[index].corners[0]) < 0.01, "6.058 x 2.438 from the grid equals the entry's own size");
+    });
+});
+
+test("drawScene: dashed outline-only even bays under the labels and the CHEs; bay_name labels drawn", () => {
+    const ctx = new FakeContext();
+    const layout = map.extractLayout(SNAPSHOT);
+    const { points } = map.drawScene(ctx, { width: 3000, height: 2000, layout, ches: CHES, selectedId: 1 });
+    // One dashed pass, reset afterwards, 36 outlines, no fill of the even bays.
+    const evenDash = (call) => call[0] === "setLineDash" && JSON.stringify(call[1][0]) === "[3,2]";
+    assert.equal(ctx.calls.filter(evenDash).length, 1, "one dashed pass");
+    const start = ctx.calls.findIndex(evenDash);
+    const end = ctx.calls.findIndex((call, index) => index > start && call[0] === "setLineDash" && call[1][0].length === 0);
+    assert.ok(start > 0 && end > start);
+    const span = ctx.calls.slice(start, end);
+    assert.equal(span.filter((call) => call[0] === "stroke").length, 36);
+    assert.equal(span.some((call) => call[0] === "fill" || call[0] === "fillRect"), false, "the fill never hides the cells, labels or CHEs under it");
+    // Labels: every odd and even bay name shows (the block is wide enough on this canvas), after all cell strokes.
+    const texts = ctx.calls.filter((call) => call[0] === "fillText").map((call) => call[1][0]);
+    const lastStroke = ctx.calls.map((call) => call[0]).lastIndexOf("stroke");
+    const firstLabel = ctx.calls.findIndex((call) => call[0] === "fillText");
+    assert.ok(firstLabel >= 0 && lastStroke > start, "labels come after the layout strokes");
+    for (const name of ["1", "19", "2", "18"]) assert.ok(texts.includes(name), `label ${name}`);
+    assert.equal(points.length, 4, "the CHEs are still drawn on top");
+    // Every CHE is drawn after the dashed pass, so an even bay never covers equipment.
+    const firstChe = ctx.calls.findIndex((call, index) => index > end && call[0] === "rotate");
+    assert.ok(firstChe > end);
+});
+
+test("bay labels sit outside the block: odd past the first row, even past the last, never on a cell", () => {
+    const layout = map.extractLayout(SNAPSHOT);
+    const ctx = new FakeContext();
+    const { projection } = map.drawScene(ctx, { width: 3000, height: 2000, layout, ches: CHES, selectedId: 1 });
+    const project = (point) => projection.project(point);
+    const block = layout.blocks[0];
+    const plan = map.bayLabelPlan(block, project);
+    assert.ok(plan.odd.length > 0 && plan.even.length > 0);
+    const rects = block.cells.concat(block.evenCells).map((cell) => {
+        const xs = cell.corners.map((c) => project(c).x);
+        const ys = cell.corners.map((c) => project(c).y);
+        return { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) };
+    });
+    const inside = (item) => rects.some((r) => item.x > r.x0 && item.x < r.x1 && item.y > r.y0 && item.y < r.y1);
+    plan.odd.concat(plan.even).forEach((item) => assert.equal(inside(item), false, `label ${item.text} is clear of every cell`));
+    const oddY = plan.odd.map((item) => item.y);
+    const evenY = plan.even.map((item) => item.y);
+    // Row 1 is the south row of this seed (north is up): odd labels go past it, below the block,
+    // even labels past the last row, above it.
+    const cellYs = block.cells.flatMap((cell) => cell.corners.map((c) => project(c).y));
+    assert.ok(Math.min(...oddY) > Math.max(...cellYs), "odd labels are below the block");
+    assert.ok(Math.max(...evenY) < Math.min(...cellYs), "even labels are above the block");
+    // The canvas is wide enough for every label here; a narrow one shows every second.
+    assert.equal(plan.odd.length, 10);
+    assert.equal(plan.even.length, 9);
+});
+
+test("a bay number never lands on the block's own name", () => {
+    const avoid = { x0: 90, x1: 150, y0: 42, y1: 58 };
+    assert.equal(map.bayLabelClearOf(avoid, { text: "10", x: 120, y: 50 }), false, "on the name");
+    assert.equal(map.bayLabelClearOf(avoid, { text: "10", x: 152, y: 50 }), false, "its edge overlaps");
+    assert.equal(map.bayLabelClearOf(avoid, { text: "10", x: 170, y: 50 }), true, "beside it");
+    assert.equal(map.bayLabelClearOf(avoid, { text: "10", x: 120, y: 70 }), true, "below it");
+    assert.equal(map.bayLabelClearOf(null, { text: "10", x: 120, y: 50 }), true, "no name, nothing to avoid");
+    // And in a real drawing: no bay number is drawn inside the block name's box.
+    const ctx = new FakeContext();
+    const layout = map.extractLayout(SNAPSHOT);
+    const { projection } = map.drawScene(ctx, { width: 900, height: 600, layout, ches: CHES, selectedId: 1 });
+    const at = projection.project(layout.blocks[0].labelAt);
+    const half = "BLOCK01".length * 4 + 3;
+    const bay = new Set(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19"]);
+    ctx.calls.filter((call) => call[0] === "fillText" && bay.has(call[1][0])).forEach((call) => {
+        const [, x, y] = call[1];
+        const hits = x > at.x - half && x < at.x + half && Math.abs(y - at.y) < 8;
+        assert.equal(hits, false, `bay number ${call[1][0]} stays off the block name`);
+    });
+});
+
+test("a crowded block thins its labels instead of smearing them; a rotated view keeps them outside", () => {
+    const layout = map.extractLayout(SNAPSHOT);
+    const block = layout.blocks[0];
+    const ctx = new FakeContext();
+    const { projection } = map.drawScene(ctx, { width: 900, height: 600, layout, ches: CHES, selectedId: 1 });
+    // Shrink the picture: the same plan, a quarter of the pixels per metre.
+    const centre = projection.project([block.cells[0].centre[0], block.cells[0].centre[1]]);
+    const tiny = (point) => {
+        const at = projection.project(point);
+        return { x: centre.x + (at.x - centre.x) * 0.25, y: centre.y + (at.y - centre.y) * 0.25 };
+    };
+    const thin = map.bayLabelPlan(block, tiny);
+    assert.ok(thin.odd.length < 10 && thin.odd.length >= 1, `odd thinned to ${thin.odd.length}`);
+    for (let i = 1; i < thin.odd.length; i += 1) {
+        assert.ok(Math.hypot(thin.odd[i].x - thin.odd[i - 1].x, thin.odd[i].y - thin.odd[i - 1].y) >= 12, "labels keep their room");
+    }
+    // A view turned a quarter (west up, like the base-map default): labels follow the row axis.
+    const turned = (point) => {
+        const at = projection.project(point);
+        return { x: -(at.y - centre.y) + centre.x, y: (at.x - centre.x) + centre.y };
+    };
+    const plan = map.bayLabelPlan(block, turned);
+    const rects = block.cells.concat(block.evenCells).map((cell) => {
+        const xs = cell.corners.map((c) => turned(c).x);
+        const ys = cell.corners.map((c) => turned(c).y);
+        return { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) };
+    });
+    plan.odd.concat(plan.even).forEach((item) => {
+        assert.equal(rects.some((r) => item.x > r.x0 && item.x < r.x1 && item.y > r.y0 && item.y < r.y1), false, `label ${item.text} clear when turned`);
+    });
+    assert.ok(Math.max(...plan.odd.map((item) => item.x)) < Math.min(...plan.even.map((item) => item.x)), "still opposite sides when turned (south, row 1, is now left)");
 });
 
 test("the trimmed per-Site layout the page embeds gives the same drawing as the whole snapshot", () => {
@@ -281,7 +504,9 @@ test("live updates tween positions and take the short way round for headings", (
 
 /* ---------- the page: createMap ---------- */
 
-function fakePage({ selected = 1, layout = [trimmed(SNAPSHOT)], ches = CHES, siteId = "" } = {}) {
+function fakePage({
+    selected = 1, layout = [trimmed(SNAPSHOT)], ches = CHES, siteId = "", intervalMs, reducedMotion = false,
+} = {}) {
     const listeners = {};
     const docListeners = {};
     const ctx = new FakeContext();
@@ -298,7 +523,7 @@ function fakePage({ selected = 1, layout = [trimmed(SNAPSHOT)], ches = CHES, sit
         "equipment-map": canvas,
         "equipment-map-data": script(ches),
         "equipment-layout-data": script(layout),
-        "equipment-live-config": script({ site_id: siteId }),
+        "equipment-live-config": script(intervalMs === undefined ? { site_id: siteId } : { site_id: siteId, interval_ms: intervalMs }),
     };
     const rows = ches.map((item) => ({
         tagName: "TR", className: item.id === selected ? "selected" : "",
@@ -310,18 +535,23 @@ function fakePage({ selected = 1, layout = [trimmed(SNAPSHOT)], ches = CHES, sit
             ? { getAttribute: () => String(selected) } : null),
         querySelectorAll: () => rows,
         addEventListener: (name, fn) => { docListeners[name] = fn; },
+        hidden: false,
     };
     const frames = [];
     let clock = 0;
     const navigations = [];
-    const win = { devicePixelRatio: 2, addEventListener: (name, fn) => { listeners[name] = fn; } };
+    const win = {
+        devicePixelRatio: 2,
+        addEventListener: (name, fn) => { listeners[name] = fn; },
+        matchMedia: (query) => ({ matches: reducedMotion && query.includes("prefers-reduced-motion") }),
+    };
     const handle = map.createMap(win, doc, {
         navigate: (url) => navigations.push(url),
         requestAnimationFrame: (fn) => frames.push(fn),
         now: () => clock,
     });
     return {
-        handle, ctx, canvas, rows, navigations, frames, canvasListeners, docListeners,
+        handle, ctx, canvas, rows, navigations, frames, canvasListeners, docListeners, doc, win,
         tick(ms) { clock += ms; const pending = frames.splice(0); pending.forEach((fn) => fn()); },
     };
 }
@@ -374,6 +604,392 @@ test("a live poll moves and recolours CHEs on the canvas without losing the layo
     assert.equal(page.navigations.length, 0, "a live update never navigates");
     // Hit-testing follows the new spot.
     assert.equal(map.hitTest(page.handle.state.points, after.x, after.y), 2);
+});
+
+/* ---------- glide between polls ---------- */
+
+const eastOf = (item, metresEast, extra = {}) => ({
+    ...item, longitude: item.longitude + metresEast / (M_LON * Math.cos(item.latitude * Math.PI / 180)), ...extra,
+});
+const TT = (items = CHES) => items.find((item) => item.id === 2);
+const withTT = (change) => CHES.map((item) => (item.id === 2 ? change(item) : item));
+const push = (page, items, extra = {}) => page.docListeners["oes:equipment-live"]({ detail: { items, ...extra } });
+const drawnTT = (page) => (page.handle.state.drawn || page.handle.state.ches).find((item) => item.id === 2);
+const progress = (page, item, target) => (drawnTT(page).longitude - item.longitude) / (target.longitude - item.longitude);
+
+test("interpolation: position by ratio, heading the short way round (350 to 10 passes through 0)", () => {
+    const before = [{ id: 1, latitude: 10, longitude: 20, rotation: 350 }];
+    const after = [{ id: 1, latitude: 12, longitude: 22, rotation: 10 }];
+    const at = (ratio) => map.interpolate(before, after, ratio)[0];
+    assert.equal(at(0.25).latitude, 10.5);
+    assert.equal(at(0.25).longitude, 20.5);
+    assert.ok(Math.abs(at(0.25).rotation - 355) < 1e-9);
+    assert.ok(Math.abs(at(0.5).rotation % 360) < 1e-9, "halfway is north");
+    assert.ok(Math.abs(at(0.75).rotation - 5) < 1e-9);
+    assert.equal(at(1).rotation, 10);
+    const back = map.interpolate(after, before, 0.25)[0];
+    assert.ok(Math.abs(back.rotation - 5) < 1e-9, "10 to 350 turns 20 degrees, not 340");
+    assert.equal(map.interpolate(before, after, -1)[0].latitude, 10, "ratio is clamped");
+    assert.equal(map.interpolate(before, after, 7)[0].latitude, 12);
+});
+
+test("the jump threshold: a speed ceiling per machine kind times a time-scale headroom times the poll interval", () => {
+    assert.deepEqual({ ...map.GLIDE_SPEED_CEILING_MPS }, { qc: 4, rtg: 4, tt: 10, other: 10 });
+    assert.equal(map.GLIDE_TIME_SCALE_HEADROOM, 5);
+    assert.equal(map.maxGlideStepM("tt", 2000), 100);
+    assert.equal(map.maxGlideStepM("rtg", 2000), 40);
+    assert.equal(map.maxGlideStepM("qc", 2000), 40);
+    assert.equal(map.maxGlideStepM("tt", 1000), 50, "it follows the interval");
+    const items = [
+        { id: 1, type: "STS", name: "QC01", latitude: 18, longitude: -102 },
+        { id: 2, type: "TT", name: "TT01", latitude: 18, longitude: -102 },
+        { id: 3, type: "RTG", name: "RTG01", latitude: 18, longitude: -102 },
+    ];
+    const moved = (metres) => items.map((item) => eastOf(item, metres));
+    assert.deepEqual([...map.glideSnapIds(items, moved(39), 2000)], [], "39 m is under the QC/RTG limit");
+    assert.deepEqual([...map.glideSnapIds(items, moved(41), 2000)].sort(), [1, 3], "41 m is a QC/RTG skip");
+    assert.deepEqual([...map.glideSnapIds(items, moved(99), 2000)].sort(), [1, 3]);
+    assert.deepEqual([...map.glideSnapIds(items, moved(101), 2000)].sort(), [1, 2, 3], "a TT over 100 m");
+    assert.deepEqual([...map.glideSnapIds(items, [{ id: 9, type: "TT", latitude: 1, longitude: 1 }], 2000)], [], "a new CHE is not a jump");
+    assert.equal(map.interpolate(items, moved(101), 0.5, new Set([2]))[1].longitude, moved(101)[1].longitude);
+});
+
+test("a 4 m/s QC or RTG still glides at the ×5 limit (40 m in 2 s); a step above it jumps", () => {
+    // Headless sim (testing server): SIMULATOR_DEFAULT_SPEED_MPS = 4. The time-scale headroom is
+    // exactly ×5: 4 m/s × 5 × 2 s = 40 m. The check is a strict greater-than, so 40 m still
+    // glides when the gap used for the limit is the same 2 s. A 39 m step (1 m under, so lon/lat
+    // rounding cannot trip the check) must still glide; 41 m must jump. There is no margin above ×5.
+    const intervalMs = 2000;
+    const atX5 = 4 * map.GLIDE_TIME_SCALE_HEADROOM * (intervalMs / 1000);
+    assert.equal(atX5, 40);
+    assert.equal(map.maxGlideStepM("qc", intervalMs), 40);
+    assert.equal(map.maxGlideStepM("rtg", intervalMs), 40);
+    const under = atX5 - 1;
+    const over = atX5 + 1;
+
+    const startQc = CHES.find((item) => item.name === "QC01");
+    const startRtg = CHES.find((item) => item.name === "RTG01");
+    const page = fakePage({ intervalMs });
+    const atLimit = CHES.map((item) => (
+        item.id === startQc.id || item.id === startRtg.id ? eastOf(item, under) : item
+    ));
+    push(page, atLimit);
+    assert.ok(page.handle.state.tween, "gliding at the x5 step");
+    assert.equal(page.handle.state.drawn.find((item) => item.id === startQc.id).longitude, startQc.longitude, "QC starts from where it was drawn");
+    assert.equal(page.handle.state.drawn.find((item) => item.id === startRtg.id).longitude, startRtg.longitude, "RTG starts from where it was drawn");
+    page.tick(1000);
+    assert.ok(page.handle.state.drawn.find((item) => item.id === startQc.id).longitude > startQc.longitude, "QC mid-glide");
+    assert.ok(page.handle.state.drawn.find((item) => item.id === startRtg.id).longitude > startRtg.longitude, "RTG mid-glide");
+    page.tick(1000);
+    assert.equal(page.handle.state.tween, null);
+    assert.equal(page.handle.state.ches.find((item) => item.id === startQc.id).longitude, eastOf(startQc, under).longitude);
+    assert.equal(page.handle.state.ches.find((item) => item.id === startRtg.id).longitude, eastOf(startRtg, under).longitude);
+
+    const jump = fakePage({ intervalMs });
+    const overLimit = CHES.map((item) => (
+        item.id === startQc.id || item.id === startRtg.id ? eastOf(item, over) : item
+    ));
+    push(jump, overLimit);
+    assert.equal(jump.handle.state.drawn.find((item) => item.id === startQc.id).longitude, eastOf(startQc, over).longitude, "QC jumps");
+    assert.equal(jump.handle.state.drawn.find((item) => item.id === startRtg.id).longitude, eastOf(startRtg, over).longitude, "RTG jumps");
+    const startTt = TT();
+    assert.equal(jump.handle.state.drawn.find((item) => item.id === startTt.id).longitude, startTt.longitude, "an unmoved TT is not jumped");
+});
+
+test("a live poll glides each machine over one poll interval, read from the live config", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const start = TT();
+    const target = eastOf(start, 20, { rotation: 10 });
+    assert.equal(start.rotation, 90);
+    push(page, withTT(() => target));
+    assert.equal(page.handle.state.tween.duration, 2000);
+    assert.ok(Math.abs(progress(page, start, target)) < 1e-9, "starts where it was drawn");
+    page.tick(500);
+    assert.ok(Math.abs(progress(page, start, target) - 0.25) < 1e-6, "a quarter of the way");
+    page.tick(500);
+    assert.ok(Math.abs(progress(page, start, target) - 0.5) < 1e-6, "halfway at 1 s");
+    assert.ok(Math.abs(drawnTT(page).rotation - 50) < 1e-6, "heading 90 to 10 turns the short way");
+    page.tick(1000);
+    assert.equal(page.handle.state.tween, null);
+    assert.equal(page.handle.state.drawn, null);
+    assert.equal(page.handle.state.ches.find((item) => item.id === 2).longitude, target.longitude);
+    // The duration is the config's interval, not a copy: a 3 s poll glides over 3 s.
+    const slow = fakePage({ intervalMs: 3000 });
+    push(slow, withTT(() => target));
+    slow.tick(2000);
+    assert.ok(Math.abs(progress(slow, start, target) - 2 / 3) < 1e-6);
+    // Without the config the live script's INTERVAL_MS is the source; with neither, markers snap.
+    const live = fakePage();
+    live.win.EquipmentConsoleLive = { INTERVAL_MS: 1000 };
+    push(live, withTT(() => target));
+    assert.equal(live.handle.state.tween.duration, 1000);
+    const none = fakePage();
+    push(none, withTT(() => target));
+    assert.equal(none.handle.state.tween, null);
+    assert.equal(drawnTT(none).longitude, target.longitude);
+});
+
+test("a newer point mid-glide retargets from where the marker is drawn: no snap back", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const start = TT();
+    const first = eastOf(start, 20);
+    push(page, withTT(() => first));
+    page.tick(1000);
+    const drawn = drawnTT(page).longitude;
+    assert.ok(drawn > start.longitude && drawn < first.longitude);
+    const second = eastOf(start, 36);
+    push(page, withTT(() => second));
+    assert.equal(drawnTT(page).longitude, drawn, "no jump at the moment of the new point");
+    assert.equal(page.frames.length, 1, "one frame loop, however many polls");
+    page.tick(1000);
+    assert.ok(Math.abs(drawnTT(page).longitude - (drawn + second.longitude) / 2) < 1e-12, "halfway from there to the new point");
+    page.tick(1000);
+    assert.equal(page.handle.state.drawn, null);
+    assert.equal(page.handle.state.ches.find((item) => item.id === 2).longitude, second.longitude);
+});
+
+test("an implausibly large step jumps instead of gliding; the others still glide", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const start = TT();
+    const skipped = eastOf(start, 150);
+    const other = CHES.find((item) => item.id === 3);
+    const otherTarget = eastOf(other, 6);
+    push(page, CHES.map((item) => (item.id === 2 ? skipped : (item.id === 3 ? otherTarget : item))));
+    assert.equal(drawnTT(page).longitude, skipped.longitude, "the TT is at its new point at once");
+    const drawnOther = page.handle.state.drawn.find((item) => item.id === 3);
+    assert.equal(drawnOther.longitude, other.longitude, "TT02, a plausible step, starts its glide");
+    page.tick(1000);
+    assert.equal(drawnTT(page).longitude, skipped.longitude, "still there");
+    assert.ok(page.handle.state.drawn.find((item) => item.id === 3).longitude > other.longitude);
+    // The step is judged against the last reported point, so a glide that was in flight cannot hide a skip.
+    const mid = fakePage({ intervalMs: 2000 });
+    push(mid, withTT(() => eastOf(start, 40)));
+    mid.tick(1000);
+    push(mid, withTT(() => eastOf(start, 40 + 150)));
+    assert.equal(drawnTT(mid).longitude, eastOf(start, 190).longitude);
+});
+
+test("reduced motion: markers snap to the new point", () => {
+    const page = fakePage({ intervalMs: 2000, reducedMotion: true });
+    const target = eastOf(TT(), 15, { rotation: 90 });
+    push(page, withTT(() => target));
+    assert.equal(page.handle.state.tween, null);
+    assert.equal(page.handle.state.drawn, null);
+    assert.equal(page.frames.length, 0, "no animation frame is requested");
+    const point = page.handle.state.points.find((item) => item.id === 2);
+    const expected = map.drawScene(new FakeContext(), {
+        width: 900, height: 600, layout: map.extractLayout(trimmed(SNAPSHOT)), ches: withTT(() => target), selectedId: 1,
+    }).points.find((item) => item.id === 2);
+    assert.ok(Math.abs(point.x - expected.x) < 1e-6 && Math.abs(point.y - expected.y) < 1e-6);
+});
+
+test("a hidden tab does not glide, and the return snaps to the newest point", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const start = TT();
+    push(page, withTT(() => eastOf(start, 10)));
+    page.tick(500);
+    assert.ok(page.handle.state.tween, "gliding");
+    // The tab is hidden: the glide stops where the data is.
+    page.doc.hidden = true;
+    page.docListeners.visibilitychange();
+    assert.equal(page.handle.state.tween, null);
+    assert.equal(drawnTT(page).longitude, eastOf(start, 10).longitude);
+    page.tick(5000);
+    assert.equal(page.frames.length, 0);
+    // An update that lands while hidden is not animated.
+    push(page, withTT(() => eastOf(start, 12)));
+    assert.equal(page.handle.state.tween, null);
+    // Back on the tab: nothing is in flight, and the first poll after the return snaps even for a small step.
+    page.doc.hidden = false;
+    page.docListeners.visibilitychange();
+    assert.equal(page.handle.state.tween, null);
+    assert.equal(page.handle.state.snapNext, true);
+    push(page, withTT(() => eastOf(start, 18)));
+    assert.equal(page.handle.state.tween, null, "the return snaps");
+    assert.equal(drawnTT(page).longitude, eastOf(start, 18).longitude);
+    // Then gliding is back.
+    push(page, withTT(() => eastOf(start, 26)));
+    assert.ok(page.handle.state.tween);
+});
+
+test("new markers appear in place and removed ones go at once", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const fresh = { id: 9, name: "TT09", type: "TT", latitude: TT().latitude, longitude: eastOf(TT(), 30).longitude, rotation: 0, powered_on: true };
+    push(page, [...withTT((item) => eastOf(item, 5)), fresh]);
+    assert.equal(page.canvas.attrs["data-che-count"], "5");
+    assert.deepEqual(page.handle.state.drawn.find((item) => item.id === 9), fresh, "drawn at its own point, not glided in");
+    page.tick(500);
+    push(page, CHES.filter((item) => item.id !== 1));
+    assert.equal(page.canvas.attrs["data-che-count"], "3", "QC01 is gone immediately");
+});
+
+test("the glide takes its interval from the live config: no second copy of the poll interval in the script", () => {
+    const source = fs.readFileSync(path.join(__dirname, "equipment_console_layout.js"), "utf8");
+    assert.equal(/(?:INTERVAL|TWEEN|GLIDE)_MS\s*=|duration\s*[:=]\s*\d/.test(source), false, "no hard-coded glide time");
+    assert.ok(source.includes("config.interval_ms"), "the live config's interval is the source");
+});
+
+test("elapsed-time clamps: zero, negative or tiny gaps fall back to the nominal interval; huge gaps are capped", () => {
+    assert.equal(map.GLIDE_ELAPSED_MIN_MS, 250);
+    assert.equal(map.GLIDE_ELAPSED_MAX_MS, 12000);
+    assert.equal(map.clampElapsed(null, 2000), 2000);
+    assert.equal(map.clampElapsed(undefined, 2000), 2000);
+    assert.equal(map.clampElapsed(NaN, 2000), 2000);
+    assert.equal(map.clampElapsed(0, 2000), 2000);
+    assert.equal(map.clampElapsed(-500, 2000), 2000);
+    assert.equal(map.clampElapsed(249, 2000), 2000, "below MIN is not a real gap");
+    assert.equal(map.clampElapsed(250, 2000), 250);
+    assert.equal(map.clampElapsed(2021, 2000), 2021, "a slightly late poll keeps its real gap");
+    assert.equal(map.clampElapsed(12000, 2000), 12000);
+    assert.equal(map.clampElapsed(60000, 2000), 12000, "a minute is capped");
+    assert.equal(map.clampElapsed(0, 0), map.GLIDE_ELAPSED_MIN_MS, "no usable nominal either");
+});
+
+test("a jump is judged against the actual gap, preferring the payload's generated_at", () => {
+    const start = TT();
+    // 130 m is a jump at the nominal 2 s (TT limit 100 m) but a glide at 3 s (limit 150 m).
+    const page = fakePage({ intervalMs: 2000 });
+    push(page, withTT(() => start), { generated_at: "2026-12-07T10:00:00.000Z" });
+    page.tick(2000);
+    push(page, withTT(() => eastOf(start, 130)), { generated_at: "2026-12-07T10:00:03.000Z" });
+    assert.equal(page.handle.state.tween.elapsed, 3000, "generated_at delta is 3 s");
+    assert.deepEqual([...page.handle.state.tween.snapIds], [], "130 m in 3 s still glides");
+    assert.equal(drawnTT(page).longitude, start.longitude, "starts from where it was drawn");
+
+    // The local clock barely moved; generated_at still wins.
+    const prefer = fakePage({ intervalMs: 2000 });
+    push(prefer, withTT(() => start), { generated_at: "2026-12-07T10:00:00.000Z" });
+    prefer.tick(50);
+    push(prefer, withTT(() => eastOf(start, 130)), { generated_at: "2026-12-07T10:00:03.000Z" });
+    assert.equal(prefer.handle.state.tween.elapsed, 3000, "payload time beats the 50 ms clock");
+    assert.deepEqual([...prefer.handle.state.tween.snapIds], []);
+
+    // No payload time: the clock between events is the source.
+    const clock = fakePage({ intervalMs: 2000 });
+    push(clock, withTT(() => start));
+    clock.tick(3000);
+    push(clock, withTT(() => eastOf(start, 130)));
+    assert.equal(clock.handle.state.tween.elapsed, 3000);
+    assert.deepEqual([...clock.handle.state.tween.snapIds], []);
+
+    // A 2 s payload gap: the same 130 m jumps.
+    const tight = fakePage({ intervalMs: 2000 });
+    push(tight, withTT(() => start), { generated_at: "2026-12-07T10:00:00.000Z" });
+    tight.tick(2000);
+    push(tight, withTT(() => eastOf(start, 130)), { generated_at: "2026-12-07T10:00:02.000Z" });
+    assert.equal(tight.handle.state.tween.elapsed, 2000);
+    assert.equal(drawnTT(tight).longitude, eastOf(start, 130).longitude, "130 m in 2 s jumps");
+
+    // A backwards or identical generated_at is unusable: fall back to the nominal 2 s, so 130 m jumps.
+    const bad = fakePage({ intervalMs: 2000 });
+    push(bad, withTT(() => start), { generated_at: "2026-12-07T10:00:03.000Z" });
+    bad.tick(2000);
+    push(bad, withTT(() => eastOf(start, 130)), { generated_at: "2026-12-07T10:00:00.000Z" });
+    assert.equal(bad.handle.state.tween.elapsed, 2000);
+    assert.equal(drawnTT(bad).longitude, eastOf(start, 130).longitude);
+
+    // The poller's ~2.02 s overshoot: a 4 m/s QC at ×5 moves 40.4 m and must still glide.
+    const qc = CHES.find((item) => item.name === "QC01");
+    const late = fakePage({ intervalMs: 2000 });
+    const gap = 2020;
+    const step = 4 * 5 * (gap / 1000); // 40.4 m
+    push(late, CHES, { generated_at: "2026-12-07T10:00:00.000Z" });
+    late.tick(gap);
+    push(late, CHES.map((item) => (item.id === qc.id ? eastOf(item, step) : item)), { generated_at: "2026-12-07T10:00:02.020Z" });
+    assert.equal(late.handle.state.tween.elapsed, 2020);
+    assert.deepEqual([...late.handle.state.tween.snapIds], [], "40.4 m in 2.020 s is exactly ×5 against the real gap");
+    assert.equal(late.handle.state.drawn.find((item) => item.id === qc.id).longitude, qc.longitude);
+});
+
+/* ---------- QA proposals (PR #129 review) ---------- */
+
+test("QA: the jump limit is exact to the millimetre, per kind, with the config interval", () => {
+    const items = [
+        { id: 1, type: "STS", name: "QC01", latitude: 18, longitude: -102 },
+        { id: 2, type: "TT", name: "TT01", latitude: 18, longitude: -102 },
+        { id: 3, type: "RTG", name: "RTG01", latitude: 18, longitude: -102 },
+    ];
+    const moved = (metres) => items.map((item) => eastOf(item, metres));
+    const snapped = (metres, interval = 2000) => [...map.glideSnapIds(items, moved(metres), interval)].sort();
+    assert.deepEqual(snapped(39.999), []);
+    assert.deepEqual(snapped(40.001), [1, 3]);
+    assert.deepEqual(snapped(99.999), [1, 3]);
+    assert.deepEqual(snapped(100.001), [1, 2, 3]);
+    assert.deepEqual(snapped(149.999, 3000), [1, 3], "at a 3 s poll the TT limit is 150 m, the cranes' 60 m");
+    assert.deepEqual(snapped(150.001, 3000), [1, 2, 3]);
+});
+
+test("QA: the jump limit follows the interval the page was given (3 s poll: TT 150 m)", () => {
+    const page = fakePage({ intervalMs: 3000 });
+    const start = TT();
+    push(page, withTT(() => eastOf(start, 130)));
+    assert.deepEqual([...page.handle.state.tween.snapIds], [], "130 m at a 3 s poll is a glide");
+    assert.equal(drawnTT(page).longitude, start.longitude, "starts from where it was drawn");
+});
+
+test("QA: a bare CHE type is classified by name for the jump limit", () => {
+    const bare = (name) => [{ id: 1, type: "CHE", name, latitude: 18, longitude: -102 }];
+    assert.deepEqual([...map.glideSnapIds(bare("QC07"), bare("QC07").map((i) => eastOf(i, 60)), 2000)], [1], "QC by name: 60 m jumps");
+    assert.deepEqual([...map.glideSnapIds(bare("AGV3"), bare("AGV3").map((i) => eastOf(i, 60)), 2000)], [], "TT by name: 60 m glides");
+    assert.deepEqual([...map.glideSnapIds(bare("RS01"), bare("RS01").map((i) => eastOf(i, 60)), 2000)], [], "other: 60 m glides");
+});
+
+test("QA: the jump is judged against the last reported point, not where the marker is drawn", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const start = TT();
+    push(page, withTT(() => eastOf(start, 40)));
+    page.tick(1000);
+    // Marker drawn ~20 m east. The new report is 105 m from the last report but only ~85 m from the drawn marker.
+    push(page, withTT(() => eastOf(start, -65)));
+    assert.equal(drawnTT(page).longitude, eastOf(start, -65).longitude, "a 105 m step from the last report is a jump");
+});
+
+test("QA: the reduced-motion query is the exact media query; turning it on mid-glide stops the glide", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const asked = [];
+    page.win.matchMedia = (query) => { asked.push(query); return { matches: query === "(prefers-reduced-motion: reduce)" }; };
+    const start = TT();
+    push(page, withTT(() => eastOf(start, 10)));
+    assert.deepEqual(asked, ["(prefers-reduced-motion: reduce)"]);
+    assert.equal(page.handle.state.tween, null, "snapped");
+    // Mid-glide with motion allowed, then the user turns reduced motion on.
+    const mid = fakePage({ intervalMs: 2000 });
+    push(mid, withTT(() => eastOf(start, 10)));
+    mid.tick(500);
+    assert.ok(mid.handle.state.tween);
+    mid.win.matchMedia = () => ({ matches: true });
+    push(mid, withTT(() => eastOf(start, 18)));
+    assert.equal(mid.handle.state.tween, null);
+    assert.equal(mid.handle.state.drawn, null, "no stale glide state is left behind");
+    mid.tick(500);
+    assert.equal(drawnTT(mid).longitude, eastOf(start, 18).longitude);
+});
+
+test("QA: coming back to the tab redraws at once (no stale marker until the next poll)", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const start = TT();
+    push(page, withTT(() => eastOf(start, 10)));
+    page.tick(500);
+    page.doc.hidden = true;
+    page.docListeners.visibilitychange();
+    const before = page.handle.state.points;
+    page.doc.hidden = false;
+    page.docListeners.visibilitychange();
+    assert.notEqual(page.handle.state.points, before, "render ran on the return");
+});
+
+test("QA: a machine with a missing or NaN position is drawn where it is and does not poison the glide", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const start = TT();
+    const bad = withTT((item) => ({ ...item, latitude: NaN }));
+    push(page, bad);
+    const drawn = page.handle.state.drawn.find((item) => item.id === 2);
+    assert.ok(!Number.isFinite(drawn.latitude) || drawn.latitude === start.latitude, "no invented position");
+    push(page, withTT(() => eastOf(start, 6)));
+    page.tick(1000);
+    assert.ok(Number.isFinite(drawnTT(page).longitude) && Number.isFinite(drawnTT(page).latitude), "recovers with finite numbers");
+    push(page, withTT((item) => ({ ...item, longitude: undefined, latitude: undefined })));
+    assert.ok(page.handle.state.points.every((point) => Number.isFinite(point.x) && Number.isFinite(point.y)), "every drawn point is finite");
 });
 
 test("createMap without a canvas or with junk JSON does not throw", () => {

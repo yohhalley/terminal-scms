@@ -54,6 +54,7 @@ from .services.live_equipment import (
     build_live_equipment_payload,
     current_action_for,
     if_none_match,
+    no_result_view_for,
     prefetched_equipment_queryset,
 )
 from .services.simulations import (
@@ -111,6 +112,7 @@ def equipment_console(request):
     for item in equipment:
         item.current_action = current_action_for(item)
         item.action_summary = action_summary_for(item.current_action)
+        item.no_result_view = no_result_view_for(item.current_action)
     if selected is not None:
         selected = next(
             (item for item in equipment if item.pk == selected.pk),
@@ -119,14 +121,17 @@ def equipment_console(request):
         if not hasattr(selected, "current_action"):
             selected.current_action = current_action_for(selected)
             selected.action_summary = action_summary_for(selected.current_action)
+            selected.no_result_view = no_result_view_for(selected.current_action)
         selected_current_action = selected.current_action
         selected_action_summary = selected.action_summary
+        selected_no_result = selected.no_result_view
         selected_action_details = action_details_for(
             selected_current_action, selected.site,
         )
     else:
         selected_current_action = None
         selected_action_summary = action_summary_for(None)
+        selected_no_result = None
         selected_action_details = []
     map_data = [
         {
@@ -166,6 +171,7 @@ def equipment_console(request):
         "site_options": site_options,
         "selected_current_action": selected_current_action,
         "selected_action_summary": selected_action_summary,
+        "selected_no_result": selected_no_result,
         "selected_action_details": selected_action_details,
     })
 

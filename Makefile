@@ -17,7 +17,8 @@ GODOT_BIN ?=
 	create-minitos-admin create-oes-admin run-simulator-runner \
 		logs-simulator logs-mqtt diagnose build-simulator test-runner test-godot \
 	scenario-reset scenario-step scenario-dump \
-	up-runner logs-runner sim-start sim-stop
+	up-runner logs-runner sim-start sim-stop \
+	pol14-live pol14-live-selftest pol14-checkpoint-bench
 
 help:
 	@printf '%s\n' \
@@ -50,7 +51,12 @@ help:
 		'                      Wipe OES + MiniTOS data, clear retained MQTT, seed and publish the Site' \
 		'  make scenario-step STEP=visit-in-operation|release-discharge|dispatch-next [ORDER=id]' \
 		'                      Run one scripted demo step (MiniTOS visit/release, OES dispatch)' \
-		'  make scenario-dump  Print canonical-state checksums of both databases'
+		'  make scenario-dump  Print canonical-state checksums of both databases' \
+		'  make pol14-live PROFILE=fast|realistic [POL14_CONTAINERS=10] [TIME_SCALE=1] [DRY_RUN=1]' \
+		'                      POL-14 (b): live compose 10-box auto run + checkpoint check (not a PR gate)' \
+		'  make pol14-live-selftest  Harness unit tests, shellcheck/bash -n and a dry run (no Docker)' \
+		'  make pol14-checkpoint-bench GODOT_BIN=... [BENCH_PROFILE=realistic|fast] [BENCH_PACE=0|1]' \
+		'                      Headless D-102 10-box checkpoint throttling bench (no Docker)'
 
 init:
 	@test -f .env || cp .env.example .env
@@ -220,9 +226,21 @@ else
 SCENARIO_RESET_EPOCH := $(strip $(RESET_EPOCH))
 endif
 
+# POL-14 m-2: refuse a bad CONTAINERS before any service is wiped. A typo
+# used to reset OES and clear retained MQTT, then fail in MiniTOS, leaving
+# the two services on different runs. Accept only the integers 1..10
+# (no leading zeros, no decimals). Keep in step with import_v1.MAX_CONTAINERS.
+define CHECK_CONTAINERS
+	@case "$(CONTAINERS)" in \
+	  [1-9]|10) ;; \
+	  *) echo "scenario-reset: CONTAINERS must be an integer from 1 to 10 (got '$(CONTAINERS)')." >&2; exit 1;; \
+	esac
+endef
+
 # SIM=1 (Runner, S2): stop the running simulation first and start a fresh session
 # at the end, so the simulator-runner service plays the reseeded scenario.
 scenario-reset: init
+	$(CHECK_CONTAINERS)
 	@echo "scenario-reset: reset epoch $(SCENARIO_RESET_EPOCH)"
 	SIMULATOR_SEED=$(SEED) $(COMPOSE) up --detach --no-deps --wait terminal-oes
 	@if [ '$(SIM)' = '1' ]; then $(COMPOSE) exec -T terminal-oes python manage.py simulation_stop --wait 30; fi
@@ -261,3 +279,49 @@ scenario-step: init
 scenario-dump: init
 	@printf 'minitos      '; $(COMPOSE) exec -T minitos python manage.py scenario_dump --checksum
 	@printf 'terminal-oes '; $(COMPOSE) exec -T terminal-oes python manage.py scenario_dump --checksum
+
+# POL-14 (b): live compose 10-box auto run (tests/live/README.md). Manual or
+# workflow_dispatch only (.github/workflows/pol14-live.yml); never a PR gate.
+# The required PR gate stays the 1-box s1-slice job. POL14_CONTAINERS, not
+# CONTAINERS, so the global CONTAINERS ?= 1 default of scenario-reset is not
+# what this target runs. COMPOSE is passed through (the testing server uses
+# COMPOSE="docker compose -f compose.yaml -f compose.staging.yaml").
+PROFILE ?=
+POL14_CONTAINERS ?= 10
+DRY_RUN ?= 0
+POL14_REPORT_DIR ?=
+POL14_UP ?= 0
+BENCH_PROFILE ?= realistic
+BENCH_PACE ?= 0
+
+pol14-live:
+	PROFILE='$(PROFILE)' CONTAINERS='$(POL14_CONTAINERS)' SEED='$(SEED)' TIME_SCALE='$(TIME_SCALE)' \
+		SITE='$(SITE)' COMPOSE='$(COMPOSE)' MAKE='$(MAKE)' DRY_RUN='$(DRY_RUN)' \
+		POL14_REPORT_DIR='$(POL14_REPORT_DIR)' POL14_UP='$(POL14_UP)' \
+		bash tests/live/pol14_live.sh
+
+pol14-live-selftest:
+	bash -n tests/live/pol14_live.sh
+	@if command -v shellcheck >/dev/null 2>&1; then shellcheck tests/live/pol14_live.sh; \
+	else echo 'shellcheck not installed; bash -n only'; fi
+	python3 -m unittest discover -s tests/live -p 'test_*.py'
+
+# Runs tests/perf/bench_checkpoint_d102.gd with a throwaway user:// dir and
+# applies the throttling limits (1 s cadence, cost < 5 % of sim time) with
+# tests/live/pol14_assert.py bench. BENCH_PACE=1 paces to wall clock at x1
+# (realistic takes ~11 min).
+pol14-checkpoint-bench:
+	@set -e; \
+	test -n "$(GODOT_BIN)" || { echo 'make pol14-checkpoint-bench: set GODOT_BIN' >&2; exit 2; }; \
+	godot_bin=$$(realpath "$(GODOT_BIN)"); \
+	workdir=$$(mktemp -d); \
+	trap 'rm -rf "$$workdir"' EXIT; \
+	export HOME="$$workdir" XDG_DATA_HOME="$$workdir/.local/share" GODOT_BIN="$$godot_bin"; \
+	mkdir -p "$$XDG_DATA_HOME"; \
+	cd clients/godot-open-terminal; \
+	../../.github/scripts/godot-import.sh . > "$$workdir/import.log" 2>&1 || { cat "$$workdir/import.log"; exit 1; }; \
+	BENCH_PROFILE='$(BENCH_PROFILE)' BENCH_PACE='$(BENCH_PACE)' SIMULATOR_TIMING_PROFILE='$(BENCH_PROFILE)' \
+		timeout 1500 "$$godot_bin" --headless --path . --script tests/perf/bench_checkpoint_d102.gd \
+		> "$$workdir/bench.log" 2>&1 || { cat "$$workdir/bench.log"; exit 1; }; \
+	if grep -q 'SCRIPT ERROR' "$$workdir/bench.log"; then cat "$$workdir/bench.log"; exit 1; fi; \
+	python3 ../../tests/live/pol14_assert.py bench --bench-log "$$workdir/bench.log"

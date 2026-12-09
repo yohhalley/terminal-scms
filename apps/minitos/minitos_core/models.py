@@ -917,7 +917,9 @@ class Pile(models.Model):
         unique_together = ('storage_grid', 'bay', 'row')
 
     def __str__(self):
-        return "%s-%s-%s-%s" % (self.storage_grid.location.name, self.storage_grid.name, self.bay, self.row)
+        return "%s-%s-%s-%s" % (
+            self.storage_grid.location.name, self.storage_grid.name, self.get_bay_name(), self.get_row_name(),
+        )
 
     def get_bay_name(self):
         """Generate bay name/identifier based on block naming convention."""
@@ -963,7 +965,15 @@ class Pile(models.Model):
 
     def save(self, *args, **kwargs):
         # Set container size restrictions based on bay number
-        if self.bay % 2 == 1:  # Odd numbered bays
+        grid = self.storage_grid if self.storage_grid_id else None
+        if grid is not None and grid.bay_naming == StorageGrid.ODD_NUMBERS:
+            # D-115: on an odd-numbered grid every pile is one 20' cell (labels
+            # 1, 3, 5 ...). The 40' addresses (2, 4, 6 ...) are not piles; they
+            # are derived over two cells by services/yard_geometry.py.
+            self.allows_20 = True
+            self.allows_40 = False
+            self.allows_45 = False
+        elif self.bay % 2 == 1:  # Odd numbered bays
             self.allows_20 = True
             self.allows_40 = False
             self.allows_45 = False
@@ -1018,7 +1028,9 @@ class Position(models.Model):
         unique_together = ('pile', 'tier')
 
     def __str__(self):
-        return "%s-%s-%s-%s" % (self.pile.storage_grid, self.pile.bay, self.pile.row, self.tier)
+        return "%s-%s-%s-%s" % (
+            self.pile.storage_grid, self.pile.get_bay_name(), self.pile.get_row_name(), self.tier,
+        )
 
     def validate_physical_rules(self):
         """Validate that the position follows physical rules."""

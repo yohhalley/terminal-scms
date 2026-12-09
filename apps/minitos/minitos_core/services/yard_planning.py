@@ -45,7 +45,9 @@ What "free" means (``free_yard_slots``)
 
     Bay/length (TL + BE, 15 Nov): with the containers passed in, each slot
     must also fit its container by ``Pile.can_accept_container`` (the rule the
-    RTG drop enforces: 20' in odd bays, 40'/45' in even bays). No compatible
+    RTG drop enforces: 20' in odd bays, 40'/45' in even bays on a ``NUMBERS`` grid;
+    on an ``ODD_NUMBERS`` grid, D-115, every pile is a 20' cell and a 40' box has
+    no slot until POL-16). No compatible
     free slot is ``discharge_no_free_slot`` as well.
 
 Releasing a reservation (D-047 / D-063, ``release_reserved_slot``)
@@ -150,7 +152,7 @@ def free_yard_slots(grid):
             operational_position__isnull=False,
         )
         .exclude(open_order_destination_q())
-        .select_related('operational_position', 'pile')
+        .select_related('operational_position', 'pile', 'pile__storage_grid')
         .order_by('pk')
     )
 
@@ -176,10 +178,81 @@ def held_slot_keys(pile_ids):
     )
 
 
-def choose_slots(free, count, rng, containers=None, held_keys=None):
+SLOT_FILL_KEY = 'slot_fill'
+SLOT_FILL_ORDER_KEY = 'slot_fill_order'
+SLOT_FILL_COMPACT = 'compact'
+
+
+def _label_sort_key(label):
+    """Numeric labels by value, then any other label by text (lower label first)."""
+    text = str(label)
+    try:
+        return (0, int(text), '')
+    except ValueError:
+        return (1, 0, text)
+
+
+def slot_fill_key(metadata):
+    """Sort key for the compact fill configured in a block asset's ``metadata``.
+
+    D-115 / PR2. ``None`` (the switch is off) keeps the seeded random draw, so a
+    block without the switch plans exactly as before. The switch and the order
+    are data on the block's ``LayoutAsset.metadata``, never code::
+
+        {'slot_fill': 'compact',
+         'slot_fill_order': [{'bay_label': '7', 'rows': [1, 2, 3, 4]},
+                             {'bay_label': '5'},          # no rows: all, row 1 first
+                             {'bay_label': '9', 'rows': [1, 2]}]}
+
+    The key ranks a slot by its place in ``slot_fill_order`` (entry, then the
+    entry's row order). Slots the order does not name come after every named slot,
+    by label (numeric value, lower label first) and then row, so an empty or
+    missing order is a plain lowest-label-first fill. The last tie-break is the
+    slot's pk: the fill never depends on a random draw (D-016). Malformed entries
+    (not a mapping, or no ``bay_label``) are ignored. Labels and rows compare as
+    text, so ``7``, ``'7'`` and ``'07'`` are told apart: use the block's own label.
+
+    The fallback for unnamed slots (lowest label first, then row) is the one place
+    the label direction is code here: if the labels run the other way (``bay_order``
+    / ``initial_bay``) or another direction is wanted, ``slot_fill_order`` must list
+    every slot it needs, because the fallback will not follow it. The block asset's
+    ``metadata`` is writable through the layout-asset API; sending ``{}`` drops the
+    switch and the block plans with the seeded random draw again.
+    """
+    if not isinstance(metadata, dict) or metadata.get(SLOT_FILL_KEY) != SLOT_FILL_COMPACT:
+        return None
+    order = metadata.get(SLOT_FILL_ORDER_KEY)
+    named_rows, named_bays = {}, {}
+    for index, entry in enumerate(order if isinstance(order, list) else []):
+        if not isinstance(entry, dict) or entry.get('bay_label') in (None, ''):
+            continue
+        label = str(entry['bay_label'])
+        rows = entry.get('rows')
+        if isinstance(rows, list) and rows:
+            for place, row in enumerate(rows):
+                named_rows.setdefault((label, str(row)), (index, place))
+        else:
+            named_bays.setdefault(label, index)
+
+    def key(slot):
+        pile = slot.pile
+        label, row = pile.get_bay_name(), pile.get_row_name()
+        row_key = _label_sort_key(row)
+        if (label, row) in named_rows:
+            index, place = named_rows[(label, row)]
+            return (0, index, place, row_key, slot.pk)
+        if label in named_bays:
+            return (0, named_bays[label], 0, row_key, slot.pk)
+        return (1, _label_sort_key(label), 0, row_key, slot.pk)
+
+    return key
+
+
+def choose_slots(free, count, rng, containers=None, held_keys=None, fill_key=None):
     """``count`` distinct slots from ``free``, lowest tier first, no floating.
 
-    Within each tier, picks randomly with ``rng``. Tier 1 is exhausted before
+    Within each tier, picks randomly with ``rng``, or, when ``fill_key`` is given
+    (``slot_fill_key``, the compact fill), the first candidates by that key. Tier 1 is exhausted before
     any tier 2 is considered, and so on up to the highest tier present in
     ``free``. A tier-N slot is only eligible when every lower tier of the same
     pile is already held (in ``held_keys``), or was chosen earlier in this
@@ -195,7 +268,8 @@ def choose_slots(free, count, rng, containers=None, held_keys=None):
     ``containers`` (optional, one container visit per slot, in order): slot
     ``i`` of the result must fit ``containers[i]`` by the same bay/length rule
     the drop enforces (``Pile.can_accept_container``: 20' in odd bays, 40' and
-    45' in even bays), so planning never reserves a slot the RTG drop would
+    45' in even bays on a ``NUMBERS`` grid; every pile of an ``ODD_NUMBERS`` grid
+    is a 20' cell, D-115), so planning never reserves a slot the RTG drop would
     refuse. Containers are drawn in groups of the same ISO length, in order of
     first appearance, sharing the stacking state.
 
@@ -242,7 +316,11 @@ def choose_slots(free, count, rng, containers=None, held_keys=None):
                     candidates.append(slot)
             if not candidates:
                 continue
-            for slot in rng.sample(candidates, min(left, len(candidates))):
+            if fill_key is not None:
+                chosen_now = sorted(candidates, key=fill_key)[:left]
+            else:
+                chosen_now = rng.sample(candidates, min(left, len(candidates)))
+            for slot in chosen_now:
                 picked.append(slot)
                 chosen_keys.add((slot.pile_id, slot.tier))
                 taken.add(slot.pk)

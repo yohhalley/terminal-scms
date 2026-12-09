@@ -123,6 +123,10 @@
   .current-action { margin: 13px 0 0; padding: 11px 12px; background: #f6f9f7; border: 1px solid var(--line); border-left: 3px solid var(--green); }
   .current-action h3 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: 0; }
   .action-summary { margin: 6px 0 0; font-size: 15px; font-weight: 650; }
+  .no-result { margin: 9px 0 0; padding: 8px 10px; border: 1px solid #e6b5b5; border-left: 3px solid #b42318; border-radius: 4px; background: #fdf3f3; }
+  .no-result-summary { margin: 4px 0 0; color: #8a2525; font-weight: 650; }
+  .no-result-detail { margin: 3px 0 0; color: #34403d; font-size: 13px; }
+  .no-result[hidden] { display: none; }
   .action-details { margin: 9px 0 0; display: grid; grid-template-columns: 1fr 1fr; gap: 6px 14px; }
   .action-details dt { color: var(--muted); font-size: 11px; text-transform: uppercase; }
   .action-details dd { margin: 1px 0 0; font-variant-numeric: tabular-nums; }
@@ -161,7 +165,7 @@
             {% elif item.working %}<span class="status-dot busy" data-role="status-dot" title="Working"></span>
             {% else %}<span class="status-dot live" data-role="status-dot" title="Online"></span>{% endif %}
           </td>
-          <td><a href="?{% if site_id %}site_id={{ site_id }}&amp;{% endif %}equipment={{ item.pk }}"><span class="equipment-name" data-role="equipment-name">{{ item.name }}</span><span class="equipment-meta">{{ item.equipment_type_code|default:"CHE" }} · {{ item.site.enterprise.code }}/{{ item.site.code }}</span></a>{% if item.action_summary.tag %}<span class="action-tag action-{{ item.action_summary.category }}" data-role="action-tag" title="{{ item.action_summary.summary }}">{{ item.action_summary.tag }}</span>{% else %}<span data-role="action-tag" hidden></span>{% endif %}</td>
+          <td><a href="?{% if site_id %}site_id={{ site_id }}&amp;{% endif %}equipment={{ item.pk }}"><span class="equipment-name" data-role="equipment-name">{{ item.name }}</span><span class="equipment-meta">{{ item.equipment_type_code|default:"CHE" }} · {{ item.site.enterprise.code }}/{{ item.site.code }}</span></a>{% if item.action_summary.tag %}<span class="action-tag action-{{ item.action_summary.category }}" data-role="action-tag" title="{{ item.action_summary.summary }}">{{ item.action_summary.tag }}</span>{% else %}<span data-role="action-tag" hidden></span>{% endif %}{% if item.no_result_view %}<span class="action-tag action-alert" data-role="no-result-tag" title="{{ item.no_result_view.detail|default:item.no_result_view.summary }}">{{ item.no_result_view.badge }}</span>{% else %}<span data-role="no-result-tag" hidden></span>{% endif %}</td>
           <td class="equipment-energy" data-role="equipment-energy">{% if item.energy_level is not None %}{{ item.energy_level|floatformat:0 }}%{% elif item.fuel_level is not None %}{{ item.fuel_level|floatformat:0 }}%{% else %}—{% endif %}</td>
         </tr>
       {% endfor %}
@@ -201,6 +205,11 @@
           <h3>Current action</h3>
           {% if selected_action_summary.tag %}<span class="action-tag action-{{ selected_action_summary.category }}" data-role="action-tag-detail" title="{{ selected_action_summary.summary }}">{{ selected_action_summary.tag }}</span>{% else %}<span data-role="action-tag-detail" hidden></span>{% endif %}
           <p class="action-summary" data-role="action-summary">{% if selected_action_summary.summary %}{{ selected_action_summary.summary }}{% else %}No current action reported.{% endif %}</p>
+          <div class="no-result" data-role="no-result"{% if not selected_no_result %} hidden{% endif %}>
+            {% if selected_no_result %}<span class="action-tag action-alert" data-role="no-result-tag-detail" title="{{ selected_no_result.detail|default:selected_no_result.summary }}">{{ selected_no_result.badge }}</span>{% else %}<span data-role="no-result-tag-detail" hidden></span>{% endif %}
+            <p class="no-result-summary" data-role="no-result-summary">{{ selected_no_result.summary }}</p>
+            <p class="no-result-detail" data-role="no-result-detail">{{ selected_no_result.detail }}</p>
+          </div>
           <dl class="action-details" data-role="action-details"{% if not selected_action_details %} hidden{% endif %}>{% for entry in selected_action_details %}
             <div>
               <dt>{{ entry.label }}</dt>

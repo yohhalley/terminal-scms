@@ -65,7 +65,33 @@
     // points up on the screen, so -92.8 puts west (267.2 deg) at the top and north on the right.
     const DEFAULT_VIEW = Object.freeze({ center: Object.freeze([-102.16437, 17.96939]), zoom: 16.37, bearing: -92.8 });
     const HIT_RADIUS_PX = 16;
-    const TWEEN_MS = 450;
+    // Live glide: a CHE slides from where it is drawn to its newest point over one poll interval
+    // (the poller's own constant, read from the live config; see glideDuration). A step longer than
+    // the farthest a machine can really travel between two polls is a snap (a simulator skip, a bad
+    // fix, a reset), and the marker jumps instead of flying across the terminal. The limit is a
+    // speed ceiling per machine kind (m/s) times GLIDE_TIME_SCALE_HEADROOM times the actual
+    // elapsed time between polls: the payload's generated_at when two successive updates have
+    // one, else the time between oes:equipment-live events. That gap is clamped (see
+    // GLIDE_ELAPSED_MIN_MS / GLIDE_ELAPSED_MAX_MS) so a zero, negative or huge gap cannot shrink
+    // or inflate the limit without bound; a missing or unusable gap falls back to the configured
+    // poll interval.
+    // QC and RTG use 4 m/s: the headless simulator (testing server and compose) drives every
+    // machine at SIMULATOR_DEFAULT_SPEED_MPS, default 4.0 (HeadlessSimulator.gd reads the env;
+    // compose.yaml and .env.example set 4.0). import_v1 does not set driving_speed_empty_kmh, so
+    // that default applies. TT stays 10 m/s (above the 7 m/s 3D truck profile).
+    // For a 4 m/s machine the time-scale headroom is exactly ×5: the 40 m limit at a 2 s gap is
+    // 4 m/s × 5 × 2 s. The check is a strict greater-than, so a step of that size still glides.
+    // Judging the step against the actual gap (not a fixed 2 s) keeps that true when the poller
+    // runs a little over 2 s; there is no margin above ×5.
+    const GLIDE_SPEED_CEILING_MPS = Object.freeze({ qc: 4, rtg: 4, tt: 10, other: 10 });
+    const GLIDE_TIME_SCALE_HEADROOM = 5;
+    // Gaps shorter than this (including zero or negative) are not a real poll interval: use the
+    // configured interval instead, so a double-fire cannot shrink the limit and force a jump.
+    const GLIDE_ELAPSED_MIN_MS = 250;
+    // Cap at the poller's 10 s timeout plus one 2 s interval, so a stalled or hidden tab cannot
+    // inflate the limit enough for a skip to glide across the yard.
+    const GLIDE_ELAPSED_MAX_MS = 12000;
+    const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
     /* ---------- small helpers ---------- */
 
@@ -274,6 +300,13 @@
             if (!pilesByGrid.has(key)) pilesByGrid.set(key, []);
             pilesByGrid.get(key).push(pile);
         });
+        // D-115: even 40' bays are their own list (no Pile rows), also grouped by grid.
+        const evensByGrid = new Map();
+        list(source.even_bays).forEach((bay) => {
+            const key = bay.storage_grid_id;
+            if (!evensByGrid.has(key)) evensByGrid.set(key, []);
+            evensByGrid.get(key).push(bay);
+        });
         const blockFor = (grid, asset) => {
             const outline = asset ? geometryLines(asset.geometry) : { lines: [], closed: false };
             const ring = outline.closed && outline.lines.length ? outline.lines[0] : null;
@@ -284,6 +317,7 @@
                 outline: ring,
                 labelAt: (ring && centroid(ring)) || anchor,
                 cells: grid ? pileCells(grid, pilesByGrid.get(grid.id) || []) : [],
+                evenCells: grid ? evenBayCells(grid, evensByGrid.get(grid.id) || []) : [],
             };
         };
         assets.filter((asset) => text(asset.asset_kind) === "yard_block").forEach((asset) => {
@@ -343,23 +377,65 @@
         return !layout || layoutPoints(layout).length === 0;
     }
 
-    // One pile cell: centred on the pile, sized and turned like MiniTOS yardGridGuides.
-    function pileCells(grid, piles) {
-        const length = num(grid.pile_length_m) || 6.058;
-        const width = num(grid.pile_width_m) || 2.438;
+    function positive(value) {
+        const number = num(value);
+        return number !== null && number > 0 ? number : null;
+    }
+
+    // The four corners of one yard rectangle: centred on the item's own latitude/longitude, turned
+    // like MiniTOS yardGridGuides. length runs along the bay axis, width across it. Both come from
+    // the caller; nothing about a centre or an extent is derived here.
+    function yardCorners(grid, centre, length, width) {
         const bayUsesHeading = grid.bay_use_heading_axis === true || String(grid.bay_use_heading_axis) === "true";
         const forwardSize = bayUsesHeading ? length : width;
         const rightSize = bayUsesHeading ? width : length;
         const vectors = headingVectors((num(grid.heading_deg) || 0) + (num(grid.slot_heading_deg) || 0));
+        return [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([f, r]) => offsetLonLat(
+            centre,
+            vectors.forward[0] * f * forwardSize / 2 + vectors.right[0] * r * rightSize / 2,
+            vectors.forward[1] * f * forwardSize / 2 + vectors.right[1] * r * rightSize / 2,
+        ));
+    }
+
+    // One cell per pile (an odd 20' cell on a D-115 grid): centred on the pile, sized from the
+    // pile's own length_m x width_m when it has them (D-115), else from the grid's pile size, as
+    // before. bay_name / row_name are the display labels; bay / row stay the physical indexes.
+    function pileCells(grid, piles) {
+        const gridLength = num(grid.pile_length_m) || 6.058;
+        const gridWidth = num(grid.pile_width_m) || 2.438;
         return piles.map((pile) => {
             const centre = pointOf(pile.latitude, pile.longitude);
             if (!centre) return null;
-            const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([f, r]) => offsetLonLat(
+            const length = positive(pile.length_m) || gridLength;
+            const width = positive(pile.width_m) || gridWidth;
+            return {
+                bay: num(pile.bay),
+                row: num(pile.row),
+                label: text(pile.bay_name),
+                rowLabel: text(pile.row_name),
                 centre,
-                vectors.forward[0] * f * forwardSize / 2 + vectors.right[0] * r * rightSize / 2,
-                vectors.forward[1] * f * forwardSize / 2 + vectors.right[1] * r * rightSize / 2,
-            ));
-            return { bay: num(pile.bay), row: num(pile.row), centre, corners };
+                corners: yardCorners(grid, centre, length, width),
+            };
+        }).filter(Boolean);
+    }
+
+    // D-115: the even 40' bays. MiniTOS publishes each one with its own centre and length_m
+    // (two cells plus the gap) and width_m; they are drawn exactly as given. An entry without a
+    // usable centre or length_m is skipped: its geometry is not ours to invent.
+    function evenBayCells(grid, bays) {
+        const gridWidth = num(grid.pile_width_m) || 2.438;
+        return bays.map((bay) => {
+            const centre = pointOf(bay.latitude, bay.longitude);
+            const length = positive(bay.length_m);
+            if (!centre || length === null) return null;
+            const width = positive(bay.width_m) || gridWidth;
+            return {
+                label: text(bay.label) || text(bay.bay_name),
+                row: num(bay.row),
+                rowLabel: text(bay.row_name),
+                centre,
+                corners: yardCorners(grid, centre, length, width),
+            };
         }).filter(Boolean);
     }
 
@@ -654,6 +730,7 @@
         roadCentre: "#ffffff",
         block: "#586663",
         cell: "#c3cbc8",
+        evenBay: "#7f9a96",
         berth: "#1f5f8b",
         bollard: "#1d2b2a",
         lane: "#f3d98b",
@@ -685,6 +762,12 @@
         ctx.fillText(value, x, y);
     }
 
+    // Even 40' bays (D-115) are drawn as dashed outlines only, over the odd 20' cells.
+    const EVEN_BAY_DASH = [3, 2];
+    // Yard bay labels (D-115): a label needs about this much room along the block, so a crowded
+    // block shows every second (third...) label rather than a smear.
+    const BAY_LABEL_GAP_PX = 13;
+    const BAY_LABEL_PAD_PX = 7;
     // Over a base map (Map on) the fills are see-through so the streets or the
     // satellite picture show; outlines, cells, roads and labels stay readable.
     const OVERLAY_ALPHA = { terminal: 0.1, land: 0.12, yard: 0.3, parking: 0.3, water: 0.28, quay: 0.4, road: 0.55, other: 0.3 };
@@ -752,6 +835,18 @@
                 ctx.lineWidth = 1;
                 ctx.stroke();
             });
+            // D-115: the even 40' bays overlap the odd cells on purpose. Outline only, dashed and
+            // lighter, so nothing underneath (cells, labels, equipment drawn later) is covered.
+            if (block.evenCells.length) {
+                ctx.setLineDash(EVEN_BAY_DASH);
+                ctx.strokeStyle = COLOURS.evenBay;
+                ctx.lineWidth = 1;
+                block.evenCells.forEach((cell) => {
+                    tracePath(ctx, cell.corners, project, true);
+                    ctx.stroke();
+                });
+                ctx.setLineDash([]);
+            }
             if (block.outline) {
                 tracePath(ctx, block.outline, project, true);
                 ctx.strokeStyle = COLOURS.block;
@@ -794,6 +889,67 @@
     }
 
     // Labels go on after the CHE-free layer, so lane and block names stay readable.
+    // Where each bay label goes, in screen pixels (presentation only: the cells' own centres and
+    // corners are projected, nothing is derived). Odd labels sit past the row-1 end of the block and
+    // even labels past the last-row end, so the two sets never meet and neither covers a cell.
+    // The row axis is read from the cells' screen positions, so it follows a rotated base map.
+    function bayLabelPlan(block, project) {
+        const odd = block.cells.filter((cell) => cell.label);
+        const even = block.evenCells.filter((cell) => cell.label);
+        const all = odd.concat(even).filter((cell) => cell.row !== null);
+        if (!all.length) return { odd: [], even: [] };
+        const rows = all.map((cell) => cell.row);
+        const firstRow = Math.min(...rows);
+        const lastRow = Math.max(...rows);
+        const centreAt = (cells) => {
+            const points = cells.map((cell) => project(cell.centre));
+            return { x: points.reduce((sum, p) => sum + p.x, 0) / points.length, y: points.reduce((sum, p) => sum + p.y, 0) / points.length };
+        };
+        const first = centreAt(all.filter((cell) => cell.row === firstRow));
+        const last = centreAt(all.filter((cell) => cell.row === lastRow));
+        let dx = first.x - last.x;
+        let dy = first.y - last.y;
+        const size = Math.hypot(dx, dy);
+        if (size < 1e-6) { dx = 0; dy = -1; } else { dx /= size; dy /= size; }
+        const place = (cells, row, sign) => {
+            const byLabel = new Map();
+            cells.filter((cell) => cell.row === row).forEach((cell) => {
+                if (!byLabel.has(cell.label)) byLabel.set(cell.label, cell);
+            });
+            const placed = [...byLabel.values()].map((cell) => {
+                const at = project(cell.centre);
+                const reach = Math.max(...cell.corners.map((corner) => {
+                    const point = project(corner);
+                    return Math.abs((point.x - at.x) * dx + (point.y - at.y) * dy);
+                }));
+                const distance = reach + BAY_LABEL_PAD_PX;
+                return { text: cell.label, order: num(cell.label), x: at.x + sign * dx * distance, y: at.y + sign * dy * distance, at };
+            });
+            placed.sort((a, b) => (a.order === null || b.order === null ? 0 : a.order - b.order));
+            let pitch = Infinity;
+            for (let i = 1; i < placed.length; i += 1) {
+                pitch = Math.min(pitch, Math.hypot(placed[i].at.x - placed[i - 1].at.x, placed[i].at.y - placed[i - 1].at.y));
+            }
+            const every = Number.isFinite(pitch) && pitch > 0 ? Math.max(1, Math.ceil(BAY_LABEL_GAP_PX / pitch)) : 1;
+            return placed.filter((item, index) => index % every === 0);
+        };
+        return { odd: place(odd, firstRow, 1), even: place(even, lastRow, -1) };
+    }
+
+    // A bay number never lands on the block's own name: `avoid` is that name's box.
+    function clearOf(avoid, item) {
+        if (!avoid) return true;
+        const half = item.text.length * 2.6 + 2;
+        return item.x + half < avoid.x0 || item.x - half > avoid.x1 || item.y + 6 < avoid.y0 || item.y - 6 > avoid.y1;
+    }
+
+    function drawBayLabels(ctx, block, project, avoid) {
+        if (!block.cells.length && !block.evenCells.length) return;
+        const plan = bayLabelPlan(block, project);
+        plan.odd.filter((item) => clearOf(avoid, item)).forEach((item) => label(ctx, item.text, item.x, item.y, { font: "600 9px system-ui, sans-serif", colour: COLOURS.block }));
+        plan.even.filter((item) => clearOf(avoid, item)).forEach((item) => label(ctx, item.text, item.x, item.y, { font: "9px system-ui, sans-serif", colour: COLOURS.evenBay }));
+    }
+
     function drawLayoutLabels(ctx, layout, projection) {
         const project = projection.project;
         layout.areas.filter((area) => area.kind === "quay" || area.kind === "water").forEach((area) => {
@@ -802,11 +958,18 @@
             const { x, y } = project(at);
             label(ctx, area.code, x, y, { colour: COLOURS.muted, font: "10px system-ui, sans-serif" });
         });
+        const nameBoxes = new Map();
         layout.blocks.forEach((block) => {
             if (!block.labelAt) return;
             const { x, y } = project(block.labelAt);
-            label(ctx, block.name || block.code, x, y, { font: "700 12px system-ui, sans-serif", colour: COLOURS.block });
+            const name = block.name || block.code;
+            label(ctx, name, x, y, { font: "700 12px system-ui, sans-serif", colour: COLOURS.block });
+            if (name) {
+                const half = String(name).length * 4 + 3;
+                nameBoxes.set(block, { x0: x - half, x1: x + half, y0: y - 8, y1: y + 8 });
+            }
         });
+        layout.blocks.forEach((block) => drawBayLabels(ctx, block, project, nameBoxes.get(block)));
         layout.berths.forEach((berth) => {
             const start = project(berth.points[0]);
             const end = project(berth.points[berth.points.length - 1]);
@@ -1031,13 +1194,52 @@
         return ((to - from + 540) % 360) - 180;
     }
 
-    // Positions and headings between two polls, for a short tween.
-    function interpolate(previous, next, ratio) {
+    // A Unix-ms stamp: the live payload's generated_at, or a Date / number already in ms.
+    function parseStamp(value) {
+        if (value === null || value === undefined || value === "") return null;
+        if (typeof value === "number") return Number.isFinite(value) ? value : null;
+        const date = value instanceof Date ? value : new Date(value);
+        const time = date.getTime();
+        return Number.isNaN(time) ? null : time;
+    }
+
+    // The gap used to judge a jump. Unusable, tiny, zero or negative values fall back to the
+    // configured poll interval; a huge gap is capped.
+    function clampElapsed(raw, nominalMs) {
+        const fallback = num(nominalMs) !== null && nominalMs > 0 ? nominalMs : GLIDE_ELAPSED_MIN_MS;
+        if (!Number.isFinite(raw) || raw < GLIDE_ELAPSED_MIN_MS) return fallback;
+        if (raw > GLIDE_ELAPSED_MAX_MS) return GLIDE_ELAPSED_MAX_MS;
+        return raw;
+    }
+
+    // The farthest (metres) a machine of this kind can plausibly move in elapsedMs.
+    function maxGlideStepM(kind, elapsedMs) {
+        const ceiling = GLIDE_SPEED_CEILING_MPS[kind] || GLIDE_SPEED_CEILING_MPS.other;
+        return ceiling * GLIDE_TIME_SCALE_HEADROOM * (elapsedMs / 1000);
+    }
+
+    // Ids whose step from the previous reported point to the next one is too long to glide.
+    function glideSnapIds(previous, next, intervalMs) {
+        const before = new Map((previous || []).map((item) => [item.id, item]));
+        const snapped = new Set();
+        (next || []).forEach((item) => {
+            const from = chePoint(before.get(item.id));
+            const to = chePoint(item);
+            if (!from || !to) return;
+            if (distanceM(from, to) > maxGlideStepM(classifyChe(item.type, item.name), intervalMs)) snapped.add(item.id);
+        });
+        return snapped;
+    }
+
+    // Positions and headings between two polls, for a glide. A CHE that is new is drawn where it is,
+    // and one in snapIds jumps to its new point.
+    function interpolate(previous, next, ratio, snapIds) {
         const before = new Map((previous || []).map((item) => [item.id, item]));
         const t = Math.min(Math.max(ratio, 0), 1);
         return next.map((item) => {
             const old = before.get(item.id);
             if (!old || !chePoint(old) || !chePoint(item)) return item;
+            if (snapIds && snapIds.has(item.id)) return item;
             const from = normalizeHeading(old.rotation);
             return {
                 ...item,
@@ -1081,6 +1283,10 @@
             width: 0,
             height: 0,
             tween: null,
+            framePending: false,
+            snapNext: false,
+            lastPayloadTime: null,
+            lastEventNow: null,
         };
         let basemap = null;
         const now = options.now || (() => (win.performance && win.performance.now ? win.performance.now() : Date.now()));
@@ -1127,33 +1333,96 @@
             }
         }
 
+        // The glide lasts one poll interval: the live config carries the poller's own interval, else
+        // the live script's constant. With neither there is nothing to glide over, so markers snap.
+        function glideDuration() {
+            const live = win.EquipmentConsoleLive;
+            const ms = [options.glideMs, config.interval_ms, live && live.INTERVAL_MS].map(num).find((value) => value !== null);
+            return ms > 0 ? ms : 0;
+        }
+
+        function reducedMotion() {
+            try {
+                return Boolean(win.matchMedia && win.matchMedia(REDUCED_MOTION_QUERY).matches);
+            } catch (error) {
+                return false;
+            }
+        }
+
+        // Stop gliding: the markers sit on their newest points.
+        function settle() {
+            state.tween = null;
+            state.drawn = null;
+        }
+
+        function schedule() {
+            if (state.framePending || !raf) return;
+            state.framePending = true;
+            raf(() => {
+                state.framePending = false;
+                step();
+            });
+        }
+
         function step() {
             const tween = state.tween;
             if (!tween) return;
-            const ratio = (now() - tween.start) / TWEEN_MS;
+            const ratio = (now() - tween.start) / tween.duration;
             if (ratio >= 1) {
-                state.tween = null;
-                state.drawn = null;
+                settle();
                 render();
                 return;
             }
-            state.drawn = interpolate(tween.from, state.ches, ratio);
+            state.drawn = interpolate(tween.from, state.ches, ratio, tween.snapIds);
             render();
-            raf(step);
+            schedule();
         }
 
-        function update(items) {
+        // Prefer the payload's generated_at (same clock on both updates); else the time between
+        // these events (now()). The first update, or one with no usable stamp, uses the configured
+        // interval. Times are recorded even when this update snaps, so the next gap is honest.
+        function elapsedForStep(timing) {
+            const payloadT = parseStamp(timing && timing.generated_at);
+            const eventNow = now();
+            let raw = null;
+            if (payloadT !== null && state.lastPayloadTime !== null) raw = payloadT - state.lastPayloadTime;
+            else if (state.lastEventNow !== null) raw = eventNow - state.lastEventNow;
+            const elapsed = clampElapsed(raw, glideDuration());
+            if (payloadT !== null) state.lastPayloadTime = payloadT;
+            state.lastEventNow = eventNow;
+            return elapsed;
+        }
+
+        function update(items, timing) {
             if (!Array.isArray(items)) return;
+            const previousTargets = state.ches;
+            // A newer point while gliding starts from where the marker is drawn now: no snap back.
             const from = state.drawn || state.ches;
             state.ches = items;
             if (basemap) basemap.setGeo(hasGeo());
-            if (raf) {
-                state.tween = { from, start: now() };
-                state.drawn = interpolate(from, items, 0);
-                raf(step);
+            const duration = glideDuration();
+            const elapsed = elapsedForStep(timing);
+            const snap = state.snapNext || doc.hidden === true || reducedMotion() || !raf || duration <= 0;
+            state.snapNext = false;
+            if (snap) {
+                settle();
+                render();
+                return;
             }
+            const snapIds = glideSnapIds(previousTargets, items, elapsed);
+            state.tween = { from, start: now(), duration, snapIds, elapsed };
+            state.drawn = interpolate(from, items, 0, snapIds);
+            schedule();
             render();
         }
+
+        // A hidden tab does not animate; coming back, the markers snap to the newest point and the
+        // first poll after the return snaps too (the old position says nothing about the new one).
+        doc.addEventListener("visibilitychange", () => {
+            settle();
+            if (doc.hidden !== true) state.snapNext = true;
+            render();
+        });
 
         function select(id) {
             state.selectedId = id;
@@ -1185,7 +1454,7 @@
         });
         win.addEventListener("resize", render);
         // POL-3: each live poll hands over fresh positions, headings and actions.
-        doc.addEventListener("oes:equipment-live", (event) => update(event.detail && event.detail.items));
+        doc.addEventListener("oes:equipment-live", (event) => update(event.detail && event.detail.items, event.detail));
         render();
         // The saved choice of this tab (a click on a CHE reloads the page); Off on a new tab.
         if (basemap) basemap.restore();
@@ -1197,6 +1466,10 @@
     return {
         DEFAULT_VIEW,
         FALLBACK_PADDING_PX,
+        GLIDE_SPEED_CEILING_MPS,
+        GLIDE_TIME_SCALE_HEADROOM,
+        GLIDE_ELAPSED_MIN_MS,
+        GLIDE_ELAPSED_MAX_MS,
         PADDING_PX,
         STATE_STYLE,
         classifyChe,
@@ -1210,11 +1483,18 @@
         hitTest,
         iconSize,
         interpolate,
+        glideSnapIds,
+        maxGlideStepM,
+        clampElapsed,
+        parseStamp,
         isEmptyLayout,
         layoutPoints,
         mapViewProjection,
         mercatorProjection,
         pileCells,
+        evenBayCells,
+        bayLabelPlan,
+        bayLabelClearOf: clearOf,
         viewPadding,
         viewProjection,
         slicePolyline,

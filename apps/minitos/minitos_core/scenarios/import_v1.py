@@ -74,6 +74,18 @@ WORK_QUEUE_NAME = 'QC01-WQ'
 # are constants on that clock, so a rerun produces the same visit/order data and
 # the vessel's ATA is sim time 0.
 SIMULATOR_START_EPOCH_MS = 1792886400000
+
+# D-115 PR2: the demo seed's compact fill (LayoutAsset.metadata of BLOCK01). The
+# planner only follows this data; the order is PROVISIONAL (pending the yard
+# world-model document) and nothing in the code assumes it.
+SLOT_FILL_METADATA = {
+    'slot_fill': 'compact',
+    'slot_fill_order': [
+        {'bay_label': '7', 'rows': [1, 2, 3, 4]},
+        {'bay_label': '5', 'rows': [1, 2, 3, 4]},
+        {'bay_label': '9', 'rows': [1, 2]},
+    ],
+}
 SCENARIO_EPOCH = datetime.fromtimestamp(SIMULATOR_START_EPOCH_MS / 1000, tz=dt_timezone.utc)
 # Vessel stowage (POL-14, spec "POL-14 10-box seed" section 3): ISO 9711
 # BBBRRTT, one 20' bay (033; 20' boxes stow in odd bays, even bays denote 40'
@@ -291,14 +303,24 @@ def _seed_layout(location, types):
         EXCEPTION_BLOCK_NAME, f'Yard block {EXCEPTION_BLOCK_NAME}', LayoutAsset.YARD_BLOCK,
         _rectangle(location, 100, 172, 90, 30), land,
     )
+    # D-115 PR2: the demo fills the yard compactly, ground first, in this order of
+    # bay labels (4 rows of bay 7, 4 of bay 5, then rows 1-2 of bay 9). The order is
+    # DATA, PROVISIONAL (pending the yard world-model document): change it here, or
+    # on the block asset, without touching the planner (yard_planning.slot_fill_key).
+    block.metadata = SLOT_FILL_METADATA
+    block.save(update_fields=['metadata'])
     anchor = _coordinate(location, 100, 175)
     grid = StorageGrid.objects.create(
         layout_asset=block, name=EXCEPTION_BLOCK_NAME, grid_kind=StorageGrid.MANUAL,
         max_bays=10, max_rows=4, max_tier=3,
         longitude=anchor[0], latitude=anchor[1], heading_deg=0,
-        # Heading north, bays along the east axis: the 10 bays run along the
-        # 90 m side of the polygon and the 4 rows across its 30 m side.
-        bay_use_heading_axis=False, bay_naming=StorageGrid.NUMBERS,
+        # Heading north, bays along the east axis: the 10 cells run along the
+        # 90 m side of the polygon (64.18 m) and the 4 rows across its 30 m side.
+        # D-115: ten physical 20' cells labelled 1, 3 ... 19 (ODD_NUMBERS), end
+        # to end at the 0.4 m clearance: 120 slots / 40 ground for 20' boxes. The
+        # even labels 2 ... 18 are 40' addresses over two cells, published by
+        # services/yard_geometry.py (not piles).
+        bay_use_heading_axis=False, bay_naming=StorageGrid.ODD_NUMBERS,
         row_naming=StorageGrid.NUMBERS, bay_spacing_m=0.4, row_spacing_m=0.3,
     )
     sync_yard_grid(grid)

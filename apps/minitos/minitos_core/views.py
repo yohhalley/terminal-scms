@@ -1406,7 +1406,7 @@ class LayoutAssetViewSet(CurrentLayoutScopedViewSet):
             layout_version__location_id=self.kwargs.get('location_pk')
         ).select_related('layout_version', 'parent', 'access_policy').prefetch_related(
             'linear_axes__markers', 'transfer_interfaces__positions',
-            'berth_segments__quay_face_axis__markers',
+            'berth_segments__quay_face_axis__markers', 'storage_grid__piles',
         )
         requested = self.request.query_params.get('layout_version')
         return queryset.filter(layout_version_id=requested) if requested else queryset.filter(layout_version__is_current=True)

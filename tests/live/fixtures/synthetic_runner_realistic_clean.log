@@ -1,0 +1,15 @@
+simulator-runner-1  | INFO Starting allowlisted Godot process terminal-scms-sim-0000
+simulator-runner-1  | HEADLESS Sparkplug Edge Node is online and subscribed to commands
+simulator-runner-1  | HEADLESS checkpoint stats: sim_ms=60000 writes=60 periodic=60 max_gap_ms=1000 wall_us=90000 last_chars=290004 chars_total=9000000
+simulator-runner-1  | HEADLESS checkpoint stats: sim_ms=120000 writes=135 periodic=108 max_gap_ms=1000 wall_us=180000 last_chars=290004 chars_total=18000000
+simulator-runner-1  | HEADLESS checkpoint stats: sim_ms=180000 writes=210 periodic=156 max_gap_ms=1000 wall_us=270000 last_chars=290004 chars_total=27000000
+simulator-runner-1  | HEADLESS checkpoint stats: sim_ms=240000 writes=285 periodic=204 max_gap_ms=1000 wall_us=360000 last_chars=290004 chars_total=36000000
+simulator-runner-1  | HEADLESS checkpoint stats: sim_ms=300000 writes=360 periodic=252 max_gap_ms=1000 wall_us=450000 last_chars=290004 chars_total=45000000
+simulator-runner-1  | HEADLESS checkpoint stats: sim_ms=360000 writes=435 periodic=300 max_gap_ms=1000 wall_us=540000 last_chars=290004 chars_total=54000000
+simulator-runner-1  | HEADLESS checkpoint stats: sim_ms=420000 writes=510 periodic=348 max_gap_ms=1000 wall_us=630000 last_chars=290004 chars_total=63000000
+simulator-runner-1  | HEADLESS checkpoint stats: sim_ms=480000 writes=585 periodic=396 max_gap_ms=1000 wall_us=720000 last_chars=290004 chars_total=72000000
+simulator-runner-1  | HEADLESS checkpoint stats: sim_ms=540000 writes=660 periodic=444 max_gap_ms=1000 wall_us=810000 last_chars=290004 chars_total=81000000
+simulator-runner-1  | HEADLESS checkpoint stats: sim_ms=600000 writes=735 periodic=492 max_gap_ms=1000 wall_us=900000 last_chars=290004 chars_total=90000000
+simulator-runner-1  | HEADLESS checkpoint stats: sim_ms=660000 writes=810 periodic=540 max_gap_ms=1000 wall_us=990000 last_chars=290004 chars_total=99000000
+simulator-runner-1  | HEADLESS checkpoint stats: sim_ms=720000 writes=885 periodic=588 max_gap_ms=1000 wall_us=1080000 last_chars=290004 chars_total=108000000
+simulator-runner-1  | HEADLESS checkpoint stats: sim_ms=780000 writes=945 periodic=648 max_gap_ms=1000 wall_us=1170000 last_chars=290004 chars_total=117000000

@@ -162,8 +162,9 @@ If `simulation_stop` times out, check `make logs-runner`; as a last resort run
   north from it, and every layout and CHE coordinate is derived from it. No operator
   or company is named. After changing it, regenerate the OES event fixture (below).
 - Layout v1 (published): TERMINAL, LAND, WATER; road `ROAD-01`; quay `QUAY-01`
-  with `BERTH-01` and 13 bollards; yard block `BLOCK01` (10 bays x 4 rows x 3 tiers,
-  the D-017 exception block); truck hand-off lanes `QC01-L1` (under the crane)
+  with `BERTH-01` and 13 bollards; yard block `BLOCK01` (D-115: ten 20' cells x 4 rows x
+  3 tiers = 120 slots, 40 on the ground, labelled 1, 3 ... 19; the D-017 exception
+  block, see "Yard block BLOCK01 (D-115)" below); truck hand-off lanes `QC01-L1` (under the crane)
   and `BLOCK01-TL`, both joined to the road (TCL-010c; positions `QC01-L1.01`
   and `BLOCK01-TL.01`, `BLOCK01-TL.02`).
 - CHEs `QC01` (STS), `TT01`, `TT02` (TT), `RTG01` (RTG), all powered on,
@@ -233,7 +234,9 @@ InOperation (TCL-010: admin panel, API, Django admin or
 `make scenario-step STEP=visit-in-operation`), each new discharge order gets a
 random free BLOCK01 slot drawn from
 `random.Random("TCL-012:<SEED>:<visit id>")`, so the same `SEED` gives the same
-slots after a reset. "Free" means no container (`container_visit` empty,
+slots after a reset. (D-115: the demo seed switches BLOCK01 to the compact fill
+below, which ignores `SEED`; without that switch this draw applies.) "Free"
+means no container (`container_visit` empty,
 `is_occupied` false), not `is_reserved`, and not the destination of an open
 order (not complete, failed or cancelled) or of one of its legs, at any tier up
 to `StorageGrid.max_tier` (import_v1 BLOCK01 is 3). Planning fills ground
@@ -273,6 +276,75 @@ wall-clock copies `state_updated_at`, `created_at`, `updated_at`, `released_at`
 ahead and expect the same dump, so a new wall-clock field fails the test until it
 is added to the list with a reason; shifting `eta`, `ata` or `etd` by three
 days must change the checksum.
+
+## Yard block BLOCK01 (D-115)
+
+Release note: **the testing server must run `make scenario-reset` after this is
+deployed.** The seed changes (BLOCK01 is now labelled `ODD_NUMBERS`, so its piles
+are retagged as 20'-only), and the slot codes of every yard order change with it.
+There is no data migration: a database that is not reset keeps its old layout and
+its old slot codes. The OES event fixture is regenerated in the same change.
+
+* **Cells.** Ten physical 20' cells (`Pile.bay` 1..10) x 4 rows x 3 tiers: 120
+  slots, 40 on the ground, for 20' boxes. They run end to end at the existing
+  pitch (6.058 m + 0.4 m clearance), 64.18 m in all. The cells are labelled by
+  `StorageGrid.ODD_NUMBERS`: **1, 3, 5 ... 19**, unpadded strings
+  (`get_bay_name` = `str(initial_bay + (logical - 1) * 2)`). `Pile.bay` stays the
+  physical index; the label is display only. Slot codes, the inventory slot name
+  and `Pile`/`Position` names use the label (`BLOCK01.7.3.01`, `BLOCK01-7-3-1`).
+* **Even labels.** 2, 4 ... 18 are 40' addresses laid over two neighbouring
+  cells. They are not `Pile` rows and have no occupancy: they are derived by
+  `services/yard_geometry.yard_grid_geometry(grid)` as `even_bays` entries (9 per
+  row, 36 for BLOCK01), centred on the join of their two cells and 12.516 m long
+  (2 x pile length + clearance; a 12.192 m box sits inside). The 40' capacity
+  is 60 slots / 20 on the ground (the pairs 2, 6, 10, 14, 18 do not overlap).
+  Reserving a 40' address, and the blocking between a 40' and its two 20'
+  cells, is POL-16; until then a 40' box has no slot on BLOCK01.
+* **Payload.** The same function feeds two consumers, so no client derives a
+  pile centre or an even-bay extent: the layout-assets GET
+  (`/minitos_core/locations/<id>/layout-assets/`, the yard-block asset's
+  `storage_grid.piles` and `storage_grid.even_bays`, read by the Godot terminal)
+  and the Site snapshot (`layout.piles` with the added keys `bay_name`,
+  `row_name`, `length_m`, `width_m`, and `layout.even_bays`; OES passes both to
+  the equipment console). `even_bays` fields: `storage_grid_id`, `bay_name` and
+  `label` (the same string), `row`, `row_name`, `latitude`, `longitude` (the
+  centre), `length_m` (along the bay axis), `width_m`, `spans` (the two cell
+  labels), `allows_20` (false), `allows_40`, `allows_45` (true). Additive only.
+* **Size rule.** On an `ODD_NUMBERS` grid `Pile.save` makes every pile 20'-only.
+  Grids with `NUMBERS` naming keep the parity rule (odd = 20', even = 40'/45').
+* **Compact fill** (D-115, opt-in, data not code). A block asset's
+  `LayoutAsset.metadata` can switch discharge planning from the seeded random draw
+  to a fill in a configured order:
+
+  ```json
+  {"slot_fill": "compact",
+   "slot_fill_order": [{"bay_label": "7", "rows": [1, 2, 3, 4]},
+                       {"bay_label": "5"},
+                       {"bay_label": "9", "rows": [1, 2]}]}
+  ```
+
+  `yard_planning.slot_fill_key` ranks a slot by its place in `slot_fill_order`
+  (entry, then that entry's `rows`; no `rows` means every row, row 1 first). Slots
+  the order does not name follow, lowest label first (by value), then row; the
+  last tie-break is the slot's pk, so the result never depends on the seed (D-016).
+  Ground (tier 1) is still filled before tier 2, with no floating stacks, held and
+  reserved slots are skipped, and slots are handed to the containers in discharge
+  order. Without `"slot_fill": "compact"` the draw is the seeded random one
+  described above, unchanged. Malformed entries are ignored. Labels are the
+  block's own labels (unpadded strings, see Cells).
+  The fallback for slots the order does not name is the one place the label
+  direction is code: lowest label first, rows ascending. If the label direction
+  changes (`bay_order` / `initial_bay`), or a different direction is wanted, the
+  order must list every slot it needs, because the fallback will not follow it.
+  The block asset's `metadata` is writable through the layout-asset API: a PUT or
+  PATCH that sends `metadata: {}` drops the switch and the block goes back to the
+  seeded random draw (a database that is not reset keeps whatever metadata it has).
+* **The demo seed's value is provisional.** `import_v1.SLOT_FILL_METADATA` sets
+  bay 7 (rows 1-4), then bay 5 (rows 1-4), then bay 9 (rows 1-2). It is only
+  seed data: it is not derived from, and the planner does not assume, any
+  position of the truck lane (`BLOCK01-TL.01`) along the block. The order is open
+  until the yard world-model document is written; change the metadata (here, or
+  on the block asset), not the planner.
 
 ## Migrating a database in place (no reset)
 
