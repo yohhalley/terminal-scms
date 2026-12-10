@@ -44,11 +44,11 @@
        "status": "planned"
       },
       {
-       "destination_inventory_position_id": 37,
+       "destination_inventory_position_id": 25,
        "destination_latitude": 17.969656102210525,
-       "destination_longitude": -102.16657245631627,
-       "destination_position_code": "BLOCK01.7.1.01",
-       "end_position": 37,
+       "destination_longitude": -102.16663344451575,
+       "destination_position_code": "BLOCK01.5.1.01",
+       "end_position": 25,
        "equipment_type": 3,
        "id": 3,
        "leg_kind": "handle",
@@ -71,7 +71,7 @@
       "priority": 10,
       "released_at": "2026-12-07T11:07:19.253231+00:00",
       "status": "released",
-      "to_position": 37
+      "to_position": 25
      }
     },
     "enterprise": {
@@ -104,7 +104,7 @@
      "layout_version_id": 1,
      "lifecycle_status": "published",
      "simulation_enabled": true,
-     "snapshot_checksum": "85dbda43f7da061a17afd6118fd16651557e4ffaa47ccdb7a69107c558b5f00a",
+     "snapshot_checksum": "0e3a7bfd131c2494dff16d5cb159a754773c5e23fbf4cd16449d3328438123d8",
      "snapshot_path": "/minitos_core/sites/2ae1455e-25a2-575c-88f3-d4b918b0def1/execution-snapshot/?revision=1",
      "snapshot_schema": "scms.site.execution-snapshot.v1"
     },
@@ -153,7 +153,7 @@
   }
  },
  "snapshot_document": {
-  "checksum": "85dbda43f7da061a17afd6118fd16651557e4ffaa47ccdb7a69107c558b5f00a",
+  "checksum": "0e3a7bfd131c2494dff16d5cb159a754773c5e23fbf4cd16449d3328438123d8",
   "layout_version": 1,
   "payload": {
    "enterprise": {
@@ -2026,7 +2026,7 @@
        "slot_fill": "compact",
        "slot_fill_order": [
         {
-         "bay_label": "7",
+         "bay_label": "5",
          "rows": [
           1,
           2,
@@ -2035,7 +2035,7 @@
          ]
         },
         {
-         "bay_label": "5",
+         "bay_label": "7",
          "rows": [
           1,
           2,
@@ -2047,7 +2047,9 @@
          "bay_label": "9",
          "rows": [
           1,
-          2
+          2,
+          3,
+          4
          ]
         }
        ]
