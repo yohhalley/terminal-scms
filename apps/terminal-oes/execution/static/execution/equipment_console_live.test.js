@@ -559,8 +559,9 @@ test("a parked truck's 'Waiting for next job since HH:MM' line is Waiting, never
 
 // D-120 (Yael, option A): the backend builds the line; the live refresh shows
 // it as sent. A laden truck waiting for the yard crane names the RTG, the
-// transfer-lane slot and the box; an empty truck with no planned leg left
-// keeps "Waiting for next job since HH:MM".
+// transfer-lane slot and the box; "Waiting for next job since HH:MM" stays
+// for every other parked truck. An empty truck with no planned leg left
+// reads "Idle since HH:MM" (Yael, 10 Dec 13:01; D-120 update).
 function waitingRow(summary) {
     return {
         tag: "Waiting", summary, status: "executing",
@@ -584,7 +585,7 @@ test("D-120: a laden truck waiting for the RTG shows 'Waiting for RTG01 at BLOCK
     assert.ok(!allText(p.inspector).includes("Waiting for next job"));
 });
 
-test("D-120: an empty truck with no planned leg left keeps 'Waiting for next job since HH:MM'", () => {
+test("D-120: a parked non-laden truck's 'Waiting for next job since HH:MM' line is shown as sent", () => {
     const p = page();
     const view = live.createView(p.doc, CONFIG);
     const line = "Waiting for next job since 09:51";
