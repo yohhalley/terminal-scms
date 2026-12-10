@@ -1,9 +1,15 @@
 """Open work of a vessel visit: the guard behind "Record work complete".
 
-One check, used by the vessel-visit panel (``vessel_visit_transition_view`` and
-the rows' disabled button) and by the transition API
-(``transition_visit_status``). It is deliberately not in
-``CarrierVisit.save()``; the ViewSet update path comes later.
+One check for every way a visit can reach Complete (D-113, QA known gap on
+#132): the vessel-visit panel (``vessel_visit_transition_view`` and the rows'
+disabled button), the transition API (``transition_visit_status``), and
+``enforce_work_complete_guard``, which ``CarrierVisit.save()`` and
+``CarrierVisit.clean()`` call. Through ``save()`` that covers a direct
+``instance.save()``, the DRF ``CarrierVisit`` ViewSet PUT/PATCH and the Django
+admin save; through ``clean()`` the admin change form refuses before saving,
+as a form error on ``status``. ``QuerySet.update(status=...)`` and
+``bulk_update()`` bypass ``save()``, as they do for D-025: don't use them to
+change a visit's status.
 
 Which orders are tied to the visit (D-113 follow-up, Yael's Q2 A: every order
 tied to the vessel visit, yard-only moves do not block):
@@ -32,6 +38,7 @@ operator sees.
 
 from dataclasses import dataclass
 
+from django.core.exceptions import ValidationError
 from django.db import models
 
 from minitos_core.models import CarrierVisit, ExecutionSkip, Order, OperationalPosition
@@ -169,3 +176,36 @@ def open_work_for_visits(visits):
 def open_work(visit):
     """The ``OpenWork`` of one visit."""
     return open_work_for_visits([visit])[visit.pk]
+
+
+class OpenWorkInstructionsError(ValidationError):
+    """D-113: a refused move into Complete (or past it) while orders tied to
+    the visit are not Done. A ``ValidationError`` keyed on ``status``, so the
+    Django admin form shows it next to the status field; ``guard_code`` is
+    ``open_work_instructions``.
+    """
+
+    def __init__(self, message, work, from_status, to_status):
+        self.guard_code = OPEN_WORK_INSTRUCTIONS
+        self.guard_message = message
+        self.work = work
+        self.from_status = from_status
+        self.to_status = to_status
+        super().__init__({'status': ValidationError(message, code=OPEN_WORK_INSTRUCTIONS)})
+
+
+def enforce_work_complete_guard(visit, stored_status):
+    """Raise ``OpenWorkInstructionsError`` if saving ``visit`` would move it from
+    ``stored_status`` into Complete (or past it) while orders tied to it are
+    not Done. A new visit (``stored_status`` None) is not a transition.
+    """
+    if stored_status is None:
+        return
+    if not passes_through_work_complete(stored_status, visit.status):
+        return
+    work = open_work(visit)
+    if work.total:
+        raise OpenWorkInstructionsError(
+            refusal_message(visit.name, work, to_label=CarrierVisit.status_label(visit.status)),
+            work, stored_status, visit.status,
+        )

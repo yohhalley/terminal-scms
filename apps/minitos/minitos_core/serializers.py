@@ -840,6 +840,19 @@ class CarrierVisitSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError(
                     error.transition_message, code=error.transition_code,
                 )
+            # D-113: moving into Complete (or past it) while orders tied to the
+            # visit are not Done is a 400 on status. The ViewSet locks the row
+            # for PUT/PATCH; save() checks again under the same rule.
+            from minitos_core.services import visit_completion
+            if visit_completion.passes_through_work_complete(self.instance.status, value):
+                work = visit_completion.open_work(self.instance)
+                if work.total:
+                    raise serializers.ValidationError(
+                        visit_completion.refusal_message(
+                            self.instance.name, work, to_label=CarrierVisit.status_label(value),
+                        ),
+                        code=visit_completion.OPEN_WORK_INSTRUCTIONS,
+                    )
         return value
 
     def validate(self, attrs):

@@ -237,14 +237,16 @@ VESSEL_VISIT_PANEL_TYPES = (CarrierVisit.VESSEL,)
 
 
 def _visit_error_message(error):
-    for attribute in ('transition_message', 'planning_message'):
+    for attribute in ('transition_message', 'planning_message', 'guard_message'):
         message = getattr(error, attribute, None)
         if message:
             return message
     return '; '.join(error.messages)
 
 
-# D-113: button labels only. Status enum values and status-pill wording stay.
+# D-113: button labels only. Status enum values stay. The status pill shows the
+# display label instead: Complete reads "Work complete" (Yael's Q4 A, see
+# CarrierVisit.STATUS_DISPLAY_LABELS).
 TRANSITION_BUTTON_LABELS = {
     CarrierVisit.COMPLETE: 'Record work complete',
     CarrierVisit.DEPARTED: 'Record departure (ATD)',
@@ -495,6 +497,11 @@ def vessel_visit_transition_view(request, location_id, visit_id):
         )
     try:
         with transaction.atomic():
+            # Row lock (PostgreSQL; SQLite ignores it): concurrent posts for this
+            # visit queue here, so the second one reads the status the first one
+            # saved and neither the D-025 check nor the open-work guard runs on a
+            # stale status. Without it two requests can both save Complete and
+            # emit two Complete events (QA m-1, race probe on PG).
             visit = get_object_or_404(
                 CarrierVisit.objects.select_for_update(),
                 pk=visit_id, location=location, visit_type__in=VESSEL_VISIT_PANEL_TYPES,
@@ -511,7 +518,9 @@ def vessel_visit_transition_view(request, location_id, visit_id):
                 if work.total:
                     return _render_vessel_visit_panel(
                         request, location,
-                        error=visit_completion.refusal_message(visit.name, work),
+                        error=visit_completion.refusal_message(
+                            visit.name, work, to_label=CarrierVisit.status_label(new_status),
+                        ),
                         status_code=409,
                         error_code=visit_completion.OPEN_WORK_INSTRUCTIONS,
                         open_work=work,
@@ -1227,6 +1236,12 @@ class CarrierVisitViewSet(viewsets.ModelViewSet):
             raise DRFValidationError(
                 {'status': [error.planning_message]}, code=error.planning_code,
             ) from error
+        except visit_completion.OpenWorkInstructionsError as error:
+            # D-113: the serializer passed, then the model's check in save()
+            # refused (e.g. an order changed meanwhile). Same 400 on status.
+            raise DRFValidationError(
+                {'status': [error.guard_message]}, code=error.guard_code,
+            ) from error
 
 
 class CarrierServiceViewSet(viewsets.ModelViewSet):
@@ -1920,6 +1935,21 @@ def bulk_create_container_visits(request):
         }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+def _open_work_refusal(visit, old_status, new_status, message=None):
+    """The 409 ``open_work_instructions`` body of ``transition_visit_status``."""
+    work = visit_completion.open_work(visit)
+    return Response({
+        'success': False,
+        'code': visit_completion.OPEN_WORK_INSTRUCTIONS,
+        'message': message or visit_completion.refusal_message(
+            visit.name, work, to_label=CarrierVisit.status_label(new_status),
+        ),
+        'from_status': old_status,
+        'to_status': new_status,
+        'open_work': work.as_dict(),
+    }, status=status.HTTP_409_CONFLICT)
+
+
 @api_view(['POST'])
 @permission_classes([permissions.IsAuthenticated])
 def transition_visit_status(request, visit_id):
@@ -1941,6 +1971,10 @@ def transition_visit_status(request, visit_id):
     """
     new_status = request.data.get('status')
     with transaction.atomic():
+        # Row lock (PostgreSQL; SQLite ignores it), as in the panel view: a
+        # concurrent transition of this visit waits until this one commits, so
+        # the D-025 check and the open-work guard see the stored status and one
+        # Complete is saved and announced once (QA m-1).
         try:
             visit = CarrierVisit.objects.select_for_update().get(id=visit_id)
         except CarrierVisit.DoesNotExist:
@@ -1975,13 +2009,23 @@ def transition_visit_status(request, visit_id):
                 return Response({
                     'success': False,
                     'code': visit_completion.OPEN_WORK_INSTRUCTIONS,
-                    'message': visit_completion.refusal_message(visit.name, work),
+                    'message': visit_completion.refusal_message(
+                        visit.name, work, to_label=CarrierVisit.status_label(new_status),
+                    ),
                     'from_status': old_status,
                     'to_status': new_status,
                     'open_work': work.as_dict(),
                 }, status=status.HTTP_409_CONFLICT)
         serializer = CarrierVisitSerializer(visit, data={'status': new_status}, partial=True)
         if not serializer.is_valid():
+            guard_errors = [
+                error for error in serializer.errors.get('status', [])
+                if getattr(error, 'code', None) == visit_completion.OPEN_WORK_INSTRUCTIONS
+            ]
+            if guard_errors:
+                # D-113: an order changed after the check above; the serializer
+                # refused. Same 409 open_work_instructions as the check.
+                return _open_work_refusal(visit, old_status, new_status, str(guard_errors[0]))
             return Response({
                 'success': False,
                 'code': 'visit_status_unknown',
@@ -2001,6 +2045,9 @@ def transition_visit_status(request, visit_id):
                 'from_status': old_status,
                 'to_status': new_status,
             }, status=status.HTTP_409_CONFLICT)
+        except visit_completion.OpenWorkInstructionsError as error:
+            # D-113: the model's check in save() refused. Same 409.
+            return _open_work_refusal(visit, old_status, new_status)
     return Response({
         'success': True,
         'message': f'Visit {visit.name} status changed from {old_status} to {visit.status}.',

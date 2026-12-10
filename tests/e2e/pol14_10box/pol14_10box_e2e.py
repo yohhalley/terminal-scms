@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """POL-14 (e): opt-in 10-box end-to-end test on a live compose stack (not a PR gate).
 
-    make pol14-e2e PROFILE=realistic        # ~13 min at TIME_SCALE=1 (measured 741 s)
-    make pol14-e2e PROFILE=fast             # ~5.5 min (measured 318 s)
+    make pol14-e2e PROFILE=realistic        # about 13-16 min at TIME_SCALE=1 (testing server 851-926 s)
+    make pol14-e2e PROFILE=fast             # about 6-8 min (testing server 429-451 s)
 
 Asserts, from the MiniTOS DB (minitos_probe.py, read-only). The expected values are
 in expected.py, with their sources; this file does not repeat them:

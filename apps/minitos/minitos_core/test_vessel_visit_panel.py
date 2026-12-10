@@ -9,6 +9,7 @@ save hooks on InOperation (TCL-010 discharge planning) run, and any
 """
 
 import re
+import uuid
 from datetime import UTC, datetime
 from unittest import mock
 
@@ -17,7 +18,7 @@ from django.core.exceptions import ValidationError
 from django.test import Client, TestCase
 from django.urls import reverse
 
-from minitos_core.models import CarrierVisit, ContainerVisit, Location, Order, WorkQueue
+from minitos_core.models import CarrierVisit, ContainerVisit, ExecutionSkip, Location, Order, WorkQueue
 from minitos_core.services import visit_completion
 from minitos_core.services.visit_completion import OPEN_WORK_INSTRUCTIONS
 from minitos_core.scenarios import reset_scenario
@@ -437,6 +438,66 @@ class CompleteGuardTests(PanelTestCase):
             html,
         )
         self.assertEqual(visit_completion.open_work(visit).total, 3)
+
+    def test_a_failed_order_alone_disables_the_button(self):
+        # QA S-2 (V3): the button follows the total, not only the open count.
+        visit = self.make_visit("TCL009-FONLY", status=CarrierVisit.IN_OPERATION)
+        self.add_discharge_order(visit, Order.FAILED)
+        html = self.client.get(panel_url(self.location)).content.decode()
+        button = complete_button(html, "TCL009-FONLY")
+        self.assertIsNotNone(button)
+        self.assertIn(" disabled", button["attrs"])
+        self.assertIn('aria-disabled="true"', button["attrs"])
+        self.assertIn("Cannot record work complete while 1 order is not Done (1 failed).", row_html(html, "TCL009-FONLY"))
+
+    def test_a_skipped_by_simulator_order_alone_disables_the_button(self):
+        # QA S-2 (V3): both ways a skip shows, the flag and an ExecutionSkip row.
+        flagged = self.make_visit("TCL009-SFLAG", status=CarrierVisit.IN_OPERATION)
+        order = self.add_discharge_order(flagged, Order.COMPLETE)
+        Order.objects.filter(pk=order.pk).update(skipped_by_simulator=True)
+        rowed = self.make_visit("TCL009-SROW", status=CarrierVisit.IN_OPERATION)
+        ExecutionSkip.objects.create(
+            skip_id=uuid.uuid4(), order=self.add_discharge_order(rowed, Order.COMPLETE),
+            reason="SIMULATOR_FAILURE", wait="W1", skipped_step="qc_cycle", stuck_since_ms=1000,
+            occurred_at=datetime(2026, 12, 1, tzinfo=UTC),
+        )
+        for name in ("TCL009-SFLAG", "TCL009-SROW"):
+            with self.subTest(visit=name):
+                html = self.client.get(panel_url(self.location)).content.decode()
+                button = complete_button(html, name)
+                self.assertIsNotNone(button)
+                self.assertIn(" disabled", button["attrs"])
+                self.assertIn('aria-disabled="true"', button["attrs"])
+                self.assertIn(
+                    "Cannot record work complete while 1 order is not Done (1 skipped by simulator).",
+                    row_html(html, name),
+                )
+
+    def test_each_panel_row_shows_its_own_visits_open_work(self):
+        # QA S-1 (V8): with several visits listed, a visit with open work is disabled and
+        # a visit without it is not, whichever comes first.
+        clear = self.make_visit("TCL009-PA", status=CarrierVisit.IN_OPERATION)
+        busy = self.make_visit("TCL009-PB", status=CarrierVisit.IN_OPERATION)
+        self.add_discharge_order(busy, Order.PLANNED)
+        self.add_discharge_order(clear, Order.COMPLETE)
+        html = self.client.get(panel_url(self.location)).content.decode()
+        self.assertNotIn("disabled", complete_button(html, "TCL009-PA")["attrs"])
+        self.assertNotIn("Cannot record work complete", row_html(html, "TCL009-PA"))
+        self.assertIn(" disabled", complete_button(html, "TCL009-PB")["attrs"])
+        self.assertIn("Cannot record work complete while 1 order is not Done (1 open).", row_html(html, "TCL009-PB"))
+
+    def test_a_refused_panel_jump_to_departed_names_departed(self):
+        # QA m-2 / TL n-2, panel side.
+        visit = self.make_visit("TCL009-JUMP", status=CarrierVisit.IN_OPERATION)
+        self.add_discharge_order(visit, Order.PLANNED)
+        with mock.patch.object(CarrierVisit, "REFUSE_SKIPPED_STEPS", False):
+            response = self.client.post(transition_url(self.location, visit), {"status": "Departed"})
+        self.assertEqual(response.status_code, 409)
+        html = response.content.decode()
+        self.assertIn("Visit TCL009-JUMP cannot move to Departed while 1 order is not Done (1 open).", html)
+        self.assertNotIn("cannot move to Work complete", html)
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, CarrierVisit.IN_OPERATION)
 
     def test_load_queue_and_restow_orders_disable_complete(self):
         visit = self.make_visit("TCL009-TIED", status=CarrierVisit.IN_OPERATION)

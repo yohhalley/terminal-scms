@@ -77,6 +77,8 @@ def post_probe():
         order["to"]["occupied"] = True
         cv = probe["containers"][order["container_visit_id"] - 1]
         cv.update(status="AtYard", in_terminal=True, position=_slot(E.EXPECTED_YARD_SLOTS[k], occupied=True))
+        # crane lift (QC -> truck) before the yard drop; same order as the yard completion
+        cv["discharged_at"] = f"2026-10-25T00:{2 + k:02d}:01+00:00"
     probe["block"]["occupied"] = 10
     return probe
 
@@ -249,7 +251,7 @@ class DriverDryRun(unittest.TestCase):
     def test_pass(self):
         code, report, md = self.run_driver()
         self.assertEqual((code, report["verdict"]), (0, "PASS"), md)
-        self.assertEqual(len(report["checks"]), 19)  # S1-S6, P1-P4, L1-L2, A1-A2, B1-B2, C1-C3
+        self.assertEqual(len(report["checks"]), 20)  # S1-S6, P1-P4, L1-L2, A1-A3, B1-B2, C1-C3
         self.assertIn("**Verdict: PASS**", md)
 
     def test_dispatch_order_mismatch_only_passes_with_a_warning(self):
@@ -371,6 +373,130 @@ class UnexpectedError(unittest.TestCase):
         self.assertEqual(report["verdict"], "ERROR")
         self.assertIn("unexpected error", report["setup_error"])
         self.assertIn("**Verdict: ERROR**", md)
+
+
+
+def _swap_cv_discharge(probe, k, m):
+    """Swap the crane lift times of the container visits of orders k and m."""
+    a = probe["containers"][probe["orders"][k]["container_visit_id"] - 1]
+    b = probe["containers"][probe["orders"][m]["container_visit_id"] - 1]
+    a["discharged_at"], b["discharged_at"] = b["discharged_at"], a["discharged_at"]
+
+
+def _row(rows, cid):
+    found = [c for c in rows if c.id == cid]
+    assert len(found) == 1, (cid, [c.id for c in rows])
+    return found[0]
+
+
+class DischargeByCraneLift(unittest.TestCase):
+    """SME post-merge review of #142, #4: the hard (a) check A3 uses the crane lift
+    time (ContainerVisit.discharged_at); A1 (Order.completed_at, yard drop) is the
+    yard completion order."""
+
+    def test_a3_reads_the_crane_lift_and_a1_the_yard_drop(self):
+        rows = C.result_checks(post_probe(), collect())
+        self.assertTrue(_row(rows, "A3").ok)
+        self.assertIn("discharged_at", _row(rows, "A3").name)
+        self.assertIn("crane lift", _row(rows, "A3").name)
+        self.assertIn("yard completion order", _row(rows, "A1").name)
+        self.assertIn("completed_at", _row(rows, "A1").name)
+        self.assertNotIn("discharge order in the MiniTOS DB (orders by completed_at)", _row(rows, "A1").name)
+        self.assertFalse(_row(rows, "A3").warn_only)
+        self.assertFalse(_row(rows, "A1").warn_only)
+
+    def test_a1_failure_says_why_it_is_hard_and_when_to_relax_it(self):
+        probe = post_probe()
+        o = probe["orders"]
+        o[0]["completed_at"], o[1]["completed_at"] = o[1]["completed_at"], o[0]["completed_at"]
+        a1 = _row(C.result_checks(probe, collect()), "A1")
+        self.assertFalse(a1.ok)
+        for text in ("hard only because the 10-box seed makes the yard completion order deterministic",
+                     "drop to warn-only if the seed or the dispatch timing changes",
+                     "A3 (crane lift order) is the real ops invariant"):
+            self.assertIn(text, a1.detail)
+        # a passing A1 keeps the plain detail
+        ok = _row(C.result_checks(post_probe(), collect()), "A1")
+        self.assertTrue(ok.ok)
+        self.assertNotIn("hard only", ok.detail)
+
+    def test_a1_failure_note_reaches_the_report(self):
+        def drop(d):
+            o = d["post"]["orders"]
+            o[0]["completed_at"], o[1]["completed_at"] = o[1]["completed_at"], o[0]["completed_at"]
+
+        code, report, md = DriverDryRun.run_driver(self, drop)
+        self.assertEqual((code, report["verdict"]), (1, "FAIL"), md)
+        self.assertIn("hard only because the 10-box seed", md)
+
+    def test_crane_lift_order_wrong_fails_a3_only(self):
+        probe = post_probe()
+        _swap_cv_discharge(probe, 0, 1)
+        rows = C.result_checks(probe, collect())
+        self.assertEqual(failed_ids(rows), ["A3"])
+        self.assertEqual(C.verdict(rows), "FAIL")
+
+    def test_yard_drop_order_wrong_but_crane_lift_right_fails_a1_not_a3(self):
+        probe = post_probe()
+        o = probe["orders"]
+        o[0]["completed_at"], o[1]["completed_at"] = o[1]["completed_at"], o[0]["completed_at"]
+        rows = C.result_checks(probe, collect())
+        self.assertTrue(_row(rows, "A3").ok)
+        self.assertFalse(_row(rows, "A1").ok)
+
+    def test_missing_discharged_at_fails_a3(self):
+        probe = post_probe()
+        probe["containers"][probe["orders"][4]["container_visit_id"] - 1]["discharged_at"] = None
+        self.assertEqual(failed_ids(C.result_checks(probe, collect())), ["A3"])
+        for cv in probe["containers"]:  # an older probe output without the field
+            cv.pop("discharged_at", None)
+        self.assertIn("A3", failed_ids(C.result_checks(probe, collect())))
+
+    def test_driver_fails_when_crane_lift_order_is_wrong(self):
+        def lift(d):
+            _swap_cv_discharge(d["post"], 2, 3)
+
+        code, report, md = DriverDryRun.run_driver(self, lift)
+        self.assertEqual((code, report["verdict"]), (1, "FAIL"), md)
+        self.assertEqual([c["id"] for c in report["checks"] if not c["ok"]], ["A3"])
+        self.assertIn("| R | A3 ", md)
+
+
+class ProbeEmitsDischargedAt(unittest.TestCase):
+    """The read-only probe (run inside minitos) must report each container visit's
+    Discharged milestone, or A3 can never hold on a live run."""
+
+    def test_probe_source_reports_container_visit_discharged_at(self):
+        import ast
+        tree = ast.parse((HERE / "minitos_probe.py").read_text())
+        found = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Dict):
+                for key, value in zip(node.keys, node.values):
+                    if isinstance(key, ast.Constant) and key.value == "discharged_at":
+                        found.append(ast.unparse(value))
+        self.assertEqual(found, ["_iso(cv.discharged_at)"])
+
+
+class VesselSlotsTextLengths(unittest.TestCase):
+    """n-6: vessel_slots_text() does not assume 7-character slot names."""
+
+    def test_seeded_seven_digit_slots_unchanged(self):
+        self.assertEqual(E.vessel_slots_text(), "bay 033, rows 06/04, tiers 82-90")
+
+    def test_six_digit_slots_read_from_the_right(self):
+        # BBRRTT: bay 33, row 06/04, tier 90/82 (a fixed 3-2-2 split would say bay 330)
+        self.assertEqual(E.vessel_slots_text(["330690", "330490", "330682", "330482"]),
+                         "bay 33, rows 06/04, tiers 82-90")
+        self.assertEqual(E.split_vessel_slot("330690"), ("33", "06", "90"))
+
+    def test_empty_order_does_not_raise(self):
+        self.assertEqual(E.vessel_slots_text([]), "no vessel slots")
+
+    def test_non_slot_values_are_listed_not_sliced(self):
+        self.assertEqual(E.vessel_slots_text(["0330690", None, "", "V001.CV3", "03306901"]),
+                         "bay 033, rows 06, tiers 90-90, other: ?/V001.CV3/03306901")
+        self.assertEqual(E.vessel_slots_text(["V001.CV3"]), "other: V001.CV3")
 
 
 if __name__ == "__main__":

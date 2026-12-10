@@ -170,6 +170,8 @@ class VisitStatusChangedContractTests(TestCase):
             self.captureOnCommitCallbacks(execute=True),
         ):
             integration_events.apply_execution_message('oes/topic', json.dumps(message))
+        # D-113 guard: Complete needs the visit's orders Done (queryset write, no events).
+        Order.objects.update(status=Order.COMPLETE)
         with self.captureOnCommitCallbacks(execute=True):
             for new_status in ('Complete', 'Departed'):
                 visit.status = new_status

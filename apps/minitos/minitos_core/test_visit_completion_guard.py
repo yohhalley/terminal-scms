@@ -4,24 +4,29 @@ Yael's Q1 A (Cancelled is closed; Failed and skipped-by-simulator block, with a
 reason count), Q2 A (every order tied to the vessel visit blocks, yard-only
 moves do not), Q4 A (the status label reads "Work complete", the stored value
 stays "Complete") and the TL's Q3 (one shared service check, used by the panel
-and by ``transition_visit_status``, JSON 409 ``open_work_instructions``; not in
-``save()``).
+and by ``transition_visit_status``, JSON 409 ``open_work_instructions``).
+The QA known gap on #132 (the ViewSet PUT/PATCH, the Django admin and a direct
+``save()`` could still set Complete with open work) is closed by
+``enforce_work_complete_guard`` in ``CarrierVisit.save()`` and ``clean()``.
 """
 
 import uuid
 from datetime import UTC, datetime
 from unittest import mock
 
+from django.contrib import admin
 from django.contrib.auth.models import User
-from django.test import TestCase
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.test import RequestFactory, TestCase
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
 
 from minitos_core.models import (
     CarrierVisit, ContainerVisit, ExecutionSkip, LayoutVersion, Location, OperationalPosition, Order,
-    WorkQueue,
+    VisitStatusTransitionError, WorkQueue,
 )
+from minitos_core.serializers import CarrierVisitSerializer
 from minitos_core.services import visit_completion
 from minitos_core.services.visit_completion import OPEN_WORK_INSTRUCTIONS, OpenWork
 
@@ -203,6 +208,60 @@ class TiedOrdersTests(OrderFixtureMixin, TestCase):
         self.discharge(Order.PLANNED, work_queue=queue, from_position=self.vessel_slot("V001.A"))
         self.assertEqual(self.work(), OpenWork(open=1))
 
+    def test_an_order_that_only_ends_in_a_vessel_slot_of_the_visit_blocks(self):
+        # QA S-1 (L5): the to_position side of the vessel-slot link, on its own.
+        Order.objects.create(
+            order_type=Order.SHIFT, status=Order.PLANNED, to_position=self.vessel_slot("V001.B"),
+        )
+        self.assertEqual(self.work(), OpenWork(open=1))
+
+    def test_an_order_from_a_yard_slot_to_a_vessel_slot_of_the_visit_blocks(self):
+        # QA S-1 (L5): a load from the yard onto the vessel, tied only by its to_position.
+        Order.objects.create(
+            order_type=Order.SHIFT, status=Order.PLANNED,
+            from_position=self.yard_slot("BLOCK01.3"), to_position=self.vessel_slot("V001.C"),
+        )
+        self.assertEqual(self.work(), OpenWork(open=1))
+        self.assertEqual(self.work(self.other_visit), OpenWork())
+
+    def test_two_visits_in_one_call_each_get_only_their_own_orders(self):
+        # QA S-1 (L9, V8): per-visit attribution when several visits are counted together.
+        third = CarrierVisit.objects.create(
+            name="V003", status=CarrierVisit.IN_OPERATION, location=self.location,
+        )
+        self.discharge(Order.PLANNED)                                   # V001
+        self.load(Order.FAILED, visit=self.other_visit)                 # V002
+        self.discharge(Order.COMPLETE, visit=self.other_visit, skipped_by_simulator=True)  # V002
+        Order.objects.create(                                           # V003, to side only
+            order_type=Order.SHIFT, status=Order.RELEASED,
+            to_position=self.vessel_slot("V003.A", visit_name="V003"),
+        )
+        Order.objects.create(                                           # V001 by slot, V002 never
+            order_type=Order.SHIFT, status=Order.PLANNED,
+            from_position=self.vessel_slot("V001.A"),
+        )
+        result = visit_completion.open_work_for_visits([self.visit, self.other_visit, third])
+        self.assertEqual(result[self.visit.pk], OpenWork(open=2))
+        self.assertEqual(result[self.other_visit.pk], OpenWork(failed=1, skipped=1))
+        self.assertEqual(result[third.pk], OpenWork(open=1))
+
+    def test_yard_orders_on_an_export_box_booked_on_the_visit_do_not_block(self):
+        # QA S-1 (C2): a yard Shift or Housekeeping of a box whose ob_carrier is the visit is
+        # still yard-only. Only the box's Move Out ties it to the visit.
+        yard_a, yard_b = self.yard_slot("BLOCK01.4"), self.yard_slot("BLOCK01.5")
+        export_box = self.container(ob=self.visit)
+        Order.objects.create(
+            order_type=Order.SHIFT, status=Order.PLANNED, container_number=export_box,
+            from_position=yard_a, to_position=yard_b,
+        )
+        Order.objects.create(
+            order_type=Order.HOUSEKEEPING, status=Order.FAILED, container_number=export_box,
+            from_position=yard_b, to_position=yard_a,
+        )
+        self.assertEqual(self.work(), OpenWork())
+        Order.objects.create(order_type=Order.MOVE_OUT, status=Order.PLANNED, container_number=export_box)
+        self.assertEqual(self.work(), OpenWork(open=1))
+
     def test_one_order_query_for_any_number_of_visits(self):
         for index in range(3):
             self.discharge(Order.PLANNED)
@@ -227,7 +286,7 @@ class PassesThroughWorkCompleteTests(TestCase):
 
 
 class TransitionApiGuardTests(OrderFixtureMixin, APITestCase):
-    """Q3: the API refuses with JSON 409 open_work_instructions; save() is not involved."""
+    """Q3: the API refuses with JSON 409 open_work_instructions."""
 
     def setUp(self):
         self.make_fixture()
@@ -290,19 +349,43 @@ class TransitionApiGuardTests(OrderFixtureMixin, APITestCase):
         self.visit.refresh_from_db()
         self.assertEqual(self.visit.status, CarrierVisit.IN_OPERATION)
 
+    def test_a_refused_jump_to_departed_names_departed_not_work_complete(self):
+        # QA m-2 / TL n-2: the refusal text names the status the caller asked for.
+        self.discharge(Order.PLANNED)
+        with mock.patch.object(CarrierVisit, "REFUSE_SKIPPED_STEPS", False):
+            response = self.post("Departed")
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(response.data["code"], OPEN_WORK_INSTRUCTIONS)
+        self.assertEqual(response.data["to_status"], "Departed")
+        self.assertEqual(
+            response.data["message"],
+            "Visit V001 cannot move to Departed while 1 order is not Done (1 open).",
+        )
+
+    def test_a_refused_complete_still_reads_work_complete(self):
+        self.discharge(Order.PLANNED)
+        response = self.post("Complete")
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(
+            response.data["message"],
+            "Visit V001 cannot move to Work complete while 1 order is not Done (1 open).",
+        )
+
     def test_d025_refusals_keep_their_own_codes(self):
         self.discharge(Order.PLANNED)
         response = self.post("Created")
         self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
         self.assertEqual(response.data["code"], "visit_status_backward")
 
-    def test_the_guard_is_not_in_save(self):
-        # ViewSet.update comes later; a direct save() is not refused (Q3).
+    def test_a_direct_save_to_complete_is_refused_while_orders_are_not_done(self):
+        # QA known gap on #132, closed: save() enforces the same guard.
         self.discharge(Order.PLANNED)
         self.visit.status = CarrierVisit.COMPLETE
-        self.visit.save()
+        with self.assertRaises(visit_completion.OpenWorkInstructionsError) as ctx:
+            self.visit.save()
+        self.assertEqual(ctx.exception.guard_code, OPEN_WORK_INSTRUCTIONS)
         self.visit.refresh_from_db()
-        self.assertEqual(self.visit.status, CarrierVisit.COMPLETE)
+        self.assertEqual(self.visit.status, CarrierVisit.IN_OPERATION)
 
     def test_the_status_display_reads_work_complete_and_the_stored_value_does_not_change(self):
         response = self.post()
@@ -322,3 +405,204 @@ class WorkCompleteLabelTests(TestCase):
         # The enum and its field choices (what migrations see) are untouched.
         self.assertEqual(CarrierVisit.COMPLETE, "Complete")
         self.assertIn(("Complete", "Complete"), CarrierVisit.STATUS_CHOICES)
+
+
+class SaveAndCleanGuardTests(OrderFixtureMixin, TestCase):
+    """The central check in CarrierVisit.save() and clean() (direct save())."""
+
+    def setUp(self):
+        self.make_fixture()
+
+    def test_direct_save_to_complete_works_when_the_orders_are_done(self):
+        self.discharge(Order.COMPLETE)
+        self.load(Order.CANCELLED)
+        self.visit.status = CarrierVisit.COMPLETE
+        self.visit.save()
+        self.visit.refresh_from_db()
+        self.assertEqual(self.visit.status, CarrierVisit.COMPLETE)
+
+    def test_direct_save_with_update_fields_status_is_refused(self):
+        self.discharge(Order.FAILED)
+        self.visit.status = CarrierVisit.COMPLETE
+        with self.assertRaises(visit_completion.OpenWorkInstructionsError):
+            self.visit.save(update_fields=["status"])
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.IN_OPERATION)
+
+    def test_save_with_update_fields_without_status_does_not_write_status(self):
+        self.discharge(Order.PLANNED)
+        self.visit.status = CarrierVisit.COMPLETE
+        self.visit.vessel_name = "Renamed"
+        self.visit.save(update_fields=["vessel_name"])
+        stored = CarrierVisit.objects.get(pk=self.visit.pk)
+        self.assertEqual(stored.status, CarrierVisit.IN_OPERATION)
+        self.assertEqual(stored.vessel_name, "Renamed")
+
+    def test_saving_a_visit_that_is_already_complete_is_not_guarded(self):
+        self.visit.status = CarrierVisit.COMPLETE
+        self.visit.save()
+        self.discharge(Order.PLANNED)
+        visit = CarrierVisit.objects.get(pk=self.visit.pk)
+        visit.vessel_name = "Later edit"
+        visit.save()
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).vessel_name, "Later edit")
+
+    def test_complete_to_departed_is_not_guarded(self):
+        self.visit.status = CarrierVisit.COMPLETE
+        self.visit.save()
+        self.discharge(Order.PLANNED)
+        visit = CarrierVisit.objects.get(pk=self.visit.pk)
+        visit.status = CarrierVisit.DEPARTED
+        visit.save()
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.DEPARTED)
+
+    def test_a_jump_to_departed_by_save_is_refused_while_skips_are_allowed(self):
+        self.discharge(Order.PLANNED)
+        self.visit.status = CarrierVisit.DEPARTED
+        with mock.patch.object(CarrierVisit, "REFUSE_SKIPPED_STEPS", False):
+            with self.assertRaises(visit_completion.OpenWorkInstructionsError) as ctx:
+                self.visit.save()
+        self.assertIn("cannot move to Departed", ctx.exception.guard_message)
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.IN_OPERATION)
+
+    def test_d025_refusal_comes_before_the_guard(self):
+        self.discharge(Order.PLANNED)
+        visit = CarrierVisit.objects.get(pk=self.visit.pk)
+        visit.status = CarrierVisit.ARRIVED
+        with self.assertRaises(VisitStatusTransitionError):
+            visit.save()
+
+    def test_a_new_visit_created_as_complete_is_not_a_transition(self):
+        visit = CarrierVisit.objects.create(
+            name="V-NEW", status=CarrierVisit.COMPLETE, location=self.location,
+        )
+        Order.objects.create(
+            order_type=Order.MOVE_IN, status=Order.PLANNED, container_number=self.container(ib=visit),
+        )
+        self.assertEqual(CarrierVisit.objects.get(pk=visit.pk).status, CarrierVisit.COMPLETE)
+
+    def test_full_clean_reports_the_guard_on_the_status_field(self):
+        self.discharge(Order.PLANNED)
+        self.visit.status = CarrierVisit.COMPLETE
+        with self.assertRaises(DjangoValidationError) as ctx:
+            self.visit.full_clean()
+        self.assertIn("status", ctx.exception.message_dict)
+        self.assertIn("cannot move to Work complete while 1 order is not Done (1 open)", str(ctx.exception))
+
+
+class ViewSetGuardTests(OrderFixtureMixin, APITestCase):
+    """DRF CarrierVisit ViewSet PUT/PATCH: 400 on status, code open_work_instructions."""
+
+    def setUp(self):
+        self.make_fixture()
+        self.client.force_authenticate(user=User.objects.create_user(username="vs", password="test-password"))
+
+    def url(self):
+        return reverse(
+            "minitos_core:carrier-visit-detail",
+            kwargs={"location_pk": self.location.pk, "pk": self.visit.pk},
+        )
+
+    def test_patch_to_complete_with_open_work_is_400_and_the_visit_is_unchanged(self):
+        self.discharge(Order.PLANNED)
+        self.load(Order.FAILED)
+        response = self.client.patch(self.url(), {"status": "Complete"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
+        self.assertEqual(
+            str(response.data["status"][0]),
+            "Visit V001 cannot move to Work complete while 2 orders are not Done (1 open, 1 failed).",
+        )
+        self.assertEqual(response.data["status"][0].code, OPEN_WORK_INSTRUCTIONS)
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.IN_OPERATION)
+
+    def test_put_to_complete_with_open_work_is_400(self):
+        self.discharge(Order.PLANNED)
+        data = self.client.get(self.url(), format="json").data
+        payload = {k: v for k, v in data.items() if v is not None and not isinstance(v, (list, dict))}
+        payload["status"] = "Complete"
+        response = self.client.put(self.url(), payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
+        self.assertEqual(response.data["status"][0].code, OPEN_WORK_INSTRUCTIONS)
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.IN_OPERATION)
+
+    def test_patch_to_complete_works_when_the_orders_are_done(self):
+        self.discharge(Order.COMPLETE)
+        response = self.client.patch(self.url(), {"status": "Complete"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.COMPLETE)
+
+    def test_patch_of_other_fields_on_a_visit_with_open_work_is_200(self):
+        self.discharge(Order.PLANNED)
+        response = self.client.patch(self.url(), {"vessel_name": "Other"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+
+    def test_patch_complete_to_departed_with_open_work_is_200(self):
+        self.visit.status = CarrierVisit.COMPLETE
+        self.visit.save()
+        self.discharge(Order.PLANNED)
+        response = self.client.patch(self.url(), {"status": "Departed"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+
+    def test_refusal_from_save_is_400_not_500(self):
+        """The serializer passes; an order is then added before save(), so the
+        model's own check refuses. The client gets the same 400 on status."""
+        real_validate = CarrierVisitSerializer.validate_status
+
+        def validate_then_add_order(serializer, value):
+            value = real_validate(serializer, value)
+            self.discharge(Order.PLANNED)
+            return value
+
+        with mock.patch.object(CarrierVisitSerializer, "validate_status", validate_then_add_order):
+            response = self.client.patch(self.url(), {"status": "Complete"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
+        self.assertEqual(response.data["status"][0].code, OPEN_WORK_INSTRUCTIONS)
+
+
+class AdminGuardTests(OrderFixtureMixin, TestCase):
+    """Django admin change form: a form error on status, never a 500."""
+
+    def setUp(self):
+        self.make_fixture()
+        self.admin_user = User.objects.create_superuser(username="guard-admin", password="test-password")
+        self.client.force_login(self.admin_user)
+        self.model_admin = admin.site._registry[CarrierVisit]
+
+    def change_url(self):
+        return reverse("admin:minitos_core_carriervisit_change", args=[self.visit.pk])
+
+    def form_data(self, **overrides):
+        request = RequestFactory().get(self.change_url())
+        request.user = self.admin_user
+        form = self.model_admin.get_form(request, self.visit)(instance=self.visit)
+        data = {}
+        for name, field in form.fields.items():
+            value = form[name].value()
+            if value is None or hasattr(field, "fields"):
+                continue
+            data[name] = value
+        data.update(overrides)
+        return data
+
+    def test_admin_change_page_refuses_complete_while_orders_are_not_done(self):
+        self.discharge(Order.PLANNED)
+        self.discharge(Order.COMPLETE, skipped_by_simulator=True)
+        response = self.client.post(self.change_url(), self.form_data(status="Complete"))
+        self.assertEqual(response.status_code, 200, response.content[:2000])  # re-rendered with errors
+        self.assertContains(
+            response,
+            "Visit V001 cannot move to Work complete while 2 orders are not Done "
+            "(1 open, 1 skipped by simulator).",
+        )
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.IN_OPERATION)
+
+    def test_admin_change_page_saves_complete_when_the_orders_are_done(self):
+        self.discharge(Order.COMPLETE)
+        response = self.client.post(self.change_url(), self.form_data(status="Complete"))
+        self.assertEqual(response.status_code, 302, response.content[:2000])
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.COMPLETE)
+
+    def test_admin_change_page_edits_other_fields_of_a_busy_visit(self):
+        self.discharge(Order.PLANNED)
+        response = self.client.post(self.change_url(), self.form_data(vessel_name="Edited"))
+        self.assertEqual(response.status_code, 302, response.content[:2000])
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).vessel_name, "Edited")

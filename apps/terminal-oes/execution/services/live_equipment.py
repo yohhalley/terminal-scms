@@ -594,9 +594,22 @@ def _active_action(item, assignment):
     parked_arrival = _parked_arrival(command, operation, item.simulation_session)
     parked = parked_arrival is not None
     if parked and not waiting:
-        summary, tag = _waiting_for_next_job_line(
-            parked_arrival.received_at, item.site,
-        )
+        # D-120 (Yael, option A): a laden truck waiting for the yard crane
+        # names the crane, the transfer-lane slot and the box. The old
+        # "Waiting for next job since HH:MM" stays for every other parked truck.
+        next_leg = _next_planned_leg(operation)
+        if loaded and next_leg is not None and _is_rtg_leg(next_leg, item.site):
+            summary, tag = _laden_waiting_for_rtg_line(
+                parked_arrival.received_at,
+                item.site,
+                rtg=_rtg_name_for_leg(next_leg, item.site),
+                lane_slot=_lane_slot_code(operation, item.site),
+                container=container,
+            )
+        else:
+            summary, tag = _waiting_for_next_job_line(
+                parked_arrival.received_at, item.site,
+            )
     no_result = None if parked else _no_result_for(
         item, assignment, command, kind=kind, tag=tag, role=role, container=container,
         waiting=waiting,
@@ -673,6 +686,111 @@ def _waiting_for_next_job_line(arrived_at, site):
     if clock:
         return f"Waiting for next job since {clock}", TAG_WAITING
     return "Waiting for next job", TAG_WAITING
+
+
+def _next_planned_leg(operation):
+    """The first later leg of the order that is still PLANNED, else None.
+
+    The same "later planned leg" that ``_parked_arrival`` requires.
+    """
+    later = [
+        row for row in operation.order.operations.all()
+        if row.sequence > operation.sequence and row.status == ExecutionOperation.PLANNED
+    ]
+    return min(later, key=lambda row: row.sequence) if later else None
+
+
+def _site_ches(site):
+    """The Site snapshot's CHE list (published TOS equipment), read only."""
+    equipment = (getattr(site, "snapshot_payload", None) or {}).get("equipment") or {}
+    if not isinstance(equipment, dict):
+        return []
+    return [row for row in equipment.get("ches") or () if isinstance(row, dict)]
+
+
+def _is_rtg_leg(leg, site):
+    """True when the planned leg needs a yard crane (RTG).
+
+    The leg only carries the TOS equipment-type id, so the type code comes
+    from the Site snapshot (``equipment.types``), else from an OES equipment
+    row of that type. Unknown type: not an RTG leg (the old line stays).
+    """
+    type_id = leg.required_equipment_type_id
+    if type_id is None:
+        return False
+    equipment = (getattr(site, "snapshot_payload", None) or {}).get("equipment") or {}
+    types = equipment.get("types") if isinstance(equipment, dict) else None
+    for row in types or ():
+        if isinstance(row, dict) and row.get("id") == type_id:
+            code = str(row.get("equipment_type") or "").strip().upper()
+            if code:
+                return code == KIND_RTG
+    codes = EquipmentState.objects.filter(
+        site_id=site.pk, equipment_type_id=type_id,
+    ).values_list("equipment_type_code", flat=True)
+    return any((code or "").strip().upper() == KIND_RTG for code in codes)
+
+
+def _rtg_name_for_leg(leg, site):
+    """Name of the RTG the truck waits for, or None when it cannot be told.
+
+    Before the yard leg is dispatched no RTG is assigned to it, so the RTG
+    is named only when exactly one CHE of the leg's equipment type exists:
+    in the OES equipment rows of the Site, else in the Site snapshot.
+    """
+    type_id = leg.required_equipment_type_id
+    names = {
+        name for name in EquipmentState.objects.filter(
+            site_id=site.pk, equipment_type_id=type_id,
+        ).values_list("name", flat=True)
+        if name
+    }
+    if not names:
+        names = {
+            str(row.get("name")).strip()
+            for row in _site_ches(site)
+            if row.get("equipment_type_id") == type_id and str(row.get("name") or "").strip()
+        }
+    return next(iter(names)) if len(names) == 1 else None
+
+
+def _lane_slot_code(operation, site):
+    """The transfer-lane slot the truck waits at (``BLOCK01-TL.01``), or None.
+
+    The truck leg's own ``destination_position_code``; else the code of its
+    destination position in the Site snapshot's layout.
+    """
+    code = _destination_code(operation)
+    if code:
+        return code
+    position_id = operation.destination_position_id
+    if position_id is None:
+        return None
+    layout = (getattr(site, "snapshot_payload", None) or {}).get("layout") or {}
+    if not isinstance(layout, dict):
+        return None
+    for row in layout.get("operational_positions") or ():
+        if isinstance(row, dict) and row.get("id") == position_id:
+            return str(row.get("code") or "").strip() or None
+    return None
+
+
+def _laden_waiting_for_rtg_line(arrived_at, site, *, rtg, lane_slot, container):
+    """D-120: "Waiting for RTG01 at BLOCK01-TL.01 with {box} since HH:MM".
+
+    Same arrival clock and Site zone as the old parked-truck line. A part
+    that the data does not give is left out rather than guessed: no RTG
+    known reads "Waiting at {slot} with {box} since HH:MM".
+    """
+    parts = ["Waiting for", rtg] if rtg else ["Waiting"]
+    if lane_slot:
+        parts += ["at", lane_slot]
+    if container:
+        parts += ["with", container]
+    clock = _site_hhmm(arrived_at, site)
+    if clock:
+        parts += ["since", clock]
+    return " ".join(parts), TAG_WAITING
 
 
 def _no_result_for(item, assignment, command, *, kind, tag, role, container, waiting):
