@@ -82,6 +82,27 @@ class OrderFixtureMixin:
         )
 
 
+class OpenWorkRaceMixin:
+    """Simulate an order that changes after a pre-check (QA S-1 on #147).
+
+    ``open_work`` returns an empty ``OpenWork`` for its first ``misses`` calls
+    and the real count afterwards, so the later guard (the serializer or the
+    model's check in ``save()``) is the first to see the open order.
+    """
+
+    def open_work_missing_on(self, *missed_calls):
+        """``open_work`` returns an empty ``OpenWork`` on the given 1-based call
+        numbers and the real count on every other call."""
+        real = visit_completion.open_work
+        calls = []
+
+        def fake(visit):
+            calls.append(visit)
+            return OpenWork() if len(calls) in missed_calls else real(visit)
+
+        return mock.patch.object(visit_completion, "open_work", fake), calls
+
+
 class ClosedStatesTests(OrderFixtureMixin, TestCase):
     """Q1 A."""
 
@@ -556,6 +577,25 @@ class ViewSetGuardTests(OrderFixtureMixin, APITestCase):
             response = self.client.patch(self.url(), {"status": "Complete"}, format="json")
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
         self.assertEqual(response.data["status"][0].code, OPEN_WORK_INSTRUCTIONS)
+        # QA S-1 (D4): pin the text from the ViewSet's save-time except, not only the code.
+        self.assertEqual(
+            str(response.data["status"][0]),
+            "Visit V001 cannot move to Work complete while 1 order is not Done (1 open).",
+        )
+
+    def test_patch_jump_to_departed_with_the_skip_rule_off_names_departed(self):
+        # QA S-1 (B4): with the skip rule off, a ViewSet jump to Departed is refused
+        # with "Departed" in the text, not "Work complete".
+        self.discharge(Order.PLANNED)
+        with mock.patch.object(CarrierVisit, "REFUSE_SKIPPED_STEPS", False):
+            response = self.client.patch(self.url(), {"status": "Departed"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
+        self.assertEqual(response.data["status"][0].code, OPEN_WORK_INSTRUCTIONS)
+        self.assertEqual(
+            str(response.data["status"][0]),
+            "Visit V001 cannot move to Departed while 1 order is not Done (1 open).",
+        )
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.IN_OPERATION)
 
 
 class AdminGuardTests(OrderFixtureMixin, TestCase):
@@ -606,3 +646,123 @@ class AdminGuardTests(OrderFixtureMixin, TestCase):
         response = self.client.post(self.change_url(), self.form_data(vessel_name="Edited"))
         self.assertEqual(response.status_code, 302, response.content[:2000])
         self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).vessel_name, "Edited")
+
+
+class RaceFallbackTests(OpenWorkRaceMixin, OrderFixtureMixin, APITestCase):
+    """QA S-1 / TL m-1 on #147: the race-only fallback branches.
+
+    An order changes after the endpoint's own open-work pre-check, so a later
+    guard refuses: the serializer's ``validate_status`` or the model's check in
+    ``save()``. Each fallback must answer like the pre-check (transition API and
+    panel: 409 ``open_work_instructions``; ViewSet: 400 on ``status``), with the
+    same sentence and counts, and the visit must keep its status.
+    """
+
+    MESSAGE = "Visit V001 cannot move to Work complete while 1 order is not Done (1 open)."
+    COUNTS = {"open": 1, "failed": 0, "skipped": 0, "total": 1}
+
+    def setUp(self):
+        self.make_fixture()
+        self.user = User.objects.create_user(username="race", password="test-password")
+        self.client.force_authenticate(user=self.user)
+
+    def api_post(self, new_status="Complete"):
+        return self.client.post(
+            reverse("minitos_core:transition_visit_status", args=[self.visit.pk]),
+            {"status": new_status}, format="json",
+        )
+
+    def assert_api_refused(self, response, message=None, to_status="Complete"):
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT, response.content)
+        self.assertFalse(response.data["success"])
+        self.assertEqual(response.data["code"], OPEN_WORK_INSTRUCTIONS)
+        self.assertEqual(response.data["message"], message or self.MESSAGE)
+        self.assertEqual(response.data["from_status"], "InOperation")
+        self.assertEqual(response.data["to_status"], to_status)
+        self.assertEqual(response.data["open_work"], self.COUNTS)
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.IN_OPERATION)
+
+    def test_transition_api_serializer_refusal_after_the_pre_check_is_the_same_409(self):
+        # D6 (serializer guard_errors branch), D8 (409, not 400), D9 (open_work counts),
+        # D10 (the message the serializer passed on).
+        self.discharge(Order.PLANNED)
+        patcher, calls = self.open_work_missing_on(1)  # the API pre-check
+        with patcher:
+            response = self.api_post()
+        self.assert_api_refused(response)
+        self.assertEqual(len(calls), 3)  # pre-check, serializer, _open_work_refusal
+
+    def test_transition_api_save_refusal_after_the_pre_check_is_the_same_409(self):
+        # D7 (except OpenWorkInstructionsError around serializer.save()), D8, D9.
+        self.discharge(Order.PLANNED)
+        patcher, calls = self.open_work_missing_on(1, 2)  # the API pre-check and the serializer
+        with patcher:
+            response = self.api_post()
+        self.assert_api_refused(response)
+        self.assertEqual(len(calls), 4)  # pre-check, serializer, save(), _open_work_refusal
+
+    def test_transition_api_serializer_message_is_kept_when_the_work_closes_before_the_recount(self):
+        # D10: the serializer refuses and passes its sentence on; _open_work_refusal
+        # then recounts. If the order closes in between, the passed sentence is the
+        # one that must be shown (the `message or ...` keeps it).
+        self.discharge(Order.PLANNED)
+        patcher, calls = self.open_work_missing_on(1, 3)  # API pre-check, recount in _open_work_refusal
+        with patcher:
+            response = self.api_post()
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT, response.content)
+        self.assertEqual(response.data["code"], OPEN_WORK_INSTRUCTIONS)
+        self.assertEqual(response.data["message"], self.MESSAGE)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.IN_OPERATION)
+
+    def test_viewset_patch_save_refusal_after_the_serializer_is_400_with_the_message(self):
+        # D4: the ViewSet's except OpenWorkInstructionsError, reached with open_work
+        # patched instead of an order inserted (same idea as test_refusal_from_save_is_400_not_500).
+        self.discharge(Order.PLANNED)
+        url = reverse(
+            "minitos_core:carrier-visit-detail",
+            kwargs={"location_pk": self.location.pk, "pk": self.visit.pk},
+        )
+        patcher, calls = self.open_work_missing_on(1)  # the serializer's validate_status
+        with patcher:
+            response = self.client.patch(url, {"status": "Complete"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
+        self.assertEqual(str(response.data["status"][0]), self.MESSAGE)
+        self.assertEqual(response.data["status"][0].code, OPEN_WORK_INSTRUCTIONS)
+        self.assertEqual(len(calls), 2)  # serializer, save()
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.IN_OPERATION)
+
+    def test_panel_save_refusal_after_the_pre_check_shows_the_guard_sentence(self):
+        # D5 / TL m-1 (c): the panel's except DjangoValidationError uses
+        # _visit_error_message, which reads guard_message.
+        self.discharge(Order.PLANNED)
+        self.client.force_login(self.user)
+        patcher, calls = self.open_work_missing_on(1)  # the panel pre-check
+        with patcher:
+            response = self.client.post(
+                reverse("vessel_visit_transition", args=[self.location.pk, self.visit.pk]),
+                {"status": "Complete"},
+            )
+        self.assertEqual(response.status_code, 409, response.content[:2000])
+        self.assertContains(response, self.MESSAGE, status_code=409)
+        self.assertEqual(len(calls), 2)  # pre-check, save()
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.IN_OPERATION)
+
+
+class ErrorMessageHelperTests(TestCase):
+    """QA S-1 (D5) / TL m-1 (c): _visit_error_message reads guard_message.
+
+    For today's OpenWorkInstructionsError, ``error.messages`` holds the same
+    sentence, so the panel response cannot tell the two apart. This unit test
+    uses an error whose guard_message differs from its messages list.
+    """
+
+    def test_guard_message_is_preferred_over_the_messages_list(self):
+        from types import SimpleNamespace
+
+        from minitos_core.views import _visit_error_message
+
+        error = SimpleNamespace(guard_message="guard sentence", messages=["plain sentence"])
+        self.assertEqual(_visit_error_message(error), "guard sentence")
+        no_guard = SimpleNamespace(messages=["plain sentence"])
+        self.assertEqual(_visit_error_message(no_guard), "plain sentence")

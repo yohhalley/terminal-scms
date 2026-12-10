@@ -218,13 +218,18 @@ def result_checks(probe, collect=None):
             phase, "A2", "(a) cross-check only, WARN if not met: OES dispatch order (started_at) = M2",
             len(oes) == E.CONTAINERS and tuple(oes_stows) == E.M2_DISCHARGE_ORDER,
             f"{len(oes)} started in OES; by started_at {oes_stows}", warn_only=True))
-    landed = [slot_label((cv_by_id.get(o["container_visit_id"]) or {}).get("position")) for o in sequence]
+    # B1 lists the yard slots in crane lift order (ContainerVisit.discharged_at, the same
+    # order as A3), not in yard completion order (Order.completed_at, A1). completed_at is
+    # the yard drop, so a box can reach the yard before one lifted ahead of it without
+    # anything being wrong; that used to fail B1 (SME post-merge reviews of #142 #7 and of
+    # #144 #9). Whether each box sits in its planned slot is B2's check.
+    landed = [slot_label((cv_by_id.get(o["container_visit_id"]) or {}).get("position")) for o in discharged]
     tiers = sorted({((cv_by_id.get(o["container_visit_id"]) or {}).get("position") or {}).get("tier")
-                    for o in sequence}, key=str)
+                    for o in discharged}, key=str)
     out.append(_check(
-        phase, "B1", f"(b) yard slots filled in discharge order = {E.yard_slots_text()} (tier {E.EXPECTED_TIER}), from the DB",
-        tuple(landed) == E.EXPECTED_YARD_SLOTS and tiers == [E.EXPECTED_TIER],
-        f"landed in completion order {landed}; tiers {tiers}"))
+        phase, "B1", f"(b) yard slots filled in crane lift order (ContainerVisit.discharged_at) = {E.yard_slots_text()} (tier {E.EXPECTED_TIER}), from the DB",
+        len(discharged) == E.CONTAINERS and tuple(landed) == E.EXPECTED_YARD_SLOTS and tiers == [E.EXPECTED_TIER],
+        f"landed in crane lift order {landed}; tiers {tiers}"))
     mismatched = [o["box"] for o in orders
                   if slot_label((cv_by_id.get(o["container_visit_id"]) or {}).get("position")) != slot_label(o["to"])]
     out.append(_check(phase, "B2", "every box landed in its planned slot", not mismatched and len(orders) == E.CONTAINERS,

@@ -2,9 +2,10 @@
 
 Yael chose option A (Board 7 card "[#134] Parked-truck line", "Yael's answer: A"):
 a laden truck waiting for the yard crane reads
-"Waiting for RTG01 at BLOCK01-TL.01 with {box} since HH:MM";
-"Waiting for next job since HH:MM" stays only for an empty truck with no
-planned leg left.
+"Waiting for RTG01 at BLOCK01-TL.01 with {box} since HH:MM".
+"Waiting for next job since HH:MM" stays for every other parked truck (one
+that still has a later planned leg). An empty truck with no planned leg left
+reads "Idle since HH:MM" (Yael, 10 Dec 13:01; D-120 update).
 
 The line is built by the backend (``services.live_equipment``) and shown as
 sent by the console page and its live refresh. The Site snapshot and the

@@ -198,6 +198,8 @@ def enforce_work_complete_guard(visit, stored_status):
     """Raise ``OpenWorkInstructionsError`` if saving ``visit`` would move it from
     ``stored_status`` into Complete (or past it) while orders tied to it are
     not Done. A new visit (``stored_status`` None) is not a transition.
+    ``QuerySet.update(status=...)`` and ``bulk_update()`` bypass ``save()``, so
+    they stay unguarded, the same as D-025.
     """
     if stored_status is None:
         return
