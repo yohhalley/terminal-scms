@@ -200,8 +200,8 @@ def slot_fill_key(metadata):
     are data on the block's ``LayoutAsset.metadata``, never code::
 
         {'slot_fill': 'compact',
-         'slot_fill_order': [{'bay_label': '7', 'rows': [1, 2, 3, 4]},
-                             {'bay_label': '5'},          # no rows: all, row 1 first
+         'slot_fill_order': [{'bay_label': '5', 'rows': [1, 2, 3, 4]},
+                             {'bay_label': '7'},          # no rows: all, row 1 first
                              {'bay_label': '9', 'rows': [1, 2]}]}
 
     The key ranks a slot by its place in ``slot_fill_order`` (entry, then the

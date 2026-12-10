@@ -32,6 +32,7 @@ from minitos_core.models import (
     Pile, Site, SiteConfigurationSnapshot, StorageGrid,
 )
 from minitos_core.scenarios import import_v1, reset_scenario, run_step
+from minitos_core.services import yard_planning
 from minitos_core.scenarios.base import (
     ALWAYS_MASKED_FIELDS, SCENARIO_NAMESPACE, VOLATILE, VOLATILE_FIELDS, _canonical_value,
     canonical_checksum, canonical_dump, container_number,
@@ -643,6 +644,49 @@ class ImportV1TenBoxSeedTests(TestCase):
             for order in Order.objects.filter(order_type=Order.MOVE_IN).order_by('priority', 'pk')
         ]
         self.assertEqual(codes, ['BLOCK01.5.1.01'])
+
+    def test_five_boxes_put_the_fifth_box_in_bay_7_row_1(self):
+        # TL review of #150, n-1: an independent literal for the D-121 order. Bay 5
+        # fills rows 1-4, so the 5th box is the first box of bay 7 (before D-121 it
+        # was bay 5 row 1). The expected codes are written here, not read from
+        # import_v1.SLOT_FILL_METADATA.
+        reset_scenario('import_v1', containers=5)
+        run_step('import_v1', 'visit-in-operation')
+        codes = [
+            order.to_position.code
+            for order in Order.objects.filter(order_type=Order.MOVE_IN).order_by('priority', 'pk')
+        ]
+        self.assertEqual(codes, [
+            'BLOCK01.5.1.01', 'BLOCK01.5.2.01', 'BLOCK01.5.3.01', 'BLOCK01.5.4.01',
+            'BLOCK01.7.1.01',
+        ])
+
+    def test_seeded_order_names_bay_9_rows_3_and_4_for_slots_11_and_12(self):
+        # TL review of #150, n-1: the seed only allows 1-10 boxes, so slots 11-12 are
+        # checked on the seeded BLOCK01 grid with choose_slots and the block's own
+        # metadata. Bay 9 lists all four rows (D-121), so slots 11-12 go to 9.3 and
+        # 9.4, not to the lowest-label fallback bay 1. Literals, not the seed constant.
+        reset_scenario('import_v1', containers=10)
+        metadata = LayoutAsset.objects.get(code='BLOCK01').metadata
+        self.assertEqual(metadata['slot_fill'], 'compact')
+        self.assertEqual(metadata['slot_fill_order'], [
+            {'bay_label': '5', 'rows': [1, 2, 3, 4]},
+            {'bay_label': '7', 'rows': [1, 2, 3, 4]},
+            {'bay_label': '9', 'rows': [1, 2, 3, 4]},
+        ])
+        slots = list(
+            Position.objects.filter(pile__storage_grid__name='BLOCK01')
+            .select_related('pile', 'pile__storage_grid', 'operational_position')
+        )
+        chosen = yard_planning.choose_slots(
+            slots, 12, random.Random(1), fill_key=yard_planning.slot_fill_key(metadata),
+        )
+        codes = [(slot.operational_position.code, slot.tier) for slot in chosen]
+        self.assertEqual(codes, [
+            ('BLOCK01.5.1.01', 1), ('BLOCK01.5.2.01', 1), ('BLOCK01.5.3.01', 1), ('BLOCK01.5.4.01', 1),
+            ('BLOCK01.7.1.01', 1), ('BLOCK01.7.2.01', 1), ('BLOCK01.7.3.01', 1), ('BLOCK01.7.4.01', 1),
+            ('BLOCK01.9.1.01', 1), ('BLOCK01.9.2.01', 1), ('BLOCK01.9.3.01', 1), ('BLOCK01.9.4.01', 1),
+        ])
 
     def test_ten_boxes_are_planned_in_the_discharge_order(self):
         # M2: top tier first, then the row nearer the quay, and a box is never
