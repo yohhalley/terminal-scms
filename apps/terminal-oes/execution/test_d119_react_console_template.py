@@ -61,6 +61,9 @@ class ConsoleTemplateFlagOffTests(SpikeBase):
                 self.assertEqual(page, baseline)
                 self.assertNotIn("OesReactConsoleSpike", page)
                 self.assertIn("EquipmentConsoleLayout.createMap(window, document);", page)
+                for html in (page, baseline):
+                    self.assertNotIn("legacy-inspector-caption", html)
+                    self.assertNotIn("Legacy inspector, page-load selection (spike comparison)", html)
 
 
 @FLAG_ON
@@ -79,6 +82,20 @@ class ConsoleTemplateFlagOnTests(SpikeBase):
         # The old list and inspector stay for comparison (D-119 §5.1, §5.2).
         self.assertIn('data-role="equipment-rows"', html)
         self.assertIn('data-role="inspector-live"', html)
+
+    def test_legacy_inspector_caption_only_on_the_old_inspector(self):
+        caption = '<p class="legacy-inspector-caption">Legacy inspector, page-load selection (spike comparison)</p>'
+        for params in ({}, {"equipment": self.qc.pk}):
+            with self.subTest(params=params):
+                html = self.page(params)
+                self.assertEqual(html.count(caption), 1)
+                # After the old inspector's heading, before its body; not inside the React island.
+                heading = html.index('<div class="section-heading"><h2>Equipment state</h2>', html.index('id="oes-react-detail"'))
+                self.assertGreater(html.index(caption), heading)
+                if params:
+                    self.assertLess(html.index(caption), html.index('data-role="inspector-live"'))
+                island_end = html.index("</div>", html.index('id="oes-react-detail"'))
+                self.assertGreater(html.index(caption), island_end)
 
     def test_map_gets_the_navigate_option_and_the_bundle_is_inlined_once(self):
         html = self.page()

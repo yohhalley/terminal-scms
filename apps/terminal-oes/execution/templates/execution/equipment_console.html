@@ -135,6 +135,7 @@
 <style>
   /* D-119 React console spike (flag on only): the islands sit above the old list and inspector for comparison. */
   .react-spike-island { border-bottom: 3px solid #2d678c; }
+  .legacy-inspector-caption { margin: 0; padding: 8px 14px; color: #34403d; background: #f4f6fa; border-bottom: 1px solid var(--line); font-size: 12px; }
   .react-spike-island .section-heading h2::after { content: " \00b7 React"; color: #2d678c; }
   .react-spike-island .equipment-table tr { cursor: pointer; }
 </style>{% endif %}
@@ -200,7 +201,8 @@
 
   <aside class="inspector">{% if oes_react_console_spike_enabled %}<div id="oes-react-detail" class="react-spike-island" data-detail-url="{% url 'equipment-live-detail' 0 %}" data-selected-id="{{ selected.pk|default_if_none:'' }}"></div>{% endif %}
     <div class="section-heading"><h2>Equipment state</h2>{% if selected %}<span class="count">#{{ selected.tos_che_id }}</span>{% endif %}</div>
-    {% if selected %}
+{% if oes_react_console_spike_enabled %}    <p class="legacy-inspector-caption">Legacy inspector, page-load selection (spike comparison)</p>
+{% endif %}    {% if selected %}
     <div class="inspector-body" data-role="inspector-live" data-equipment-id="{{ selected.pk }}">
       <div>
         <div class="identity">
