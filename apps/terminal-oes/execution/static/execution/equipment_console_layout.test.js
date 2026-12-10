@@ -1154,3 +1154,65 @@ test("the script can be inlined into a <script> element", () => {
     assert.equal(source.includes("<" + "!--"), false);
     assert.equal(/fetch\(|XMLHttpRequest|https?:\/\//.test(source), false, "no network: works offline");
 });
+
+// Rabbid's #141 minor (SME post-merge review, 10 Dec): "Tests prove bay numbers are clear of the
+// block name, but nothing proves the CHE ID label stays legible when an RTG sits on a bay label.
+// Post-demo: add a test that the CHE name box is not covered". The CHE ID is drawn above its icon
+// (drawChe); bay numbers come later, in the bay-label pass. Each text carries a 3 px white halo
+// (strokeText, lineWidth 3), so a box grows by 1.5 px a side for the halo.
+const HALO_PX = 1.5;
+const haloBox = (box) => ({ x0: box.x0 - HALO_PX, y0: box.y0 - HALO_PX, x1: box.x1 + HALO_PX, y1: box.y1 + HALO_PX });
+
+// Each CHE icon with the ID label drawn above it: the translate before the icon's rotate, and the
+// fillText of its name at the icon's x.
+function drawnChes(ctx) {
+    const cheNames = new Set(CHES.map((che) => che.name));
+    const ches = [];
+    ctx.calls.forEach((call, index) => {
+        if (call[0] === "translate") ches.push({ x: call[1][0], y: call[1][1], iconIndex: index, name: null });
+        else if (call[0] === "fillText" && cheNames.has(call[1][0]) && ches.length) {
+            const last = ches[ches.length - 1];
+            if (last.name === null && call[1][1] === last.x) last.name = { text: call[1][0], x: call[1][1], y: call[1][2], index };
+        }
+    });
+    return ches.filter((che) => che.name);
+}
+
+function drawnBayLabels(ctx) {
+    const lastChe = ctx.calls.map((call) => call[0]).lastIndexOf("rotate");
+    return ctx.calls.slice(lastChe + 1)
+        .map((call, offset) => ({ call, index: lastChe + 1 + offset }))
+        .filter(({ call }) => call[0] === "fillText" && BAY_NUMBERS.has(call[1][0]))
+        .map(({ call, index }) => ({ text: call[1][0], x: call[1][1], y: call[1][2], index }));
+}
+
+for (const [width, height, overlay] of [[590, 708, false], [910, 809, false], [590, 708, true], [910, 809, true], [1280, 900, false]]) {
+    for (const selectedId of [null, ...[1, 2, 3, 4]]) {
+        const view = `${width}x${height} ${overlay ? "Street (rotated)" : "Map off"}${selectedId ? `, CHE ${selectedId} selected` : ""}`;
+        test(`the CHE ID label is not covered by the bay numbers drawn over the CHE icons (${view})`, () => {
+            const ctx = new FakeContext();
+            const layout = map.extractLayout(SNAPSHOT);
+            map.drawScene(ctx, { width, height, layout, ches: CHES, basemap: overlay, selectedId });
+            const ches = drawnChes(ctx);
+            const bays = drawnBayLabels(ctx);
+            assert.equal(ches.length, 4, "every CHE and its ID label are drawn");
+            assert.ok(bays.length >= 6, "bay numbers are drawn after the CHEs");
+            let iconOverlaps = 0;
+            ches.forEach((che) => {
+                const selected = selectedId && CHES.find((item) => item.id === selectedId).name === che.name.text;
+                const size = (che.y - che.name.y - (selected ? 12 : 8)) / 0.62;
+                const icon = { x0: che.x - size * 0.6, x1: che.x + size * 0.6, y0: che.y - size * 0.6, y1: che.y + size * 0.6 };
+                const nameFont = selected ? 12 : 11;
+                const name = haloBox(textBox(che.name.text, che.name.x, che.name.y, nameFont, 0.63));
+                bays.forEach((bay) => {
+                    if (bay.index <= che.name.index) return;
+                    const bayBox = haloBox(textBox(bay.text, bay.x, bay.y, 9, 0.58));
+                    if (overlap(icon, bayBox)) iconOverlaps += 1;
+                    assert.equal(overlap(name, bayBox), false, `bay ${bay.text} covers the ID label of ${che.name.text}`);
+                });
+            });
+            // The case Rabbid names really happens here: bay numbers are drawn over a CHE icon.
+            assert.ok(iconOverlaps > 0, "bay numbers are drawn over a CHE icon in this view");
+        });
+    }
+}
