@@ -444,7 +444,8 @@ class StalledLegHintTests(StalledLegBase):
         self.set_sim(30_000 + 10 * THREE_MINUTES_MS)
         action = self.action(tt.name)
         self.assertEqual(action["tag"], "Waiting")
-        self.assertEqual(action["summary"], "Waiting for next job since 09:51")
+        # D-120: the parked truck here is laden and waits for the RTG.
+        self.assertEqual(action["summary"], "Waiting for RTG01 with QZXU1234568 since 09:51")
         self.assertNotIn("UTC", action["summary"])
         self.assertNotIn("Driving", action["summary"])
         self.assertNotIn("Running", action["summary"])
@@ -460,7 +461,7 @@ class StalledLegHintTests(StalledLegBase):
         # HandoffTestBase sites have no snapshot zone, so site_zone falls back to UTC.
         self.set_sim(30_000 + THREE_MINUTES_MS)
         action = self.action(tt.name)
-        self.assertEqual(action["summary"], "Waiting for next job since 08:51")
+        self.assertEqual(action["summary"], "Waiting for RTG01 with QZXU1234568 since 08:51")
         self.assertNotIn("UTC", action["summary"])
 
     def test_the_parked_truck_line_is_the_same_with_auto_dispatch_on_or_off(self):
@@ -473,7 +474,7 @@ class StalledLegHintTests(StalledLegBase):
         )
         self._set_site_zone("Europe/Madrid")
         self.set_sim(30_000 + THREE_MINUTES_MS)
-        expected = ("Waiting", "Waiting for next job since 09:51")
+        expected = ("Waiting", "Waiting for RTG01 with QZXU1234568 since 09:51")
         for enabled in (False, True):
             SiteProjection.objects.filter(pk=self.site.pk).update(auto_dispatch_enabled=enabled)
             action = self.action(tt.name)
@@ -899,7 +900,7 @@ class StalledLegConsoleTests(StalledLegBase):
         html = self.console(tt)
         self.assertNotIn("No result", self.visible(html))
         self.assertIn('<span data-role="no-result-tag" hidden></span>', html)
-        line = "Waiting for next job since 09:51"
+        line = "Waiting for RTG01 with QZXU1234568 since 09:51"
         self.assertIn(f'data-role="action-tag" title="{line}">Waiting</span>', html)
         self.assertIn(f'<p class="action-summary" data-role="action-summary">{line}</p>', html)
         section = html[html.index('data-role="current-action"'):html.index('data-role="live-facts"')]
