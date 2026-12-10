@@ -23,7 +23,7 @@ data** (it runs `scenario-reset` twice), so pick a slot the product owner is not
 | # | Assertion | Source in the DB | Expected (and where it is written down) |
 |---|---|---|---|
 | (a) | M2 discharge order | MiniTOS `Order` (MOVE_IN, V001): planned priority order (P3) and crane lift order, `ContainerVisit.discharged_at` (A3); yard completion order, `Order.completed_at` at the yard drop (A1); OES dispatch `started_at` order as a **warn-only** cross-check (A2) | the ten vessel slots of `expected.M2_DISCHARGE_ORDER` (seed spec §3 and §5a M2; the ops SME review's M2) |
-| (b) | Yard fill order | MiniTOS `Position` of each box in discharge order (B1), each box in its planned `to_position` slot (B2); planned slots at In Operation (P4) | the seeded fill order, tier 1 (seeded `BLOCK01` `LayoutAsset.metadata`, D-115 PR2 / #139; PROVISIONAL in the seed) |
+| (b) | Yard fill order | MiniTOS `Position` of each box in discharge order (B1), each box in its planned `to_position` slot (B2); planned slots at In Operation (P4) | the seeded fill order, tier 1 (seeded `BLOCK01` `LayoutAsset.metadata`, D-115 PR2 / #139; order set by D-121) |
 | (c) | Every box At Yard | MiniTOS `ContainerVisit.status = AtYard` (C1), off the CHE, in an occupied `BLOCK01` slot, unit in terminal (C2), all ten orders `complete` (C3) | D-012/D-013 end state; seed spec §5e |
 
 **Discharge order vs yard completion order.** `Order.completed_at` is set at the yard

@@ -19,12 +19,12 @@ M2_DISCHARGE_ORDER = (
 )
 
 # (b) Yard slots in fill order, "<bay label>.<row>", all tier 1. Source: the seeded
-# BLOCK01 LayoutAsset.metadata (import_v1.SLOT_FILL_METADATA, D-115 PR2, #139):
-# bay 7 rows 1-4, then bay 5 rows 1-4, then bay 9 rows 1-2. The seed marks that order
-# PROVISIONAL (pending the yard world-model document).
+# BLOCK01 LayoutAsset.metadata (import_v1.SLOT_FILL_METADATA, D-115 PR2, #139), with
+# the order set by D-121 (Yael, 10 Dec): bay 5 rows 1-4, then bay 7 rows 1-4, then
+# bay 9. The seed lists all four rows of bay 9; the ten boxes use rows 1-2 of it.
 EXPECTED_YARD_SLOTS = (
-    "7.1", "7.2", "7.3", "7.4",
     "5.1", "5.2", "5.3", "5.4",
+    "7.1", "7.2", "7.3", "7.4",
     "9.1", "9.2",
 )
 EXPECTED_TIER = 1
@@ -37,7 +37,7 @@ VISIT_IN_OPERATION = "InOperation"
 
 
 def yard_slots_text(slots=None):
-    """The expected yard slots as one comma-separated list, e.g. '7.1, 7.2, ..., 9.2'."""
+    """The expected yard slots as one comma-separated list, e.g. '5.1, 5.2, ..., 9.2'."""
     return ", ".join(EXPECTED_YARD_SLOTS if slots is None else slots)
 
 
