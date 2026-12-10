@@ -557,6 +557,56 @@ test("a parked truck's 'Waiting for next job since HH:MM' line is Waiting, never
     assert.ok(!/Complete/.test(text));
 });
 
+// D-120 (Yael, option A): the backend builds the line; the live refresh shows
+// it as sent. A laden truck waiting for the yard crane names the RTG, the
+// transfer-lane slot and the box; an empty truck with no planned leg left
+// keeps "Waiting for next job since HH:MM".
+function waitingRow(summary) {
+    return {
+        tag: "Waiting", summary, status: "executing",
+        order_id: 41, container_number: "QZXU1234568",
+        no_result: false, no_result_badge: null, no_result_summary: null, no_result_detail: null,
+    };
+}
+
+test("D-120: a laden truck waiting for the RTG shows 'Waiting for RTG01 at BLOCK01-TL.01 with {box} since HH:MM'", () => {
+    const p = page();
+    const view = live.createView(p.doc, CONFIG);
+    const line = "Waiting for RTG01 at BLOCK01-TL.01 with QZXU1234568 since 09:51";
+    view.applyPayload(payload(che(1, { current_action: waitingRow(line) }), che(2)));
+    const pill = p.tbody.children[0].querySelector('[data-role="action-tag"]');
+    assert.equal(pill.textContent, "Waiting");
+    assert.equal(pill.className, "action-tag action-wait");
+    assert.equal(pill.getAttribute("title"), line);
+    assert.equal(p.inspector.querySelector('[data-role="action-summary"]').textContent, line);
+    assert.equal(p.inspector.querySelector('[data-role="action-tag-detail"]').textContent, "Waiting");
+    assert.ok(!allText(p.tbody).includes("Waiting for next job"));
+    assert.ok(!allText(p.inspector).includes("Waiting for next job"));
+});
+
+test("D-120: an empty truck with no planned leg left keeps 'Waiting for next job since HH:MM'", () => {
+    const p = page();
+    const view = live.createView(p.doc, CONFIG);
+    const line = "Waiting for next job since 09:51";
+    view.applyPayload(payload(che(1, { current_action: waitingRow(line) }), che(2)));
+    const pill = p.tbody.children[0].querySelector('[data-role="action-tag"]');
+    assert.equal(pill.textContent, "Waiting");
+    assert.equal(pill.getAttribute("title"), line);
+    assert.equal(p.inspector.querySelector('[data-role="action-summary"]').textContent, line);
+    assert.ok(!allText(p.inspector).includes("Waiting for RTG"));
+});
+
+test("D-120: the live refresh swaps the old parked line for the laden-truck line", () => {
+    const p = page();
+    const view = live.createView(p.doc, CONFIG);
+    view.applyPayload(payload(che(1, { current_action: waitingRow("Waiting for next job since 09:51") }), che(2)));
+    const summary = p.inspector.querySelector('[data-role="action-summary"]');
+    assert.equal(summary.textContent, "Waiting for next job since 09:51");
+    const laden = "Waiting for RTG01 at BLOCK01-TL.01 with QZXU1234568 since 09:51";
+    view.applyPayload(payload(che(1, { current_action: waitingRow(laden) }), che(2)));
+    assert.equal(summary.textContent, laden);
+});
+
 test("the hint is plain text: markup in the words is never turned into elements", () => {
     const p = page();
     const view = live.createView(p.doc, CONFIG);
