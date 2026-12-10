@@ -93,7 +93,12 @@ class VesselVisitEventTests(StatusEventTestBase):
 
     def test_each_milestone_is_one_event_in_order(self):
         with self.captureOnCommitCallbacks(execute=True), transaction.atomic():
+            # D-113 guard: Complete needs the visit's orders Done. In Operation plans
+            # the discharge orders, so they are closed after that step (queryset
+            # write, no events).
             for new_status in ('InOperation', 'Complete', 'Departed'):
+                if new_status == 'Complete':
+                    Order.objects.update(status=Order.COMPLETE)
                 self.visit.status = new_status
                 self.visit.save()
 
@@ -111,6 +116,7 @@ class VesselVisitEventTests(StatusEventTestBase):
     def test_stale_instance_does_not_reuse_a_revision(self):
         stale = CarrierVisit.objects.get(pk=self.visit.pk)
         self.save_status(self.visit, CarrierVisit.IN_OPERATION)
+        Order.objects.update(status=Order.COMPLETE)  # D-113 guard: orders Done first
         self.save_status(stale, CarrierVisit.COMPLETE)
         self.assertEqual([row.payload['aggregate']['revision'] for row in status_rows()], [2, 3])
         stale.vessel_name = 'RENAMED'

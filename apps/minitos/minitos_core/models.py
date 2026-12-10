@@ -3015,6 +3015,8 @@ class CarrierVisit(models.Model):
     # D-025 order. The rule is enforced in clean()/save() (and the API/serializer
     # call status_transition_error()). QuerySet.update(status=...) and
     # bulk_update() bypass it: don't use them to change a visit's status.
+    # The D-113 open-work guard on the move into Complete is enforced the same
+    # way (clean()/save(), via services.visit_completion).
     STATUS_ORDER = (PLANNED, ANNOUNCED, ARRIVED, IN_OPERATION, COMPLETE, DEPARTED)
     STATUS_BACKWARD = 'visit_status_backward'
     STATUS_SKIPPED = 'visit_status_skipped'
@@ -3099,7 +3101,12 @@ class CarrierVisit(models.Model):
         # Called by ModelForm validation, so the Django admin refuses the change
         # with the message shown on the status field.
         super().clean()
+        stored_status = self._stored_status()
         self.validate_status_transition()
+        # D-113: the admin change form refuses Complete while orders tied to the
+        # visit are not Done, as a form error on status (after the D-025 check).
+        from minitos_core.services import visit_completion
+        visit_completion.enforce_work_complete_guard(self, stored_status)
         etd_error = self.manual_etd_before_eta_message(self.eta, self.etd, self.etd_is_manual)
         if etd_error:
             raise ValidationError({'etd': etd_error})
@@ -3123,8 +3130,13 @@ class CarrierVisit(models.Model):
         # (API, admin, shell, services) can move a visit backward or skip.
         update_fields = kwargs.get('update_fields')
         status_saved = update_fields is None or 'status' in update_fields
+        stored_status = self._stored_status() if status_saved else None
         if status_saved:
             self.validate_status_transition()
+            # D-113: every save that moves the visit into Complete (or past it)
+            # checks the open-work guard: direct save(), API ViewSet, admin.
+            from minitos_core.services import visit_completion
+            visit_completion.enforce_work_complete_guard(self, stored_status)
         enters_operation = status_saved and self._enters_operation(self._stored_status())
         # POL-6 / D-097: do not overwrite a planner-set ETD. When the manual
         # value is cleared, fall back to the calculated hint.
