@@ -216,8 +216,12 @@ def slot_fill_key(metadata):
     the label direction is code here: if the labels run the other way (``bay_order``
     / ``initial_bay``) or another direction is wanted, ``slot_fill_order`` must list
     every slot it needs, because the fallback will not follow it. The block asset's
-    ``metadata`` is writable through the layout-asset API; sending ``{}`` drops the
-    switch and the block plans with the seeded random draw again.
+    ``metadata`` is writable through the layout-asset API, and a PUT or PATCH
+    replaces it as a whole: any ``metadata`` value that does not contain the
+    ``slot_fill`` key (``{}``, or a partial value such as ``{"editor_generator":
+    ...}``) drops the switch and the block plans with the seeded random draw again.
+    A PUT or PATCH that omits ``metadata`` leaves it as it was. The dropped switch
+    stays off until the next scenario reset (``make scenario-reset``).
     """
     if not isinstance(metadata, dict) or metadata.get(SLOT_FILL_KEY) != SLOT_FILL_COMPACT:
         return None

@@ -614,9 +614,9 @@ class ImportV1TenBoxSeedTests(TestCase):
             self.assertTrue(slot.pile.allows_20)
         self.assertEqual(Position.objects.filter(is_reserved=True).count(), 10)
 
-    def test_seed_turns_on_the_compact_fill_with_its_provisional_order(self):
+    def test_seed_turns_on_the_compact_fill_with_the_d121_order(self):
         # D-115 PR2: the demo seed's value of the compact-fill data on the block
-        # asset. PROVISIONAL (pending the yard world-model document): this is the
+        # asset. The order is set by D-121 (bay 5, then 7, then 9): this is the
         # only test that pins the seeded order; the planner tests use their own.
         reset_scenario('import_v1', containers=10)
         metadata = LayoutAsset.objects.get(code='BLOCK01').metadata
@@ -628,10 +628,21 @@ class ImportV1TenBoxSeedTests(TestCase):
             for order in Order.objects.filter(order_type=Order.MOVE_IN).order_by('priority', 'pk')
         ]
         self.assertEqual(codes, [
-            'BLOCK01.7.1.01', 'BLOCK01.7.2.01', 'BLOCK01.7.3.01', 'BLOCK01.7.4.01',
             'BLOCK01.5.1.01', 'BLOCK01.5.2.01', 'BLOCK01.5.3.01', 'BLOCK01.5.4.01',
+            'BLOCK01.7.1.01', 'BLOCK01.7.2.01', 'BLOCK01.7.3.01', 'BLOCK01.7.4.01',
             'BLOCK01.9.1.01', 'BLOCK01.9.2.01',
         ])
+
+    def test_one_box_seed_plans_the_first_d121_slot(self):
+        # D-121 also applies to the 1-box world (the OES event fixture): the single
+        # box goes to bay 5 row 1, not bay 7 row 1.
+        reset_scenario('import_v1', containers=1)
+        run_step('import_v1', 'visit-in-operation')
+        codes = [
+            order.to_position.code
+            for order in Order.objects.filter(order_type=Order.MOVE_IN).order_by('priority', 'pk')
+        ]
+        self.assertEqual(codes, ['BLOCK01.5.1.01'])
 
     def test_ten_boxes_are_planned_in_the_discharge_order(self):
         # M2: top tier first, then the row nearer the quay, and a box is never
