@@ -132,6 +132,9 @@ STALLED_LEG_HINT_SECONDS_BY_KIND = _seconds_by_kind(
 # Default on (6 Dec product answer). Set false to leave those lines to the
 # 300 s no-show and the stall skip.
 STALLED_LEG_HINT_ON_WAITING = env_bool("STALLED_LEG_HINT_ON_WAITING", True)
+# D-119: React live equipment console spike. Off by default: with it off the
+# console page is unchanged and GET /equipment/<id>/live.json returns 404.
+OES_REACT_CONSOLE_SPIKE_ENABLED = env_bool("OES_REACT_CONSOLE_SPIKE_ENABLED", False)
 # TCL-028: command expiry is measured on the simulator clock (Sim/TimeMs), not wall time.
 # Fallback only: the simulator's NBIRTH Sim/Timing/CommandTtlS wins when present.
 EQUIPMENT_COMMAND_TTL_SIM_SECONDS = int(os.getenv("EQUIPMENT_COMMAND_TTL_SIM_SECONDS", "600"))
