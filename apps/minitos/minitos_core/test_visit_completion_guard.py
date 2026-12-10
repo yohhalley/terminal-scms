@@ -90,13 +90,15 @@ class OpenWorkRaceMixin:
     model's check in ``save()``) is the first to see the open order.
     """
 
-    def open_work_missing_first(self, misses):
+    def open_work_missing_on(self, *missed_calls):
+        """``open_work`` returns an empty ``OpenWork`` on the given 1-based call
+        numbers and the real count on every other call."""
         real = visit_completion.open_work
         calls = []
 
         def fake(visit):
             calls.append(visit)
-            return OpenWork() if len(calls) <= misses else real(visit)
+            return OpenWork() if len(calls) in missed_calls else real(visit)
 
         return mock.patch.object(visit_completion, "open_work", fake), calls
 
@@ -684,7 +686,7 @@ class RaceFallbackTests(OpenWorkRaceMixin, OrderFixtureMixin, APITestCase):
         # D6 (serializer guard_errors branch), D8 (409, not 400), D9 (open_work counts),
         # D10 (the message the serializer passed on).
         self.discharge(Order.PLANNED)
-        patcher, calls = self.open_work_missing_first(1)  # the API pre-check
+        patcher, calls = self.open_work_missing_on(1)  # the API pre-check
         with patcher:
             response = self.api_post()
         self.assert_api_refused(response)
@@ -693,11 +695,25 @@ class RaceFallbackTests(OpenWorkRaceMixin, OrderFixtureMixin, APITestCase):
     def test_transition_api_save_refusal_after_the_pre_check_is_the_same_409(self):
         # D7 (except OpenWorkInstructionsError around serializer.save()), D8, D9.
         self.discharge(Order.PLANNED)
-        patcher, calls = self.open_work_missing_first(2)  # the API pre-check and the serializer
+        patcher, calls = self.open_work_missing_on(1, 2)  # the API pre-check and the serializer
         with patcher:
             response = self.api_post()
         self.assert_api_refused(response)
         self.assertEqual(len(calls), 4)  # pre-check, serializer, save(), _open_work_refusal
+
+    def test_transition_api_serializer_message_is_kept_when_the_work_closes_before_the_recount(self):
+        # D10: the serializer refuses and passes its sentence on; _open_work_refusal
+        # then recounts. If the order closes in between, the passed sentence is the
+        # one that must be shown (the `message or ...` keeps it).
+        self.discharge(Order.PLANNED)
+        patcher, calls = self.open_work_missing_on(1, 3)  # API pre-check, recount in _open_work_refusal
+        with patcher:
+            response = self.api_post()
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT, response.content)
+        self.assertEqual(response.data["code"], OPEN_WORK_INSTRUCTIONS)
+        self.assertEqual(response.data["message"], self.MESSAGE)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.IN_OPERATION)
 
     def test_viewset_patch_save_refusal_after_the_serializer_is_400_with_the_message(self):
         # D4: the ViewSet's except OpenWorkInstructionsError, reached with open_work
@@ -707,7 +723,7 @@ class RaceFallbackTests(OpenWorkRaceMixin, OrderFixtureMixin, APITestCase):
             "minitos_core:carrier-visit-detail",
             kwargs={"location_pk": self.location.pk, "pk": self.visit.pk},
         )
-        patcher, calls = self.open_work_missing_first(1)  # the serializer's validate_status
+        patcher, calls = self.open_work_missing_on(1)  # the serializer's validate_status
         with patcher:
             response = self.client.patch(url, {"status": "Complete"}, format="json")
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
@@ -721,7 +737,7 @@ class RaceFallbackTests(OpenWorkRaceMixin, OrderFixtureMixin, APITestCase):
         # _visit_error_message, which reads guard_message.
         self.discharge(Order.PLANNED)
         self.client.force_login(self.user)
-        patcher, calls = self.open_work_missing_first(1)  # the panel pre-check
+        patcher, calls = self.open_work_missing_on(1)  # the panel pre-check
         with patcher:
             response = self.client.post(
                 reverse("vessel_visit_transition", args=[self.location.pk, self.visit.pk]),
