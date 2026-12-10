@@ -13,6 +13,9 @@ export default defineConfig({
   },
   oxc: { jsx: { runtime: "automatic" } },
   publicDir: false,
+  // The Vitest island tests read the real drawn map and the console template (`?raw`),
+  // which sit outside frontend/. Allow the OES app folder explicitly.
+  server: { fs: { allow: [here("."), here("..")] } },
   build: {
     outDir: OUT_DIR,
     // The static folder holds the vanilla console scripts: never wipe it.
