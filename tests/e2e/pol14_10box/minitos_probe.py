@@ -6,7 +6,8 @@ Runs INSIDE the minitos container, fed on stdin to the Django shell:
         < tests/e2e/pol14_10box/minitos_probe.py
 
 Reads only (no save, no service call). Prints one line ``POL14E_JSON {...}``:
-the visit, every container visit of it (status, vessel slot, yard position), every
+the visit, every container visit of it (status, vessel slot, Discharged milestone
+time discharged_at, yard position), every
 discharge order (priority, status, from vessel slot, planned yard slot, released
 and completed times) and the BLOCK01 slot use and slot-fill metadata.
 """
@@ -61,6 +62,7 @@ def main():
             "current_che": cv.current_che_id,
             "in_terminal": bool(cv.container_number.is_in_terminal) if cv.container_number_id else None,
             "stow": stow_by_cv.get(cv.pk),
+            "discharged_at": _iso(cv.discharged_at),
             "position": _slot(position),
         })
     orders = []
