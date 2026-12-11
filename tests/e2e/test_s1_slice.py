@@ -3,6 +3,7 @@
 No broker, Docker or services needed:
     python3 -m unittest discover -s tests/e2e -p 'test_*.py'
 """
+import json
 import time
 import unittest
 from datetime import datetime, timezone
@@ -784,6 +785,77 @@ class NbirthAndTickTests(unittest.TestCase):
             s1.parse_fixed_step_ms("", "const DEFAULT_STEP_MS := 100", env={"SIMULATOR_FIXED_STEP_MS": "200"}),
             200,
         )
+
+
+class OneBoxLandingSlotTests(unittest.TestCase):
+    """#150 m-2: the runner's end check that the 1-box world landed at BLOCK01.5.1.01 (D-121)."""
+
+    def test_expected_slot_is_the_d121_slot(self):
+        self.assertEqual(s1.ONE_BOX_LANDING_SLOT, "BLOCK01.5.1.01")
+
+    def test_landed_in_the_d121_slot_passes(self):
+        rows = [{"box": "QZXU0000001", "status": "AtYard", "slot": "BLOCK01.5.1.01", "occupied": True}]
+        self.assertEqual(s1.landing_slot_error(rows), "")
+
+    def test_landed_in_the_old_slot_fails(self):
+        rows = [{"box": "QZXU0000001", "status": "AtYard", "slot": "BLOCK01.7.1.01", "occupied": True}]
+        error = s1.landing_slot_error(rows)
+        self.assertIn("BLOCK01.7.1.01", error)
+        self.assertIn("BLOCK01.5.1.01", error)
+
+    def test_not_landed_or_not_occupied_or_not_one_box_fails(self):
+        self.assertTrue(s1.landing_slot_error([{"slot": None, "occupied": False}]))
+        self.assertTrue(s1.landing_slot_error([{"slot": "BLOCK01.5.1.01", "occupied": False}]))
+        self.assertTrue(s1.landing_slot_error([]))
+        self.assertTrue(s1.landing_slot_error([{"slot": "BLOCK01.5.1.01", "occupied": True}] * 2))
+        self.assertTrue(s1.landing_slot_error(None))
+
+    def test_parse_landing_output(self):
+        out = 'some django banner\nS1_LANDING [{"slot": "BLOCK01.5.1.01", "occupied": true}]\n'
+        self.assertEqual(s1.parse_landing_output(out), [{"slot": "BLOCK01.5.1.01", "occupied": True}])
+        self.assertIsNone(s1.parse_landing_output("no line"))
+        self.assertIsNone(s1.parse_landing_output("S1_LANDING not json"))
+
+    def test_probe_is_read_only(self):
+        for word in (".save(", ".delete(", ".update(", ".create("):
+            self.assertNotIn(word, s1.LANDING_PROBE)
+
+    def _end_step(self, rows, include_step4=True):
+        from types import SimpleNamespace
+        from unittest import mock
+        run = s1.SliceRun.__new__(s1.SliceRun)
+        run.args = SimpleNamespace(include_step4=include_step4, step_limit=0.01, quiet_period=0.0)
+        run.compose = ["docker", "compose"]
+        run.results = []
+        run.stream = SimpleNamespace(next_message=lambda deadline: None, leg_seq={})
+        run.oes_order_id = 1
+        run.oes = SimpleNamespace(request=lambda *a, **k: (200, {"status": "complete" if include_step4 else "in_progress"}))
+        out = "" if rows is None else "S1_LANDING " + json.dumps(rows) + "\n"
+        proc = SimpleNamespace(returncode=0, stdout=out, stderr="")
+        with mock.patch.object(s1.subprocess, "run", return_value=proc) as patched:
+            run.final_checks()
+        return run.results[-1], patched
+
+    def test_end_check_passes_when_the_box_landed_at_5_1(self):
+        step, patched = self._end_step([{"box": "B", "status": "AtYard", "slot": "BLOCK01.5.1.01", "occupied": True}])
+        self.assertTrue(step.passed, step.error)
+        self.assertEqual(patched.call_args.kwargs.get("input"), s1.LANDING_PROBE)
+        self.assertIn("exec", patched.call_args.args[0])
+
+    def test_end_check_fails_when_the_box_landed_elsewhere(self):
+        step, _ = self._end_step([{"box": "B", "status": "AtYard", "slot": "BLOCK01.7.1.01", "occupied": True}])
+        self.assertFalse(step.passed)
+        self.assertIn("BLOCK01.7.1.01", step.error)
+
+    def test_end_check_fails_when_the_probe_printed_nothing(self):
+        step, _ = self._end_step(None)
+        self.assertFalse(step.passed)
+        self.assertIn("not read", step.error)
+
+    def test_without_step4_the_box_is_not_in_the_yard_yet(self):
+        step, patched = self._end_step([{"slot": "BLOCK01.7.1.01"}], include_step4=False)
+        self.assertTrue(step.passed, step.error)
+        patched.assert_not_called()
 
 
 if __name__ == "__main__":

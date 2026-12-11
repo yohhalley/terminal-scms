@@ -312,6 +312,33 @@ class DriverDryRun(unittest.TestCase):
         self.assertIn("PROFILE=fast|realistic is required", proc.stderr)
 
 
+class ExpectedValuesPinned(unittest.TestCase):
+    """#150 m-1: expected.py is the yard fill order of D-121, written out here as literals.
+
+    Every synthetic probe in this file is built from E.EXPECTED_YARD_SLOTS, so without
+    this pin a reverted (7 -> 5 -> 9) or otherwise wrong expected.py would still pass.
+    If D-121 changes, change the literal here in the same PR."""
+
+    D121_YARD_SLOTS = (
+        "5.1", "5.2", "5.3", "5.4",
+        "7.1", "7.2", "7.3", "7.4",
+        "9.1", "9.2",
+    )
+
+    def test_expected_yard_slots_are_the_d121_order(self):
+        self.assertEqual(tuple(E.EXPECTED_YARD_SLOTS), self.D121_YARD_SLOTS)
+
+    def test_expected_tier_is_ground_tier(self):
+        self.assertEqual(E.EXPECTED_TIER, 1)
+
+    def test_check_names_show_the_d121_order(self):
+        rows = C.plan_checks(plan_probe()) + C.result_checks(post_probe(), collect())
+        names = {c.id: c.name for c in rows}
+        text = ", ".join(self.D121_YARD_SLOTS)
+        self.assertIn(text, names["P4"])
+        self.assertIn(text, names["B1"])
+
+
 class ExpectedDataDrivesNames(unittest.TestCase):
     """S-1: check names and the unit-test metadata come from expected.py."""
 
@@ -404,6 +431,8 @@ class DischargeByCraneLift(unittest.TestCase):
         self.assertNotIn("discharge order in the MiniTOS DB (orders by completed_at)", _row(rows, "A1").name)
         self.assertFalse(_row(rows, "A3").warn_only)
         self.assertFalse(_row(rows, "A1").warn_only)
+        # #149 n-4: B1 is a hard check too
+        self.assertFalse(_row(rows, "B1").warn_only)
 
     def test_a1_failure_says_why_it_is_hard_and_when_to_relax_it(self):
         probe = post_probe()
