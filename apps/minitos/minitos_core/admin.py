@@ -1,5 +1,7 @@
 from django import forms
 from django.contrib import admin, messages
+from django.core.exceptions import ValidationError
+from django.db import router, transaction
 
 from .models import (
     AccessPolicy, Battery, BerthSegment, BusinessProcess,
@@ -188,6 +190,36 @@ class CarrierVisitAdmin(admin.ModelAdmin):
     list_display = ('name', 'visit_type', 'status', 'vessel_name', 'ata_display', 'discharge_list_received')
     list_select_related = ('location',)
     readonly_fields = ('calculated_etd_display',)
+
+    def get_object(self, request, object_id, from_field=None):
+        """Load the visit with a row lock on POST (QA #147 m-2: admin + admin race).
+
+        Django's ``changeform_view`` (and ``delete_view``) run inside
+        ``transaction.atomic()`` but load the object unlocked, so two concurrent
+        admin saves could both read In Operation, both pass the D-025 and D-113
+        checks, and both write Complete and a Complete status event. Locking the
+        row here, before form validation, makes the second POST wait and then
+        read the status the first one committed.
+
+        GET never locks, so viewing the change, delete or history page holds no
+        row. A POST outside an atomic block also stays unlocked, because
+        ``select_for_update()`` would raise ``TransactionManagementError`` on
+        PostgreSQL there.
+        """
+        if request.method != 'POST' or not transaction.get_connection(
+            router.db_for_write(self.model)
+        ).in_atomic_block:
+            return super().get_object(request, object_id, from_field)
+        queryset = self.get_queryset(request).select_for_update()
+        model = queryset.model
+        field = (
+            model._meta.pk if from_field is None else model._meta.get_field(from_field)
+        )
+        try:
+            object_id = field.to_python(object_id)
+            return queryset.get(**{field.name: object_id})
+        except (model.DoesNotExist, ValidationError, ValueError):
+            return None
 
     @admin.display(description='Calculated ETD')
     def calculated_etd_display(self, obj):
