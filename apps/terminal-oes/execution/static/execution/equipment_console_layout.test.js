@@ -305,7 +305,7 @@ for (const [width, height, overlay] of [[590, 708, false], [910, 809, false], [5
         const layout = map.extractLayout(SNAPSHOT);
         const { points } = map.drawScene(ctx, { width, height, layout, ches: CHES, basemap: overlay });
         const texts = drawnTexts(ctx);
-        const lastChe = ctx.calls.map((call) => call[0]).lastIndexOf("rotate");
+        const lastChe = lastCheCall(ctx);
         const yard = texts.filter((item) => BAY_NUMBERS.has(item.text) && item.index > lastChe);
         assert.ok(yard.length >= 6, "the bay numbers come after the CHEs");
         // Odd label 1 and the even labels on the RTG's side are among them.
@@ -314,13 +314,50 @@ for (const [width, height, overlay] of [[590, 708, false], [910, 809, false], [5
     });
 }
 
-// The bay numbers drawn in the bay-label pass: numeric texts drawn after the last CHE icon. The
-// bollard numbers are numeric too, but they are drawn with the layout labels, before the CHEs.
-function drawnBayNumbers(ctx) {
-    const lastChe = ctx.calls.map((call) => call[0]).lastIndexOf("rotate");
+// TL #145 n-3: the bay-label helpers below take "after the last CHE icon" from the canvas calls, so
+// they must tell a CHE icon's transform apart from any other. Today drawChe is the only code that
+// calls save, translate, rotate or restore on the canvas (one of each per CHE), and it always draws
+// an icon as `save; translate(x, y); rotate(heading); ...shapes...; restore`. cheIconDraws matches
+// exactly that shape and fails on any save, translate, rotate or restore outside it, so another
+// rotated or saved element added later cannot silently be read as a CHE icon. If such an element is
+// added on purpose, teach this helper to tell it apart (for example by what it draws).
+function cheIconDraws(ctx) {
+    const calls = ctx.calls;
+    const icons = [];
+    const isCheShape = (i) => calls[i][0] === "save" && calls[i + 1] && calls[i + 1][0] === "translate"
+        && calls[i + 2] && calls[i + 2][0] === "rotate";
+    for (let i = 0; i < calls.length; i += 1) {
+        const name = calls[i][0];
+        if (!["save", "translate", "rotate", "restore"].includes(name)) continue;
+        assert.ok(isCheShape(i), `${name} at call ${i} does not start a CHE icon (save, translate, rotate, ..., restore)`);
+        const restore = calls.findIndex((call, j) => j > i + 2 && call[0] === "restore");
+        assert.ok(restore > 0, `the CHE icon at call ${i} is not closed by restore`);
+        const inner = calls.slice(i + 3, restore).map((call) => call[0]);
+        assert.equal(inner.some((n) => ["save", "translate", "rotate"].includes(n)), false, `the CHE icon at call ${i} holds another transform`);
+        icons.push({ x: calls[i + 1][1][0], y: calls[i + 1][1][1], start: i, rotate: i + 2, restore });
+        i = restore;
+    }
+    return icons;
+}
+
+// Index of the last call that belongs to a CHE icon (-1 when no CHE is drawn).
+function lastCheCall(ctx) {
+    const icons = cheIconDraws(ctx);
+    return icons.length ? icons[icons.length - 1].restore : -1;
+}
+
+// The bay numbers drawn in the bay-label pass, with their position and call index: numeric texts
+// drawn after the last CHE icon. The bollard numbers are numeric too, but they are drawn with the
+// layout labels, before the CHEs. TL #145 n-2: one helper serves drawnBayNumbers and the CHE ID test.
+function drawnBayLabels(ctx) {
+    const lastChe = lastCheCall(ctx);
     return ctx.calls.slice(lastChe + 1)
-        .filter((call) => call[0] === "fillText" && BAY_NUMBERS.has(call[1][0]))
-        .map((call) => call[1][0]);
+        .map((call, offset) => ({ call, index: lastChe + 1 + offset }))
+        .filter(({ call }) => call[0] === "fillText" && BAY_NUMBERS.has(call[1][0]))
+        .map(({ call, index }) => ({ text: call[1][0], x: call[1][1], y: call[1][2], index }));
+}
+function drawnBayNumbers(ctx) {
+    return drawnBayLabels(ctx).map((item) => item.text);
 }
 const sortedNumbers = (list) => list.slice().sort((x, y) => Number(x) - Number(y));
 const EVERY_ODD = ["1", "3", "5", "7", "9", "11", "13", "15", "17", "19"];
@@ -418,13 +455,13 @@ test("the odd bay numbers are drawn in weight 600 at 9 px, the even ones regular
     const ctx = new FakeContext();
     const layout = map.extractLayout(SNAPSHOT);
     map.drawScene(ctx, { width: 910, height: 809, layout, ches: CHES });
-    const lastChe = ctx.calls.map((call) => call[0]).lastIndexOf("rotate");
-    const bayCalls = ctx.calls.slice(lastChe + 1).filter((call) => call[0] === "fillText" && BAY_NUMBERS.has(call[1][0]));
-    const odd = bayCalls.filter((call) => Number(call[1][0]) % 2 === 1);
-    const even = bayCalls.filter((call) => Number(call[1][0]) % 2 === 0);
+    const bayCalls = drawnBayLabels(ctx);
+    const fontOf = (bay) => ctx.calls[bay.index][3];
+    const odd = bayCalls.filter((bay) => Number(bay.text) % 2 === 1);
+    const even = bayCalls.filter((bay) => Number(bay.text) % 2 === 0);
     assert.ok(odd.length > 0 && even.length > 0);
-    odd.forEach((call) => assert.equal(call[3], "600 9px system-ui, sans-serif", `odd ${call[1][0]}`));
-    even.forEach((call) => assert.equal(call[3], "9px system-ui, sans-serif", `even ${call[1][0]}`));
+    odd.forEach((bay) => assert.equal(fontOf(bay), "600 9px system-ui, sans-serif", `odd ${bay.text}`));
+    even.forEach((bay) => assert.equal(fontOf(bay), "9px system-ui, sans-serif", `even ${bay.text}`));
 });
 
 test("without labelled bays the block name stays where the payload puts it", () => {
@@ -1163,27 +1200,39 @@ test("the script can be inlined into a <script> element", () => {
 const HALO_PX = 1.5;
 const haloBox = (box) => ({ x0: box.x0 - HALO_PX, y0: box.y0 - HALO_PX, x1: box.x1 + HALO_PX, y1: box.y1 + HALO_PX });
 
-// Each CHE icon with the ID label drawn above it: the translate before the icon's rotate, and the
-// fillText of its name at the icon's x.
+// Each CHE icon (cheIconDraws, TL #145 n-3) with the ID label drawn above it: the fillText of its
+// name at the icon's x, drawn after the icon's restore and before the next CHE icon.
 function drawnChes(ctx) {
     const cheNames = new Set(CHES.map((che) => che.name));
-    const ches = [];
-    ctx.calls.forEach((call, index) => {
-        if (call[0] === "translate") ches.push({ x: call[1][0], y: call[1][1], iconIndex: index, name: null });
-        else if (call[0] === "fillText" && cheNames.has(call[1][0]) && ches.length) {
-            const last = ches[ches.length - 1];
-            if (last.name === null && call[1][1] === last.x) last.name = { text: call[1][0], x: call[1][1], y: call[1][2], index };
+    const icons = cheIconDraws(ctx);
+    return icons.map((icon, k) => {
+        const end = k + 1 < icons.length ? icons[k + 1].start : ctx.calls.length;
+        let name = null;
+        for (let index = icon.restore + 1; index < end && !name; index += 1) {
+            const call = ctx.calls[index];
+            if (call[0] === "fillText" && cheNames.has(call[1][0]) && call[1][1] === icon.x) {
+                name = { text: call[1][0], x: call[1][1], y: call[1][2], index };
+            }
         }
-    });
-    return ches.filter((che) => che.name);
+        return { ...icon, name };
+    }).filter((che) => che.name);
 }
 
-function drawnBayLabels(ctx) {
-    const lastChe = ctx.calls.map((call) => call[0]).lastIndexOf("rotate");
-    return ctx.calls.slice(lastChe + 1)
-        .map((call, offset) => ({ call, index: lastChe + 1 + offset }))
-        .filter(({ call }) => call[0] === "fillText" && BAY_NUMBERS.has(call[1][0]))
-        .map(({ call, index }) => ({ text: call[1][0], x: call[1][1], y: call[1][2], index }));
+// TL #145 n-1: the CHE icon's drawn size, read from the icon shapes inside its save/restore (drawn
+// in icon units around the origin, see drawIcon), never from where the ID label sits. Each kind has
+// one shape whose length is a fixed multiple of the icon size.
+const ICON_SIZE_FROM_SHAPE = {
+    // QC boom: fillRect(-s * 0.08, -s * 0.62, s * 0.16, s * 0.98).
+    qc: (shapes) => shapes.find((a) => Math.abs(a[2] - a[3] * 0.16 / 0.98) < 1e-6 && a[3] > a[2])[3] / 0.98,
+    // RTG tyre beam: fillRect(-w / 2, -l / 2, beam, l), l = s * 0.9.
+    rtg: (shapes) => shapes.find((a) => Math.abs(a[1] + a[3] / 2) < 1e-6 && a[3] > a[2])[3] / 0.9,
+    // TT chassis: fillRect(-w / 2, -s * 0.16, w, s * 0.66).
+    tt: (shapes) => shapes.find((a) => Math.abs(a[1] + a[3] * 0.16 / 0.66) < 1e-6)[3] / 0.66,
+};
+function drawnIconSize(ctx, che) {
+    const kind = map.classifyChe(CHES.find((item) => item.name === che.name.text).type, che.name.text);
+    const shapes = ctx.calls.slice(che.rotate + 1, che.restore).filter((call) => call[0] === "fillRect").map((call) => call[1]);
+    return ICON_SIZE_FROM_SHAPE[kind](shapes);
 }
 
 for (const [width, height, overlay] of [[590, 708, false], [910, 809, false], [590, 708, true], [910, 809, true], [1280, 900, false]]) {
@@ -1192,7 +1241,7 @@ for (const [width, height, overlay] of [[590, 708, false], [910, 809, false], [5
         test(`the CHE ID label is not covered by the bay numbers drawn over the CHE icons (${view})`, () => {
             const ctx = new FakeContext();
             const layout = map.extractLayout(SNAPSHOT);
-            map.drawScene(ctx, { width, height, layout, ches: CHES, basemap: overlay, selectedId });
+            const { points } = map.drawScene(ctx, { width, height, layout, ches: CHES, basemap: overlay, selectedId });
             const ches = drawnChes(ctx);
             const bays = drawnBayLabels(ctx);
             assert.equal(ches.length, 4, "every CHE and its ID label are drawn");
@@ -1200,7 +1249,10 @@ for (const [width, height, overlay] of [[590, 708, false], [910, 809, false], [5
             let iconOverlaps = 0;
             ches.forEach((che) => {
                 const selected = selectedId && CHES.find((item) => item.id === selectedId).name === che.name.text;
-                const size = (che.y - che.name.y - (selected ? 12 : 8)) / 0.62;
+                const size = drawnIconSize(ctx, che);
+                // The size read from the drawn shapes is the icon size drawChe used (hit radius r = 0.6 x size).
+                const point = points.find((item) => item.x === che.x && item.y === che.y);
+                assert.ok(point && Math.abs(point.r - size * 0.6) < 1e-6, `icon size of ${che.name.text} read from the drawn shapes`);
                 const icon = { x0: che.x - size * 0.6, x1: che.x + size * 0.6, y0: che.y - size * 0.6, y1: che.y + size * 0.6 };
                 const nameFont = selected ? 12 : 11;
                 const name = haloBox(textBox(che.name.text, che.name.x, che.name.y, nameFont, 0.63));
