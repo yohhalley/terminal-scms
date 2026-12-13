@@ -1224,6 +1224,61 @@ def _released_has_three_legs(message: UnsMessage) -> str | None:
     return None
 
 
+# #150 m-2: the 1-box import_v1 world lands its box in BLOCK01 bay 5 row 1 tier 1
+# (D-121: the fill order is 05 -> 07 -> 09). The s1-slice CI job resets with the
+# default CONTAINERS=1, so after step 4 the box must sit in this slot.
+ONE_BOX_LANDING_SLOT = "BLOCK01.5.1.01"
+LANDING_LABEL = "S1_LANDING"
+
+# Read-only MiniTOS query, fed on stdin to the Django shell inside the minitos
+# container. Prints one line: S1_LANDING [{...}, ...]
+LANDING_PROBE = """
+import json
+from minitos_core.models import ContainerVisit, Position
+rows = []
+for cv in ContainerVisit.objects.filter(ib_carrier__name="V001").select_related("container_number").order_by("pk"):
+    position = (Position.objects.filter(container_visit=cv)
+                .select_related("pile__storage_grid", "operational_position").first())
+    op = getattr(position, "operational_position", None) if position is not None else None
+    rows.append({
+        "box": str(cv.container_number.container_number) if cv.container_number_id else None,
+        "status": cv.status,
+        "slot": op.code if op is not None else None,
+        "occupied": bool(position.is_occupied) if position is not None else False,
+    })
+print("S1_LANDING " + json.dumps(rows, sort_keys=True, default=str))
+"""
+
+
+def parse_landing_output(output: str) -> list[dict] | None:
+    """The rows of the S1_LANDING line, or None if the probe printed none."""
+    for line in (output or "").splitlines():
+        line = line.strip()
+        if line.startswith(LANDING_LABEL + " "):
+            try:
+                rows = json.loads(line[len(LANDING_LABEL) + 1:])
+            except ValueError:
+                return None
+            return rows if isinstance(rows, list) else None
+    return None
+
+
+def landing_slot_error(rows, expected: str = ONE_BOX_LANDING_SLOT) -> str:
+    """'' when the 1-box world landed its one box in ``expected``; else why not."""
+    if rows is None:
+        return "landing slot not read: the MiniTOS probe printed no S1_LANDING line"
+    if len(rows) != 1:
+        return f"expected the 1-box world (one container visit of V001), found {len(rows)}"
+    row = rows[0] or {}
+    slot = row.get("slot")
+    if slot != expected:
+        return (f"the 1-box world landed at {slot!r}, expected {expected} (D-121); "
+                f"box {row.get('box')}, status {row.get('status')}")
+    if not row.get("occupied"):
+        return f"the box is at {slot}, but that slot is not occupied"
+    return ""
+
+
 class SliceRun:
     def __init__(self, args):
         self.args = args
@@ -1522,8 +1577,30 @@ class SliceRun:
             step.checks.append(f"OES order {self.oes_order_id} status {order.get('status')}")
         except TimeoutError as exc:
             step.error = step.error or str(exc)
+        if self.args.include_step4:
+            step.expected.append(f"1-box world landed at {ONE_BOX_LANDING_SLOT} (D-121)")
+            error = self.check_landing_slot()
+            if error:
+                step.error = step.error or error
         step.elapsed_s = round(time.monotonic() - start, 3)
         step.passed = not step.error
+
+    def check_landing_slot(self) -> str:
+        """#150 m-2: read the landed slot of the 1-box world from MiniTOS (read-only)."""
+        command = self.compose + ["exec", "-T", "minitos", "python", "manage.py", "shell"]
+        try:
+            proc = subprocess.run(command, input=LANDING_PROBE, capture_output=True, text=True,
+                                  timeout=60, cwd=REPO_ROOT)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return f"landing slot not read: {type(exc).__name__}: {exc}"
+        if proc.returncode != 0:
+            return f"landing slot not read: probe exit {proc.returncode}: {(proc.stderr or '')[-300:]}"
+        rows = parse_landing_output(proc.stdout)
+        error = landing_slot_error(rows)
+        if not error:
+            self.results[-1].checks.append(
+                f"MiniTOS: the 1-box world landed at {rows[0].get('slot')} (D-121)")
+        return error
 
     def compare_with_previous(self) -> None:
         """D-016 rerun check: same events, same order, same CHEs as a prior run."""
