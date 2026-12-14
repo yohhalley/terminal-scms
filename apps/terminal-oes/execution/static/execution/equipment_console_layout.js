@@ -92,6 +92,10 @@
     // inflate the limit enough for a skip to glide across the yard.
     const GLIDE_ELAPSED_MAX_MS = 12000;
     const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
+    // D-124: an update that arrives more than this many poll intervals after the previous one
+    // (payload generated_at, else the clock between events) is stale or follows a missing
+    // update: every marker snaps to its new point instead of gliding across the gap.
+    const GLIDE_STALE_GAP_FACTOR = 2.5;
 
     /* ---------- small helpers ---------- */
 
@@ -1380,6 +1384,32 @@
         });
     }
 
+    // Raw gap (ms) between two successive updates: null when there is no previous update or no
+    // usable stamp pair and no clock pair. Not clamped, so a stale gap stays visible.
+    function rawGap(previousPayloadTime, payloadTime, previousEventNow, eventNow) {
+        if (payloadTime !== null && previousPayloadTime !== null) return payloadTime - previousPayloadTime;
+        if (previousEventNow !== null) return eventNow - previousEventNow;
+        return null;
+    }
+
+    // D-124: a gap longer than GLIDE_STALE_GAP_FACTOR times the nominal poll interval is stale.
+    function isStaleGap(raw, nominalMs) {
+        const nominal = num(nominalMs);
+        if (raw === null || !Number.isFinite(raw) || nominal === null || nominal <= 0) return false;
+        return raw > GLIDE_STALE_GAP_FACTOR * nominal;
+    }
+
+    // D-124: the glide lasts the measured poll interval, so a marker reaches its new point about
+    // when the next update lands instead of arriving early and waiting. A late poll (gap above the
+    // configured interval) stretches the glide to that gap. A gap that is missing, early, tiny,
+    // zero or negative keeps the configured interval, so an update that lands early (mid-glide)
+    // does not make the next glide rush. A long but not stale gap is capped at the stale limit.
+    function glideSpan(raw, nominalMs) {
+        const nominal = num(nominalMs) !== null && nominalMs > 0 ? nominalMs : 0;
+        if (raw === null || !Number.isFinite(raw) || raw < GLIDE_ELAPSED_MIN_MS || raw <= nominal) return nominal;
+        return Math.min(raw, GLIDE_STALE_GAP_FACTOR * nominal);
+    }
+
     /* ---------- wiring ---------- */
 
     function readJson(doc, id, fallback) {
@@ -1514,13 +1544,19 @@
         function elapsedForStep(timing) {
             const payloadT = parseStamp(timing && timing.generated_at);
             const eventNow = now();
-            let raw = null;
-            if (payloadT !== null && state.lastPayloadTime !== null) raw = payloadT - state.lastPayloadTime;
-            else if (state.lastEventNow !== null) raw = eventNow - state.lastEventNow;
+            const raw = rawGap(state.lastPayloadTime, payloadT, state.lastEventNow, eventNow);
             const elapsed = clampElapsed(raw, glideDuration());
             if (payloadT !== null) state.lastPayloadTime = payloadT;
             state.lastEventNow = eventNow;
-            return elapsed;
+            return { elapsed, raw };
+        }
+
+        // D-124: the setting OES_MAP_SMOOTH_MOVEMENT_ENABLED reaches the page as
+        // smooth_movement in the live config. Only an explicit false switches gliding off;
+        // a page without the key keeps gliding (the setting's default is on).
+        function smoothMovement() {
+            if (options.smoothMovement !== undefined) return options.smoothMovement !== false;
+            return config.smooth_movement !== false;
         }
 
         function update(items, timing) {
@@ -1530,9 +1566,11 @@
             const from = state.drawn || state.ches;
             state.ches = items;
             if (basemap) basemap.setGeo(hasGeo());
-            const duration = glideDuration();
-            const elapsed = elapsedForStep(timing);
-            const snap = state.snapNext || doc.hidden === true || reducedMotion() || !raf || duration <= 0;
+            const nominal = glideDuration();
+            const { elapsed, raw } = elapsedForStep(timing);
+            const duration = glideSpan(raw, nominal);
+            const snap = !smoothMovement() || state.snapNext || doc.hidden === true || reducedMotion()
+                || !raf || duration <= 0 || isStaleGap(raw, nominal);
             state.snapNext = false;
             if (snap) {
                 settle();
@@ -1600,6 +1638,9 @@
         GLIDE_TIME_SCALE_HEADROOM,
         GLIDE_ELAPSED_MIN_MS,
         GLIDE_ELAPSED_MAX_MS,
+        GLIDE_STALE_GAP_FACTOR,
+        glideSpan,
+        isStaleGap,
         PADDING_PX,
         STATE_STYLE,
         classifyChe,
