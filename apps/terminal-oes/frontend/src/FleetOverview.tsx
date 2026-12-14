@@ -68,7 +68,7 @@ function toolbar(doc: Document) {
 export function FleetOverview() {
   const { fleetUrl, selection, win, doc } = useEnv();
   const selectedId = useSelectedId();
-  const { data, lost: lostState } = useLivePoll(fleetUrl, isFleetPayload);
+  const { data, lost: lostState } = useLivePoll(fleetUrl, isFleetPayload, { heartbeatOnNotModified: true });
   const lost = lostState !== null;
   const equipment = data ? data.equipment : [];
   useEffect(() => {

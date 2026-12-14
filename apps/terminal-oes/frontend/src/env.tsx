@@ -38,8 +38,13 @@ interface Held<T> extends LiveState<T> {
 // url stops the old poll (its in-flight request is aborted and can no longer
 // report) and starts a fresh one with no data, so nothing of the previous
 // machine is ever shown under the new one.
-export function useLivePoll<T>(url: string | null, validate: (payload: unknown) => payload is T): LiveState<T> {
+export function useLivePoll<T>(
+  url: string | null,
+  validate: (payload: unknown) => payload is T,
+  options: { heartbeatOnNotModified?: boolean } = {},
+): LiveState<T> {
   const { win, doc, intervalMs } = useEnv();
+  const heartbeat = options.heartbeatOnNotModified === true;
   const [held, setHeld] = useState<Held<T>>({ url: null, data: null, lost: null });
 
   useEffect(() => {
@@ -54,7 +59,14 @@ export function useLivePoll<T>(url: string | null, validate: (payload: unknown) 
       validate,
       intervalMs,
       onPayload: (data) => setHeld({ url, data, lost: null }),
-      onNotModified: () => setHeld((prev) => (prev.url === url && prev.lost ? { ...prev, lost: null } : prev)),
+      onNotModified: () => {
+        setHeld((prev) => (prev.url === url && prev.lost ? { ...prev, lost: null } : prev));
+        // D-124 / PR #158: a 304 means the poll succeeded and nothing changed. The
+        // fleet poll tells the map, so an idle stretch does not look like missing
+        // polls (same event and target as equipment_console_live.js on
+        // d124-smooth-markers). The map does not redraw for it.
+        if (heartbeat) doc.dispatchEvent(new CustomEvent("oes:equipment-live-unchanged"));
+      },
       onFailure: (reason) => setHeld((prev) => (prev.url === url ? { ...prev, lost: reason } : prev)),
     });
     const onVisibility = () => poller.onVisibilityChange();
@@ -64,7 +76,7 @@ export function useLivePoll<T>(url: string | null, validate: (payload: unknown) 
       doc.removeEventListener("visibilitychange", onVisibility);
       poller.stop();
     };
-  }, [url, win, doc, intervalMs, validate]);
+  }, [url, win, doc, intervalMs, validate, heartbeat]);
 
   return held.url === url ? { data: held.data, lost: held.lost } : { data: null, lost: null };
 }
