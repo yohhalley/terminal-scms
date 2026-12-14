@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import models
 from django.core.validators import MaxValueValidator, MinValueValidator, RegexValidator
 from django.db.models import Q
@@ -3007,6 +3008,14 @@ class CarrierVisit(models.Model):
             return None
         return cls.etd_before_eta_message(eta, etd)
 
+    class Meta:
+        # D-113 addendum (option B): who may override the open-work guard on
+        # the move to Complete. Active superusers have it through has_perm;
+        # granting it to anyone else is Yael's call (not done in code or data).
+        permissions = [
+            ('override_work_complete_guard', 'Can override the open-work guard on Record work complete'),
+        ]
+
     # D-025 (Yael, 2 Nov 2026): in the MVP the visit status only moves forward,
     # one step at a time. A backward or skipped change is refused; setting the
     # current status again is a no-op. The initial status of a new visit is not
@@ -3136,13 +3145,27 @@ class CarrierVisit(models.Model):
             # D-113: every save that moves the visit into Complete (or past it)
             # checks the open-work guard: direct save(), API ViewSet, admin.
             from minitos_core.services import visit_completion
-            visit_completion.enforce_work_complete_guard(self, stored_status)
+            overridden_work = visit_completion.enforce_work_complete_guard(self, stored_status)
+        else:
+            overridden_work = None
         enters_operation = status_saved and self._enters_operation(self._stored_status())
         # POL-6 / D-097: do not overwrite a planner-set ETD. When the manual
         # value is cleared, fall back to the calculated hint.
         etd_fields = self._apply_etd_policy()
         if etd_fields and update_fields is not None:
             kwargs['update_fields'] = list(dict.fromkeys([*update_fields, *etd_fields]))
+        if overridden_work is not None:
+            # D-113 addendum: an admin override of the open-work guard. The
+            # status change and its audit row commit together; a failed save
+            # writes no audit row. Only the exact move to Complete is
+            # overridden, so this never coincides with entering InOperation.
+            from django.db import transaction
+
+            from minitos_core.services import visit_completion
+            with transaction.atomic():
+                super().save(*args, **kwargs)
+                visit_completion.record_work_complete_override(self, stored_status, overridden_work)
+            return
         if not enters_operation:
             super().save(*args, **kwargs)
             return
@@ -3154,6 +3177,45 @@ class CarrierVisit(models.Model):
         with transaction.atomic():
             super().save(*args, **kwargs)
             discharge_planning.plan_visit_discharge(self)
+
+
+
+class WorkCompleteOverride(models.Model):
+    """D-113 addendum (option B): audit row of one admin override of the
+    Record work complete guard.
+
+    Written in the same transaction as the visit's move to Complete. Model-only
+    audit for the demo: the status event (scms.visit.status_changed.v1) is not
+    changed. The open / failed / skipped counts are the visit's open work at
+    the time of the override; the orders themselves are left untouched.
+    """
+
+    SOURCE_ADMIN = 'admin'
+    SOURCE_CHOICES = [(SOURCE_ADMIN, 'Django admin')]
+
+    carrier_visit = models.ForeignKey(
+        CarrierVisit, on_delete=models.CASCADE, related_name='work_complete_overrides',
+    )
+    from_status = models.CharField(max_length=20)
+    to_status = models.CharField(max_length=20)
+    reason = models.TextField()
+    overridden_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='+',
+    )
+    # Kept if the user is deleted later.
+    overridden_by_username = models.CharField(max_length=150, blank=True)
+    overridden_at = models.DateTimeField(default=django_timezone.now)
+    open_count = models.PositiveIntegerField(default=0)
+    failed_count = models.PositiveIntegerField(default=0)
+    skipped_count = models.PositiveIntegerField(default=0)
+    source = models.CharField(max_length=20, choices=SOURCE_CHOICES, default=SOURCE_ADMIN)
+
+    class Meta:
+        ordering = ['-overridden_at', '-pk']
+
+    def __str__(self):
+        return f'{self.carrier_visit} {self.from_status} -> {self.to_status} by {self.overridden_by_username}'
 
 
 class CarrierVisitEquipmentRequirement(models.Model):

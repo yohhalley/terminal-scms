@@ -1,6 +1,6 @@
 from django import forms
 from django.contrib import admin, messages
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import router, transaction
 
 from .models import (
@@ -16,9 +16,10 @@ from .models import (
     ProcessHierarchy, ProcessVersion, RouteEdge, RouteEdgeRequirement, RouteNode, Site,
     SiteConfigurationSnapshot,
     SignalBinding, SignalDefinition, Spreader, StorageGrid, TransferInterface,
-    WorkQueue,
+    WorkCompleteOverride, WorkQueue,
 )
 from . import demo_display
+from .services import visit_completion
 from .services.vessel_slots import vessel_slot_for, vessel_slots_for
 
 admin.site.register(ISOType)
@@ -154,19 +155,90 @@ class OrderAdmin(VesselSlotColumnMixin, admin.ModelAdmin):
         return demo_display.format_container_number(visit.container_number_id if visit else None)
 
 
+OVERRIDE_FLAG_FIELD = 'override_open_work_guard'
+OVERRIDE_REASON_FIELD = 'override_reason'
+OVERRIDE_FIELDS = (OVERRIDE_FLAG_FIELD, OVERRIDE_REASON_FIELD)
+
+
+def override_requested(data):
+    """True if a POST carries the override flag (ticked) or a non-blank reason."""
+    flag = forms.CheckboxInput().value_from_datadict(data, None, OVERRIDE_FLAG_FIELD)
+    reason = (data.get(OVERRIDE_REASON_FIELD) or '').strip()
+    return bool(flag or reason)
+
+
 class CarrierVisitAdminForm(forms.ModelForm):
     """POL-6: make setting and clearing a manual ETD obvious in the admin.
 
     Entering or changing ETD marks it as planner-set. Clearing the ETD field,
     or unticking etd_is_manual, lets save() fall back to the calculated ETD.
+
+    D-113 addendum (option B): on the change form of an existing visit, a user
+    with the ``override_work_complete_guard`` permission also gets an
+    override checkbox and a reason. Both must be given together (form errors
+    otherwise); a valid pair arms the request's override scope, which lifts
+    only the open-work guard on the move to Complete.
     """
+
+    # Set per request by CarrierVisitAdmin.get_form(); the fields are removed
+    # for users without the permission and on the add form.
+    can_override_work_complete_guard = False
+
+    override_open_work_guard = forms.BooleanField(
+        required=False, label='Override open-work guard',
+        help_text=(
+            'Admin only (D-113). Lets this save move the visit to Work complete while '
+            'orders tied to it are not Done. The orders are left as they are. '
+            'Needs a reason.'
+        ),
+    )
+    override_reason = forms.CharField(
+        required=False, label='Override reason', widget=forms.Textarea(attrs={'rows': 3}),
+        help_text='Required with the override; stored in the work complete override audit.',
+    )
 
     class Meta:
         model = CarrierVisit
         fields = '__all__'
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not self.can_override_work_complete_guard:
+            for name in OVERRIDE_FIELDS:
+                self.fields.pop(name, None)
+
+    def _clean_override(self, cleaned):
+        if not self.can_override_work_complete_guard:
+            return
+        flag = cleaned.get(OVERRIDE_FLAG_FIELD)
+        reason = cleaned.get(OVERRIDE_REASON_FIELD) or ''
+        if flag:
+            error = visit_completion.override_reason_error(reason)
+            if error:
+                self.add_error(OVERRIDE_REASON_FIELD, error)
+                return
+        elif reason.strip():
+            self.add_error(
+                OVERRIDE_FLAG_FIELD,
+                'Tick "Override open-work guard" to use the reason, or clear the reason.',
+            )
+            return
+        else:
+            return
+        # Valid flag + reason: arm the request's override scope for this visit.
+        # model.clean() (run after this) and save() then lift only the
+        # open-work guard on the move to Complete.
+        scope = visit_completion.current_override_scope()
+        if scope is None or self.instance.pk is None:
+            raise PermissionDenied
+        try:
+            scope.arm(self.instance.pk, reason)
+        except PermissionError as exc:
+            raise PermissionDenied from exc
+
     def clean(self):
         cleaned = super().clean()
+        self._clean_override(cleaned)
         etd = cleaned.get('etd')
         if etd is None:
             cleaned['etd_is_manual'] = False
@@ -190,6 +262,38 @@ class CarrierVisitAdmin(admin.ModelAdmin):
     list_display = ('name', 'visit_type', 'status', 'vessel_name', 'ata_display', 'discharge_list_received')
     list_select_related = ('location',)
     readonly_fields = ('calculated_etd_display',)
+
+    def can_override_work_complete_guard(self, request, obj):
+        return obj is not None and visit_completion.can_override(request.user)
+
+    def get_fields(self, request, obj=None):
+        fields = list(super().get_fields(request, obj))
+        if not self.can_override_work_complete_guard(request, obj):
+            fields = [name for name in fields if name not in OVERRIDE_FIELDS]
+        return fields
+
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        form = super().get_form(request, obj, change=change, **kwargs)
+        form.can_override_work_complete_guard = self.can_override_work_complete_guard(request, obj)
+        return form
+
+    def changeform_view(self, request, object_id=None, form_url='', extra_context=None):
+        """D-113 addendum: a request-scoped override scope around the change form.
+
+        A POST carrying the override flag or reason from a user without the
+        ``override_work_complete_guard`` permission is refused with 403
+        before anything is loaded or saved. For everyone else the scope is
+        opened unarmed; the form arms it only with a valid flag + reason, and
+        it is reset when the request ends (also on an exception).
+        """
+        if request.method == 'POST' and override_requested(request.POST) and not (
+            object_id is not None and visit_completion.can_override(request.user)
+        ):
+            raise PermissionDenied
+        with visit_completion.work_complete_override_scope(
+            request.user, source=visit_completion.OVERRIDE_SOURCE_ADMIN,
+        ):
+            return super().changeform_view(request, object_id, form_url, extra_context)
 
     def get_object(self, request, object_id, from_field=None):
         """Load the visit with a row lock on POST (QA #147 m-2: admin + admin race).
@@ -232,6 +336,31 @@ class CarrierVisitAdmin(admin.ModelAdmin):
     @admin.display(description='Discharge list received', ordering='discharge_list_received_at')
     def discharge_list_received(self, obj):
         return demo_display.format_local_time(obj.discharge_list_received_at, obj.location, with_zone=True)
+
+
+@admin.register(WorkCompleteOverride)
+class WorkCompleteOverrideAdmin(admin.ModelAdmin):
+    """D-113 addendum: the override audit trail, read-only."""
+
+    list_display = (
+        'overridden_at', 'carrier_visit', 'from_status', 'to_status', 'overridden_by_username',
+        'open_count', 'failed_count', 'skipped_count', 'source',
+    )
+    list_select_related = ('carrier_visit',)
+    list_filter = ('source',)
+    search_fields = ('carrier_visit__name', 'overridden_by_username', 'reason')
+
+    def get_readonly_fields(self, request, obj=None):
+        return [field.name for field in self.model._meta.fields]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(ContainerUnit)
