@@ -626,7 +626,12 @@
                     detail: { items, generated_at: payload && payload.generated_at },
                 }));
             },
-            onNotModified: (at) => view.markFresh(at),
+            onNotModified: (at) => {
+                view.markFresh(at);
+                // D-124: a 304 means the poll succeeded and nothing changed. Tell the map, so an
+                // idle stretch does not look like missing polls. The map does not redraw for it.
+                doc.dispatchEvent(new win.CustomEvent("oes:equipment-live-unchanged", {}));
+            },
             onFailure: (reason) => view.markLost(reason),
         });
         doc.addEventListener("visibilitychange", () => poller.onVisibilityChange());

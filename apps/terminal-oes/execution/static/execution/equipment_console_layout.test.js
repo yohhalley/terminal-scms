@@ -1198,6 +1198,65 @@ test("D-124: clicking a marker while it glides selects it at its drawn spot", ()
     assert.notEqual(old.handle.state.selectedId, 2, "the spot it left does not select it");
 });
 
+/* ---------- D-124 follow-up: 304 polls are heartbeats ---------- */
+
+const unchanged = (page) => page.docListeners["oes:equipment-live-unchanged"]();
+
+test("D-124: an idle machine, then a run of 304 polls, then a move: it glides", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const start = TT();
+    push(page, withTT(() => start), { generated_at: "2026-12-14T10:00:00.000Z" });
+    page.tick(2000);
+    // Four 304 no-change polls, ~2 s apart: the server confirms nothing changed.
+    for (let i = 0; i < 4; i += 1) {
+        unchanged(page);
+        assert.equal(page.handle.state.tween, null, "a 304 starts no glide");
+        page.tick(2025);
+    }
+    const drawnBefore = page.handle.state.points.find((point) => point.id === 2);
+    unchanged(page);
+    assert.deepEqual(page.handle.state.points.find((point) => point.id === 2), drawnBefore, "a 304 does not redraw");
+    page.tick(2030);
+    // ~10 s after the last payload, TT01 starts moving: 6 m.
+    const target = eastOf(start, 6);
+    push(page, withTT(() => target), { generated_at: "2026-12-14T10:00:10.100Z" });
+    assert.ok(page.handle.state.tween, "glides on its first move after idling");
+    assert.equal(page.handle.state.tween.duration, 2030, "glide length from the last heartbeat, ~2 s");
+    assert.equal(drawnTT(page).longitude, start.longitude, "starts from where it was drawn");
+    page.tick(1000);
+    assert.ok(drawnTT(page).longitude > start.longitude && drawnTT(page).longitude < target.longitude, "mid-glide");
+});
+
+test("D-124: a failed or missing poll gap over 5 s, then a move: it snaps", () => {
+    const start = TT();
+    // No successful poll (no payload, no 304) for 6 s.
+    const failed = fakePage({ intervalMs: 2000 });
+    push(failed, withTT(() => start), { generated_at: "2026-12-14T10:00:00.000Z" });
+    failed.tick(6000);
+    push(failed, withTT(() => eastOf(start, 6)), { generated_at: "2026-12-14T10:00:06.000Z" });
+    assert.equal(failed.handle.state.tween, null, "snaps");
+    assert.equal(drawnTT(failed).longitude, eastOf(start, 6).longitude, "at the new point at once");
+
+    // Heartbeats, then polls fail for 6 s: still a real gap, so it snaps.
+    const later = fakePage({ intervalMs: 2000 });
+    push(later, withTT(() => start), { generated_at: "2026-12-14T10:00:00.000Z" });
+    later.tick(2000);
+    unchanged(later);
+    later.tick(6000);
+    push(later, withTT(() => eastOf(start, 6)), { generated_at: "2026-12-14T10:00:08.000Z" });
+    assert.equal(later.handle.state.tween, null, "6 s since the last heartbeat: snaps");
+    assert.equal(drawnTT(later).longitude, eastOf(start, 6).longitude);
+
+    // A heartbeat does not hide a real skip: a 150 m step 2 s after a 304 still jumps.
+    const skip = fakePage({ intervalMs: 2000 });
+    push(skip, withTT(() => start), { generated_at: "2026-12-14T10:00:00.000Z" });
+    skip.tick(2000);
+    unchanged(skip);
+    skip.tick(2000);
+    push(skip, withTT(() => eastOf(start, 150)), { generated_at: "2026-12-14T10:00:30.000Z" });
+    assert.equal(drawnTT(skip).longitude, eastOf(start, 150).longitude, "150 m in ~2 s jumps");
+});
+
 /* ---------- QA proposals (PR #129 review) ---------- */
 
 test("QA: the jump limit is exact to the millimetre, per kind, with the config interval", () => {

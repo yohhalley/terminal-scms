@@ -1447,6 +1447,7 @@
             snapNext: false,
             lastPayloadTime: null,
             lastEventNow: null,
+            heartbeatNow: null,
         };
         let basemap = null;
         const now = options.now || (() => (win.performance && win.performance.now ? win.performance.now() : Date.now()));
@@ -1544,7 +1545,14 @@
         function elapsedForStep(timing) {
             const payloadT = parseStamp(timing && timing.generated_at);
             const eventNow = now();
-            const raw = rawGap(state.lastPayloadTime, payloadT, state.lastEventNow, eventNow);
+            let raw = rawGap(state.lastPayloadTime, payloadT, state.lastEventNow, eventNow);
+            // D-124: successful 304 polls since the last payload are heartbeats. The gap is then
+            // measured on the local clock from the last heartbeat (or the last payload if it is
+            // later), not from the last payload's generated_at, so an idle stretch is not stale.
+            if (state.heartbeatNow !== null && state.lastEventNow !== null) {
+                raw = eventNow - Math.max(state.heartbeatNow, state.lastEventNow);
+            }
+            state.heartbeatNow = null;
             const elapsed = clampElapsed(raw, glideDuration());
             if (payloadT !== null) state.lastPayloadTime = payloadT;
             state.lastEventNow = eventNow;
@@ -1623,6 +1631,11 @@
         win.addEventListener("resize", render);
         // POL-3: each live poll hands over fresh positions, headings and actions.
         doc.addEventListener("oes:equipment-live", (event) => update(event.detail && event.detail.items, event.detail));
+        // D-124: a 304 no-change poll is a heartbeat for gap timing only; nothing is redrawn.
+        doc.addEventListener("oes:equipment-live-unchanged", () => {
+            if (doc.hidden === true) return;
+            state.heartbeatNow = now();
+        });
         render();
         // The saved choice of this tab (a click on a CHE reloads the page); Off on a new tab.
         if (basemap) basemap.restore();
