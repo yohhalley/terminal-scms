@@ -83,7 +83,7 @@ jobs:
       - run: python manage.py makemigrations --check --dry-run
       - run: python manage.py test
       - run: node --test execution/static/execution/equipment_console_live.test.js execution/static/execution/equipment_console_layout.test.js execution/static/execution/equipment_console_geo.test.js execution/static/execution/equipment_console_basemap.test.js
-      # D-119 React console spike (flag off by default): rebuild the committed
+      # D-119 React console (on by default since D-125): rebuild the committed
       # bundle, fail on drift, then run the component tests. Same job, so CI
       # stays at 8 checks.
       - name: React spike - install

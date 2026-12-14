@@ -83,19 +83,40 @@ class ConsoleTemplateFlagOnTests(SpikeBase):
         self.assertIn('data-role="equipment-rows"', html)
         self.assertIn('data-role="inspector-live"', html)
 
-    def test_legacy_inspector_caption_only_on_the_old_inspector(self):
-        caption = '<p class="legacy-inspector-caption">Legacy inspector, page-load selection (spike comparison)</p>'
+    def test_spike_comparison_caption_is_gone(self):
+        # D-125: the legacy list and inspector are hidden, so the caption goes too.
         for params in ({}, {"equipment": self.qc.pk}):
             with self.subTest(params=params):
                 html = self.page(params)
-                self.assertEqual(html.count(caption), 1)
-                # After the old inspector's heading, before its body; not inside the React island.
-                heading = html.index('<div class="section-heading"><h2>Equipment state</h2>', html.index('id="oes-react-detail"'))
-                self.assertGreater(html.index(caption), heading)
+                self.assertNotIn("legacy-inspector-caption", html)
+                self.assertNotIn("spike comparison", html)
+
+    def test_legacy_fleet_list_and_inspector_are_hidden(self):
+        # D-125: with React on, the old CHE fleet list and the old inspector
+        # (with the manual-override form) stay in the page but are hidden.
+        for params in ({}, {"equipment": self.qc.pk}):
+            with self.subTest(params=params):
+                html = self.page(params)
+                self.assertIn('<div class="legacy-console-hidden" data-role="legacy-fleet" hidden>', html)
+                self.assertIn('<div class="legacy-console-hidden" data-role="legacy-inspector" hidden>', html)
+                self.assertIn(".legacy-console-hidden { display: none; }", html)
+                fleet = html.index('data-role="legacy-fleet"')
+                self.assertLess(fleet, html.index('data-role="equipment-rows"'))
+                self.assertLess(html.index('data-role="equipment-rows"'), html.index('<section class="map-pane">'))
+                inspector = html.index('data-role="legacy-inspector"')
+                self.assertGreater(inspector, html.index('id="oes-react-detail"'))
                 if params:
-                    self.assertLess(html.index(caption), html.index('data-role="inspector-live"'))
-                island_end = html.index("</div>", html.index('id="oes-react-detail"'))
-                self.assertGreater(html.index(caption), island_end)
+                    self.assertLess(inspector, html.index('data-role="inspector-live"'))
+                    self.assertLess(html.index('class="override-form"'), html.index("</aside>", inspector))
+
+    def test_legacy_poll_is_stopped_once_react_runs_and_legacy_returns_if_it_does_not(self):
+        html = self.page()
+        self.assertIn("<script>window.OesLegacyLivePoller = EquipmentConsoleLive.init(window, document);</script>", html)
+        bundle = equipment_live_tags.REACT_SPIKE_SCRIPT_PATH.read_text(encoding="utf-8")
+        tail = html[html.index(bundle) + len(bundle):]
+        self.assertIn("if (window.OesReactConsoleSpike) {", tail)
+        self.assertIn("window.OesLegacyLivePoller.stop();", tail)
+        self.assertIn('document.querySelectorAll(".legacy-console-hidden")', tail)
 
     def test_map_gets_the_navigate_option_and_the_bundle_is_inlined_once(self):
         html = self.page()

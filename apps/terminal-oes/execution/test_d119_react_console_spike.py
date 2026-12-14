@@ -5,6 +5,7 @@ panel. It is 404 unless ``OES_REACT_CONSOLE_SPIKE_ENABLED`` is on. With the flag
 off the console page is the one it was before the spike.
 """
 
+import re
 import uuid
 
 from django.contrib.auth import get_user_model
@@ -94,11 +95,14 @@ class SpikeFlagOffTests(SpikeBase):
         from django.conf import settings
         self.assertIs(settings.OES_REACT_CONSOLE_SPIKE_ENABLED, False)
 
-    def test_default_settings_have_the_flag_off(self):
-        # No override: the value the test settings give is the shipped default
-        # (the CI environment does not set the variable).
+    def test_default_settings_have_the_flag_on(self):
+        # D-125: React is the default for the demo. No override: the value the
+        # test settings give is the shipped default (unless the environment sets it).
+        import os
         from django.conf import settings
-        self.assertFalse(settings.OES_REACT_CONSOLE_SPIKE_ENABLED)
+        if "OES_REACT_CONSOLE_SPIKE_ENABLED" in os.environ:
+            self.skipTest("OES_REACT_CONSOLE_SPIKE_ENABLED is set in the environment")
+        self.assertTrue(settings.OES_REACT_CONSOLE_SPIKE_ENABLED)
 
     @FLAG_OFF
     def test_detail_endpoint_is_404_for_a_known_id(self):
@@ -361,3 +365,43 @@ class SpikeFlagOnPageTests(SpikeBase):
         source = equipment_live_tags._script_source(equipment_live_tags.REACT_SPIKE_SCRIPT_PATH)
         self.assertNotIn("</script", source.lower())
         self.assertNotIn("<!--", source)
+
+
+@FLAG_ON
+class SpikePerCheNarrowingTests(SpikeBase):
+    """TL review n-3: the per-CHE narrowing of the ranking windows is pinned.
+
+    Mutant M3 (the two ROW_NUMBER windows no longer narrowed to the CHE) kept
+    the same results and the same query count, so no test noticed. The detail
+    endpoint's SQL must rank only this CHE's assignments, and live.json's must
+    still rank the whole fleet.
+    """
+
+    WINDOW = re.compile(r'ROW_NUMBER\(\) OVER \(.*?\) AS "[^"]+" FROM "[^"]+" U0(.*?)\) "qualify"', re.S)
+
+    def window_sources(self, url):
+        self.client.get(url)
+        with CaptureQueriesContext(connection) as ctx:
+            self.assertEqual(self.client.get(url).status_code, 200)
+        sources = []
+        for query in ctx.captured_queries:
+            sources.extend(match.strip() for match in self.WINDOW.findall(query["sql"]))
+        return sources
+
+    def test_detail_ranking_windows_are_narrowed_to_the_che(self):
+        dispatch_next_operation(self.order.pk)
+        for index in range(3):
+            self.add_assigned_truck(100 + index, f"TT{20 + index}", 200 + index)
+        sources = self.window_sources(detail_url(self.qc.pk))
+        self.assertEqual(len(sources), 2, sources)
+        for source in sources:
+            match = re.search(r'WHERE \(?U0\."equipment_id" = (\d+)', source)
+            self.assertIsNotNone(match, source)
+            self.assertEqual(int(match.group(1)), self.qc.pk, source)
+
+    def test_live_json_ranking_windows_still_cover_the_fleet(self):
+        dispatch_next_operation(self.order.pk)
+        sources = self.window_sources(LIVE_URL)
+        self.assertEqual(len(sources), 2, sources)
+        for source in sources:
+            self.assertNotIn("equipment_id\" =", source)

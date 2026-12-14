@@ -2,7 +2,7 @@
 // The words on a row are the backend's (name, type, site, current_action tag and
 // summary, the No-result badge); the dot and the energy/fuel figure follow the
 // vanilla console's rules (format.ts).
-import type { MouseEvent } from "react";
+import { useEffect, type MouseEvent } from "react";
 import { useEnv, useLivePoll, useSelectedId } from "./env";
 import { actionSummary, energyText, noResultView, statusDot } from "./format";
 import type { FleetPayload, LiveEquipment } from "./types";
@@ -41,11 +41,59 @@ function FleetRow({ item, selected, onSelect }: { item: LiveEquipment; selected:
   );
 }
 
+interface VanillaLive {
+  mapItems?: (equipment: LiveEquipment[]) => unknown[];
+  formatStamp?: (value: Date, zone: string) => string;
+}
+
+// D-125: with React on, the old fleet poll is stopped by the template, so this
+// poll feeds the drawn map with the same `oes:equipment-live` event the old
+// poller sent (items shaped by the vanilla mapItems, plus generated_at), and
+// keeps the toolbar "Updated" stamp and "Connection lost" alert current.
+export function publishFleetToPage(win: Window, doc: Document, payload: FleetPayload): void {
+  const live = (win as unknown as { EquipmentConsoleLive?: VanillaLive }).EquipmentConsoleLive;
+  const items = live && typeof live.mapItems === "function" ? live.mapItems(payload.equipment) : payload.equipment;
+  doc.dispatchEvent(new CustomEvent("oes:equipment-live", {
+    detail: { items, generated_at: payload.generated_at },
+  }));
+}
+
+function toolbar(doc: Document) {
+  return {
+    stamp: doc.querySelector<HTMLElement>('[data-role="live-stamp"]'),
+    lost: doc.querySelector<HTMLElement>('.console-toolbar [data-role="connection-lost"]'),
+  };
+}
+
 export function FleetOverview() {
-  const { fleetUrl, selection } = useEnv();
+  const { fleetUrl, selection, win, doc } = useEnv();
   const selectedId = useSelectedId();
-  const { data, lost } = useLivePoll(fleetUrl, isFleetPayload);
+  const { data, lost: lostState } = useLivePoll(fleetUrl, isFleetPayload);
+  const lost = lostState !== null;
   const equipment = data ? data.equipment : [];
+  useEffect(() => {
+    if (!data) return;
+    publishFleetToPage(win, doc, data);
+    const { stamp, lost } = toolbar(doc);
+    const config = doc.getElementById("equipment-live-config");
+    let zone = "UTC";
+    try {
+      zone = (config && config.textContent && (JSON.parse(config.textContent) as { stamp_zone?: string }).stamp_zone) || "UTC";
+    } catch {
+      zone = "UTC";
+    }
+    const live = (win as unknown as { EquipmentConsoleLive?: VanillaLive }).EquipmentConsoleLive;
+    if (stamp && live && typeof live.formatStamp === "function") stamp.textContent = live.formatStamp(new Date(), zone);
+    if (lost && !lostState) lost.hidden = true;
+  }, [data, win, doc, lostState]);
+  useEffect(() => {
+    if (!lostState) return;
+    const { lost } = toolbar(doc);
+    if (!lost) return;
+    lost.hidden = false;
+    lost.setAttribute("data-reason", lostState);
+    lost.textContent = "Connection lost";
+  }, [lostState, doc]);
   return (
     <div data-role="react-fleet">
       <div className="section-heading">

@@ -218,6 +218,8 @@ describe("F2 / F5 selection without reload, URL kept in sync", () => {
     // Spread the machines out so each has its own spot on the canvas.
     data.textContent = JSON.stringify(server.fleet.map((item, index) => ({ ...item, longitude: -102.15 + index * 0.002, rotation: 0 })));
     document.body.appendChild(data);
+    // D-125: the React fleet poll now feeds the map, so the live payload spreads the machines too.
+    server.fleet = server.fleet.map((item, index) => ({ ...item, longitude: -102.15 + index * 0.002 }));
     const layout = loadLayout();
     const map = layout.createMap(window, document, { navigate: templateNavigate(), requestAnimationFrame: null });
     expect(window.EquipmentConsoleLayout!.current).toBe(map);

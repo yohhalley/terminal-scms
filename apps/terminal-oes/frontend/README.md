@@ -1,7 +1,7 @@
 # OES React console spike (D-119)
 
 React "islands" for the OES equipment console, behind
-`OES_REACT_CONSOLE_SPIKE_ENABLED` (default **off**). Spec:
+`OES_REACT_CONSOLE_SPIKE_ENABLED` (default **on** since D-125; set `false` as the kill switch). Spec:
 `Dev Team Notes/Design/D-119 React live equipment console spike (OES).md`.
 
 - **Fleet overview** (`#oes-react-fleet`): one row per CHE from
