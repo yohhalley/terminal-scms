@@ -179,8 +179,45 @@ class AdminSaveRaceTests(AdminFormDataMixin, OrderFixtureMixin, TransactionTestC
         def post():
             client = Client()
             client.force_login(self.admin_user)
-            return client.post(self.change_url(), data).status_code
+            return self.followed(client, client.post(self.change_url(), data))
         return post
+
+    def followed(self, client, response):
+        """(status, redirect target, whether that page says the visit doesn't exist).
+
+        QA #155 m-1: with ``select_for_update(skip_locked=True)`` the second
+        POST finds no row and Django redirects (302) to the admin index with
+        "... doesn't exist. Perhaps it was deleted?", which a status-code check
+        alone cannot tell from a successful save.
+        """
+        if response.status_code != 302:
+            return (response.status_code, None, None)
+        text = client.get(response.url).content.decode()
+        missing = any(phrase in text for phrase in ('doesn’t exist', "doesn't exist", 'does not exist'))
+        return (302, response.url, missing)
+
+    def saved(self):
+        """What a successful admin save returns from ``followed()``."""
+        return (302, reverse('admin:minitos_core_carriervisit_changelist'), False)
+
+    def lock_waiters(self):
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                "AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()"
+            )
+            return cursor.fetchone()[0]
+
+    def wait_until_blocked_on_a_lock(self, thread, timeout=20):
+        """True once another backend waits on a lock; False if ``thread`` ends first."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.lock_waiters():
+                return True
+            if not thread.is_alive():
+                return False
+            time.sleep(0.02)
+        return False
 
     def test_two_concurrent_admin_saves_write_one_complete_event(self):
         if connection.vendor != 'postgresql':
@@ -193,7 +230,8 @@ class AdminSaveRaceTests(AdminFormDataMixin, OrderFixtureMixin, TransactionTestC
             ('second', self.admin_post(data)),
         ])
 
-        self.assertEqual(sorted(results.values()), [302, 302], results)
+        # m-1: both POSTs saved; neither landed on "doesn't exist" (skip_locked).
+        self.assertEqual(list(results.values()), [self.saved(), self.saved()], results)
         visit = CarrierVisit.objects.get(pk=self.visit.pk)
         self.assertEqual(visit.status, CarrierVisit.COMPLETE)
         self.assertEqual(visit.status_revision, revision_before + 1)
@@ -213,11 +251,89 @@ class AdminSaveRaceTests(AdminFormDataMixin, OrderFixtureMixin, TransactionTestC
 
         results = self.run_concurrently([('admin', self.admin_post(data)), ('panel', panel)])
 
-        self.assertIn(results['admin'], (302,), results)
+        self.assertEqual(results['admin'], self.saved(), results)
         visit = CarrierVisit.objects.get(pk=self.visit.pk)
         self.assertEqual(visit.status, CarrierVisit.COMPLETE)
         self.assertEqual(visit.status_revision, revision_before + 1, results)
         self.assertEqual(self.complete_events(), events_before + 1, results)
+
+
+    def test_admin_post_waits_while_another_connection_holds_the_row_lock(self):
+        """QA #155 m-1, timing-independent: the POST blocks on the lock, then saves.
+
+        Another connection holds the visit row lock. The admin POST must show up
+        as a backend waiting on a lock and must not have returned; with
+        ``skip_locked=True`` (or no lock) it would return at once.
+        """
+        if connection.vendor != 'postgresql':
+            self.skipTest('needs PostgreSQL row locks')
+        data = self.form_data(status='Complete')
+        locked, release = threading.Event(), threading.Event()
+        result, errors = {}, {}
+
+        def holder():
+            connections.close_all()
+            try:
+                with transaction.atomic():
+                    CarrierVisit.objects.select_for_update().get(pk=self.visit.pk)
+                    locked.set()
+                    release.wait(60)
+            except Exception as exc:  # noqa: BLE001 - reported below
+                errors['holder'] = exc
+            finally:
+                connections.close_all()
+
+        def poster():
+            connections.close_all()
+            try:
+                result['post'] = self.admin_post(data)()
+            except Exception as exc:  # noqa: BLE001 - reported below
+                errors['post'] = exc
+            finally:
+                connections.close_all()
+
+        holder_thread = threading.Thread(target=holder)
+        holder_thread.start()
+        try:
+            self.assertTrue(locked.wait(10), 'the holder did not get the row lock')
+            post_thread = threading.Thread(target=poster)
+            post_thread.start()
+            blocked = self.wait_until_blocked_on_a_lock(post_thread)
+            self.assertTrue(blocked, f'the admin POST did not wait for the row lock: {result} {errors}')
+            self.assertTrue(post_thread.is_alive(), result)
+            self.assertNotIn('post', result)
+            self.assertEqual(
+                CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.IN_OPERATION,
+            )
+        finally:
+            release.set()
+            holder_thread.join(30)
+        post_thread.join(60)
+        self.assertFalse(post_thread.is_alive(), 'the admin POST hung after the lock was released')
+        self.assertEqual(errors, {}, errors)
+        self.assertEqual(result['post'], self.saved())
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.COMPLETE)
+
+    def test_two_concurrent_admin_overrides_write_one_complete_event_and_one_audit_row(self):
+        if connection.vendor != 'postgresql':
+            self.skipTest('needs PostgreSQL row locks to interleave two transactions')
+        from minitos_core.models import WorkCompleteOverride
+        Order.objects.filter(container_number__ib_carrier=self.visit).update(status=Order.PLANNED)
+        self.assertGreater(visit_completion.open_work(self.visit).total, 0)
+        data = self.form_data(
+            status='Complete', override_open_work_guard='on', override_reason='Demo fallback',
+        )
+        events_before = self.complete_events()
+
+        results = self.run_concurrently([
+            ('first', self.admin_post(data)),
+            ('second', self.admin_post(data)),
+        ])
+
+        self.assertEqual(list(results.values()), [self.saved(), self.saved()], results)
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.COMPLETE)
+        self.assertEqual(self.complete_events(), events_before + 1)
+        self.assertEqual(WorkCompleteOverride.objects.filter(carrier_visit=self.visit).count(), 1)
 
 
 class AdminGetObjectOutsideTransactionTests(AdminFormDataMixin, OrderFixtureMixin, TransactionTestCase):
