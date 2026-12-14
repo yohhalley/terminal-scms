@@ -66,7 +66,7 @@
             <div class="visit-header"><span>Visit</span><span>Status</span><span>Estimated</span><span>Actual</span><span>Cargo</span><span>Move to</span></div>
             {% include "_vessel_visit_rows.html" %}
         </section>
-        <p class="order-note">Status order (D-025): {{ status_order|join:" → " }}. Only the statuses allowed next are offered; backward changes are refused.</p>
+        <p class="order-note">Status order: {{ status_order|join:" → " }}. Only the statuses allowed next are offered; backward changes are refused.</p>
     </main>
     {% load static %}<script src="{% static 'live_refresh.js' %}?v=pol4-2" defer></script>
 </body>

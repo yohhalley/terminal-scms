@@ -318,9 +318,9 @@ its old slot codes. The OES event fixture is regenerated in the same change.
 
   ```json
   {"slot_fill": "compact",
-   "slot_fill_order": [{"bay_label": "7", "rows": [1, 2, 3, 4]},
-                       {"bay_label": "5", "rows": [1, 2, 3, 4]},
-                       {"bay_label": "9", "rows": [1, 2]}]}
+   "slot_fill_order": [{"bay_label": "5", "rows": [1, 2, 3, 4]},
+                       {"bay_label": "7", "rows": [1, 2, 3, 4]},
+                       {"bay_label": "9", "rows": [1, 2, 3, 4]}]}
   ```
 
   `yard_planning.slot_fill_key` ranks a slot by its place in `slot_fill_order`
@@ -344,12 +344,13 @@ its old slot codes. The OES event fixture is regenerated in the same change.
   because it sends the existing metadata back. The dropped switch stays off
   until the next scenario reset (`make scenario-reset`), which writes the seed's
   metadata again (a database that is not reset keeps whatever metadata it has).
-* **The demo seed's value is provisional.** `import_v1.SLOT_FILL_METADATA` sets
-  bay 7 (rows 1-4), then bay 5 (rows 1-4), then bay 9 (rows 1-2). It is only
+* **The demo seed's value is set by D-121.** `import_v1.SLOT_FILL_METADATA` sets
+  bay 5 (rows 1-4), then bay 7 (rows 1-4), then bay 9 (rows 1-4). It is only
   seed data: it is not derived from, and the planner does not assume, any
-  position of the truck lane (`BLOCK01-TL.01`) along the block. The order is open
-  until the yard world-model document is written; change the metadata (here, or
-  on the block asset), not the planner.
+  position of the truck lane (`BLOCK01-TL.01`) along the block. To change the
+  order, change the metadata (here, or on the block asset), not the planner.
+  The seed writes this metadata at scenario reset, so a database that is not
+  reset keeps the metadata it already has (see the reset note above).
 
 ## Migrating a database in place (no reset)
 

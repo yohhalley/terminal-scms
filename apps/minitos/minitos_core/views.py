@@ -270,7 +270,7 @@ def _next_status_actions(visit, work):
             else:
                 action['confirm_message'] = (
                     f'Record work complete for {visit.name}? '
-                    f'Open discharge orders: {work.open}.'
+                    f'Open work instructions: {work.open}.'
                 )
         actions.append(action)
     return actions

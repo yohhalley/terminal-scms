@@ -164,9 +164,9 @@ class ResultChecks(unittest.TestCase):
         # boxes 1 and 2 finish the other way round
         probe["orders"][0]["completed_at"], probe["orders"][1]["completed_at"] = (
             probe["orders"][1]["completed_at"], probe["orders"][0]["completed_at"])
-        # each box still lands in its planned slot (B2 holds); the discharge order breaks
-        # (A1), and so does the fill order seen in discharge order (B1)
-        self.assertEqual(failed_ids(C.result_checks(probe, collect())), ["A1", "B1"])
+        # each box still lands in its planned slot (B2 holds); the yard completion order
+        # breaks (A1). B1 lists the yard slots in crane lift order, so it still holds.
+        self.assertEqual(failed_ids(C.result_checks(probe, collect())), ["A1"])
 
     def test_oes_dispatch_order_mismatch_is_a_warning_not_a_failure(self):
         data = collect()
@@ -210,7 +210,7 @@ class ResultChecks(unittest.TestCase):
         probe = post_probe()
         probe["orders"][9]["status"] = "in_progress"
         probe["orders"][9]["completed_at"] = None
-        self.assertEqual(failed_ids(C.result_checks(probe, collect())), ["A1", "B1", "C3"])
+        self.assertEqual(failed_ids(C.result_checks(probe, collect())), ["A1", "C3"])
 
     def test_harness_fail_or_nonzero_exit_fails_l1(self):
         self.assertFalse(C.live_checks(0, live_report("FAIL"))[0].ok)
@@ -312,6 +312,33 @@ class DriverDryRun(unittest.TestCase):
         self.assertIn("PROFILE=fast|realistic is required", proc.stderr)
 
 
+class ExpectedValuesPinned(unittest.TestCase):
+    """#150 m-1: expected.py is the yard fill order of D-121, written out here as literals.
+
+    Every synthetic probe in this file is built from E.EXPECTED_YARD_SLOTS, so without
+    this pin a reverted (7 -> 5 -> 9) or otherwise wrong expected.py would still pass.
+    If D-121 changes, change the literal here in the same PR."""
+
+    D121_YARD_SLOTS = (
+        "5.1", "5.2", "5.3", "5.4",
+        "7.1", "7.2", "7.3", "7.4",
+        "9.1", "9.2",
+    )
+
+    def test_expected_yard_slots_are_the_d121_order(self):
+        self.assertEqual(tuple(E.EXPECTED_YARD_SLOTS), self.D121_YARD_SLOTS)
+
+    def test_expected_tier_is_ground_tier(self):
+        self.assertEqual(E.EXPECTED_TIER, 1)
+
+    def test_check_names_show_the_d121_order(self):
+        rows = C.plan_checks(plan_probe()) + C.result_checks(post_probe(), collect())
+        names = {c.id: c.name for c in rows}
+        text = ", ".join(self.D121_YARD_SLOTS)
+        self.assertIn(text, names["P4"])
+        self.assertIn(text, names["B1"])
+
+
 class ExpectedDataDrivesNames(unittest.TestCase):
     """S-1: check names and the unit-test metadata come from expected.py."""
 
@@ -404,6 +431,8 @@ class DischargeByCraneLift(unittest.TestCase):
         self.assertNotIn("discharge order in the MiniTOS DB (orders by completed_at)", _row(rows, "A1").name)
         self.assertFalse(_row(rows, "A3").warn_only)
         self.assertFalse(_row(rows, "A1").warn_only)
+        # #149 n-4: B1 is a hard check too
+        self.assertFalse(_row(rows, "B1").warn_only)
 
     def test_a1_failure_says_why_it_is_hard_and_when_to_relax_it(self):
         probe = post_probe()
@@ -429,11 +458,12 @@ class DischargeByCraneLift(unittest.TestCase):
         self.assertEqual((code, report["verdict"]), (1, "FAIL"), md)
         self.assertIn("hard only because the 10-box seed", md)
 
-    def test_crane_lift_order_wrong_fails_a3_only(self):
+    def test_crane_lift_order_wrong_fails_a3_and_b1(self):
         probe = post_probe()
         _swap_cv_discharge(probe, 0, 1)
         rows = C.result_checks(probe, collect())
-        self.assertEqual(failed_ids(rows), ["A3"])
+        # B1 lists the yard slots in crane lift order too
+        self.assertEqual(failed_ids(rows), ["A3", "B1"])
         self.assertEqual(C.verdict(rows), "FAIL")
 
     def test_yard_drop_order_wrong_but_crane_lift_right_fails_a1_not_a3(self):
@@ -447,7 +477,7 @@ class DischargeByCraneLift(unittest.TestCase):
     def test_missing_discharged_at_fails_a3(self):
         probe = post_probe()
         probe["containers"][probe["orders"][4]["container_visit_id"] - 1]["discharged_at"] = None
-        self.assertEqual(failed_ids(C.result_checks(probe, collect())), ["A3"])
+        self.assertEqual(failed_ids(C.result_checks(probe, collect())), ["A3", "B1"])
         for cv in probe["containers"]:  # an older probe output without the field
             cv.pop("discharged_at", None)
         self.assertIn("A3", failed_ids(C.result_checks(probe, collect())))
@@ -458,7 +488,7 @@ class DischargeByCraneLift(unittest.TestCase):
 
         code, report, md = DriverDryRun.run_driver(self, lift)
         self.assertEqual((code, report["verdict"]), (1, "FAIL"), md)
-        self.assertEqual([c["id"] for c in report["checks"] if not c["ok"]], ["A3"])
+        self.assertEqual([c["id"] for c in report["checks"] if not c["ok"]], ["A3", "B1"])
         self.assertIn("| R | A3 ", md)
 
 
@@ -476,6 +506,57 @@ class ProbeEmitsDischargedAt(unittest.TestCase):
                     if isinstance(key, ast.Constant) and key.value == "discharged_at":
                         found.append(ast.unparse(value))
         self.assertEqual(found, ["_iso(cv.discharged_at)"])
+
+
+class B1InCraneLiftOrder(unittest.TestCase):
+    """B1 lists the yard slots in crane lift order (ContainerVisit.discharged_at), not in
+    yard completion order (Order.completed_at). SME post-merge #142 #7, #144 #9."""
+
+    def test_b1_name_says_crane_lift_order(self):
+        b1 = _row(C.result_checks(post_probe(), collect()), "B1")
+        self.assertIn("crane lift order (ContainerVisit.discharged_at)", b1.name)
+        self.assertIn("landed in crane lift order", b1.detail)
+        self.assertNotIn("completion order", b1.detail)
+
+    def test_yard_drops_out_of_order_keep_b1(self):
+        probe = post_probe()
+        o = probe["orders"]
+        o[0]["completed_at"], o[1]["completed_at"] = o[1]["completed_at"], o[0]["completed_at"]
+        rows = C.result_checks(probe, collect())
+        self.assertTrue(_row(rows, "B1").ok)
+        self.assertEqual(failed_ids(rows), ["A1"])
+
+    def test_crane_lifts_out_of_order_fail_b1(self):
+        probe = post_probe()
+        _swap_cv_discharge(probe, 3, 4)
+        self.assertIn("B1", failed_ids(C.result_checks(probe, collect())))
+
+    def test_slots_swapped_in_crane_lift_order_fail_b1(self):
+        probe = post_probe()
+        a = probe["containers"][probe["orders"][2]["container_visit_id"] - 1]
+        b = probe["containers"][probe["orders"][5]["container_visit_id"] - 1]
+        a["position"], b["position"] = b["position"], a["position"]
+        self.assertEqual(failed_ids(C.result_checks(probe, collect())), ["B1", "B2"])
+
+    def test_box_without_discharged_at_fails_b1(self):
+        probe = post_probe()
+        probe["containers"][probe["orders"][9]["container_visit_id"] - 1]["discharged_at"] = None
+        self.assertIn("B1", failed_ids(C.result_checks(probe, collect())))
+
+    def test_box_on_another_tier_fails_b1(self):
+        probe = post_probe()
+        probe["containers"][probe["orders"][9]["container_visit_id"] - 1]["position"]["tier"] = 2
+        probe["orders"][9]["to"]["tier"] = 2  # planned there too, so B2 holds
+        self.assertEqual(failed_ids(C.result_checks(probe, collect())), ["B1"])
+
+    def test_driver_passes_b1_when_only_yard_drops_are_out_of_order(self):
+        def drop(d):
+            o = d["post"]["orders"]
+            o[0]["completed_at"], o[1]["completed_at"] = o[1]["completed_at"], o[0]["completed_at"]
+
+        code, report, md = DriverDryRun.run_driver(self, drop)
+        failed = [c["id"] for c in report["checks"] if not c["ok"] and not c["warn_only"]]
+        self.assertEqual(failed, ["A1"], md)
 
 
 class VesselSlotsTextLengths(unittest.TestCase):

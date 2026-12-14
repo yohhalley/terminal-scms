@@ -36,6 +36,8 @@ Each order is counted once, so ``open + failed + skipped`` is the number the
 operator sees.
 """
 
+import contextvars
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from django.core.exceptions import ValidationError
@@ -44,6 +46,17 @@ from django.db import models
 from minitos_core.models import CarrierVisit, ExecutionSkip, Order, OperationalPosition
 
 OPEN_WORK_INSTRUCTIONS = 'open_work_instructions'
+
+# D-113 addendum (Yael, option B, 13 Dec): an admin may override the guard on
+# the move to Complete, with a mandatory reason. The reason must be non-blank
+# after trimming; this is the minimum length after trimming. 0 until Yael
+# decides a minimum (any non-blank reason passes).
+WORK_COMPLETE_OVERRIDE_REASON_MIN_LENGTH = 0
+# The dedicated permission (CarrierVisit.Meta.permissions). Active superusers
+# have it through Django's has_perm; nobody else is granted it in code or data.
+OVERRIDE_PERMISSION_CODENAME = 'override_work_complete_guard'
+OVERRIDE_PERMISSION = f'minitos_core.{OVERRIDE_PERMISSION_CODENAME}'
+OVERRIDE_SOURCE_ADMIN = 'admin'
 
 
 @dataclass(frozen=True)
@@ -194,18 +207,133 @@ class OpenWorkInstructionsError(ValidationError):
         super().__init__({'status': ValidationError(message, code=OPEN_WORK_INSTRUCTIONS)})
 
 
+def override_reason_error(reason):
+    """The error message for an override reason, or None if it is acceptable.
+
+    The reason is trimmed first; it must be non-blank and at least
+    ``WORK_COMPLETE_OVERRIDE_REASON_MIN_LENGTH`` characters long.
+    """
+    reason = (reason or '').strip()
+    if not reason:
+        return 'Give a reason to override the open-work guard.'
+    if len(reason) < WORK_COMPLETE_OVERRIDE_REASON_MIN_LENGTH:
+        return (
+            f'The override reason must be at least '
+            f'{WORK_COMPLETE_OVERRIDE_REASON_MIN_LENGTH} characters long.'
+        )
+    return None
+
+
+def can_override(user):
+    """True if ``user`` may override the open-work guard (dedicated permission;
+    active superusers have every permission)."""
+    return bool(user is not None and user.is_active and user.has_perm(OVERRIDE_PERMISSION))
+
+
+# Request-scoped override (like status_events.status_event_source): set by the
+# Django admin around one change-form request, armed by the form once the flag
+# and reason are valid, and reset in ``finally``. Nothing is stored on the
+# visit, so other saves, other visits and later requests never inherit it.
+_override = contextvars.ContextVar('work_complete_override', default=None)
+
+
+class WorkCompleteOverrideScope:
+    """The override of one request. Only armed for one visit, by a permitted user."""
+
+    def __init__(self, user, source):
+        self.user = user
+        self.source = source
+        self.visit_pk = None
+        self.reason = None
+        self.recorded = False
+
+    def arm(self, visit_pk, reason):
+        if not can_override(self.user):
+            raise PermissionError('This user may not override the open-work guard.')
+        error = override_reason_error(reason)
+        if error:
+            raise ValueError(error)
+        self.visit_pk = visit_pk
+        self.reason = reason.strip()
+
+    @property
+    def armed(self):
+        return self.visit_pk is not None and not self.recorded
+
+    def applies_to(self, visit, stored_status):
+        """Only the exact move into Complete of the armed visit, never past it."""
+        return (
+            self.armed
+            and visit.pk == self.visit_pk
+            and visit.status == CarrierVisit.COMPLETE
+            and passes_through_work_complete(stored_status, visit.status)
+            and can_override(self.user)
+        )
+
+
+@contextmanager
+def work_complete_override_scope(user, source=OVERRIDE_SOURCE_ADMIN):
+    """Open an (unarmed) override scope for the saves inside the block."""
+    scope = WorkCompleteOverrideScope(user, source)
+    token = _override.set(scope)
+    try:
+        yield scope
+    finally:
+        _override.reset(token)
+
+
+def current_override_scope():
+    """The override scope of the current request, or None."""
+    return _override.get()
+
+
 def enforce_work_complete_guard(visit, stored_status):
     """Raise ``OpenWorkInstructionsError`` if saving ``visit`` would move it from
     ``stored_status`` into Complete (or past it) while orders tied to it are
     not Done. A new visit (``stored_status`` None) is not a transition.
+    ``QuerySet.update(status=...)`` and ``bulk_update()`` bypass ``save()``, so
+    they stay unguarded, the same as D-025.
+
+    D-113 addendum: when an armed admin override scope applies to this exact
+    move into Complete, the refusal is lifted and the ``OpenWork`` at that
+    moment is returned (the caller records the override). Otherwise returns
+    None. D-025 is checked by the caller before this and is never lifted.
     """
     if stored_status is None:
-        return
+        return None
     if not passes_through_work_complete(stored_status, visit.status):
-        return
+        return None
     work = open_work(visit)
-    if work.total:
-        raise OpenWorkInstructionsError(
-            refusal_message(visit.name, work, to_label=CarrierVisit.status_label(visit.status)),
-            work, stored_status, visit.status,
-        )
+    if not work.total:
+        return None
+    scope = current_override_scope()
+    if scope is not None and scope.applies_to(visit, stored_status):
+        return work
+    raise OpenWorkInstructionsError(
+        refusal_message(visit.name, work, to_label=CarrierVisit.status_label(visit.status)),
+        work, stored_status, visit.status,
+    )
+
+
+def record_work_complete_override(visit, stored_status, work):
+    """Write the audit row of an override (call inside the status change's
+    transaction, after the save). The open work instructions are left as they
+    are: not cancelled, not rolled over (pending Yael)."""
+    from minitos_core.models import WorkCompleteOverride
+
+    scope = current_override_scope()
+    user = scope.user
+    record = WorkCompleteOverride.objects.create(
+        carrier_visit=visit,
+        from_status=stored_status,
+        to_status=visit.status,
+        reason=scope.reason,
+        overridden_by=user if getattr(user, 'pk', None) else None,
+        overridden_by_username=getattr(user, 'get_username', lambda: '')() or '',
+        open_count=work.open,
+        failed_count=work.failed,
+        skipped_count=work.skipped,
+        source=scope.source,
+    )
+    scope.recorded = True
+    return record

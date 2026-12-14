@@ -378,7 +378,7 @@ unnamed slots by numeric label, malformed entries, pk tie-break) and
 `CompactFillPlanningTests` (synthetic orders: follows the configured order, another
 order, same result for every seed, held slots skipped, ground first then tier 2,
 switch off = the seeded random draw). Only `test_scenario_import_v1` pins the demo
-seed's provisional order.
+seed's order (set by D-121).
 Not covered: occupancy of a 40' address and its blocking of two cells (POL-16).
 
 ## Residual risks

@@ -76,14 +76,14 @@ WORK_QUEUE_NAME = 'QC01-WQ'
 SIMULATOR_START_EPOCH_MS = 1792886400000
 
 # D-115 PR2: the demo seed's compact fill (LayoutAsset.metadata of BLOCK01). The
-# planner only follows this data; the order is PROVISIONAL (pending the yard
-# world-model document) and nothing in the code assumes it.
+# planner only follows this data; the order is set by D-121 (Yael, 10 Dec: bay 05,
+# then 07, then 09, each bay rows 1-4) and nothing in the code assumes it.
 SLOT_FILL_METADATA = {
     'slot_fill': 'compact',
     'slot_fill_order': [
-        {'bay_label': '7', 'rows': [1, 2, 3, 4]},
         {'bay_label': '5', 'rows': [1, 2, 3, 4]},
-        {'bay_label': '9', 'rows': [1, 2]},
+        {'bay_label': '7', 'rows': [1, 2, 3, 4]},
+        {'bay_label': '9', 'rows': [1, 2, 3, 4]},
     ],
 }
 SCENARIO_EPOCH = datetime.fromtimestamp(SIMULATOR_START_EPOCH_MS / 1000, tz=dt_timezone.utc)
@@ -304,9 +304,9 @@ def _seed_layout(location, types):
         _rectangle(location, 100, 172, 90, 30), land,
     )
     # D-115 PR2: the demo fills the yard compactly, ground first, in this order of
-    # bay labels (4 rows of bay 7, 4 of bay 5, then rows 1-2 of bay 9). The order is
-    # DATA, PROVISIONAL (pending the yard world-model document): change it here, or
-    # on the block asset, without touching the planner (yard_planning.slot_fill_key).
+    # bay labels (4 rows of bay 5, 4 of bay 7, then 4 of bay 9). The order is DATA,
+    # set by D-121: change it here, or on the block asset, without touching the
+    # planner (yard_planning.slot_fill_key).
     block.metadata = SLOT_FILL_METADATA
     block.save(update_fields=['metadata'])
     anchor = _coordinate(location, 100, 175)
