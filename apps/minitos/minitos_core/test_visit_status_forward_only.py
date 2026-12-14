@@ -65,7 +65,9 @@ class StatusOrderTests(TestCase):
         if not skips_refused():
             self.skipTest("REFUSE_SKIPPED_STEPS is off: no skip message")
         error = CarrierVisit.status_transition_error("V", "Created", "Arrived")
-        self.assertIn(", ".join(CarrierVisit.STATUS_ORDER), error.transition_message)
+        # D-117 addendum: the refusal message names 'Complete' as "Completed".
+        self.assertIn("Created, Announced, Arrived, InOperation, Completed, Departed", error.transition_message)
+        self.assertNotIn(", Complete,", error.transition_message)
 
     def test_case_lists_are_complete(self):
         # 5 forward steps, 15 backward pairs, 10 skips, 6 no-ops = 36 = 6 * 6.
@@ -155,7 +157,7 @@ class ModelSaveTests(TestCase):
         self.assertEqual(
             ctx.exception.transition_message,
             "Visit V-D025 cannot skip from Arrived to Departed: vessel-visit status moves one "
-            "step at a time (Created, Announced, Arrived, InOperation, Complete, Departed; "
+            "step at a time (Created, Announced, Arrived, InOperation, Completed, Departed; "
             "D-025). The only allowed next status is InOperation.",
         )
 
@@ -166,7 +168,7 @@ class ModelSaveTests(TestCase):
             visit.save()
         self.assertEqual(
             ctx.exception.transition_message,
-            "Visit V-D025 cannot go back from Departed to Complete: vessel-visit status only "
+            "Visit V-D025 cannot go back from Departed to Completed: vessel-visit status only "
             "moves forward (D-025). Departed is the final status.",
         )
 
@@ -348,7 +350,7 @@ class CarrierVisitRestApiTests(APITestCase):
             response = self.client.patch(self.url(), {"status": "InOperation"}, format="json")
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
         self.assertEqual(response.data["status"][0].code, "visit_status_backward")
-        self.assertIn("cannot go back from Complete to InOperation", str(response.data["status"][0]))
+        self.assertIn("cannot go back from Completed to InOperation", str(response.data["status"][0]))
         # The simulated writer ran inside the request's transaction, so it is rolled
         # back with it; what matters is that InOperation was never written.
         self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.ARRIVED)
@@ -534,7 +536,8 @@ class SkipSwitchOffTests(APITestCase):
 
     def test_backward_message_lists_every_later_status(self):
         error = CarrierVisit.status_transition_error("V", "Arrived", "Created")
-        self.assertIn("Allowed next statuses: InOperation, Complete, Departed.", error.transition_message)
+        # D-117 addendum: the message says "Completed"; allowed_next keeps the stored code.
+        self.assertIn("Allowed next statuses: InOperation, Completed, Departed.", error.transition_message)
         self.assertEqual(error.allowed_next, ["InOperation", "Complete", "Departed"])
 
     def test_rest_patch_skip_200(self):
@@ -593,3 +596,57 @@ class SeededVisitDemoTests(APITestCase):
         self.assertEqual(response.status_code, 302, response.content[:2000])
         self.visit.refresh_from_db()
         self.assertEqual(self.visit.status, CarrierVisit.IN_OPERATION)
+
+
+class RefusalCompletedWordingTests(TestCase):
+    """D-117 addendum (Yael, 13 Dec 2026): the out-of-order refusal messages
+    name the status 'Complete' as "Completed". Only the message wording
+    changes; the hyphen in "vessel-visit" and "(D-025)" stay."""
+
+    def message(self, from_status, to_status):
+        return CarrierVisit.status_transition_error("V001", from_status, to_status)
+
+    def test_backward_from_complete_says_completed(self):
+        error = self.message(CarrierVisit.COMPLETE, CarrierVisit.IN_OPERATION)
+        self.assertEqual(
+            error.transition_message,
+            "Visit V001 cannot go back from Completed to InOperation: vessel-visit status only "
+            "moves forward (D-025). The only allowed next status is Departed.",
+        )
+        self.assertEqual(error.from_status, "Complete")
+        self.assertEqual(error.to_status, "InOperation")
+
+    def test_backward_to_complete_says_completed(self):
+        error = self.message(CarrierVisit.DEPARTED, CarrierVisit.COMPLETE)
+        self.assertIn("cannot go back from Departed to Completed:", error.transition_message)
+
+    def test_next_status_complete_says_completed(self):
+        if not skips_refused():
+            self.skipTest("REFUSE_SKIPPED_STEPS is off: Complete is not the only next status")
+        error = self.message(CarrierVisit.IN_OPERATION, CarrierVisit.ARRIVED)
+        self.assertTrue(
+            error.transition_message.endswith("The only allowed next status is Completed."),
+            error.transition_message,
+        )
+
+    def test_skip_to_complete_says_completed(self):
+        if not skips_refused():
+            self.skipTest("REFUSE_SKIPPED_STEPS is off: no skip message")
+        error = self.message(CarrierVisit.ARRIVED, CarrierVisit.COMPLETE)
+        self.assertIn("cannot skip from Arrived to Completed:", error.transition_message)
+        self.assertIn("InOperation, Completed, Departed; D-025)", error.transition_message)
+
+    def test_other_statuses_in_the_refusal_are_unchanged(self):
+        error = self.message(CarrierVisit.ARRIVED, CarrierVisit.PLANNED)
+        self.assertEqual(
+            error.transition_message,
+            "Visit V001 cannot go back from Arrived to Created: vessel-visit status only "
+            "moves forward (D-025). "
+            + ("The only allowed next status is InOperation." if skips_refused()
+               else "Allowed next statuses: InOperation, Completed, Departed."),
+        )
+
+    def test_stored_value_choices_and_labels_are_unchanged(self):
+        self.assertEqual(CarrierVisit.COMPLETE, "Complete")
+        self.assertEqual(dict(CarrierVisit.STATUS_CHOICES)["Complete"], "Complete")
+        self.assertEqual(CarrierVisit.status_label("Complete"), "Work complete")

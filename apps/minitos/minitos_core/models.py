@@ -3052,13 +3052,23 @@ class CarrierVisit(models.Model):
         later = list(cls.STATUS_ORDER[cls.STATUS_ORDER.index(current) + 1:])
         return later[:1] if cls.REFUSE_SKIPPED_STEPS else later
 
+    # D-117 addendum (Yael, 13 Dec 2026): the out-of-order refusal messages name
+    # the status 'Complete' as "Completed" (past tense). Wording of these
+    # messages only: the stored value, STATUS_CHOICES, the display labels
+    # (STATUS_DISPLAY_LABELS / status_label), the admin and the API are unchanged.
+    REFUSAL_MESSAGE_STATUS_WORDS = {COMPLETE: 'Completed'}
+
+    @classmethod
+    def _refusal_status_word(cls, status):
+        return cls.REFUSAL_MESSAGE_STATUS_WORDS.get(status, status)
+
     @classmethod
     def _allowed_text(cls, from_status, allowed):
         if not allowed:
-            return f'{from_status} is the final status.'
+            return f'{cls._refusal_status_word(from_status)} is the final status.'
         if len(allowed) == 1:
-            return f'The only allowed next status is {allowed[0]}.'
-        return f'Allowed next statuses: {", ".join(allowed)}.'
+            return f'The only allowed next status is {cls._refusal_status_word(allowed[0])}.'
+        return f'Allowed next statuses: {", ".join(cls._refusal_status_word(s) for s in allowed)}.'
 
     @classmethod
     def status_transition_error(cls, name, from_status, to_status):
@@ -3079,15 +3089,17 @@ class CarrierVisit(models.Model):
         if new_i < old_i:
             code = cls.STATUS_BACKWARD
             message = (
-                f'Visit {name} cannot go back from {from_status} to {to_status}: '
+                f'Visit {name} cannot go back from {cls._refusal_status_word(from_status)} '
+                f'to {cls._refusal_status_word(to_status)}: '
                 f'vessel-visit status only moves forward (D-025). {allowed_text}'
             )
         else:
             code = cls.STATUS_SKIPPED
             message = (
-                f'Visit {name} cannot skip from {from_status} to {to_status}: '
+                f'Visit {name} cannot skip from {cls._refusal_status_word(from_status)} '
+                f'to {cls._refusal_status_word(to_status)}: '
                 f'vessel-visit status moves one step at a time '
-                f'({", ".join(cls.STATUS_ORDER)}; D-025). {allowed_text}'
+                f'({", ".join(cls._refusal_status_word(s) for s in cls.STATUS_ORDER)}; D-025). {allowed_text}'
             )
         return VisitStatusTransitionError(message, code, from_status, to_status, allowed)
 

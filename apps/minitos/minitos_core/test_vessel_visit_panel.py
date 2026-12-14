@@ -409,7 +409,7 @@ class CompleteGuardTests(PanelTestCase):
         self.assertNotIn("Cannot record work complete", row_html(html, "TCL009-DONE"))
         self.assertEqual(
             confirm_text(html, "TCL009-DONE"),
-            "Record work complete for TCL009-DONE? Open discharge orders: 0.",
+            "Record work complete for TCL009-DONE? Open work instructions: 0.",
         )
 
     def test_cancelled_orders_are_closed(self):
@@ -598,7 +598,7 @@ class CompleteGuardTests(PanelTestCase):
         row = row_html(self.client.get(panel_url(self.location)).content.decode(), "V001")
         self.assertEqual(
             confirm_text(self.client.get(panel_url(self.location)).content.decode(), "V001"),
-            "Record work complete for V001? Open discharge orders: 0.",
+            "Record work complete for V001? Open work instructions: 0.",
         )
         # Other transitions are not confirmed.
         arrived = self.make_visit("TCL009-CFARR", status=CarrierVisit.ARRIVED)
@@ -643,3 +643,38 @@ class WorkCompleteLabelPanelTests(PanelTestCase):
         self.assertIn(">Work complete<", running_html)
         running.refresh_from_db()
         self.assertEqual(running.status, "Complete")
+
+
+class WordingAddendumPanelTests(PanelTestCase):
+    """D-117 addendum (Yael, 13 Dec 2026): confirm dialog and footnote wording."""
+
+    def test_footnote_drops_d025_and_keeps_work_complete(self):
+        html = self.client.get(panel_url(self.location)).content.decode()
+        self.assertIn(
+            '<p class="order-note">Status order: Created → Announced → Arrived → '
+            "In Operation → Work complete → Departed.",
+            html,
+        )
+        self.assertNotIn("Status order (D-025)", html)
+
+    def test_confirm_dialog_says_open_work_instructions(self):
+        visit = self.make_visit("V001", status=CarrierVisit.IN_OPERATION)
+        self.add_discharge_order(visit, Order.COMPLETE)
+        html = self.client.get(panel_url(self.location)).content.decode()
+        self.assertEqual(
+            confirm_text(html, "V001"),
+            "Record work complete for V001? Open work instructions: 0.",
+        )
+        self.assertNotIn("Open discharge orders", html)
+
+    def test_panel_backward_refusal_from_complete_says_completed(self):
+        visit = self.make_visit("V001", status=CarrierVisit.COMPLETE)
+        response = self.client.post(transition_url(self.location, visit), {"status": "InOperation"})
+        self.assertEqual(response.status_code, 409)
+        self.assertIn(
+            "Visit V001 cannot go back from Completed to InOperation: vessel-visit status only "
+            "moves forward (D-025).",
+            response.content.decode(),
+        )
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, "Complete")
