@@ -1279,6 +1279,60 @@ def landing_slot_error(rows, expected: str = ONE_BOX_LANDING_SLOT) -> str:
     return ""
 
 
+# D-128 B: an accepted RTG leg's 'started' result carries
+# Command/Result/BlockCheck = "<RTG block>=<move block>" (tcl-002.6), so the
+# run can tell "block check passed" from "never ran". Read-only OES query, fed on
+# stdin to the Django shell inside the terminal-oes container. Prints one line:
+# S1_BLOCK_CHECK [{...}, ...] (one row per RTG 'started' receipt).
+BLOCK_CHECK_LABEL = "S1_BLOCK_CHECK"
+BLOCK_CHECK_METRIC = "Command/Result/BlockCheck"
+ONE_BOX_BLOCK_CHECK = "BLOCK01=BLOCK01"
+BLOCK_CHECK_PROBE = """
+import json
+from execution.models import CommandResultReceipt
+rows = []
+for r in (CommandResultReceipt.objects.filter(event="started")
+          .select_related("command__assignment__equipment").order_by("pk")):
+    equipment = r.command.assignment.equipment
+    if (equipment.equipment_type_code or "").upper() != "RTG":
+        continue
+    rows.append({
+        "che": equipment.name,
+        "status": r.status,
+        "block_check": (r.raw_metrics or {}).get("Command/Result/BlockCheck"),
+    })
+print("S1_BLOCK_CHECK " + json.dumps(rows, sort_keys=True, default=str))
+"""
+
+
+def parse_block_check_output(output: str) -> list[dict] | None:
+    """The rows of the S1_BLOCK_CHECK line, or None if the probe printed none."""
+    for line in (output or "").splitlines():
+        line = line.strip()
+        if line.startswith(BLOCK_CHECK_LABEL + " "):
+            try:
+                rows = json.loads(line[len(BLOCK_CHECK_LABEL) + 1:])
+            except ValueError:
+                return None
+            return rows if isinstance(rows, list) else None
+    return None
+
+
+def block_check_error(rows, expected: str = ONE_BOX_BLOCK_CHECK) -> str:
+    """'' when the one RTG leg's started result recorded the passed check ``expected``."""
+    if rows is None:
+        return "block check not read: the OES probe printed no S1_BLOCK_CHECK line"
+    if len(rows) != 1:
+        return f"expected one RTG started result in the 1-box world, found {len(rows)}"
+    row = rows[0] or {}
+    if row.get("block_check") != expected:
+        return (f"RTG {row.get('che')} started result has {BLOCK_CHECK_METRIC}="
+                f"{row.get('block_check')!r}, expected {expected!r} (D-128 B, tcl-002.6)")
+    if row.get("status") != "applied":
+        return f"RTG {row.get('che')} started result was not applied ({row.get('status')})"
+    return ""
+
+
 class SliceRun:
     def __init__(self, args):
         self.args = args
@@ -1582,6 +1636,10 @@ class SliceRun:
             error = self.check_landing_slot()
             if error:
                 step.error = step.error or error
+            step.expected.append(f"RTG started recorded {BLOCK_CHECK_METRIC}={ONE_BOX_BLOCK_CHECK} (D-128 B)")
+            error = self.check_block_check()
+            if error:
+                step.error = step.error or error
         step.elapsed_s = round(time.monotonic() - start, 3)
         step.passed = not step.error
 
@@ -1600,6 +1658,23 @@ class SliceRun:
         if not error:
             self.results[-1].checks.append(
                 f"MiniTOS: the 1-box world landed at {rows[0].get('slot')} (D-121)")
+        return error
+
+    def check_block_check(self) -> str:
+        """D-128 B: read the RTG started result's BlockCheck from OES (read-only)."""
+        command = self.compose + ["exec", "-T", "terminal-oes", "python", "manage.py", "shell"]
+        try:
+            proc = subprocess.run(command, input=BLOCK_CHECK_PROBE, capture_output=True, text=True,
+                                  timeout=60, cwd=REPO_ROOT)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return f"block check not read: {type(exc).__name__}: {exc}"
+        if proc.returncode != 0:
+            return f"block check not read: probe exit {proc.returncode}: {(proc.stderr or '')[-300:]}"
+        rows = parse_block_check_output(proc.stdout)
+        error = block_check_error(rows)
+        if not error:
+            self.results[-1].checks.append(
+                f"OES: RTG {rows[0].get('che')} started recorded {BLOCK_CHECK_METRIC}={rows[0].get('block_check')} (D-128 B)")
         return error
 
     def compare_with_previous(self) -> None:

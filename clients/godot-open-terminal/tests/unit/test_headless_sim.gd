@@ -114,7 +114,9 @@ func _initialize():
 	_test_rtg_rules_and_config()
 	_test_assign_handoff_echoes_h2_lane()
 	_test_bootstrap_block_code_drives_rtg_check()
-	_test_rtg_block_mismatch_check_is_inert_repro()
+	_test_d128_a_destination_block_refused()
+	_test_d128_b_block_check_metric()
+	_test_d128_c_unknown_block_refused()
 	# TCL-034: timing profiles, W2/W3 no-shows, leg stall clock, margins.
 	_test_hold_derived_from_cycle()
 	_test_import_spec_cycle_matches_constants()
@@ -1019,7 +1021,7 @@ func _test_node_birth_metrics():
 		by_name[str(metric.name)] = metric
 	_assert(by_name.has("Contract/Version") and str(by_name["Contract/Version"].value) == HeadlessSimulator.CONTRACT_VERSION, "NBIRTH has Contract/Version")
 	_assert(str(by_name["Contract/Version"].value).begins_with("tcl-002."), "Contract/Version is tcl-002.<minor>")
-	_assert(HeadlessSimulator.CONTRACT_VERSION == "tcl-002.5", "D-056 GD-1: Contract/Version is tcl-002.5 (Godot applies D-056 skips, v0.3 §3.1)")
+	_assert(HeadlessSimulator.CONTRACT_VERSION == "tcl-002.6", "D-128 B: Contract/Version is tcl-002.6 (tcl-002.5 D-056 skips + Command/Result/BlockCheck)")
 	_assert(by_name.has("Sim/Timing/NoShowTimeoutEnabled") and str(by_name["Sim/Timing/NoShowTimeoutEnabled"].type) == "Boolean" and by_name["Sim/Timing/NoShowTimeoutEnabled"].value == true, "NBIRTH has Sim/Timing/NoShowTimeoutEnabled (Boolean, default true)")
 	_assert(by_name.has("Sim/ScenarioId") and str(by_name["Sim/ScenarioId"].value) == "import-discharge-ci" and str(by_name["Sim/ScenarioId"].type) == "String", "NBIRTH has Sim/ScenarioId")
 	_assert(str(by_name["Sim/StartEpochMs"].type) == "Int64" and int(by_name["Sim/StartEpochMs"].value) == 1764583200000, "Sim/StartEpochMs is Int64 epoch ms")
@@ -1209,6 +1211,9 @@ func _new_chain_simulator(run_seed: int, tt_lat: float) -> HeadlessSimulator:
 	var simulator = _new_simulator(run_seed, tt_lat)
 	var rtg = _che(RTG_ID, "RTG01", BLOCK_LAT, QC_LON)
 	rtg["equipment_type_code"] = "RTG"
+	# A fresh bootstrap names the RTG's block (OES che_block_codes, BL-53c);
+	# D-128 C refuses RTG moves without it.
+	rtg["block_code"] = "BLOCK01"
 	simulator._ches[RTG_ID] = rtg
 	return simulator
 
@@ -1518,7 +1523,7 @@ func _test_rtg_rules_and_config():
 	simulator._ches[RTG_ID]["block_code"] = "BLOCK02"
 	_send(simulator, RTG_ID, _command(RTG_ID, _rtg_metrics()))
 	_assert(str(_last_result(simulator)["Command/Result/Reason"]) == "rtg_block_mismatch" and str(_last_result(simulator)["Command/Result/Detail"]) == "RTG does not serve block BLOCK01", "D-011: RTG rejects another block's lane")
-	simulator._ches[RTG_ID].erase("block_code")
+	simulator._ches[RTG_ID]["block_code"] = "BLOCK01"
 	_send(simulator, TT_ID, _command(TT_ID, _assign_metrics()))
 	_assert(str(_last_result(simulator)["Command/Result/Event"]) == "failed", "assign_handoff without an active TT leg fails")
 	_free_simulator(simulator)
@@ -1639,70 +1644,194 @@ func _test_bootstrap_block_code_drives_rtg_check():
 	_free_simulator(simulator)
 
 
-## GD-block-check REPRODUCTION (tests only, no behaviour change). D-011 (one RTG
-## per block) is enforced in exactly one place, `_rtg_leg_rejection`
-## (HeadlessSimulator.gd), which compares the RTG's own block (`block_code`) with
-## the block of `Command/TransferPositionCode` ONLY (the H2 truck-lane code, and
-## only if it ends in "-TL"). It never looks at the destination slot
-## (`Command/DestinationPositionCode`), and it fails open and silently whenever
-## either side is missing, so a pass publishes nothing. These asserts PIN TODAY'S
-## (inert) BEHAVIOUR; when the fix lands they must be inverted, not deleted.
-## Design note: vault "Dev Team Notes/Design/GD-block-check.md".
-func _test_rtg_block_mismatch_check_is_inert_repro():
-	# Control: the one path that IS live. RTG01 serves BLOCK01; a BLOCK02 lane is rejected.
-	var control = _new_chain_simulator(42, QC_LAT)
-	control._ches[RTG_ID]["block_code"] = "BLOCK01"
-	var wrong_lane = _rtg_metrics()
-	wrong_lane["Command/TransferPositionCode"] = "BLOCK02-TL"
-	_send(control, RTG_ID, _command(RTG_ID, wrong_lane))
-	_assert(str(_last_result(control).get("Command/Result/Reason", "")) == "rtg_block_mismatch", "Repro control: a BLOCK02 lane IS rejected (the check only reads the lane)")
-	_free_simulator(control)
-	# (1) Matching lane, destination slot in ANOTHER block: accepted and the whole
-	# chain runs; the box is dropped in BLOCK02 by the BLOCK01 RTG, no mismatch result.
-	var simulator = _new_chain_simulator(42, QC_LAT)
-	simulator._ches[RTG_ID]["block_code"] = "BLOCK01"
-	_run_chain(simulator, false, {"Command/DestinationPositionId": 5012, "Command/DestinationPositionCode": "BLOCK02.7.3.01"})
-	var results = _results(simulator)
-	_assert(simulator._active_commands.is_empty(), "INERT (D-011): the BLOCK01 RTG finishes a hand-off whose destination slot is in BLOCK02")
-	var drop = _find(results, "RTG01", "container_dropped")
-	_assert(str(drop.get("Command/Result/PositionCode", "")) == "BLOCK02.7.3.01", "INERT (D-011): container_dropped puts the box in BLOCK02 (%s)" % drop.get("Command/Result/PositionCode", ""))
-	_assert(not _find(results, "RTG01", "completed").is_empty(), "INERT (D-011): the BLOCK01 RTG reports completed for a BLOCK02 slot")
-	var mismatch := false
-	var block_metric := false
-	for item in results:
-		if str(item.m.get("Command/Result/Reason", "")) == "rtg_block_mismatch" or str(item.m.get("Command/Result/Event", "")) == "failed":
-			mismatch = true
-		for key in item.m.keys():
-			if str(key).to_lower().contains("block"):
-				block_metric = true
-	_assert(not mismatch, "INERT (D-011): no rtg_block_mismatch / failed result for the BLOCK02 destination")
-	_assert(not block_metric, "INERT (D-011): a passed check is not observable, no result metric names the block")
-	_free_simulator(simulator)
-	# (2) Fail-open on the lane code: it must end in "-TL". The position code
-	# (BLOCK02-TL.01), the old pre-0051 code (BLOCK02.TL) and a QC lane yield no block.
-	for lane in ["BLOCK02-TL.01", "BLOCK02.TL", "QC01-L1"]:
-		var open = _new_chain_simulator(42, QC_LAT)
-		open._ches[RTG_ID]["block_code"] = "BLOCK01"
-		var metrics = _rtg_metrics()
-		metrics["Command/TransferPositionCode"] = lane
-		_send(open, RTG_ID, _command(RTG_ID, metrics))
-		_assert(open._active_commands.has(RTG_ID) and str(_last_result(open).get("Command/Result/Reason", "")) != "rtg_block_mismatch", "INERT (D-011): lane code '%s' switches the check off" % lane)
-		_free_simulator(open)
-	# (3) Fail-open on missing data: no lane code at all, or an RTG that names no block
-	# (a session bootstrapped before BL-53c, `current_asset_name` is never sent by OES).
+## D-128 (Yael, 14 Dec 2026: all four options A-D) acceptance tests for the
+## RTG block check (D-011, one RTG per block). They replace the GD-block-check
+## reproduction (#116), whose INERT asserts pinned the old fail-open check and
+## are inverted here. Design note: vault "Dev Team Notes/Design/GD-block-check.md".
+## A: the block is read from the destination slot; a mismatch is refused.
+## B: a passed check is observable on the RTG 'started' result
+##    (Command/Result/BlockCheck, contract tcl-002.6).
+## C: an unknown RTG block or move block is refused (fail closed); a session
+##    bootstrapped without block data refuses until it is reset.
+## D (OES picks the RTG by the destination block) is Archer's OES task.
+const D128_BLOCK_CHECK_METRIC := "Command/Result/BlockCheck"
+const CONTRACT_BLOCK_CHECK_JSON := "../../contracts/sparkplug/tcl-002.6-block-check.json"
+
+
+func _d128_rtg_leg(simulator, extra := {}) -> Dictionary:
+	var metrics = _rtg_metrics()
+	for key in extra:
+		if extra[key] == null:
+			metrics.erase(key)
+		else:
+			metrics[key] = extra[key]
+	_send(simulator, RTG_ID, _command(RTG_ID, metrics))
+	return _last_result(simulator)
+
+
+func _d128_refused(simulator, result: Dictionary, detail: String) -> bool:
+	return (
+		str(result.get("Command/Result/Event", "")) == "failed"
+		and str(result.get("Command/Result/Reason", "")) == "rtg_block_mismatch"
+		and str(result.get("Command/Result/Detail", "")) == detail
+		and not simulator._active_commands.has(RTG_ID)
+	)
+
+
+## Called by name so this file still loads on code without the helper (tests first).
+func _d128_dest_block(probe, code: String) -> String:
+	if not probe.has_method("destination_block_code"):
+		return "<no destination_block_code()>"
+	return str(probe.call("destination_block_code", code))
+
+
+func _test_d128_a_destination_block_refused():
+	var probe = _new_chain_simulator(42, QC_LAT)
+	# Parser: both slot formats seen (MiniTOS BLOCK01.7.3.01, older BLOCK01-03-02-1).
+	_assert(_d128_dest_block(probe, "BLOCK02.7.3.01") == "BLOCK02", "D-128 A: block of a MiniTOS slot code BLOCK02.7.3.01 is BLOCK02")
+	_assert(_d128_dest_block(probe, " BLOCK01.5.1.01 ") == "BLOCK01", "D-128 A: block of BLOCK01.5.1.01 is BLOCK01")
+	_assert(_d128_dest_block(probe, "BLOCK02-03-02-1") == "BLOCK02", "D-128 A: block of an older slot code BLOCK02-03-02-1 is BLOCK02")
+	for code in ["", "QC01-L1", "BLOCK01-TL", "BLOCK01-TL.01", "BLOCK01.TL", "BLOCK01", "garbage"]:
+		_assert(_d128_dest_block(probe, code) == "", "D-128 A: '%s' is not a slot code, no block" % code)
+	_free_simulator(probe)
+	# Matching lane, destination slot in ANOTHER block: refused at receipt.
+	for code in ["BLOCK02.7.3.01", "BLOCK02-03-02-1"]:
+		var simulator = _new_chain_simulator(42, QC_LAT)
+		var result = _d128_rtg_leg(simulator, {"Command/DestinationPositionId": 5012, "Command/DestinationPositionCode": code})
+		_assert(_d128_refused(simulator, result, "RTG does not serve block BLOCK02"), "D-128 A: a BLOCK01 RTG refuses destination %s with rtg_block_mismatch (%s)" % [code, result])
+		_free_simulator(simulator)
+	# Whole chain: the box is never dropped in BLOCK02 and the RTG never completes.
+	var chain = _new_chain_simulator(42, QC_LAT)
+	_run_chain(chain, false, {"Command/DestinationPositionId": 5012, "Command/DestinationPositionCode": "BLOCK02.7.3.01"})
+	var results = _results(chain)
+	_assert(_find(results, "RTG01", "container_dropped").is_empty(), "D-128 A: no container_dropped in BLOCK02 by the BLOCK01 RTG")
+	_assert(_find(results, "RTG01", "completed").is_empty(), "D-128 A: the BLOCK01 RTG does not complete a BLOCK02 slot")
+	_assert(str(_find(results, "RTG01", "failed").get("Command/Result/Reason", "")) == "rtg_block_mismatch", "D-128 A: the RTG leg ends as a visible failed / rtg_block_mismatch")
+	_free_simulator(chain)
+	# Destination in the RTG's block: accepted, the slot is echoed as before.
+	var ok = _new_chain_simulator(42, QC_LAT)
+	_run_chain(ok, false, {"Command/DestinationPositionId": 5012, "Command/DestinationPositionCode": "BLOCK01.5.1.01"})
+	_assert(ok._active_commands.is_empty() and str(_find(_results(ok), "RTG01", "container_dropped").get("Command/Result/PositionCode", "")) == "BLOCK01.5.1.01", "D-128 A: a BLOCK01 destination is accepted and dropped at BLOCK01.5.1.01")
+	_free_simulator(ok)
+	# The destination decides even without a lane code.
 	var no_lane = _new_chain_simulator(42, QC_LAT)
-	no_lane._ches[RTG_ID]["block_code"] = "BLOCK01"
-	var bare = _rtg_metrics()
-	bare.erase("Command/TransferPositionCode")
-	bare["Command/DestinationPositionCode"] = "BLOCK02.7.3.01"
-	_send(no_lane, RTG_ID, _command(RTG_ID, bare))
-	_assert(no_lane._active_commands.has(RTG_ID), "INERT (D-011): no lane code and a BLOCK02 destination is accepted")
+	var bare = _d128_rtg_leg(no_lane, {"Command/TransferPositionCode": null, "Command/DestinationPositionCode": "BLOCK02.7.3.01"})
+	_assert(_d128_refused(no_lane, bare, "RTG does not serve block BLOCK02"), "D-128 A: no lane code and a BLOCK02 destination is refused")
 	_free_simulator(no_lane)
+	# The lane check stays: a BLOCK02 lane is refused even with a BLOCK01 slot.
+	var lane = _new_chain_simulator(42, QC_LAT)
+	var wrong_lane = _d128_rtg_leg(lane, {"Command/TransferPositionCode": "BLOCK02-TL", "Command/DestinationPositionCode": "BLOCK01.5.1.01"})
+	_assert(_d128_refused(lane, wrong_lane, "RTG does not serve block BLOCK02"), "D-128 A: a BLOCK02 lane is still refused")
+	_free_simulator(lane)
+
+
+func _test_d128_b_block_check_metric():
+	_assert(HeadlessSimulator.CONTRACT_VERSION == "tcl-002.6", "D-128 B: Contract/Version is tcl-002.6 (new optional result metric)")
+	var pin = _contract_block_check_pin()
+	_assert(str(pin.get("contract_version", "")) == "tcl-002.6" and str(pin.get("previous_version", "")) == "tcl-002.5", "D-128 B: contract pin is tcl-002.6, previous tcl-002.5")
+	var pinned: Dictionary = {}
+	for item in pin.get("result_metrics", []):
+		if item is Dictionary:
+			pinned[str(item.get("name", ""))] = item
+	_assert(pinned.has(D128_BLOCK_CHECK_METRIC) and str(pinned[D128_BLOCK_CHECK_METRIC].get("type", "")) == "String" and str(pinned[D128_BLOCK_CHECK_METRIC].get("event", "")) == "started", "D-128 B: the pin names Command/Result/BlockCheck, String, on started")
+	# Accepted RTG leg: 'started' carries BlockCheck = <RTG block>=<move block>.
+	var simulator = _new_chain_simulator(42, QC_LAT)
+	_run_chain(simulator, false, {"Command/DestinationPositionId": 5012, "Command/DestinationPositionCode": "BLOCK01.5.1.01"})
+	var started := {}
+	var typed := ""
+	var carriers: Array = []
+	for call in simulator._mqtt._manager.calls:
+		if str(call[0]) != "RESULT":
+			continue
+		var by_name := {}
+		for metric in call[2]:
+			by_name[str(metric.name)] = metric
+		if by_name.has(D128_BLOCK_CHECK_METRIC):
+			carriers.append("%s %s" % [call[1], by_name["Command/Result/Event"].value])
+			if str(call[1]) == "RTG01" and str(by_name["Command/Result/Event"].value) == "started":
+				started = by_name
+				typed = str(by_name[D128_BLOCK_CHECK_METRIC].type)
+	_assert(not started.is_empty() and str(started[D128_BLOCK_CHECK_METRIC].value) == "BLOCK01=BLOCK01", "D-128 B: RTG started carries Command/Result/BlockCheck BLOCK01=BLOCK01")
+	_assert(typed == "String", "D-128 B: Command/Result/BlockCheck is a String")
+	_assert(carriers == ["RTG01 started"], "D-128 B: only the RTG started result carries BlockCheck (%s)" % [carriers])
+	_free_simulator(simulator)
+	# Lane only (no destination code): the lane block is the move block.
+	var lane_only = _new_chain_simulator(42, QC_LAT)
+	_d128_rtg_leg(lane_only)
+	_assert(str(_find(_results(lane_only), "RTG01", "started").get(D128_BLOCK_CHECK_METRIC, "")) == "BLOCK01=BLOCK01", "D-128 B: lane-only leg reports BLOCK01=BLOCK01")
+	_free_simulator(lane_only)
+	# A refused leg carries no BlockCheck.
+	var refused = _new_chain_simulator(42, QC_LAT)
+	var failed = _d128_rtg_leg(refused, {"Command/DestinationPositionCode": "BLOCK02.7.3.01"})
+	_assert(str(failed.get("Command/Result/Event", "")) == "failed" and not failed.has(D128_BLOCK_CHECK_METRIC), "D-128 B: a refused leg has no BlockCheck")
+	_free_simulator(refused)
+
+
+func _contract_block_check_pin() -> Dictionary:
+	var path = ProjectSettings.globalize_path("res://").path_join(CONTRACT_BLOCK_CHECK_JSON).simplify_path()
+	var text = FileAccess.get_file_as_string(path)
+	var json = JSON.new()
+	if text.is_empty() or json.parse(text) != OK or not json.get_data() is Dictionary:
+		_assert(false, "D-128 B: contract pin %s is readable JSON" % path)
+		return {}
+	return json.get_data()
+
+
+func _test_d128_c_unknown_block_refused():
+	# RTG with no block (a session bootstrapped before the block data existed).
 	var unnamed = _new_chain_simulator(42, QC_LAT)
-	_assert(unnamed._rtg_block_code(unnamed._ches[RTG_ID]) == "", "INERT (D-011): an RTG without block_code serves no block")
-	_send(unnamed, RTG_ID, _command(RTG_ID, wrong_lane))
-	_assert(unnamed._active_commands.has(RTG_ID) and str(_last_result(unnamed).get("Command/Result/Reason", "")) != "rtg_block_mismatch", "INERT (D-011): an RTG without block_code accepts a BLOCK02 lane")
+	unnamed._ches[RTG_ID].erase("block_code")
+	_assert(unnamed._rtg_block_code(unnamed._ches[RTG_ID]) == "", "D-128 C setup: an RTG without block_code serves no known block")
+	var result = _d128_rtg_leg(unnamed, {"Command/DestinationPositionCode": "BLOCK01.5.1.01"})
+	_assert(_d128_refused(unnamed, result, "RTG block is unknown"), "D-128 C: an RTG without a block is refused (%s)" % [result])
+	result = _d128_rtg_leg(unnamed, {"Command/TransferPositionCode": "BLOCK02-TL"})
+	_assert(_d128_refused(unnamed, result, "RTG block is unknown"), "D-128 C: an RTG without a block refuses a BLOCK02 lane too")
 	_free_simulator(unnamed)
+	# A destination code that names no block is refused, even with a good lane.
+	for code in ["QC01-L1", "BLOCK01-TL.01", "garbage"]:
+		var bad_dest = _new_chain_simulator(42, QC_LAT)
+		result = _d128_rtg_leg(bad_dest, {"Command/DestinationPositionCode": code})
+		_assert(_d128_refused(bad_dest, result, "Block of the move is unknown"), "D-128 C: unreadable destination '%s' is refused" % code)
+		_free_simulator(bad_dest)
+	# No destination code: the lane must name the block; the codes that used to
+	# switch the check off (position code, pre-0051 code, QC lane, none) refuse.
+	for lane in ["BLOCK01-TL.01", "BLOCK01.TL", "QC01-L1", null]:
+		var open = _new_chain_simulator(42, QC_LAT)
+		result = _d128_rtg_leg(open, {"Command/TransferPositionCode": lane})
+		_assert(_d128_refused(open, result, "Block of the move is unknown"), "D-128 C: no destination and lane '%s' is refused" % [lane])
+		_free_simulator(open)
+	# A readable destination decides; the lane format is then not needed.
+	var dest_ok = _new_chain_simulator(42, QC_LAT)
+	result = _d128_rtg_leg(dest_ok, {"Command/TransferPositionCode": "BLOCK01-TL.01", "Command/DestinationPositionCode": "BLOCK01.5.1.01"})
+	_assert(dest_ok._active_commands.has(RTG_ID) and str(result.get("Command/Result/Event", "")) != "failed", "D-128 C: a BLOCK01 destination with a position-code lane is accepted")
+	_free_simulator(dest_ok)
+	# Old session: a bootstrap without block_code refuses RTG moves until reset;
+	# a fresh bootstrap (reset) with block_code accepts them again.
+	var document = _oes_bootstrap_equipment_document()
+	var old_document = document.duplicate(true)
+	for row in old_document["equipment_state"]:
+		row.erase("block_code")
+	var session = _new_simulator(42, QC_LAT)
+	session._load_equipment(old_document)
+	result = _d128_rtg_leg(session, {"Command/DestinationPositionCode": "BLOCK01.5.1.01"})
+	_assert(_d128_refused(session, result, "RTG block is unknown"), "D-128 C: a session bootstrapped without block data refuses RTG moves")
+	result = _d128_rtg_leg(session, {"Command/DestinationPositionCode": "BLOCK01.5.1.01"})
+	_assert(_d128_refused(session, result, "RTG block is unknown"), "D-128 C: ... and keeps refusing until reset")
+	session._load_equipment(document)
+	result = _d128_rtg_leg(session, {"Command/DestinationPositionCode": "BLOCK01.5.1.01"})
+	_assert(session._active_commands.has(RTG_ID) and str(result.get("Command/Result/Event", "")) != "failed", "D-128 C: after reset (bootstrap with block_code) the RTG move is accepted")
+	_free_simulator(session)
+	# QC and TT legs are not block-checked.
+	var others = _new_chain_simulator(42, QC_LAT)
+	others._ches[RTG_ID].erase("block_code")
+	var qc = _qc_metrics()
+	qc["Command/TransferPositionCode"] = "BLOCK02-TL"
+	_send(others, QC_ID, _command(QC_ID, qc))
+	var tt = _tt_metrics()
+	tt["Command/DestinationPositionCode"] = "garbage"
+	_send(others, TT_ID, _command(TT_ID, tt))
+	_assert(others._active_commands.has(QC_ID) and others._active_commands.has(TT_ID), "D-128 C: QC and TT legs are not block-checked")
+	_free_simulator(others)
 
 
 # --- TCL-034: timing profiles, no-shows on every side, leg stall clock --------
@@ -2915,7 +3044,7 @@ func _test_fault_inject_nbirth_and_env():
 	simulator.configure_timing_profile("fast")
 	var metric = _nbirth_metric(simulator, "Sim/FaultInject")
 	_assert(not metric.is_empty() and str(metric.type) == "String" and str(metric.value) == "", "NBIRTH Sim/FaultInject is an empty String when unset")
-	_assert(HeadlessSimulator.CONTRACT_VERSION == "tcl-002.5", "GD-3 leaves Contract/Version at tcl-002.5 (GD-1 bump; fault inject is optional)")
+	_assert(HeadlessSimulator.CONTRACT_VERSION == "tcl-002.6", "GD-3 adds no bump; Contract/Version is tcl-002.6 since D-128 B")
 	_assert(simulator.configure_fault_inject(" freeze:TT01@120, freeze:QC01 "), "A valid spec applies")
 	metric = _nbirth_metric(simulator, "Sim/FaultInject")
 	_assert(str(metric.type) == "String" and str(metric.value) == "freeze:QC01@0,freeze:TT01@120", "NBIRTH carries the canonical text: %s" % metric.value)
