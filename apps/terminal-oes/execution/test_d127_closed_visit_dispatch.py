@@ -97,7 +97,10 @@ class VisitStatusProjectionTests(VisitEventsMixin, DispatchNextApiTestBase):
         )
         if not schema_path.exists():
             raise SkipTest("contracts/ is not in this checkout (Docker image)")
-        import jsonschema
+        try:
+            import jsonschema
+        except ImportError as exc:  # not in the OES requirements; MiniTOS validates the producer
+            raise SkipTest("jsonschema is not installed in this environment") from exc
 
         schema = json.loads(schema_path.read_text())
         jsonschema.validate(self.visit_payload("Complete", 5, from_status="InOperation"), schema)
