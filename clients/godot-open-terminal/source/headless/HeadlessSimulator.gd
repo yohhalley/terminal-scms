@@ -44,6 +44,8 @@ const REASON_CANCEL_TARGET_MISMATCH := "cancel_target_mismatch"
 ## TCL-014b codes (RTG legs and assign_handoff); not yet in the contract code list.
 const REASON_HANDOFF_ROLE_INVALID := "handoff_role_invalid"
 const REASON_RTG_BLOCK_MISMATCH := "rtg_block_mismatch"
+## D-128 C: the RTG block or the move block cannot be read (fail closed).
+const REASON_RTG_BLOCK_UNKNOWN := "rtg_block_unknown"
 const REASON_HANDOFF_TARGET_MISMATCH := "handoff_target_mismatch"
 const REASON_COUNTERPART_CHE_MISSING := "counterpart_che_missing"
 const REASON_HANDOFF_NOT_READY := "handoff_not_ready"
@@ -1013,19 +1015,19 @@ static func destination_block_code(position_code: String) -> String:
 ## {"reason", "detail"} on a refusal, else {"value": "<RTG block>=<move block>"}
 ## for Command/Result/BlockCheck (B). The move's block is the destination
 ## slot's block (A); only when OES sent no destination code, the H2 lane's
-## block. Unknown is refused (C): an RTG with no block (a session bootstrapped
+## block. Unknown is refused (C, rtg_block_unknown): an RTG with no block (a session bootstrapped
 ## without block data refuses until it is reset), a destination code that names
 ## no block, or neither a destination nor a `-TL` lane code. A lane that names
-## another block is still refused.
+## another block is still refused (rtg_block_mismatch, real mismatches only).
 func _rtg_block_check(che: Dictionary, metrics: Dictionary) -> Dictionary:
 	var served = _rtg_block_code(che)
 	if served.is_empty():
-		return {"reason": REASON_RTG_BLOCK_MISMATCH, "detail": "RTG block is unknown"}
+		return {"reason": REASON_RTG_BLOCK_UNKNOWN, "detail": "RTG block is unknown"}
 	var lane_block = lane_block_code(str(metrics.get("Command/TransferPositionCode", "")))
 	var destination_code = str(metrics.get("Command/DestinationPositionCode", "")).strip_edges()
 	var move_block = destination_block_code(destination_code) if not destination_code.is_empty() else lane_block
 	if move_block.is_empty():
-		return {"reason": REASON_RTG_BLOCK_MISMATCH, "detail": "Block of the move is unknown"}
+		return {"reason": REASON_RTG_BLOCK_UNKNOWN, "detail": "Block of the move is unknown"}
 	if move_block != served:
 		return {"reason": REASON_RTG_BLOCK_MISMATCH, "detail": "RTG does not serve block %s" % move_block}
 	if not lane_block.is_empty() and lane_block != served:

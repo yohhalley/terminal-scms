@@ -1669,10 +1669,11 @@ func _d128_rtg_leg(simulator, extra := {}) -> Dictionary:
 	return _last_result(simulator)
 
 
-func _d128_refused(simulator, result: Dictionary, detail: String) -> bool:
+## A real mismatch is rtg_block_mismatch; an unreadable block is rtg_block_unknown (D-128 C).
+func _d128_refused(simulator, result: Dictionary, detail: String, reason := "rtg_block_mismatch") -> bool:
 	return (
 		str(result.get("Command/Result/Event", "")) == "failed"
-		and str(result.get("Command/Result/Reason", "")) == "rtg_block_mismatch"
+		and str(result.get("Command/Result/Reason", "")) == reason
 		and str(result.get("Command/Result/Detail", "")) == detail
 		and not simulator._active_commands.has(RTG_ID)
 	)
@@ -1783,28 +1784,33 @@ func _test_d128_c_unknown_block_refused():
 	unnamed._ches[RTG_ID].erase("block_code")
 	_assert(unnamed._rtg_block_code(unnamed._ches[RTG_ID]) == "", "D-128 C setup: an RTG without block_code serves no known block")
 	var result = _d128_rtg_leg(unnamed, {"Command/DestinationPositionCode": "BLOCK01.5.1.01"})
-	_assert(_d128_refused(unnamed, result, "RTG block is unknown"), "D-128 C: an RTG without a block is refused (%s)" % [result])
+	_assert(_d128_refused(unnamed, result, "RTG block is unknown", "rtg_block_unknown"), "D-128 C: an RTG without a block is refused with rtg_block_unknown (%s)" % [result])
 	result = _d128_rtg_leg(unnamed, {"Command/TransferPositionCode": "BLOCK02-TL"})
-	_assert(_d128_refused(unnamed, result, "RTG block is unknown"), "D-128 C: an RTG without a block refuses a BLOCK02 lane too")
+	_assert(_d128_refused(unnamed, result, "RTG block is unknown", "rtg_block_unknown"), "D-128 C: an RTG without a block refuses a BLOCK02 lane too")
 	_free_simulator(unnamed)
 	# A destination code that names no block is refused, even with a good lane.
 	for code in ["QC01-L1", "BLOCK01-TL.01", "garbage"]:
 		var bad_dest = _new_chain_simulator(42, QC_LAT)
 		result = _d128_rtg_leg(bad_dest, {"Command/DestinationPositionCode": code})
-		_assert(_d128_refused(bad_dest, result, "Block of the move is unknown"), "D-128 C: unreadable destination '%s' is refused" % code)
+		_assert(_d128_refused(bad_dest, result, "Block of the move is unknown", "rtg_block_unknown"), "D-128 C: unreadable destination '%s' is refused" % code)
 		_free_simulator(bad_dest)
 	# No destination code: the lane must name the block; the codes that used to
 	# switch the check off (position code, pre-0051 code, QC lane, none) refuse.
 	for lane in ["BLOCK01-TL.01", "BLOCK01.TL", "QC01-L1", null]:
 		var open = _new_chain_simulator(42, QC_LAT)
 		result = _d128_rtg_leg(open, {"Command/TransferPositionCode": lane})
-		_assert(_d128_refused(open, result, "Block of the move is unknown"), "D-128 C: no destination and lane '%s' is refused" % [lane])
+		_assert(_d128_refused(open, result, "Block of the move is unknown", "rtg_block_unknown"), "D-128 C: no destination and lane '%s' is refused" % [lane])
 		_free_simulator(open)
 	# A readable destination decides; the lane format is then not needed.
 	var dest_ok = _new_chain_simulator(42, QC_LAT)
 	result = _d128_rtg_leg(dest_ok, {"Command/TransferPositionCode": "BLOCK01-TL.01", "Command/DestinationPositionCode": "BLOCK01.5.1.01"})
 	_assert(dest_ok._active_commands.has(RTG_ID) and str(result.get("Command/Result/Event", "")) != "failed", "D-128 C: a BLOCK01 destination with a position-code lane is accepted")
 	_free_simulator(dest_ok)
+	# rtg_block_unknown is only for unreadable blocks; a real mismatch keeps rtg_block_mismatch.
+	var real = _new_chain_simulator(42, QC_LAT)
+	result = _d128_rtg_leg(real, {"Command/DestinationPositionCode": "BLOCK02.7.3.01"})
+	_assert(str(result.get("Command/Result/Reason", "")) == "rtg_block_mismatch", "D-128 C: a readable foreign block stays rtg_block_mismatch, not rtg_block_unknown")
+	_free_simulator(real)
 	# Old session: a bootstrap without block_code refuses RTG moves until reset;
 	# a fresh bootstrap (reset) with block_code accepts them again.
 	var document = _oes_bootstrap_equipment_document()
@@ -1814,9 +1820,9 @@ func _test_d128_c_unknown_block_refused():
 	var session = _new_simulator(42, QC_LAT)
 	session._load_equipment(old_document)
 	result = _d128_rtg_leg(session, {"Command/DestinationPositionCode": "BLOCK01.5.1.01"})
-	_assert(_d128_refused(session, result, "RTG block is unknown"), "D-128 C: a session bootstrapped without block data refuses RTG moves")
+	_assert(_d128_refused(session, result, "RTG block is unknown", "rtg_block_unknown"), "D-128 C: a session bootstrapped without block data refuses RTG moves")
 	result = _d128_rtg_leg(session, {"Command/DestinationPositionCode": "BLOCK01.5.1.01"})
-	_assert(_d128_refused(session, result, "RTG block is unknown"), "D-128 C: ... and keeps refusing until reset")
+	_assert(_d128_refused(session, result, "RTG block is unknown", "rtg_block_unknown"), "D-128 C: ... and keeps refusing until reset")
 	session._load_equipment(document)
 	result = _d128_rtg_leg(session, {"Command/DestinationPositionCode": "BLOCK01.5.1.01"})
 	_assert(session._active_commands.has(RTG_ID) and str(result.get("Command/Result/Event", "")) != "failed", "D-128 C: after reset (bootstrap with block_code) the RTG move is accepted")

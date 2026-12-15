@@ -31,12 +31,18 @@
   ],
   "refusals": {
     "event": "failed",
-    "reason": "rtg_block_mismatch",
-    "details": [
-      "RTG does not serve block <block>",
-      "RTG block is unknown",
-      "Block of the move is unknown"
-    ],
-    "notes": "D-128 A and C. Reason and event unchanged from tcl-002.5; the two unknown-block details are new. A session bootstrapped without block_code refuses every RTG leg until it is reset."
+    "mismatch": {
+      "reason": "rtg_block_mismatch",
+      "detail": "RTG does not serve block <block>",
+      "notes": "D-128 A: the destination slot's block (or, with no destination code, the -TL lane's block), or a lane naming another block, is not the RTG's block. Reason unchanged from tcl-002.5; only real mismatches."
+    },
+    "unknown": {
+      "reason": "rtg_block_unknown",
+      "details": [
+        "RTG block is unknown",
+        "Block of the move is unknown"
+      ],
+      "notes": "D-128 C, new in tcl-002.6: the RTG has no block_code (including a session bootstrapped without block_code, which refuses every RTG leg until it is reset), the destination code names no block, or there is neither a destination code nor a -TL lane code."
+    }
   }
 }

@@ -14,10 +14,12 @@ import json
 
 from django.test import SimpleTestCase
 
-from .models import CommandResultReceipt, SimulationSession
+from .models import CommandResultReceipt, ExecutionOrder, Handoff, OutboxEvent, SimulationSession
 from .services import contract_version
+from .services.dispatch import dispatch_next_operation
 from .test_contract_execution_events import CONTRACTS_DIR
 from .test_contract_version import VersionGateTestBase
+from .test_handoffs import HandoffTestBase
 
 PIN_PATH = CONTRACTS_DIR / "sparkplug" / "tcl-002.6-block-check.json"
 METRIC = "Command/Result/BlockCheck"
@@ -44,6 +46,13 @@ class BlockCheckContractPinTests(SimpleTestCase):
         self.assertEqual(row["format"], "<RTG block>=<move block>")
         self.assertEqual(row["example"], "BLOCK01=BLOCK01")
         self.assertFalse(row["required"])
+
+    def test_pin_separates_mismatch_from_unknown(self):
+        refusals = self.pin["refusals"]
+        self.assertEqual(refusals["event"], "failed")
+        self.assertEqual(refusals["mismatch"]["reason"], "rtg_block_mismatch")
+        self.assertEqual(refusals["unknown"]["reason"], "rtg_block_unknown")
+        self.assertEqual(refusals["unknown"]["details"], ["RTG block is unknown", "Block of the move is unknown"])
 
     def test_oes_constants_match_the_pin(self):
         self.assertEqual(contract_version.BLOCK_CHECK_METRIC, METRIC)
@@ -97,3 +106,32 @@ class BlockCheckConsumerTests(VersionGateTestBase):
                 receipt = self.send_result(command, "acknowledged", **{METRIC: "BLOCK01=BLOCK01"})
                 self.assertNotEqual(receipt.reason, contract_version.UNSUPPORTED_VERSION_REASON)
                 self.assertEqual(receipt.status, CommandResultReceipt.APPLIED, receipt.reason)
+
+
+class BlockUnknownReasonTests(HandoffTestBase):
+    """D-128 C: OES does not map Godot reasons; rtg_block_unknown passes through like rtg_block_mismatch."""
+
+    tt_ids = (11,)
+
+    def test_rtg_block_unknown_fails_the_order_with_its_reason(self):
+        for_events = OutboxEvent.objects.filter(schema="scms.execution.event.v1")
+        qc_cmd, tt, tt_cmd = self.run_h1()
+        self.transfer_h1(qc_cmd, tt_cmd)
+        dispatch_next_operation(self.order.pk)
+        rtg_cmd = self.command_for(self.rtg)
+        self.assertEqual(Handoff.objects.order_by("created_at").first().status, Handoff.TRANSFERRED)
+        mark = for_events.count()
+        receipt = self.result(rtg_cmd, "failed", 20_000, **{
+            "Command/Result/Reason": "rtg_block_unknown",
+            "Command/Result/Detail": "RTG block is unknown",
+        })
+        self.assertEqual(receipt.status, CommandResultReceipt.APPLIED, receipt.reason)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, ExecutionOrder.FAILED)
+        self.assertEqual(self.order.failure_reason, "rtg_block_unknown")
+        self.assertEqual(self.order.operations.get(sequence=3).failure_detail, "RTG block is unknown")
+        events = [
+            (e.payload["data"]["event"], e.payload["data"].get("reason"))
+            for e in for_events.order_by("created_at", "event_id")[mark:]
+        ]
+        self.assertEqual(events, [("leg_failed", "rtg_block_unknown")])

@@ -259,10 +259,14 @@ on QC and TT results, and on a refused leg.
   `Command/DestinationPositionCode` (`BLOCK01.7.3.01` or `BLOCK01-03-02-1`), else,
   only when no destination code is sent, of the `-TL` lane in
   `Command/TransferPositionCode`.
-- **Refusals (D-128 A and C):** unchanged event and reason (`failed` /
-  `rtg_block_mismatch`), with the details `RTG does not serve block <block>`,
-  `RTG block is unknown` and `Block of the move is unknown`. A session
-  bootstrapped without `block_code` refuses every RTG leg until it is reset.
+- **Refusals (event `failed`):** a real mismatch (D-128 A) keeps
+  `rtg_block_mismatch`, detail `RTG does not serve block <block>`. An unreadable
+  block (D-128 C) uses the new reason `rtg_block_unknown`, detail
+  `RTG block is unknown` (no `block_code`) or `Block of the move is unknown`
+  (a destination code that names no block, or neither a destination nor a
+  `-TL` lane code). A session bootstrapped without `block_code` refuses every
+  RTG leg with `rtg_block_unknown` until it is reset. OES passes both reasons
+  through unchanged (order `failure_reason`, `leg_failed` `reason`).
 - **Consumers:** OES applies the result as before, keeps the value in
   `CommandResultReceipt.raw_metrics` and reads it with
   `execution.services.contract_version.block_check_of`; there is no version gate

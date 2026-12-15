@@ -154,9 +154,9 @@ file preserves active commands and recent CHE state across process restart.
   - **`-TL` is a contract rule, not a naming habit.** The block a lane serves
     is the code minus a trailing `-TL`; nothing else links the lane to the
     block. Since D-128 C a lane named any other way no longer switches the
-    check off: with no destination code the RTG leg is refused ("Block of the
-    move is unknown"); with a readable destination code the lane is not
-    needed.
+    check off: with no destination code the RTG leg is refused
+    (`rtg_block_unknown`, "Block of the move is unknown"); with a readable
+    destination code the lane is not needed.
   - **Before 0051 (BL-53a).** An OES whose Site projection synced before
     migration 0051 still holds the old lane codes (`BLOCK01.TL`, `QC01.LANE`)
     until the next publish. OES then sends `BLOCK01.TL`, which does not end in
@@ -173,12 +173,15 @@ file preserves active commands and recent CHE state across process restart.
   block: the block of `Command/DestinationPositionCode` (D-128 A; slot codes
   `BLOCK01.7.3.01` or `BLOCK01-03-02-1`), else, only when no destination code
   is sent, the block of the `-TL` lane in `Command/TransferPositionCode`. A
-  lane that names another block is also refused. Unknown is refused (D-128 C):
-  no `block_code`, a destination code that names no block, or neither code.
-  Every refusal is `failed` / `rtg_block_mismatch` with the detail
-  `RTG does not serve block <block>`, `RTG block is unknown` or
-  `Block of the move is unknown`. A session bootstrapped without `block_code`
-  (an OES from before BL-53c) refuses every RTG leg until it is reset. A passed
+  lane that names another block is also refused. A real mismatch is `failed` /
+  `rtg_block_mismatch`, detail `RTG does not serve block <block>`. Unknown is
+  refused too (D-128 C), with the separate reason `rtg_block_unknown`: detail
+  `RTG block is unknown` (no `block_code`) or `Block of the move is unknown` (a
+  destination code that names no block, or neither code). A session
+  bootstrapped without `block_code` (an OES from before BL-53c) refuses every
+  RTG leg with `rtg_block_unknown` until it is reset. OES does not map either
+  reason: it stores it as the order's `failure_reason` and sends it in
+  `leg_failed`. A passed
   check is recorded on the RTG `started` result (tcl-002.6, below).
 - **Destination.** Every leg DCMD with a destination carries
   `Command/DestinationPositionId` (Int64, MiniTOS operational position),
@@ -255,7 +258,8 @@ file preserves active commands and recent CHE state across process restart.
   it. OES applies the result as before, keeps the value in
   `CommandResultReceipt.raw_metrics` and reads it with
   `contract_version.block_check_of` (no version gate; informational, for QA and
-  e2e, not an operator event). MiniTOS does not consume it. Pin:
+  e2e, not an operator event). MiniTOS does not consume it. tcl-002.6 also
+  adds the failure reason `rtg_block_unknown` (above). Pin:
   `contracts/sparkplug/tcl-002.6-block-check.json`.
 - **Skip-step results (D-056, `Contract/Version` `tcl-002.5`).** `tcl-002.5` means
   "Godot applies D-056 skips". Every new skip metric is optional on the
