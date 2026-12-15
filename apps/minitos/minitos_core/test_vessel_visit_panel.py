@@ -389,13 +389,13 @@ class CompleteGuardTests(PanelTestCase):
         self.assertIn(" disabled", button["attrs"])
         self.assertIn('aria-disabled="true"', button["attrs"])
         self.assertEqual(button["label"], "Record work complete")
-        self.assertIn("Cannot record work complete while 2 orders are not Done (2 open).", html)
+        self.assertIn("Cannot record work complete while 2 work instructions are not Done (2 open).", html)
         # The same guard is in the live-refresh fragment.
         live = self.client.get(reverse("vessel_visit_panel_live", args=[self.location.pk])).content.decode()
         live_button = complete_button(live, "TCL009-OPEN")
         self.assertIsNotNone(live_button)
         self.assertIn(" disabled", live_button["attrs"])
-        self.assertIn("Cannot record work complete while 2 orders are not Done (2 open).", live)
+        self.assertIn("Cannot record work complete while 2 work instructions are not Done (2 open).", live)
 
     def test_complete_is_enabled_when_every_discharge_order_is_done(self):
         visit = self.make_visit("TCL009-DONE", status=CarrierVisit.IN_OPERATION)
@@ -433,7 +433,7 @@ class CompleteGuardTests(PanelTestCase):
         self.assertIsNotNone(button)
         self.assertIn(" disabled", button["attrs"])
         self.assertIn(
-            "Cannot record work complete while 3 orders are not Done "
+            "Cannot record work complete while 3 work instructions are not Done "
             "(1 open, 1 failed, 1 skipped by simulator).",
             html,
         )
@@ -448,7 +448,7 @@ class CompleteGuardTests(PanelTestCase):
         self.assertIsNotNone(button)
         self.assertIn(" disabled", button["attrs"])
         self.assertIn('aria-disabled="true"', button["attrs"])
-        self.assertIn("Cannot record work complete while 1 order is not Done (1 failed).", row_html(html, "TCL009-FONLY"))
+        self.assertIn("Cannot record work complete while 1 work instruction is not Done (1 failed).", row_html(html, "TCL009-FONLY"))
 
     def test_a_skipped_by_simulator_order_alone_disables_the_button(self):
         # QA S-2 (V3): both ways a skip shows, the flag and an ExecutionSkip row.
@@ -469,7 +469,7 @@ class CompleteGuardTests(PanelTestCase):
                 self.assertIn(" disabled", button["attrs"])
                 self.assertIn('aria-disabled="true"', button["attrs"])
                 self.assertIn(
-                    "Cannot record work complete while 1 order is not Done (1 skipped by simulator).",
+                    "Cannot record work complete while 1 work instruction is not Done (1 skipped by simulator).",
                     row_html(html, name),
                 )
 
@@ -484,7 +484,7 @@ class CompleteGuardTests(PanelTestCase):
         self.assertNotIn("disabled", complete_button(html, "TCL009-PA")["attrs"])
         self.assertNotIn("Cannot record work complete", row_html(html, "TCL009-PA"))
         self.assertIn(" disabled", complete_button(html, "TCL009-PB")["attrs"])
-        self.assertIn("Cannot record work complete while 1 order is not Done (1 open).", row_html(html, "TCL009-PB"))
+        self.assertIn("Cannot record work complete while 1 work instruction is not Done (1 open).", row_html(html, "TCL009-PB"))
 
     def test_a_refused_panel_jump_to_departed_names_departed(self):
         # QA m-2 / TL n-2, panel side.
@@ -494,7 +494,7 @@ class CompleteGuardTests(PanelTestCase):
             response = self.client.post(transition_url(self.location, visit), {"status": "Departed"})
         self.assertEqual(response.status_code, 409)
         html = response.content.decode()
-        self.assertIn("Visit TCL009-JUMP cannot move to Departed while 1 order is not Done (1 open).", html)
+        self.assertIn("Visit TCL009-JUMP cannot move to Departed while 1 work instruction is not Done (1 open).", html)
         self.assertNotIn("cannot move to Work complete", html)
         visit.refresh_from_db()
         self.assertEqual(visit.status, CarrierVisit.IN_OPERATION)
@@ -509,7 +509,7 @@ class CompleteGuardTests(PanelTestCase):
         Order.objects.create(order_type=Order.SHIFT, status=Order.RELEASED, work_queue=queue)
         html = self.client.get(panel_url(self.location)).content.decode()
         self.assertIn(" disabled", complete_button(html, "TCL009-TIED")["attrs"])
-        self.assertIn("Cannot record work complete while 2 orders are not Done (2 open).", html)
+        self.assertIn("Cannot record work complete while 2 work instructions are not Done (2 open).", html)
 
     def test_one_panel_render_does_not_query_orders_per_visit(self):
         for index in range(3):
@@ -545,7 +545,7 @@ class CompleteGuardTests(PanelTestCase):
         self.assertIn('data-open-work-count="2"', html)
         self.assertIn('data-open-work-open="2"', html)
         self.assertIn(
-            "Visit TCL009-409 cannot move to Work complete while 2 orders are not Done (2 open).",
+            "Visit TCL009-409 cannot move to Work complete while 2 work instructions are not Done (2 open).",
             html,
         )
         self.assertNotIn(f"({OPEN_WORK_INSTRUCTIONS})", html)
@@ -672,8 +672,8 @@ class WordingAddendumPanelTests(PanelTestCase):
         response = self.client.post(transition_url(self.location, visit), {"status": "InOperation"})
         self.assertEqual(response.status_code, 409)
         self.assertIn(
-            "Visit V001 cannot go back from Completed to InOperation: vessel-visit status only "
-            "moves forward (D-025).",
+            "Visit V001 cannot go back from Completed to InOperation: vessel visit status only "
+            "moves forward.",
             response.content.decode(),
         )
         visit.refresh_from_db()

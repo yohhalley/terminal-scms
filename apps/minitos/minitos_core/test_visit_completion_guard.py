@@ -159,11 +159,11 @@ class ClosedStatesTests(OrderFixtureMixin, TestCase):
         self.assertEqual(work.reasons_text(), "2 open, 1 failed, 1 skipped by simulator")
         self.assertEqual(
             visit_completion.blocked_reason(work),
-            "Cannot record work complete while 4 orders are not Done (2 open, 1 failed, 1 skipped by simulator).",
+            "Cannot record work complete while 4 work instructions are not Done (2 open, 1 failed, 1 skipped by simulator).",
         )
         self.assertEqual(
             visit_completion.blocked_reason(OpenWork(failed=1)),
-            "Cannot record work complete while 1 order is not Done (1 failed).",
+            "Cannot record work complete while 1 work instruction is not Done (1 failed).",
         )
 
 
@@ -334,7 +334,7 @@ class TransitionApiGuardTests(OrderFixtureMixin, APITestCase):
         self.assertEqual(response.data["to_status"], "Complete")
         self.assertEqual(
             response.data["message"],
-            "Visit V001 cannot move to Work complete while 3 orders are not Done "
+            "Visit V001 cannot move to Work complete while 3 work instructions are not Done "
             "(1 open, 1 failed, 1 skipped by simulator).",
         )
         self.visit.refresh_from_db()
@@ -380,7 +380,7 @@ class TransitionApiGuardTests(OrderFixtureMixin, APITestCase):
         self.assertEqual(response.data["to_status"], "Departed")
         self.assertEqual(
             response.data["message"],
-            "Visit V001 cannot move to Departed while 1 order is not Done (1 open).",
+            "Visit V001 cannot move to Departed while 1 work instruction is not Done (1 open).",
         )
 
     def test_a_refused_complete_still_reads_work_complete(self):
@@ -389,7 +389,7 @@ class TransitionApiGuardTests(OrderFixtureMixin, APITestCase):
         self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
         self.assertEqual(
             response.data["message"],
-            "Visit V001 cannot move to Work complete while 1 order is not Done (1 open).",
+            "Visit V001 cannot move to Work complete while 1 work instruction is not Done (1 open).",
         )
 
     def test_d025_refusals_keep_their_own_codes(self):
@@ -507,7 +507,7 @@ class SaveAndCleanGuardTests(OrderFixtureMixin, TestCase):
         with self.assertRaises(DjangoValidationError) as ctx:
             self.visit.full_clean()
         self.assertIn("status", ctx.exception.message_dict)
-        self.assertIn("cannot move to Work complete while 1 order is not Done (1 open)", str(ctx.exception))
+        self.assertIn("cannot move to Work complete while 1 work instruction is not Done (1 open)", str(ctx.exception))
 
 
 class ViewSetGuardTests(OrderFixtureMixin, APITestCase):
@@ -530,7 +530,7 @@ class ViewSetGuardTests(OrderFixtureMixin, APITestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
         self.assertEqual(
             str(response.data["status"][0]),
-            "Visit V001 cannot move to Work complete while 2 orders are not Done (1 open, 1 failed).",
+            "Visit V001 cannot move to Work complete while 2 work instructions are not Done (1 open, 1 failed).",
         )
         self.assertEqual(response.data["status"][0].code, OPEN_WORK_INSTRUCTIONS)
         self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.IN_OPERATION)
@@ -580,7 +580,7 @@ class ViewSetGuardTests(OrderFixtureMixin, APITestCase):
         # QA S-1 (D4): pin the text from the ViewSet's save-time except, not only the code.
         self.assertEqual(
             str(response.data["status"][0]),
-            "Visit V001 cannot move to Work complete while 1 order is not Done (1 open).",
+            "Visit V001 cannot move to Work complete while 1 work instruction is not Done (1 open).",
         )
 
     def test_patch_jump_to_departed_with_the_skip_rule_off_names_departed(self):
@@ -593,7 +593,7 @@ class ViewSetGuardTests(OrderFixtureMixin, APITestCase):
         self.assertEqual(response.data["status"][0].code, OPEN_WORK_INSTRUCTIONS)
         self.assertEqual(
             str(response.data["status"][0]),
-            "Visit V001 cannot move to Departed while 1 order is not Done (1 open).",
+            "Visit V001 cannot move to Departed while 1 work instruction is not Done (1 open).",
         )
         self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.IN_OPERATION)
 
@@ -630,7 +630,7 @@ class AdminGuardTests(OrderFixtureMixin, TestCase):
         self.assertEqual(response.status_code, 200, response.content[:2000])  # re-rendered with errors
         self.assertContains(
             response,
-            "Visit V001 cannot move to Work complete while 2 orders are not Done "
+            "Visit V001 cannot move to Work complete while 2 work instructions are not Done "
             "(1 open, 1 skipped by simulator).",
         )
         self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.IN_OPERATION)
@@ -658,7 +658,7 @@ class RaceFallbackTests(OpenWorkRaceMixin, OrderFixtureMixin, APITestCase):
     same sentence and counts, and the visit must keep its status.
     """
 
-    MESSAGE = "Visit V001 cannot move to Work complete while 1 order is not Done (1 open)."
+    MESSAGE = "Visit V001 cannot move to Work complete while 1 work instruction is not Done (1 open)."
     COUNTS = {"open": 1, "failed": 0, "skipped": 0, "total": 1}
 
     def setUp(self):

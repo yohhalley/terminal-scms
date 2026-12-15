@@ -82,14 +82,16 @@ class OpenWork:
         return ', '.join(parts)
 
 
-def _orders_text(count):
-    return f'{count} order{"" if count == 1 else "s"}'
+def _work_instructions_text(count):
+    # D-126 (Yael, 14 Dec 2026): "N work instructions are not Done" instead of
+    # "N orders are not Done"; singular "1 work instruction is not Done".
+    return f'{count} work instruction{"" if count == 1 else "s"}'
 
 
 def blocked_reason(work):
     """The tooltip text of a disabled Record work complete button."""
     return (
-        f'Cannot record work complete while {_orders_text(work.total)} '
+        f'Cannot record work complete while {_work_instructions_text(work.total)} '
         f'{"is" if work.total == 1 else "are"} not Done ({work.reasons_text()}).'
     )
 
@@ -97,7 +99,7 @@ def blocked_reason(work):
 def refusal_message(visit_name, work, to_label='Work complete'):
     """The message of the 409 (panel notice and API JSON)."""
     return (
-        f'Visit {visit_name} cannot move to {to_label} while {_orders_text(work.total)} '
+        f'Visit {visit_name} cannot move to {to_label} while {_work_instructions_text(work.total)} '
         f'{"is" if work.total == 1 else "are"} not Done ({work.reasons_text()}).'
     )
 

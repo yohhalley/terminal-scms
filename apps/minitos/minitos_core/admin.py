@@ -259,12 +259,23 @@ class CarrierVisitAdmin(admin.ModelAdmin):
     # QA review of #54, S2: ata goes through the same helper and display zone
     # as the received time, so one row never mixes UTC and terminal time.
     form = CarrierVisitAdminForm
-    list_display = ('name', 'visit_type', 'status', 'vessel_name', 'ata_display', 'discharge_list_received')
+    list_display = ('name', 'visit_type', 'status_display', 'vessel_name', 'ata_display', 'discharge_list_received')
     list_select_related = ('location',)
     readonly_fields = ('calculated_etd_display',)
 
     def can_override_work_complete_guard(self, request, obj):
         return obj is not None and visit_completion.can_override(request.user)
+
+    @admin.display(description='Status', ordering='status')
+    def status_display(self, obj):
+        # D-126 (Yael, 14 Dec 2026): the admin vessel-visit list shows
+        # "Completed" for the stored status 'Complete'. Display only: the
+        # stored value, STATUS_CHOICES, the change form and the API 'status'
+        # stay 'Complete'. Other statuses keep their STATUS_CHOICES label, as
+        # the plain 'status' column showed them.
+        if obj.status == CarrierVisit.COMPLETE:
+            return 'Completed'
+        return dict(CarrierVisit.STATUS_CHOICES).get(obj.status, obj.status)
 
     def get_fields(self, request, obj=None):
         fields = list(super().get_fields(request, obj))
