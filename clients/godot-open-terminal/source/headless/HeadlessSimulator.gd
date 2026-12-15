@@ -114,7 +114,14 @@ const RUNTIME_STATE_TMP_PATH = "user://simulation_runtime_state.json.tmp"
 ## skipped too (SkipWait STALL): the stuck machine finishes its step in the
 ## stall tick and keeps the box; no `failed`, no box clear. The 002.4 stall
 ## `failed` stays only as the §2.5 fallback (skip not applicable).
-const CONTRACT_VERSION := "tcl-002.5"
+## tcl-002.6 (D-128 B, minor bump, additive): an accepted RTG receiver leg's
+## `started` result carries the optional Command/Result/BlockCheck (String,
+## "<RTG block>=<move block>", e.g. BLOCK01=BLOCK01) so a passed block check is
+## observable; pin contracts/sparkplug/tcl-002.6-block-check.json. Everything of
+## tcl-002.5 is unchanged.
+const CONTRACT_VERSION := "tcl-002.6"
+## D-128 B: result metric that records a passed RTG block check (tcl-002.6).
+const METRIC_BLOCK_CHECK := "Command/Result/BlockCheck"
 ## D-056 GD-3: NBIRTH Sim/FaultInject (String, empty when unset, test-only) is
 ## optional and does not bump the version (tcl-002.5 is already on main from #105).
 ## D-056 skip-step (CT-1 pin, N10): closed lists, copied from
@@ -822,6 +829,8 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 		command["handoff_side"] = side
 	if rtg_leg:
 		command["rtg_stack"] = true
+		# D-128 B: published on this leg's `started` (the check passed above).
+		command["block_check"] = str(_rtg_block_check(che, metrics).get("value", ""))
 	che["working"] = true
 	che["is_dispatched"] = true
 	che["is_available"] = false
@@ -990,6 +999,40 @@ static func lane_block_code(lane_code: String) -> String:
 	return ""
 
 
+## D-128 A: block of a yard slot code ("" if the code is not a slot code). Both
+## slot formats seen: BLOCK01.7.3.01 (MiniTOS block.bay.row.tier) and
+## BLOCK01-03-02-1 (older Godot tests). A lane or position code is not a slot.
+static func destination_block_code(position_code: String) -> String:
+	var pattern := RegEx.new()
+	pattern.compile("^([A-Za-z][A-Za-z0-9]*)(?:\\.[0-9]+\\.[0-9]+\\.[0-9]+|-[0-9]+-[0-9]+-[0-9]+)$")
+	var found = pattern.search(position_code.strip_edges())
+	return found.get_string(1) if found != null else ""
+
+
+## D-011 RTG block check (one RTG per block), D-128 A and C. Returns
+## {"reason", "detail"} on a refusal, else {"value": "<RTG block>=<move block>"}
+## for Command/Result/BlockCheck (B). The move's block is the destination
+## slot's block (A); only when OES sent no destination code, the H2 lane's
+## block. Unknown is refused (C): an RTG with no block (a session bootstrapped
+## without block data refuses until it is reset), a destination code that names
+## no block, or neither a destination nor a `-TL` lane code. A lane that names
+## another block is still refused.
+func _rtg_block_check(che: Dictionary, metrics: Dictionary) -> Dictionary:
+	var served = _rtg_block_code(che)
+	if served.is_empty():
+		return {"reason": REASON_RTG_BLOCK_MISMATCH, "detail": "RTG block is unknown"}
+	var lane_block = lane_block_code(str(metrics.get("Command/TransferPositionCode", "")))
+	var destination_code = str(metrics.get("Command/DestinationPositionCode", "")).strip_edges()
+	var move_block = destination_block_code(destination_code) if not destination_code.is_empty() else lane_block
+	if move_block.is_empty():
+		return {"reason": REASON_RTG_BLOCK_MISMATCH, "detail": "Block of the move is unknown"}
+	if move_block != served:
+		return {"reason": REASON_RTG_BLOCK_MISMATCH, "detail": "RTG does not serve block %s" % move_block}
+	if not lane_block.is_empty() and lane_block != served:
+		return {"reason": REASON_RTG_BLOCK_MISMATCH, "detail": "RTG does not serve block %s" % lane_block}
+	return {"value": "%s=%s" % [served, move_block]}
+
+
 ## Returns [] when accepted, else [reason code, detail].
 func _rtg_leg_rejection(che: Dictionary, metrics: Dictionary) -> Array:
 	if int(metrics.get("Command/ContainerVisitId", 0)) <= 0:
@@ -997,10 +1040,9 @@ func _rtg_leg_rejection(che: Dictionary, metrics: Dictionary) -> Array:
 	var role = str(metrics.get("Command/HandoffRole", "receiver")).strip_edges()
 	if role != "receiver":
 		return [REASON_HANDOFF_ROLE_INVALID, "RTG hand-off leg must be the receiver (import)"]
-	var served = _rtg_block_code(che)
-	var lane_block = lane_block_code(str(metrics.get("Command/TransferPositionCode", "")))
-	if not served.is_empty() and not lane_block.is_empty() and served != lane_block:
-		return [REASON_RTG_BLOCK_MISMATCH, "RTG does not serve block %s" % lane_block]
+	var check = _rtg_block_check(che, metrics)
+	if check.has("reason"):
+		return [check.reason, check.detail]
 	return []
 
 
@@ -2242,6 +2284,9 @@ func _publish_command_result(
 	if not reason.is_empty():
 		metrics.append({"name": "Command/Result/Reason", "type": "String", "value": reason})
 	metrics.append_array(_result_context_metrics(context))
+	if event == "started" and not str(context.get("block_check", "")).is_empty():
+		# D-128 B (tcl-002.6): a passed RTG block check, on `started` only.
+		metrics.append({"name": METRIC_BLOCK_CHECK, "type": "String", "value": str(context.block_check)})
 	# D-056: skip metrics on every result of a skip, independent of the
 	# context (E2); nothing on any other result.
 	metrics.append_array(_skip_result_metrics())

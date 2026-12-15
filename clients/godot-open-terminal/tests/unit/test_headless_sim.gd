@@ -4093,7 +4093,10 @@ func _assert_after_skip(s: Dictionary):
 
 func _test_skip_contract_pins_and_golden_ids():
 	var pin = _contract_skip_pin()
-	_assert(str(pin.get("contract_version", "")) == HeadlessSimulator.CONTRACT_VERSION, "D-056: CONTRACT_VERSION matches the CT-1 pin (%s)" % pin.get("contract_version", ""))
+	_assert(str(pin.get("contract_version", "")) == "tcl-002.5", "D-056: the CT-1 skip pin stays tcl-002.5 (%s)" % pin.get("contract_version", ""))
+	# D-128 B: tcl-002.6 builds on the skip pin; CONTRACT_VERSION follows the newest pin.
+	var block_pin = _contract_block_check_pin()
+	_assert(str(block_pin.get("previous_version", "")) == str(pin.get("contract_version", "")) and str(block_pin.get("contract_version", "")) == HeadlessSimulator.CONTRACT_VERSION, "D-128 B: CONTRACT_VERSION matches the tcl-002.6 pin, which follows the CT-1 pin")
 	var metrics := {}
 	for item in pin.get("skip_only_result_metrics", []):
 		metrics[str(item.name)] = item

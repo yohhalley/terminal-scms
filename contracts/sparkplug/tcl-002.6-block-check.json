@@ -1,0 +1,42 @@
+{
+  "contract_version": "tcl-002.6",
+  "previous_version": "tcl-002.5",
+  "meaning": "tcl-002.5 plus a recorded pass of the RTG block check",
+  "decision": "D-128",
+  "design": "vault Dev Team Notes/Design/GD-block-check.md, option B",
+  "bump": "minor: the new metric is optional and additive; every tcl-002.5 metric and rule is unchanged",
+  "producer": "clients/godot-open-terminal (HeadlessSimulator.gd _rtg_block_check, _publish_command_result)",
+  "consumers": [
+    "apps/terminal-oes: applies the result as before, keeps the value in CommandResultReceipt.raw_metrics, reads it with execution.services.contract_version.block_check_of; no version gate",
+    "apps/minitos: does not consume it",
+    "tests/e2e/s1_slice.py: end check that the RTG started result recorded BLOCK01=BLOCK01"
+  ],
+  "nbirth_metrics": [
+    {
+      "name": "Contract/Version",
+      "type": "String",
+      "value": "tcl-002.6"
+    }
+  ],
+  "result_metrics": [
+    {
+      "name": "Command/Result/BlockCheck",
+      "type": "String",
+      "event": "started",
+      "required": false,
+      "format": "<RTG block>=<move block>",
+      "example": "BLOCK01=BLOCK01",
+      "notes": "Only on the started result of an accepted RTG receiver leg (execute_order_leg with Command/HandoffId), after the D-011 block check passed. RTG block = bootstrap equipment_state[].block_code. Move block = block of Command/DestinationPositionCode (BLOCK01.7.3.01 or BLOCK01-03-02-1), else, when no destination code is sent, of the -TL lane in Command/TransferPositionCode. Absent on every other result, on QC and TT results, and on a refused leg."
+    }
+  ],
+  "refusals": {
+    "event": "failed",
+    "reason": "rtg_block_mismatch",
+    "details": [
+      "RTG does not serve block <block>",
+      "RTG block is unknown",
+      "Block of the move is unknown"
+    ],
+    "notes": "D-128 A and C. Reason and event unchanged from tcl-002.5; the two unknown-block details are new. A session bootstrapped without block_code refuses every RTG leg until it is reset."
+  }
+}
