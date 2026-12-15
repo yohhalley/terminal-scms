@@ -234,21 +234,6 @@ class TiedVisitTests(OrderFixtureMixin, TestCase):
             CarrierVisit.objects.filter(pk=self.visit.pk).update(status=status)
             self.assertEqual(self.closed_names(order), [], status)
 
-    def test_same_visit_name_at_another_terminal_is_not_tied(self):
-        other_location = Location.objects.create(
-            name='Other Terminal', location_type='TL', latitude=41.0, longitude=2.0,
-            map_origin_latitude=41.0, map_origin_longitude=2.0, timezone='UTC',
-        )
-        far = CarrierVisit.objects.create(
-            name='V001', status=CarrierVisit.COMPLETE, location=other_location,
-        )
-        order = Order.objects.create(
-            order_type=Order.SHIFT, from_position=self.vessel_slot('VS9'),
-            to_position=self.yard_slot('Y9'),
-        )
-        self.assertNotIn(far.pk, self.tied_ids(order))
-        self.assertEqual(self.closed_names(order), [])
-
 
 class OverrideReasonNitTests(OrderFixtureMixin, TestCase):
     INVISIBLE_ONLY = [

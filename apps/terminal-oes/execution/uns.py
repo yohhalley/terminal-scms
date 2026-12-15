@@ -15,6 +15,8 @@ def subscriptions():
         (f"{site_namespace}/+/+/tos/orders/+/released", 1),
         (f"{site_namespace}/+/+/tos/site/created", 1),
         (f"{site_namespace}/+/+/tos/configuration/published", 1),
+        # D-127: carrier visit status (dispatch refuses visits no longer In Operation).
+        (f"{site_namespace}/+/+/tos/carrier-visits/+/status-changed", 1),
         ("spBv1.0/+/NBIRTH/+", 1),
         ("spBv1.0/+/NDEATH/+", 1),
         ("spBv1.0/+/NDATA/+", 1),

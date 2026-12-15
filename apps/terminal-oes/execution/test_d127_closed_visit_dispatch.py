@@ -19,6 +19,8 @@ released before this change (no 'carrier_visit_ids') dispatches as before.
 
 import json
 import uuid
+from pathlib import Path
+from unittest import SkipTest
 
 from django.core.exceptions import ValidationError
 from django.utils import timezone
@@ -38,7 +40,17 @@ CODE = "visit_not_in_operation"
 class VisitEventsMixin:
     def visit_event(self, to_status, revision, *, visit_id=VISIT_ID, entity_type="carrier_visit",
                     from_status=None, event_id=None):
-        payload = {
+        payload = self.visit_payload(
+            to_status, revision, visit_id=visit_id, entity_type=entity_type,
+            from_status=from_status, event_id=event_id,
+        )
+        segment = "carrier-visits" if entity_type == "carrier_visit" else "container-visits"
+        topic = f"scms/v2/enterprise-a/site-a/tos/{segment}/{visit_id}/status-changed"
+        return process_message(topic, json.dumps(payload).encode("utf-8"))
+
+    def visit_payload(self, to_status, revision, *, visit_id=VISIT_ID, entity_type="carrier_visit",
+                      from_status=None, event_id=None):
+        return {
             "schema": "scms.visit.status_changed.v1",
             "event_id": str(event_id or uuid.uuid4()),
             "occurred_at": timezone.now().isoformat(),
@@ -57,13 +69,10 @@ class VisitEventsMixin:
                 "from_status": from_status,
                 "to_status": to_status,
                 "sim_time_ms": None,
-                "source": "api",
+                "source": "minitos.admin",
                 entity_type: {"visit_type": "Vessel", "vessel_name": None},
             },
         }
-        segment = "carrier-visits" if entity_type == "carrier_visit" else "container-visits"
-        topic = f"scms/v2/enterprise-a/site-a/tos/{segment}/{visit_id}/status-changed"
-        return process_message(topic, json.dumps(payload).encode("utf-8"))
 
     def tie(self, order, *visit_ids):
         payload = dict(order.source_payload)
@@ -80,6 +89,18 @@ class VisitStatusProjectionTests(VisitEventsMixin, DispatchNextApiTestBase):
     def test_oes_subscribes_to_carrier_visit_status_events(self):
         topics = [topic for topic, _ in subscriptions()]
         self.assertIn("scms/v2/+/+/tos/carrier-visits/+/status-changed", topics)
+
+    def test_the_consumed_payload_matches_the_shared_schema(self):
+        schema_path = (
+            Path(__file__).resolve().parents[3] / "contracts" / "schemas"
+            / "scms.visit.status_changed.v1.schema.json"
+        )
+        if not schema_path.exists():
+            raise SkipTest("contracts/ is not in this checkout (Docker image)")
+        import jsonschema
+
+        schema = json.loads(schema_path.read_text())
+        jsonschema.validate(self.visit_payload("Complete", 5, from_status="InOperation"), schema)
 
     def test_projection_keeps_the_latest_status_by_revision(self):
         self.visit_event("Arrived", 1)
