@@ -187,9 +187,9 @@ class CarrierVisitAdminForm(forms.ModelForm):
     override_open_work_guard = forms.BooleanField(
         required=False, label='Override open-work guard',
         help_text=(
-            'Admin only (D-113). Lets this save move the visit to Work complete while '
-            'orders tied to it are not Done. The orders are left as they are. '
-            'Needs a reason.'
+            'Admin only. Lets this save move the visit to Work complete while '
+            'work instructions tied to it are not Done. The work instructions are left '
+            'as they are. Needs a reason.'
         ),
     )
     override_reason = forms.CharField(

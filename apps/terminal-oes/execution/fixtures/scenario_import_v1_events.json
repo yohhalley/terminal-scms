@@ -64,12 +64,15 @@
       }
      ],
      "order": {
+      "carrier_visit_ids": [
+       1
+      ],
       "container_number": 1,
       "container_unit_number": "QZXU1234568",
       "from_position": 124,
       "id": 1,
       "priority": 10,
-      "released_at": "2026-12-07T11:07:19.253231+00:00",
+      "released_at": "2026-12-15T08:36:05.921443+00:00",
       "status": "released",
       "to_position": 25
      }
@@ -79,8 +82,8 @@
      "id": "17c0e9ed-55cb-5728-a164-6687bf17944c",
      "name": "Terminal Velocity"
     },
-    "event_id": "3ad45003-bf53-4d4d-ba51-4c5f202f1b9b",
-    "occurred_at": "2026-12-07T11:07:19.253231+00:00",
+    "event_id": "5885ca02-04e5-4dcc-b5d7-cfd2e36a5121",
+    "occurred_at": "2026-12-15T08:36:05.921443+00:00",
     "schema": "scms.order.released.v1",
     "site": {
      "code": "test-terminal",
@@ -104,7 +107,7 @@
      "layout_version_id": 1,
      "lifecycle_status": "published",
      "simulation_enabled": true,
-     "snapshot_checksum": "0e3a7bfd131c2494dff16d5cb159a754773c5e23fbf4cd16449d3328438123d8",
+     "snapshot_checksum": "96717c56fb01c64e88924eb8d4e4c92f3fce2d8391061225c3abfed4da10a404",
      "snapshot_path": "/minitos_core/sites/2ae1455e-25a2-575c-88f3-d4b918b0def1/execution-snapshot/?revision=1",
      "snapshot_schema": "scms.site.execution-snapshot.v1"
     },
@@ -113,8 +116,8 @@
      "id": "17c0e9ed-55cb-5728-a164-6687bf17944c",
      "name": "Terminal Velocity"
     },
-    "event_id": "4107543d-af84-46f0-b149-bae0628399be",
-    "occurred_at": "2026-12-07T11:07:19.208241+00:00",
+    "event_id": "eeba0a09-ecdf-4760-a5d7-29bc8d23e36b",
+    "occurred_at": "2026-12-15T08:36:05.855033+00:00",
     "schema": "scms.site.configuration.published.v1",
     "site": {
      "code": "test-terminal",
@@ -138,8 +141,8 @@
      "id": "17c0e9ed-55cb-5728-a164-6687bf17944c",
      "name": "Terminal Velocity"
     },
-    "event_id": "ac04fac3-6e62-43ac-abe2-38dffab91b6a",
-    "occurred_at": "2026-12-07T11:07:18.746772+00:00",
+    "event_id": "c6a55e3f-67d2-4843-b010-672eba67b334",
+    "occurred_at": "2026-12-15T08:36:05.292395+00:00",
     "schema": "scms.site.created.v1",
     "site": {
      "code": "test-terminal",
@@ -153,7 +156,7 @@
   }
  },
  "snapshot_document": {
-  "checksum": "0e3a7bfd131c2494dff16d5cb159a754773c5e23fbf4cd16449d3328438123d8",
+  "checksum": "96717c56fb01c64e88924eb8d4e4c92f3fce2d8391061225c3abfed4da10a404",
   "layout_version": 1,
   "payload": {
    "enterprise": {
@@ -179,7 +182,7 @@
       "name": "QC01",
       "powered_on": true,
       "rotation": 0.0,
-      "state_updated_at": "2026-12-07T11:07:18.963720+00:00",
+      "state_updated_at": "2026-12-15T08:36:05.562384+00:00",
       "working": false
      },
      {
@@ -197,7 +200,7 @@
       "name": "TT01",
       "powered_on": true,
       "rotation": 0.0,
-      "state_updated_at": "2026-12-07T11:07:19.018619+00:00",
+      "state_updated_at": "2026-12-15T08:36:05.635355+00:00",
       "working": false
      },
      {
@@ -215,7 +218,7 @@
       "name": "TT02",
       "powered_on": true,
       "rotation": 0.0,
-      "state_updated_at": "2026-12-07T11:07:19.063661+00:00",
+      "state_updated_at": "2026-12-15T08:36:05.686465+00:00",
       "working": false
      },
      {
@@ -233,7 +236,7 @@
       "name": "RTG01",
       "powered_on": true,
       "rotation": 0.0,
-      "state_updated_at": "2026-12-07T11:07:19.105900+00:00",
+      "state_updated_at": "2026-12-15T08:36:05.736695+00:00",
       "working": false
      }
     ],
@@ -1766,7 +1769,7 @@
      }
     ]
    },
-   "generated_at": "2026-12-07T11:07:19.185284+00:00",
+   "generated_at": "2026-12-15T08:36:05.827612+00:00",
    "layout": {
     "access_policies": [
      {
@@ -8790,16 +8793,16 @@
     ],
     "version": {
      "based_on_id": null,
-     "created_at": "2026-12-07T11:07:18.748872+00:00",
+     "created_at": "2026-12-15T08:36:05.295030+00:00",
      "created_by_id": null,
      "id": 1,
      "is_current": true,
      "location_id": 1,
      "name": "Working layout",
      "notes": "",
-     "published_at": "2026-12-07T11:07:19.176984+00:00",
+     "published_at": "2026-12-15T08:36:05.818453+00:00",
      "status": "published",
-     "updated_at": "2026-12-07T11:07:19.177052+00:00",
+     "updated_at": "2026-12-15T08:36:05.818523+00:00",
      "version": 1
     }
    },
