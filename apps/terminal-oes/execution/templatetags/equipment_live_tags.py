@@ -68,6 +68,8 @@ def equipment_live_config(sites, site_id=""):
         "zones": zones,
         "stamp_zone": distinct.pop() if len(distinct) == 1 else UTC_NAME,
         "interval_ms": POLL_INTERVAL_MS,
+        # D-124: glide CHE markers between polls (OES_MAP_SMOOTH_MOVEMENT_ENABLED, default on).
+        "smooth_movement": bool(getattr(settings, "OES_MAP_SMOOTH_MOVEMENT_ENABLED", True)),
     }
 
 

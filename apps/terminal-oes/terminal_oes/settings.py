@@ -132,6 +132,9 @@ STALLED_LEG_HINT_SECONDS_BY_KIND = _seconds_by_kind(
 # Default on (6 Dec product answer). Set false to leave those lines to the
 # 300 s no-show and the stall skip.
 STALLED_LEG_HINT_ON_WAITING = env_bool("STALLED_LEG_HINT_ON_WAITING", True)
+# D-124: CHE markers on the OES equipment console map glide between the 2 s polls.
+# On unless the environment says false; off gives the old instant jumps.
+OES_MAP_SMOOTH_MOVEMENT_ENABLED = env_bool("OES_MAP_SMOOTH_MOVEMENT_ENABLED", True)
 # D-119 / D-125: React live equipment console. On by default since D-125 (Yael,
 # 14 Dec 2026): the console shows the React fleet list and detail panel. Kill
 # switch: set OES_REACT_CONSOLE_SPIKE_ENABLED=false to get the page as it was

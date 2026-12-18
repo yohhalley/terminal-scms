@@ -59,6 +59,8 @@ x-oes: &oes
     STALLED_LEG_HINT_SECONDS_BY_KIND: "${STALLED_LEG_HINT_SECONDS_BY_KIND:-QC=180,TT=180,RTG=180}"
     STALLED_LEG_HINT_SECONDS: "${STALLED_LEG_HINT_SECONDS:-180}"
     STALLED_LEG_HINT_ON_WAITING: "${STALLED_LEG_HINT_ON_WAITING:-true}"
+    # D-124: CHE markers on the equipment map glide between polls; on unless .env says false.
+    OES_MAP_SMOOTH_MOVEMENT_ENABLED: "${OES_MAP_SMOOTH_MOVEMENT_ENABLED:-true}"
     # D-125: React live equipment console, on unless .env says false (kill switch).
     # Compose must pass it so a host .env change reaches the OES containers.
     OES_REACT_CONSOLE_SPIKE_ENABLED: "${OES_REACT_CONSOLE_SPIKE_ENABLED:-true}"
