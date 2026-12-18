@@ -3055,7 +3055,10 @@ class CarrierVisit(models.Model):
     # D-117 addendum (Yael, 13 Dec 2026): the out-of-order refusal messages name
     # the status 'Complete' as "Completed" (past tense). Wording of these
     # messages only: the stored value, STATUS_CHOICES, the display labels
-    # (STATUS_DISPLAY_LABELS / status_label), the admin and the API are unchanged.
+    # (STATUS_DISPLAY_LABELS / status_label) and the API are unchanged.
+    # D-126 (Yael, 14 Dec 2026): the backward refusal says "vessel visit" (no
+    # hyphen) and no longer cites "(D-025)"; the Django admin vessel-visit list
+    # shows "Completed" (CarrierVisitAdmin.status_display).
     REFUSAL_MESSAGE_STATUS_WORDS = {COMPLETE: 'Completed'}
 
     @classmethod
@@ -3091,7 +3094,7 @@ class CarrierVisit(models.Model):
             message = (
                 f'Visit {name} cannot go back from {cls._refusal_status_word(from_status)} '
                 f'to {cls._refusal_status_word(to_status)}: '
-                f'vessel-visit status only moves forward (D-025). {allowed_text}'
+                f'vessel visit status only moves forward. {allowed_text}'
             )
         else:
             code = cls.STATUS_SKIPPED

@@ -268,7 +268,7 @@ class AdminOverrideTests(OverrideAdminMixin, TestCase):
                 self.form_data(status='Departed', override_open_work_guard='on', override_reason=REASON),
             )
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, 'cannot move to Departed while 1 order is not Done')
+        self.assertContains(response, 'cannot move to Departed while 1 work instruction is not Done')
         self.assertEqual(self.status(), CarrierVisit.IN_OPERATION)
         self.assertFalse(WorkCompleteOverride.objects.exists())
 
