@@ -14,7 +14,7 @@ from datetime import timedelta
 
 from django.contrib.auth import get_user_model
 from django.template.loader import render_to_string
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import Resolver404, resolve, reverse
 from django.utils import timezone
 
@@ -217,6 +217,7 @@ class ConsoleLiveUiTests(TestCase):
         source = equipment_live_tags.SCRIPT_PATH.read_text(encoding="utf-8")
         self.assertIn(source, html)
 
+    @override_settings(OES_REACT_CONSOLE_SPIKE_ENABLED=False)
     def test_map_listens_for_live_positions(self):
         html = self.console(equipment=self.equipment.pk)
         # POL-9: the map script (equipment_console_layout.js) is inlined and listens for each poll.

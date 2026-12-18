@@ -59,6 +59,9 @@ x-oes: &oes
     STALLED_LEG_HINT_SECONDS_BY_KIND: "${STALLED_LEG_HINT_SECONDS_BY_KIND:-QC=180,TT=180,RTG=180}"
     STALLED_LEG_HINT_SECONDS: "${STALLED_LEG_HINT_SECONDS:-180}"
     STALLED_LEG_HINT_ON_WAITING: "${STALLED_LEG_HINT_ON_WAITING:-true}"
+    # D-125: React live equipment console, on unless .env says false (kill switch).
+    # Compose must pass it so a host .env change reaches the OES containers.
+    OES_REACT_CONSOLE_SPIKE_ENABLED: "${OES_REACT_CONSOLE_SPIKE_ENABLED:-true}"
     # TL review S-7: command TTL is on the sim clock (ExpiresAtMs = Sim/TimeMs + TTL).
     EQUIPMENT_COMMAND_TTL_SIM_SECONDS: ${EQUIPMENT_COMMAND_TTL_SIM_SECONDS:-600}
     # D-015/D-016: device ids are CHE names, and a fixed seed and start epoch

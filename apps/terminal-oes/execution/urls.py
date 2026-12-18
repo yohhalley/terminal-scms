@@ -12,6 +12,7 @@ from .views import (
     dispatch_next_step,
     equipment_console,
     equipment_live,
+    equipment_live_detail,
     health,
     simulation_console,
 )
@@ -37,6 +38,11 @@ urlpatterns = [
     ),
     path("logout/", auth_views.LogoutView.as_view(), name="logout"),
     path("equipment/live.json", equipment_live, name="equipment-live"),
+    path(
+        "equipment/<int:equipment_id>/live.json",
+        equipment_live_detail,
+        name="equipment-live-detail",
+    ),
     path("equipment/", equipment_console, name="equipment-console-list"),
     path("equipment/dispatch-next.json", dispatch_next_step, name="equipment-dispatch-next"),
     path("simulations/", simulation_console, name="simulation-console"),

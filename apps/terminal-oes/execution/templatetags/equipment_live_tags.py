@@ -13,6 +13,9 @@ POL-9: ``equipment_layout_data`` trims each Site's published layout out of
 ``SiteProjection.snapshot_payload`` (only the geometry the drawn map needs) and
 ``equipment_console_layout_script`` inlines ``equipment_console_layout.js``,
 which draws it. Nothing is fetched, so the drawn layer works offline.
+
+D-119: ``equipment_console_react_spike_script`` inlines ``react_console_spike.js`` (the
+committed React bundle) when ``OES_REACT_CONSOLE_SPIKE_ENABLED`` is on, and nothing when off.
 """
 
 from functools import lru_cache
@@ -20,6 +23,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django import template
+from django.conf import settings
 from django.urls import reverse
 from django.utils.safestring import mark_safe
 
@@ -29,6 +33,7 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static" / "execution"
 SCRIPT_PATH = STATIC_DIR / "equipment_console_live.js"
 LAYOUT_SCRIPT_PATH = STATIC_DIR / "equipment_console_layout.js"
 BASEMAP_SCRIPT_PATH = STATIC_DIR / "equipment_console_basemap.js"
+REACT_SPIKE_SCRIPT_PATH = STATIC_DIR / "react_console_spike.js"
 UTC_NAME = "UTC"
 POLL_INTERVAL_MS = 2000
 
@@ -87,6 +92,14 @@ def equipment_console_layout_script():
 @register.simple_tag
 def equipment_console_basemap_script():
     return mark_safe(f"<script>\n{_script_source(BASEMAP_SCRIPT_PATH)}\n</script>")
+
+
+@register.simple_tag
+def equipment_console_react_spike_script():
+    """D-119 spike: inline the committed React bundle, only while the flag is on."""
+    if not settings.OES_REACT_CONSOLE_SPIKE_ENABLED:
+        return ""
+    return mark_safe(f"<script>\n{_script_source(REACT_SPIKE_SCRIPT_PATH)}\n</script>")
 
 
 # ---------- POL-9: the published layout for the drawn map ----------
