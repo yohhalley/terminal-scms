@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 
 from django.contrib.auth import get_user_model
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -128,6 +128,7 @@ class DrawnLayoutConsoleTests(TestCase):
         for absent in ("access_policies", "operational_positions", "positions", "timezone", "map_origin_latitude"):
             self.assertNotIn(f'"{absent}"', html.split('id="equipment-layout-data"', 1)[1].split("</script>", 1)[0])
 
+    @override_settings(OES_REACT_CONSOLE_SPIKE_ENABLED=False)
     def test_layout_script_is_inlined_and_wired_before_the_poller(self):
         html = self.console(equipment=self.qc.pk)
         self.assertNotRegex(html, r"<script[^>]+src=")

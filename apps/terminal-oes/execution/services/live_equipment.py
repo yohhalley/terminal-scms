@@ -124,8 +124,42 @@ def build_live_equipment_payload(site_id=None, *, now=None):
     return payload, etag
 
 
-def prefetched_equipment_queryset(site_id=None):
-    """CHE queryset with assignment/handoff prefetches for live.json and the console."""
+def build_equipment_live_detail_payload(equipment_id, *, now=None):
+    """D-119 spike: ``(payload, etag)`` for one CHE, or ``None`` for an unknown id.
+
+    ``equipment`` is the same object ``live.json`` lists for this CHE
+    (``_serialize_equipment``); ``action_summary``, ``no_result`` and
+    ``action_details`` are the helpers the server-rendered inspector uses, so the
+    panel shows the same words. Only this CHE (and its assignment rows) is
+    loaded, not the fleet. ``generated_at`` is the request time and is not part
+    of the ETag, like ``live.json``; the ETag covers every other field,
+    including ``site_zone``.
+    """
+    now = now or timezone.now()
+    stale_before = now - timedelta(seconds=settings.EQUIPMENT_STALE_SECONDS)
+    item = prefetched_equipment_queryset(equipment_id=equipment_id).first()
+    if item is None:
+        return None
+    equipment = _serialize_equipment(item, now=now, stale_before=stale_before)
+    action = equipment["current_action"]
+    body = {
+        "equipment": equipment,
+        "action_summary": action_summary_for(action),
+        "no_result": no_result_view_for(action),
+        "action_details": action_details_for(action, item.site),
+        "site_zone": site_zone(item.site)[0],
+    }
+    etag = _etag_for(body)
+    return {"generated_at": iso_utc(now), **body}, etag
+
+
+def prefetched_equipment_queryset(site_id=None, *, equipment_id=None):
+    """CHE queryset with assignment/handoff prefetches for live.json and the console.
+
+    ``equipment_id`` (D-119 detail endpoint) narrows the CHE rows and the
+    assignment ranking to that one CHE; the default (None) builds the same
+    queries as before.
+    """
     # Accepted receipts of the CHE's current session only (QA m-2).
     # _is_waiting reads the wait events; the OT-1 (b) hint takes the latest
     # accepted one (stalled_leg.last_progress also filters in Python).
@@ -167,8 +201,13 @@ def prefetched_equipment_queryset(site_id=None):
         return DispatchAssignment.objects.filter(
             pk__in=Subquery(ranked.filter(newest_rank=1).values("pk")),
         ).values("pk")
-    latest_pk = newest_pk(DispatchAssignment.objects.all())
-    latest_complete_pk = newest_pk(DispatchAssignment.objects.filter(
+    # The window partitions by CHE, so ranking only one CHE's rows gives that
+    # CHE the same two rows (D-119 detail endpoint).
+    assignments = DispatchAssignment.objects.all()
+    if equipment_id is not None:
+        assignments = assignments.filter(equipment_id=equipment_id)
+    latest_pk = newest_pk(assignments)
+    latest_complete_pk = newest_pk(assignments.filter(
         status=DispatchAssignment.COMPLETE,
         completed_at__isnull=False,
     ))
@@ -235,6 +274,8 @@ def prefetched_equipment_queryset(site_id=None):
     ).order_by("site__enterprise__code", "site__code", "name")
     if site_id is not None:
         queryset = queryset.filter(site_id=site_id)
+    if equipment_id is not None:
+        queryset = queryset.filter(pk=equipment_id)
     return queryset
 
 

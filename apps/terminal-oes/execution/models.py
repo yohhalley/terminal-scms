@@ -225,6 +225,43 @@ class SimulationSession(models.Model):
         return f"{self.site} simulation {self.pk} ({self.actual_state})"
 
 
+class CarrierVisitProjection(models.Model):
+    """D-127: the latest MiniTOS status of a carrier visit, from
+    ``scms.visit.status_changed.v1`` (the highest aggregate revision wins).
+
+    OES has no visits of its own; dispatch reads this to refuse a released work
+    instruction whose vessel visit (``data.order.carrier_visit_ids`` of the
+    released event) is no longer In Operation.
+    """
+
+    # MiniTOS CarrierVisit status values (stored values, not display labels).
+    COMPLETE = "Complete"
+    DEPARTED = "Departed"
+    CLOSED_STATUSES = (COMPLETE, DEPARTED)
+
+    site = models.ForeignKey(
+        SiteProjection, related_name="carrier_visits", on_delete=models.CASCADE,
+    )
+    source_visit_id = models.PositiveBigIntegerField()
+    status = models.CharField(max_length=20)
+    revision = models.PositiveIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["site", "source_visit_id"], name="unique_carrier_visit_per_site",
+            ),
+        ]
+
+    @property
+    def is_closed(self):
+        return self.status in self.CLOSED_STATUSES
+
+    def __str__(self):
+        return f"Carrier visit {self.source_visit_id} at {self.site.code}: {self.status}"
+
+
 class ExecutionOrder(models.Model):
     DRAFT = "draft"
     PLANNED = "planned"

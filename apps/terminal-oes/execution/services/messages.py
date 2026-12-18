@@ -1,6 +1,6 @@
 import json
 from django.core.exceptions import ValidationError
-from execution.services.ingestion import ingest_released_order
+from execution.services.ingestion import ingest_released_order, ingest_visit_status_changed
 from execution.services.site_sync import (
     ingest_site_configuration_published,
     ingest_site_created,
@@ -36,4 +36,6 @@ def process_message(topic, raw_payload):
         return ingest_site_created(topic, payload)
     if schema == "scms.site.configuration.published.v1":
         return ingest_site_configuration_published(topic, payload)
+    if schema == "scms.visit.status_changed.v1":
+        return ingest_visit_status_changed(topic, payload)
     raise ValidationError(f"Unsupported UNS message schema: {schema!r}.")
