@@ -860,3 +860,18 @@ class OneBoxLandingSlotTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Slice0EquipmentStateMessagesTest(unittest.TestCase):
+    """Slice 0 (K12): the new per-CHE state events are not s1-slice step events."""
+
+    def test_equipment_state_changed_is_outside_relevant(self):
+        stream = s1.EventStream()
+        message = s1.UnsMessage(
+            "scms/v2/e/s/oes/equipment/1/state-changed",
+            {"schema": "scms.equipment.state_changed.v1", "data": {"che_id": 1, "state": "waiting_for_tt"}},
+            time.monotonic(),
+        )
+        self.assertFalse(stream.relevant(message))
+        stream.order_id = 1
+        self.assertFalse(stream.relevant(message))
