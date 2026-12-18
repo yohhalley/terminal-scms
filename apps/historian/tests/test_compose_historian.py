@@ -36,7 +36,7 @@ class ComposeHistorianProfileTests(unittest.TestCase):
         self.assertIn('profiles: ["historian"]', block)
         self.assertRegex(
             block,
-            r"image:s+timescale/timescaledb:d+.d+.d+-pg17(?:@sha256:[0-9a-f]{64})?",
+            r"image:\s+timescale/timescaledb:\d+\.\d+\.\d+-pg17(?:@sha256:[0-9a-f]{64})?",
         )
         self.assertNotIn("latest", block)
         self.assertIn("healthcheck:", block)
@@ -44,7 +44,7 @@ class ComposeHistorianProfileTests(unittest.TestCase):
         self.assertIn("historian-db-data:/var/lib/postgresql/data", block)
         self.assertIn("networks: [scms]", block)
         # No host port published by default.
-        self.assertIsNone(re.search(r"^s+ports:", block, re.MULTILINE))
+        self.assertIsNone(re.search(r"^\s+ports:", block, re.MULTILINE))
 
     def test_historian_subscriber_service_behind_profile(self):
         block = _extract_service_block(self.compose_text, "historian")
@@ -58,7 +58,7 @@ class ComposeHistorianProfileTests(unittest.TestCase):
         self.assertIn("scms/v2/#,spBv1.0/#", block)
         self.assertIn("/healthz", block)
         self.assertIn("networks: [scms]", block)
-        self.assertIsNone(re.search(r"^s+ports:", block, re.MULTILINE))
+        self.assertIsNone(re.search(r"^\s+ports:", block, re.MULTILINE))
 
     def test_historian_volume_declared(self):
         volumes_idx = self.compose_text.rfind("\nvolumes:\n")
