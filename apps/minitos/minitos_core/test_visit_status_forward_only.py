@@ -166,7 +166,8 @@ class ModelSaveTests(TestCase):
             "D-025). The only allowed next status is InOperation.",
         )
 
-    def test_backward_message_names_the_final_status(self):
+    def test_backward_message_from_the_final_status_ends_at_moves_forward(self):
+        # D-126 follow-up: the backward refusal no longer adds "Departed is the final status."
         visit = self.visit_at(CarrierVisit.DEPARTED)
         visit.status = CarrierVisit.COMPLETE
         with self.assertRaises(VisitStatusTransitionError) as ctx:
@@ -174,7 +175,7 @@ class ModelSaveTests(TestCase):
         self.assertEqual(
             ctx.exception.transition_message,
             "Visit V-D025 cannot go back from Departed to Completed: vessel visit status only "
-            "moves forward. Departed is the final status.",
+            "moves forward.",
         )
 
     def test_same_status_save_is_allowed(self):
@@ -551,12 +552,21 @@ class SkipSwitchOffTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_409_CONFLICT, response.content)
         self.assertEqual(response.data["code"], "visit_status_backward")
         self.assertEqual(response.data["allowed_next"], [])
-        self.assertIn("Departed is the final status.", response.data["message"])
+        self.assertEqual(
+            response.data["message"],
+            "Visit V-OFF cannot go back from Departed to Created: vessel visit status only "
+            "moves forward.",
+        )
 
     def test_backward_message_lists_every_later_status(self):
         error = CarrierVisit.status_transition_error("V", "Arrived", "Created")
         # D-117 addendum: the message says "Completed"; allowed_next keeps the stored code.
-        self.assertIn("Allowed next statuses: InOperation, Completed, Departed.", error.transition_message)
+        # D-126 follow-up: the backward refusal ends at "only moves forward."
+        # even with the skip rule off (no "Allowed next statuses: ..." sentence).
+        self.assertEqual(
+            error.transition_message,
+            "Visit V cannot go back from Arrived to Created: vessel visit status only moves forward.",
+        )
         self.assertEqual(error.allowed_next, ["InOperation", "Complete", "Departed"])
 
     def test_rest_patch_skip_200(self):
@@ -632,7 +642,7 @@ class RefusalCompletedWordingTests(TestCase):
         self.assertEqual(
             error.transition_message,
             "Visit V001 cannot go back from Completed to InOperation: vessel visit status only "
-            "moves forward. The only allowed next status is Departed.",
+            "moves forward.",
         )
         self.assertEqual(error.from_status, "Complete")
         self.assertEqual(error.to_status, "InOperation")
@@ -645,9 +655,12 @@ class RefusalCompletedWordingTests(TestCase):
         if not skips_refused():
             self.skipTest("REFUSE_SKIPPED_STEPS is off: Complete is not the only next status")
         error = self.message(CarrierVisit.IN_OPERATION, CarrierVisit.ARRIVED)
-        self.assertTrue(
-            error.transition_message.endswith("The only allowed next status is Completed."),
+        # D-126 follow-up: a backward refusal from InOperation to Arrived names
+        # "Arrived" and ends at "only moves forward." (no allowed-next sentence).
+        self.assertEqual(
             error.transition_message,
+            "Visit V001 cannot go back from InOperation to Arrived: vessel visit status only "
+            "moves forward.",
         )
 
     def test_skip_to_complete_says_completed(self):
@@ -662,9 +675,7 @@ class RefusalCompletedWordingTests(TestCase):
         self.assertEqual(
             error.transition_message,
             "Visit V001 cannot go back from Arrived to Created: vessel visit status only "
-            "moves forward. "
-            + ("The only allowed next status is InOperation." if skips_refused()
-               else "Allowed next statuses: InOperation, Completed, Departed."),
+            "moves forward.",
         )
 
     def test_stored_value_choices_and_labels_are_unchanged(self):
@@ -693,15 +704,32 @@ class D126WordingTests(TestCase):
     # 1. Backward refusal
     def test_backward_refusal_from_complete_matches_yaels_example(self):
         error = CarrierVisit.status_transition_error("V001", CarrierVisit.COMPLETE, CarrierVisit.IN_OPERATION)
-        self.assertTrue(
-            error.transition_message.startswith(
-                "Visit V001 cannot go back from Completed to InOperation: "
-                "vessel visit status only moves forward."
-            ),
+        # D-126 follow-up: the full refusal is pinned, so the trailing
+        # "The only allowed next status is Departed." cannot come back unnoticed.
+        self.assertEqual(
             error.transition_message,
+            "Visit V001 cannot go back from Completed to InOperation: "
+            "vessel visit status only moves forward.",
         )
         self.assertNotIn("vessel-visit", error.transition_message)
         self.assertNotIn("D-025", error.transition_message)
+
+    def test_backward_refusal_from_departed_ends_at_moves_forward(self):
+        # D-126 follow-up: from the final status the refusal used to end with
+        # "Departed is the final status."; the full string is pinned here.
+        for new in (CarrierVisit.COMPLETE, CarrierVisit.IN_OPERATION, CarrierVisit.ARRIVED):
+            with self.subTest(to=new):
+                error = CarrierVisit.status_transition_error("V001", CarrierVisit.DEPARTED, new)
+                self.assertEqual(
+                    error.transition_message,
+                    f"Visit V001 cannot go back from Departed to "
+                    f"{CarrierVisit._refusal_status_word(new)}: vessel visit status only moves forward.",
+                )
+        error = CarrierVisit.status_transition_error("V001", CarrierVisit.DEPARTED, CarrierVisit.COMPLETE)
+        self.assertEqual(
+            error.transition_message,
+            "Visit V001 cannot go back from Departed to Completed: vessel visit status only moves forward.",
+        )
 
     def test_every_backward_refusal_drops_the_hyphen_and_d025(self):
         order = CarrierVisit.STATUS_ORDER
@@ -709,7 +737,11 @@ class D126WordingTests(TestCase):
             for new in order[:i]:
                 with self.subTest(step=f"{old}->{new}"):
                     message = CarrierVisit.status_transition_error("V001", old, new).transition_message
-                    self.assertIn(": vessel visit status only moves forward.", message)
+                    self.assertEqual(
+                        message,
+                        f"Visit V001 cannot go back from {CarrierVisit._refusal_status_word(old)} "
+                        f"to {CarrierVisit._refusal_status_word(new)}: vessel visit status only moves forward.",
+                    )
                     self.assertNotIn("vessel-visit", message)
                     self.assertNotIn("D-025", message)
 
