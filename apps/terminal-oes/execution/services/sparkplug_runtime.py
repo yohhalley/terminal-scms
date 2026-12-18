@@ -12,6 +12,8 @@ from execution.models import (
     SimulationSession,
 )
 from execution.services.dispatch import COMMAND_CANCEL, apply_command_event
+from execution.services.equipment_state import record_work_state, reset_work_states
+from execution.services.events import source_sim_time
 from execution.services.handoffs import (
     NO_SHOW_REASON,
     ResultRejected,
@@ -349,7 +351,7 @@ def _apply_command_result(metrics, session=None):
     reason = ""
     skip = None
     try:
-        with transaction.atomic():
+        with transaction.atomic(), source_sim_time(_optional_int(metrics, "Sim/TimeMs")):
             _require_skip_version(session or command.simulation_session, metrics, result_id)
             skip = parse_skip_result(metrics)
             if skip is None:
@@ -365,7 +367,7 @@ def _apply_command_result(metrics, session=None):
     if status == CommandResultReceipt.REJECTED:
         logger.warning("Result %s (%s) for command %s rejected: %s",
                        result_id, event, command_id, reason)
-    return CommandResultReceipt.objects.create(
+    receipt = CommandResultReceipt.objects.create(
         result_id=result_id,
         command=command,
         simulation_session=session or command.simulation_session,
@@ -378,6 +380,11 @@ def _apply_command_result(metrics, session=None):
         # C1 / N11: only an applied result stores its SkipId.
         skip_id=skip.skip_id if skip is not None and status == CommandResultReceipt.APPLIED else None,
     )
+    # Slice 0 (K12): accepted receipts (applied or informational) may move the
+    # CHE's Work/State; same transaction as the receipt.
+    if status != CommandResultReceipt.REJECTED:
+        record_work_state(receipt, command, metrics, session)
+    return receipt
 
 
 SESSION_SCOPED_MESSAGE_TYPES = frozenset({"NDATA", "DDATA", "DBIRTH"})
@@ -516,6 +523,8 @@ def _handle_nbirth(session, document, metrics):
         device_connected=False,
         data_valid=False,
     )
+    # Slice 0 (K12): every CHE of the site restarts idle at NBIRTH.
+    reset_work_states(session.site)
     return session
 
 

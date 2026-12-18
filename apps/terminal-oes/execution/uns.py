@@ -9,6 +9,11 @@ def execution_event_topic(site, order_id):
     return f"{site_root(site)}/oes/orders/{order_id}/execution"
 
 
+def equipment_state_topic(site, che_id):
+    """Slice 0 (K12): ``scms.equipment.state_changed.v1`` topic of one CHE."""
+    return f"{site_root(site)}/oes/equipment/{che_id}/state-changed"
+
+
 def subscriptions():
     site_namespace = settings.SITE_UNS_ROOT
     return [

@@ -1,8 +1,33 @@
+import contextvars
+from contextlib import contextmanager
+
 from django.utils import timezone
 
 from execution.models import OutboxEvent
 from execution.services.reset_epoch import stamp as stamp_reset_epoch
 from execution.uns import execution_event_topic
+
+# Slice 0 (K12): ``Sim/TimeMs`` of the Godot result being applied, or None
+# outside the Sparkplug result path (dispatch, operator API).
+_source_sim_time_ms = contextvars.ContextVar("source_sim_time_ms", default=None)
+
+
+def plain_int_or_none(value):
+    """``value`` if it is a plain int (never bool), else None."""
+    return value if type(value) is int else None
+
+
+@contextmanager
+def source_sim_time(sim_time_ms):
+    """Stamp execution events queued inside the block with ``sim_time_ms``.
+
+    ``leg_dispatched`` is never stamped: it is OES's own dispatch, not a result.
+    """
+    token = _source_sim_time_ms.set(plain_int_or_none(sim_time_ms))
+    try:
+        yield
+    finally:
+        _source_sim_time_ms.reset(token)
 
 
 def queue_execution_event(
@@ -53,6 +78,9 @@ def queue_execution_event(
         },
         "data": data,
     }
+    sim_time_ms = _source_sim_time_ms.get()
+    if sim_time_ms is not None and event != "leg_dispatched":
+        payload["source_sim_time_ms"] = sim_time_ms
     # QA M2: fence the envelope to the current scenario run (no-op outside one).
     stamp_reset_epoch(payload)
     return OutboxEvent.objects.create(
