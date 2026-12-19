@@ -3059,6 +3059,8 @@ class CarrierVisit(models.Model):
     # D-126 (Yael, 14 Dec 2026): the backward refusal says "vessel visit" (no
     # hyphen) and no longer cites "(D-025)"; the Django admin vessel-visit list
     # shows "Completed" (CarrierVisitAdmin.status_display).
+    # D-126 follow-up: the backward refusal ends at "only moves forward." and no
+    # longer adds the allowed-next-status sentence (the skip refusal keeps it).
     REFUSAL_MESSAGE_STATUS_WORDS = {COMPLETE: 'Completed'}
 
     @classmethod
@@ -3094,7 +3096,7 @@ class CarrierVisit(models.Model):
             message = (
                 f'Visit {name} cannot go back from {cls._refusal_status_word(from_status)} '
                 f'to {cls._refusal_status_word(to_status)}: '
-                f'vessel visit status only moves forward. {allowed_text}'
+                f'vessel visit status only moves forward.'
             )
         else:
             code = cls.STATUS_SKIPPED
