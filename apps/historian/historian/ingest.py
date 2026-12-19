@@ -30,7 +30,7 @@ KNOWN_UNS_EVENT_SCHEMAS = {
     "scms.execution.event.v1",
     "scms.visit.status_changed.v1",
     "scms.site.created.v1",
-    "scms.configuration.published.v1",
+    "scms.site.configuration.published.v1",
 }
 EQUIPMENT_STATE_SCHEMA = "scms.equipment.state_changed.v1"
 
