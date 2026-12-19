@@ -23,6 +23,7 @@ from tests.fixtures import (  # noqa: E402
     make_equipment_state_changed,
     make_execution_event,
     make_order_released,
+    make_site_configuration_published,
 )
 
 TEST_DB_URL = os.environ.get("HISTORIAN_TEST_DATABASE_URL", "")
@@ -80,6 +81,38 @@ class HistorianPostgresIntegrationTests(unittest.TestCase):
             self.assertEqual(cur.fetchone()[0], 2)
             cur.execute("SELECT COUNT(*) FROM uns_event")
             self.assertEqual(cur.fetchone()[0], 2)
+
+    def test_site_config_published_and_malformed_state_changed(self):
+        from historian.ingest import HistorianIngestor
+
+        ingestor = HistorianIngestor()
+        t_cfg, p_cfg = make_site_configuration_published()
+        r_cfg = ingestor.ingest_message(self.conn, topic=t_cfg, payload_bytes=p_cfg)
+        self.assertEqual(r_cfg.validation_status, "ok")
+        self.assertEqual(r_cfg.target_table, "uns_event")
+
+        t_bad, p_ok = make_equipment_state_changed(event_id="11111111-1111-4111-8111-1111111111bb")
+        env = json.loads(p_ok)
+        env["data"]["state"] = ""
+        env["data"]["che_id"] = "QC01"
+        r_bad = ingestor.ingest_message(self.conn, topic=t_bad, payload_bytes=json.dumps(env).encode())
+        self.assertFalse(r_bad.duplicate)
+        self.assertEqual(r_bad.validation_status, "undecodable")
+        self.assertIsNone(r_bad.target_table)
+
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT validation_status FROM uns_raw WHERE schema = 'scms.site.configuration.published.v1'"
+            )
+            self.assertEqual(cur.fetchall(), [("ok",)])
+            cur.execute("SELECT COUNT(*) FROM uns_event WHERE schema = 'scms.site.configuration.published.v1'")
+            self.assertEqual(cur.fetchone()[0], 1)
+            cur.execute(
+                "SELECT validation_status FROM uns_raw WHERE schema = 'scms.equipment.state_changed.v1'"
+            )
+            self.assertEqual(cur.fetchall(), [("undecodable",)])
+            cur.execute("SELECT COUNT(*) FROM che_state_transition")
+            self.assertEqual(cur.fetchone()[0], 0)
 
     def test_unparseable_and_sparkplug_capture_with_epoch_and_session_id(self):
         from contracts.sparkplug.codec import encode_payload
