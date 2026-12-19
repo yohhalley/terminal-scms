@@ -32,6 +32,7 @@
       "name": "Site A",
       "source_location_id": 1
     },
+    "source_sim_time_ms": 20000,
     "terminal": {
       "code": "site-a",
       "id": 1

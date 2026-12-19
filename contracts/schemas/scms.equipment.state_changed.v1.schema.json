@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/yohhalley/terminal-scms/contracts/schemas/scms.equipment.state_changed.v1.schema.json",
+  "title": "scms.equipment.state_changed.v1 (OES per-CHE equipment-state transition)",
+  "description": "Slice 0 (K12, D-026, data path for the waiting/idle KPI buckets). One event per accepted CommandResultReceipt whose Godot Work/State is present, non-empty and different from the CHE's tracked state. Topic: scms/v2/{enterprise}/{site}/oes/equipment/{che_id}/state-changed, QoS 1, not retained. Same-transaction outbox as the receipt. Work/State is passed through unchanged (QC idle/commanded/holding/waiting_for_tt/done; RTG idle/gantry_to_bay/waiting_for_tt/picking_from_tt/holding/depositing_to_stack; TT idle/driving_to_source/at_source_waiting/driving_to_destination/at_destination_waiting). A missing or empty Work/State is no state change. Rejected and duplicate receipts never emit. NBIRTH resets the tracked state to idle without publishing. Envelope follows scms.execution.event.v1 (schema, event_id, enterprise, site, terminal, optional reset_epoch, data). data.sim_time_ms is the receipt's Sim/TimeMs (null if the result had none); data.occurred_at is the result's Event/TimeMs as ISO 8601 UTC, else OES wall clock.",
+  "type": "object",
+  "required": [
+    "schema",
+    "event_id",
+    "enterprise",
+    "site",
+    "terminal",
+    "data"
+  ],
+  "properties": {
+    "schema": {
+      "const": "scms.equipment.state_changed.v1"
+    },
+    "event_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "reset_epoch": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+      "description": "QA M2 scenario-reset run generation marker (optional; see description)."
+    },
+    "enterprise": {
+      "type": "object",
+      "required": [
+        "id",
+        "code"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "code": {
+          "type": "string"
+        }
+      }
+    },
+    "site": {
+      "type": "object",
+      "required": [
+        "id",
+        "code",
+        "source_location_id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "code": {
+          "type": "string"
+        },
+        "source_location_id": {
+          "type": "integer"
+        },
+        "configuration_revision": {
+          "type": "integer"
+        }
+      }
+    },
+    "terminal": {
+      "type": "object",
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "integer"
+        },
+        "code": {
+          "type": "string"
+        }
+      }
+    },
+    "data": {
+      "type": "object",
+      "required": [
+        "che_id",
+        "previous_state",
+        "state",
+        "sim_time_ms",
+        "event_seq",
+        "result_id",
+        "command_id",
+        "session_id",
+        "occurred_at"
+      ],
+      "properties": {
+        "che_id": {
+          "type": "integer"
+        },
+        "che_name": {
+          "type": "string"
+        },
+        "previous_state": {
+          "type": "string",
+          "minLength": 1
+        },
+        "state": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sim_time_ms": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "event_seq": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "result_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "command_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "order_id": {
+          "type": "integer"
+        },
+        "leg_id": {
+          "type": "integer"
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "occurred_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    }
+  }
+}
