@@ -47,8 +47,9 @@ def che_block_codes(snapshot):
     ``current_asset`` is a yard block in the Site snapshot (RTG01 -> BLOCK01
     in import_v1, D-011: one RTG per block). Godot's RTG block check
     (``_rtg_block_code``) reads ``block_code`` from the bootstrap CHE and
-    compares it with the block of Command/TransferPositionCode; without it the
-    check is skipped."""
+    compares it with the block of the RTG leg's destination slot (D-128 A),
+    else of Command/TransferPositionCode; without it every RTG leg is refused
+    until the session is reset (D-128 C)."""
     snapshot = snapshot or {}
     assets = {
         row.get("id"): row

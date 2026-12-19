@@ -820,7 +820,9 @@ class OneBoxLandingSlotTests(unittest.TestCase):
         for word in (".save(", ".delete(", ".update(", ".create("):
             self.assertNotIn(word, s1.LANDING_PROBE)
 
-    def _end_step(self, rows, include_step4=True):
+    PASSED_BLOCK_CHECK = [{"che": "RTG01", "status": "applied", "block_check": "BLOCK01=BLOCK01"}]
+
+    def _end_step(self, rows, include_step4=True, block_rows=PASSED_BLOCK_CHECK):
         from types import SimpleNamespace
         from unittest import mock
         run = s1.SliceRun.__new__(s1.SliceRun)
@@ -831,16 +833,35 @@ class OneBoxLandingSlotTests(unittest.TestCase):
         run.oes_order_id = 1
         run.oes = SimpleNamespace(request=lambda *a, **k: (200, {"status": "complete" if include_step4 else "in_progress"}))
         out = "" if rows is None else "S1_LANDING " + json.dumps(rows) + "\n"
-        proc = SimpleNamespace(returncode=0, stdout=out, stderr="")
-        with mock.patch.object(s1.subprocess, "run", return_value=proc) as patched:
+        block_out = "" if block_rows is None else "S1_BLOCK_CHECK " + json.dumps(block_rows) + "\n"
+
+        def fake_run(command, input=None, **kwargs):
+            text = block_out if input == s1.BLOCK_CHECK_PROBE else out
+            return SimpleNamespace(returncode=0, stdout=text, stderr="")
+
+        with mock.patch.object(s1.subprocess, "run", side_effect=fake_run) as patched:
             run.final_checks()
         return run.results[-1], patched
 
     def test_end_check_passes_when_the_box_landed_at_5_1(self):
         step, patched = self._end_step([{"box": "B", "status": "AtYard", "slot": "BLOCK01.5.1.01", "occupied": True}])
         self.assertTrue(step.passed, step.error)
-        self.assertEqual(patched.call_args.kwargs.get("input"), s1.LANDING_PROBE)
-        self.assertIn("exec", patched.call_args.args[0])
+        landing, block = patched.call_args_list
+        self.assertEqual(landing.kwargs.get("input"), s1.LANDING_PROBE)
+        self.assertIn("exec", landing.args[0])
+        self.assertIn("minitos", landing.args[0])
+        self.assertEqual(block.kwargs.get("input"), s1.BLOCK_CHECK_PROBE)
+        self.assertIn("terminal-oes", block.args[0])
+
+    def test_end_check_fails_without_the_recorded_block_check(self):
+        """D-128 B: a landed box whose RTG started result has no BlockCheck fails the run."""
+        landed = [{"box": "B", "status": "AtYard", "slot": "BLOCK01.5.1.01", "occupied": True}]
+        step, _ = self._end_step(landed, block_rows=[{"che": "RTG01", "status": "applied", "block_check": None}])
+        self.assertFalse(step.passed)
+        self.assertIn("Command/Result/BlockCheck", step.error)
+        step, _ = self._end_step(landed, block_rows=None)
+        self.assertFalse(step.passed)
+        self.assertIn("block check not read", step.error)
 
     def test_end_check_fails_when_the_box_landed_elsewhere(self):
         step, _ = self._end_step([{"box": "B", "status": "AtYard", "slot": "BLOCK01.7.1.01", "occupied": True}])
@@ -856,6 +877,38 @@ class OneBoxLandingSlotTests(unittest.TestCase):
         step, patched = self._end_step([{"slot": "BLOCK01.7.1.01"}], include_step4=False)
         self.assertTrue(step.passed, step.error)
         patched.assert_not_called()
+
+
+class BlockCheckProbeTests(unittest.TestCase):
+    """D-128 B: the runner's end check that the RTG started result recorded the passed block check."""
+
+    def test_expected_value_and_metric(self):
+        self.assertEqual(s1.ONE_BOX_BLOCK_CHECK, "BLOCK01=BLOCK01")
+        self.assertEqual(s1.BLOCK_CHECK_METRIC, "Command/Result/BlockCheck")
+
+    def test_recorded_pass_is_ok(self):
+        rows = [{"che": "RTG01", "status": "applied", "block_check": "BLOCK01=BLOCK01"}]
+        self.assertEqual(s1.block_check_error(rows), "")
+
+    def test_missing_or_wrong_value_fails(self):
+        error = s1.block_check_error([{"che": "RTG01", "status": "applied", "block_check": None}])
+        self.assertIn("Command/Result/BlockCheck", error)
+        self.assertIn("BLOCK01=BLOCK01", error)
+        self.assertTrue(s1.block_check_error([{"che": "RTG01", "status": "applied", "block_check": "BLOCK01=BLOCK02"}]))
+        self.assertTrue(s1.block_check_error([{"che": "RTG01", "status": "rejected", "block_check": "BLOCK01=BLOCK01"}]))
+        self.assertTrue(s1.block_check_error([]))
+        self.assertTrue(s1.block_check_error([{"che": "RTG01", "status": "applied", "block_check": "BLOCK01=BLOCK01"}] * 2))
+        self.assertTrue(s1.block_check_error(None))
+
+    def test_parse_block_check_output(self):
+        out = 'banner\nS1_BLOCK_CHECK [{"che": "RTG01", "block_check": "BLOCK01=BLOCK01"}]\n'
+        self.assertEqual(s1.parse_block_check_output(out), [{"che": "RTG01", "block_check": "BLOCK01=BLOCK01"}])
+        self.assertIsNone(s1.parse_block_check_output("no line"))
+        self.assertIsNone(s1.parse_block_check_output("S1_BLOCK_CHECK not json"))
+
+    def test_probe_is_read_only(self):
+        for word in (".save(", ".delete(", ".update(", ".create("):
+            self.assertNotIn(word, s1.BLOCK_CHECK_PROBE)
 
 
 if __name__ == "__main__":

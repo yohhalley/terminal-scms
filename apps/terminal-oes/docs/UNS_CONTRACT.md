@@ -162,8 +162,10 @@ file preserves active commands and recent CHE state across process restart.
     `Command/TransferPositionId` is still sent then. Both are omitted when the
     hand-off has no transfer position.
   - Why a lane code: Godot's RTG block check (D-011, `rtg_block_mismatch`)
-    takes the block from a code that ends in `-TL` (`BLOCK01-TL` ->
-    `BLOCK01`). A position code would switch the check off.
+    takes the lane's block from a code that ends in `-TL` (`BLOCK01-TL` ->
+    `BLOCK01`). Since D-128 the move's block comes from
+    `Command/DestinationPositionCode` first; the lane decides only when no
+    destination code is sent, and then a position code is refused.
   - **Only the RTG receiver leg uses it.** Godot runs the block check only on
     the RTG's `execute_order_leg` (receiver). It ignores the code on the QC
     `qc_discharge`, the TT `execute_order_leg` and the TT `assign_handoff`;
@@ -171,22 +173,36 @@ file preserves active commands and recent CHE state across process restart.
     which OES ignores. A QC lane code (`QC01-L1`) never yields a block.
   - **`-TL` is a contract rule, not a naming habit.** The block a lane serves
     is the code minus a trailing `-TL`; nothing else links the lane to the
-    block. A block truck lane named any other way silently switches the RTG
-    check off (it fails open, never rejects).
+    block. Since D-128 C a lane named any other way no longer switches the
+    check off: with no destination code the RTG leg is refused
+    (`rtg_block_unknown`, "Block of the move is unknown"); with a readable
+    destination code the lane is not needed.
   - **Before 0051 (BL-53a).** An OES whose Site projection synced before
     migration 0051 still holds the old lane codes (`BLOCK01.TL`, `QC01.LANE`)
     until the next publish. OES then sends `BLOCK01.TL`, which does not end in
-    `-TL`, so the RTG block check is skipped: it fails open, with no false
-    `rtg_block_mismatch`. A new publish or `make scenario-reset` restores it.
+    `-TL`. Since D-128 C that is refused when no destination code is sent
+    (the RTG leg always carries one from OES). A new publish or
+    `make scenario-reset` restores the lane code.
 - **Start-up (bootstrap) CHE field `block_code` (BL-53c).** The OES simulation
   bootstrap (`scms.oes.simulation-bootstrap.v1`, fetched by Godot at session
   start) sets `equipment_state[].block_code` (String) for a CHE whose MiniTOS
   `current_asset` is a yard block, e.g. RTG01 -> `BLOCK01` in import_v1. It is
   absent for every other CHE (QC, TT). Godot merges it into its CHE record and
-  uses it as the block the RTG serves in the RTG block check. The check compares
-  `block_code` with the block of `Command/TransferPositionCode` on the RTG's
-  receiver leg, and fails the leg with `rtg_block_mismatch` if they differ. It
-  is skipped if either is missing.
+  uses it as the block the RTG serves in the RTG block check (D-011, D-128).
+  On the RTG's receiver leg the check compares `block_code` with the move's
+  block: the block of `Command/DestinationPositionCode` (D-128 A; slot codes
+  `BLOCK01.7.3.01` or `BLOCK01-03-02-1`), else, only when no destination code
+  is sent, the block of the `-TL` lane in `Command/TransferPositionCode`. A
+  lane that names another block is also refused. A real mismatch is `failed` /
+  `rtg_block_mismatch`, detail `RTG does not serve block <block>`. Unknown is
+  refused too (D-128 C), with the separate reason `rtg_block_unknown`: detail
+  `RTG block is unknown` (no `block_code`) or `Block of the move is unknown` (a
+  destination code that names no block, or neither code). A session
+  bootstrapped without `block_code` (an OES from before BL-53c) refuses every
+  RTG leg with `rtg_block_unknown` until it is reset. OES does not map either
+  reason: it stores it as the order's `failure_reason` and sends it in
+  `leg_failed`. A passed
+  check is recorded on the RTG `started` result (tcl-002.6, below).
 - **Destination.** Every leg DCMD with a destination carries
   `Command/DestinationPositionId` (Int64, MiniTOS operational position),
   `Command/DestinationPositionCode` (String, its readable code, e.g. a block
@@ -255,6 +271,16 @@ file preserves active commands and recent CHE state across process restart.
   `detail` is optional free text for the consumer (the schema requires it on
   both exception events). A rejected result is stored with a reason and
   logged, never rolled back into the DDATA.
+- **RTG block-check pass (D-128 B, `Contract/Version` `tcl-002.6`).** A minor,
+  additive bump on top of tcl-002.5 (unchanged). An accepted RTG receiver leg's
+  `started` result carries the optional `Command/Result/BlockCheck` (String,
+  `<RTG block>=<move block>`, e.g. `BLOCK01=BLOCK01`); no other result carries
+  it. OES applies the result as before, keeps the value in
+  `CommandResultReceipt.raw_metrics` and reads it with
+  `contract_version.block_check_of` (no version gate; informational, for QA and
+  e2e, not an operator event). MiniTOS does not consume it. tcl-002.6 also
+  adds the failure reason `rtg_block_unknown` (above). Pin:
+  `contracts/sparkplug/tcl-002.6-block-check.json`.
 - **Skip-step results (D-056, `Contract/Version` `tcl-002.5`).** `tcl-002.5` means
   "Godot applies D-056 skips". Every new skip metric is optional on the
   wire. `tcl-002.4` stays valid until BE-4; a session below 002.5 must not

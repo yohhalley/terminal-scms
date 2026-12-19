@@ -254,3 +254,37 @@ NBIRTH `Sim/FaultInject` (String, test-only, GD-3) is the canonical sorted
 fault spec (`freeze:<CHE>[@<sim seconds>]`, entries sorted by CHE name,
 `@seconds` always written) or `""` when unset. It is refused unless
 `SIMULATOR_TIMING_PROFILE=fast`. It does not by itself bump `Contract/Version`.
+
+## Sparkplug: `tcl-002.6` RTG block-check pass (D-128 B)
+
+Machine-readable pin: `contracts/sparkplug/tcl-002.6-block-check.json`. A minor
+bump on top of `tcl-002.5` (everything there is unchanged): an accepted RTG
+receiver leg's `started` result carries the optional
+`Command/Result/BlockCheck` (String, `<RTG block>=<move block>`, e.g.
+`BLOCK01=BLOCK01`), so QA and e2e can tell "check passed" from "check never
+ran". It is not an operator or demo event. It is absent on every other result,
+on QC and TT results, and on a refused leg.
+
+- **Producer:** Godot `HeadlessSimulator.gd` (`_rtg_block_check`). The RTG block
+  is the bootstrap `equipment_state[].block_code`; the move block is the block of
+  `Command/DestinationPositionCode` (`BLOCK01.7.3.01` or `BLOCK01-03-02-1`), else,
+  only when no destination code is sent, of the `-TL` lane in
+  `Command/TransferPositionCode`.
+- **Refusals (event `failed`):** a real mismatch (D-128 A) keeps
+  `rtg_block_mismatch`, detail `RTG does not serve block <block>`. An unreadable
+  block (D-128 C) uses the new reason `rtg_block_unknown`, detail
+  `RTG block is unknown` (no `block_code`) or `Block of the move is unknown`
+  (a destination code that names no block, or neither a destination nor a
+  `-TL` lane code). A session bootstrapped without `block_code` refuses every
+  RTG leg with `rtg_block_unknown` until it is reset. OES passes both reasons
+  through unchanged (order `failure_reason`, `leg_failed` `reason`).
+- **Consumers:** OES applies the result as before, keeps the value in
+  `CommandResultReceipt.raw_metrics` and reads it with
+  `execution.services.contract_version.block_check_of`; there is no version gate
+  (it is informational). MiniTOS does not consume it. The s1-slice e2e run checks
+  that the RTG `started` receipt recorded `BLOCK01=BLOCK01`.
+- **Checks:** Godot `test_headless_sim.gd` (`_test_d128_*`), OES
+  `execution/test_block_check_d128.py`, `tests/e2e/test_s1_slice.py`
+  (`BlockCheckProbeTests`).
+- **Deploy order:** OES before Godot is safe either way (OES accepts any
+  `tcl-002.x` and ignores the metric beyond storing it).
