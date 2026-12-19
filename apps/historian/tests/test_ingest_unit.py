@@ -20,6 +20,7 @@ from tests.fixtures import (  # noqa: E402
     make_equipment_state_changed,
     make_execution_event,
     make_order_released,
+    make_site_configuration_published,
 )
 
 
@@ -142,6 +143,53 @@ class HistorianParserUnitTests(unittest.TestCase):
         self.assertTrue(
             parsed_birth.dedup_key.startswith("spm:spBv1.0/enterprise-a/NBIRTH/sim-1:1792886400000:0:")
         )
+
+    def test_parse_site_configuration_published_matches_minitos_schema(self):
+        from historian.ingest import parse_message
+
+        topic, raw = make_site_configuration_published()
+        parsed = parse_message(topic, raw, current_epoch="")
+        self.assertEqual(parsed.validation_status, "ok")
+        self.assertEqual(parsed.target_table, "uns_event")
+        self.assertEqual(parsed.event_row["schema"], "scms.site.configuration.published.v1")
+        self.assertEqual(parsed.dedup_key, "evt:11111111-1111-4111-8111-111111111106")
+
+    def test_known_schemas_cover_minitos_site_sync_emissions(self):
+        """Drift guard (#165 m-1): every schema MiniTOS site_sync emits must be known."""
+        import re
+
+        from historian.ingest import KNOWN_UNS_EVENT_SCHEMAS
+
+        src = (REPO_ROOT / "apps" / "minitos" / "minitos_core" / "services" / "site_sync.py").read_text()
+        emitted = set(re.findall(r"schema = '(scms\.[a-z_.]+\.v\d+)'", src))
+        self.assertIn("scms.site.configuration.published.v1", emitted)
+        self.assertTrue(emitted <= KNOWN_UNS_EVENT_SCHEMAS, emitted - KNOWN_UNS_EVENT_SCHEMAS)
+        self.assertNotIn("scms.configuration.published.v1", KNOWN_UNS_EVENT_SCHEMAS)
+
+    def test_malformed_equipment_state_changed_is_undecodable(self):
+        """#165 n-1: malformed state_changed payloads never become transitions."""
+        from historian.ingest import parse_message
+
+        cases = []
+        t, raw = make_equipment_state_changed()
+        env = json.loads(raw)
+        for mutate in (
+            lambda e: e["data"].update(state=""),
+            lambda e: e["data"].pop("state"),
+            lambda e: e["data"].update(che_id="QC01"),
+            lambda e: e["data"].update(che_id=True),
+            lambda e: e.pop("event_id"),
+            lambda e: e.update(data="not-an-object"),
+        ):
+            e = json.loads(json.dumps(env))
+            mutate(e)
+            cases.append(json.dumps(e).encode())
+        for body in cases:
+            with self.subTest(body=body):
+                parsed = parse_message(t, body, current_epoch="")
+                self.assertEqual(parsed.validation_status, "undecodable")
+                self.assertIsNone(parsed.target_table)
+                self.assertIsNone(parsed.che_row)
 
     def test_unparseable_unknown_schema_and_reset_clear_go_to_raw(self):
         from historian.ingest import parse_message
