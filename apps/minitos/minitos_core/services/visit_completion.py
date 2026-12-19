@@ -417,15 +417,26 @@ def vessel_visit_ids_for_order(order):
     return list(tied_vessel_visits(order).values_list('pk', flat=True))
 
 
-def closed_visits_for_order(order):
-    """The tied vessel visits that are no longer In Operation (Work complete or Departed)."""
-    return list(tied_vessel_visits(order).filter(status__in=CLOSED_VISIT_STATUSES))
+def closed_visits_for_order(order, *, lock=False):
+    """The tied vessel visits that are no longer In Operation (Work complete or Departed).
+
+    When ``lock=True`` (inside ``release_order``), every tied vessel visit row
+    is locked in ``pk`` order before checking ``CLOSED_VISIT_STATUSES`` in
+    Python. Filtering by closed status in SQL would let PostgreSQL READ
+    COMMITTED skip a row still committed as ``InOperation`` while a concurrent
+    status change or D-113 override is committing ``Complete`` or ``Departed``
+    (QA #161 n-1).
+    """
+    queryset = tied_vessel_visits(order)
+    if lock:
+        queryset = queryset.select_for_update()
+    return [visit for visit in queryset if visit.status in CLOSED_VISIT_STATUSES]
 
 
-def release_refusal(order):
+def release_refusal(order, *, lock=False):
     """A ``ValidationError`` (code ``visit_not_in_operation``) if ``order`` is
     tied to a vessel visit that is no longer In Operation, else None."""
-    closed = closed_visits_for_order(order)
+    closed = closed_visits_for_order(order, lock=lock)
     if not closed:
         return None
     visits = ', '.join(

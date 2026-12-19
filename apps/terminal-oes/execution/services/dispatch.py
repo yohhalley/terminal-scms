@@ -773,10 +773,18 @@ def _lock_command_session(command_id):
         SimulationSession.objects.select_for_update().get(pk=session_id)
 
 
-def closed_visits_of(order):
+def closed_visits_of(order, *, lock=False):
     """D-127: the projections of the order's vessel visits that are no longer
     In Operation. An order released before D-127 has no ``carrier_visit_ids``
-    and is never refused; a visit OES has no status for is not closed."""
+    and is never refused; a visit OES has no status for is not closed.
+
+    When ``lock=True`` (inside ``dispatch_next_operation``), every projection
+    row for ``carrier_visit_ids`` is locked in ``source_visit_id`` order before
+    checking ``CLOSED_STATUSES`` in Python. Filtering by closed status in SQL
+    would let PostgreSQL READ COMMITTED skip a row still committed as
+    ``InOperation`` while a concurrent ``ingest_visit_status_changed`` is
+    committing ``Complete`` or ``Departed`` (QA #161 m-1).
+    """
     visit_ids = (order.source_payload or {}).get("carrier_visit_ids") or []
     try:
         visit_ids = [int(visit_id) for visit_id in visit_ids]
@@ -784,12 +792,16 @@ def closed_visits_of(order):
         return []
     if not visit_ids:
         return []
-    return list(
-        CarrierVisitProjection.objects.filter(
-            site_id=order.site_id, source_visit_id__in=visit_ids,
-            status__in=CarrierVisitProjection.CLOSED_STATUSES,
-        ).order_by("source_visit_id")
-    )
+    queryset = CarrierVisitProjection.objects.filter(
+        site_id=order.site_id, source_visit_id__in=visit_ids,
+    ).order_by("source_visit_id")
+    if lock:
+        queryset = queryset.select_for_update()
+    return [
+        projection
+        for projection in queryset
+        if projection.status in CarrierVisitProjection.CLOSED_STATUSES
+    ]
 
 
 def _refuse_closed_visit(order):
@@ -797,10 +809,14 @@ def _refuse_closed_visit(order):
 
     An order already in progress keeps going, so a box that is already lifted
     is never stranded (conservative; open question for Yael).
+
+    Lock order: SimulationSession -> ExecutionOrder -> CarrierVisitProjection
+    (by source_visit_id). ``ingest_visit_status_changed`` locks only
+    CarrierVisitProjection, so this serializes without ABBA deadlock.
     """
     if order.status != ExecutionOrder.RELEASED:
         return
-    closed = closed_visits_of(order)
+    closed = closed_visits_of(order, lock=True)
     if not closed:
         return
     visits = ", ".join(f"{visit.source_visit_id} is {visit.status}" for visit in closed)

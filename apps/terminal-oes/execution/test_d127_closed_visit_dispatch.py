@@ -18,11 +18,15 @@ released before this change (no 'carrier_visit_ids') dispatches as before.
 """
 
 import json
+import threading
+import time
 import uuid
 from pathlib import Path
-from unittest import SkipTest
+from unittest import SkipTest, mock
 
 from django.core.exceptions import ValidationError
+from django.db import connection, connections
+from django.test import TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
 
 from .models import CarrierVisitProjection, EquipmentCommand, ExecutionOrder, InboxEvent
@@ -31,6 +35,7 @@ from .services.dispatch import dispatch_next_operation
 from .services.messages import process_message
 from .test_auto_dispatch import AutoDispatchTestBase
 from .test_dispatch_api import DispatchNextApiTestBase
+from .test_handoffs import HandoffTestBase
 from .uns import subscriptions
 
 VISIT_ID = 7
@@ -110,6 +115,14 @@ class VisitStatusProjectionTests(VisitEventsMixin, DispatchNextApiTestBase):
         self.visit_event("InOperation", 2)
         self.visit_event("Complete", 3)
         self.visit_event("InOperation", 2)  # late duplicate of an older revision
+        row = CarrierVisitProjection.objects.get(site=self.site, source_visit_id=VISIT_ID)
+        self.assertEqual((row.status, row.revision), ("Complete", 3))
+        self.assertTrue(row.is_closed)
+
+    def test_equal_revision_updates_projection(self):
+        # QA #161 n-2: pin the '>=' rule (a distinct event at the same revision wins).
+        self.visit_event("InOperation", 3, event_id=uuid.uuid4())
+        self.visit_event("Complete", 3, from_status="InOperation", event_id=uuid.uuid4())
         row = CarrierVisitProjection.objects.get(site=self.site, source_visit_id=VISIT_ID)
         self.assertEqual((row.status, row.revision), ("Complete", 3))
         self.assertTrue(row.is_closed)
@@ -200,3 +213,114 @@ class ClosedVisitAutoDispatchTests(VisitEventsMixin, AutoDispatchTestBase):
         self.assertIn(self.box2.pk, result.dispatched_order_ids)
         self.box1.refresh_from_db()
         self.assertEqual(self.box1.status, ExecutionOrder.RELEASED)
+
+
+@skipUnlessDBFeature("has_select_for_update")
+class ClosedVisitDispatchRaceTests(VisitEventsMixin, TransactionTestCase):
+    """Real PostgreSQL concurrency test (QA #161 m-1): dispatch waits for an
+    uncommitted carrier-visit close and then refuses with visit_not_in_operation."""
+
+    tt_ids = HandoffTestBase.tt_ids
+    che = HandoffTestBase.che
+    release = HandoffTestBase.release
+    result = HandoffTestBase.result
+    command_for = HandoffTestBase.command_for
+    chosen_tt = HandoffTestBase.chosen_tt
+
+    def setUp(self):
+        HandoffTestBase.setUp(self)
+        self.tie(self.order, VISIT_ID)
+        # Normal lifecycle: visit is already projected as InOperation before close.
+        self.visit_event("InOperation", 2)
+
+    def wait_until_blocked_on_a_lock(self, thread, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not thread.is_alive():
+                return False
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_stat_clear_snapshot()")
+                cursor.execute(
+                    "SELECT count(*) FROM pg_stat_activity"
+                    " WHERE datname = current_database()"
+                    " AND wait_event_type = 'Lock'"
+                    " AND pid <> pg_backend_pid()"
+                )
+                if cursor.fetchone()[0] > 0:
+                    return True
+            time.sleep(0.02)
+        return False
+
+    def test_dispatch_waits_for_uncommitted_visit_close_and_refuses(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("needs PostgreSQL row locks to interleave two transactions")
+
+        complete_held = threading.Event()
+        release_closer = threading.Event()
+        errors = {}
+        dispatch_outcome = {}
+
+        real_update_or_create = InboxEvent.objects.update_or_create
+
+        def hold_before_commit(*args, **kwargs):
+            # Runs inside ingest_visit_status_changed's atomic block right after
+            # CarrierVisitProjection is locked and updated to Complete.
+            result = real_update_or_create(*args, **kwargs)
+            complete_held.set()
+            release_closer.wait(30)
+            return result
+
+        def closer():
+            connections.close_all()
+            try:
+                self.visit_event("Complete", 3, from_status="InOperation")
+            except Exception as exc:  # noqa: BLE001 - reported below
+                errors["closer"] = exc
+                complete_held.set()
+            finally:
+                connections.close_all()
+
+        def dispatcher():
+            connections.close_all()
+            try:
+                dispatch_next_operation(self.order.pk)
+                dispatch_outcome["dispatched"] = True
+            except ValidationError as exc:
+                dispatch_outcome["validation_error"] = exc
+            except Exception as exc:  # noqa: BLE001 - reported below
+                errors["dispatcher"] = exc
+            finally:
+                connections.close_all()
+
+        with mock.patch.object(InboxEvent.objects, "update_or_create", side_effect=hold_before_commit):
+            closer_thread = threading.Thread(target=closer, name="d127-oes-closer")
+            closer_thread.start()
+            dispatcher_thread = None
+            blocked = False
+            try:
+                self.assertTrue(complete_held.wait(10), "closer never reached the pre-commit hold")
+                self.assertEqual(errors, {}, errors)
+                dispatcher_thread = threading.Thread(target=dispatcher, name="d127-oes-dispatcher")
+                dispatcher_thread.start()
+                blocked = self.wait_until_blocked_on_a_lock(dispatcher_thread)
+            finally:
+                release_closer.set()
+                closer_thread.join(30)
+                if dispatcher_thread is not None:
+                    dispatcher_thread.join(30)
+
+        self.assertFalse(closer_thread.is_alive(), "closer thread hung")
+        self.assertIsNotNone(dispatcher_thread)
+        self.assertFalse(dispatcher_thread.is_alive(), "dispatcher thread hung")
+        self.assertEqual(errors, {}, errors)
+        self.assertTrue(
+            blocked,
+            f"dispatch_next_operation did not wait on the visit projection lock: {dispatch_outcome}",
+        )
+        self.assertIn("validation_error", dispatch_outcome, dispatch_outcome)
+        self.assertEqual(dispatch_outcome["validation_error"].code, CODE)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, ExecutionOrder.RELEASED)
+        self.assertFalse(EquipmentCommand.objects.exists())
+        row = CarrierVisitProjection.objects.get(site=self.site, source_visit_id=VISIT_ID)
+        self.assertEqual((row.status, row.revision), ("Complete", 3))
