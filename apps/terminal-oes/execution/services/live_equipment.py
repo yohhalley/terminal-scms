@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from datetime import timezone as datetime_timezone
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db.models import F, Prefetch, Q, Subquery, Window
 from django.db.models.functions import RowNumber
 from django.utils import timezone
@@ -841,10 +842,47 @@ def _handoff_context(item, operation):
     return chosen, None, None
 
 
+MALFORMED_POSITION_CODE = "malformed_position_code"
+
+
+class MalformedPositionCodeError(ValidationError):
+    """A stored ``source_payload`` or position code has the wrong JSON type.
+
+    Raised instead of the old ``AttributeError`` (which made ``live.json``
+    answer 500). The bad value is refused explicitly, never read as "no code".
+    """
+
+    def __init__(self, message):
+        super().__init__(message, code=MALFORMED_POSITION_CODE)
+
+
+def _payload_code(payload, key):
+    """The stripped string ``payload[key]``, or ``None`` when it is missing or blank.
+
+    A ``None`` payload is an empty one, as before. Any other non-object payload,
+    or a value that is not a string (and not ``None``), raises
+    ``MalformedPositionCodeError``.
+    """
+    if payload is None:
+        return None
+    if not isinstance(payload, dict):
+        raise MalformedPositionCodeError(
+            f"source_payload must be a JSON object, got {type(payload).__name__}."
+        )
+    value = payload.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise MalformedPositionCodeError(
+            f"{key} must be a string, got {type(value).__name__}."
+        )
+    return value.strip() or None
+
+
 def _destination_code(operation):
     if operation is None:
         return None
-    return ((operation.source_payload or {}).get("destination_position_code") or "").strip() or None
+    return _payload_code(operation.source_payload, "destination_position_code")
 
 
 def _transfer_place(handoff):
@@ -857,8 +895,8 @@ def _transfer_place(handoff):
     slot = _destination_code(getattr(handoff, "giver_operation", None))
     if slot:
         return slot
-    payload = getattr(getattr(handoff, "receiver_operation", None), "source_payload", None) or {}
-    source = (payload.get("source_position_code") or "").strip()
+    payload = getattr(getattr(handoff, "receiver_operation", None), "source_payload", None)
+    source = _payload_code(payload, "source_position_code")
     if source:
         return source
     return transfer_position_code(handoff) or None
