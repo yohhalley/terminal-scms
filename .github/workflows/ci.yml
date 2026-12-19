@@ -302,4 +302,6 @@ jobs:
           assert res.timescaledb_enabled and len(res.hypertables) == 3, res;
           print('OK:', res)"
       - name: Validate compose.yaml historian profile
+        env:
+          SIMULATOR_RUNNER_TOKEN: ci-only-placeholder
         run: docker compose --profile historian config >/dev/null
