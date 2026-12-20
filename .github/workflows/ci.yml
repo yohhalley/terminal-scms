@@ -256,3 +256,52 @@ jobs:
         run: test "${SIMULATOR_TIMING_PROFILE}" = fast
       - name: test_local_mqtt_broker.gd
         run: ../../.github/scripts/run-godot-test.sh 120 tests/integration/test_local_mqtt_broker.gd
+
+  historian:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      historian-db:
+        image: timescale/timescaledb:2.32.3-pg17@sha256:5e9d87b4a007faff6d15c1c9cef8dfecdb7a178a5dcc5cc01aac942504c97764
+        env:
+          POSTGRES_DB: historian_test
+          POSTGRES_USER: historian
+          POSTGRES_PASSWORD: historian
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U historian -d historian_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      HISTORIAN_TEST_DATABASE_URL: postgresql://historian:historian@127.0.0.1:5432/historian_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: apps/historian/requirements.txt
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -r apps/historian/requirements.txt
+      - name: Run Historian unit, codec-drift, compose, and TimescaleDB integration tests (no skips allowed)
+        run: |
+          set -o pipefail
+          python -m unittest discover -v -s apps/historian/tests -p 'test_*.py' 2>&1 | tee historian-tests.log
+          if grep -Eq "skipped|\(skipped=" historian-tests.log; then
+            echo "::error::Historian tests were skipped; integration tests must run against TimescaleDB"
+            exit 1
+          fi
+      - name: Verify TimescaleDB hypertables were created
+        run: >-
+          python -c "import os, sys, psycopg; sys.path.insert(0, 'apps/historian');
+          from historian.schema import apply_migrations;
+          conn = psycopg.connect(os.environ['HISTORIAN_TEST_DATABASE_URL'], autocommit=True);
+          res = apply_migrations(conn, require_timescaledb=True);
+          assert res.timescaledb_enabled and len(res.hypertables) == 3, res;
+          print('OK:', res)"
+      - name: Validate compose.yaml historian profile
+        env:
+          SIMULATOR_RUNNER_TOKEN: ci-only-placeholder
+        run: docker compose --profile historian config >/dev/null
