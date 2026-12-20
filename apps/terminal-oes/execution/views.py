@@ -55,6 +55,7 @@ from .services.live_equipment import (
     build_live_equipment_payload,
     current_action_for,
     if_none_match,
+    MalformedPositionCodeError,
     no_result_view_for,
     prefetched_equipment_queryset,
 )
@@ -179,6 +180,14 @@ def equipment_console(request):
     })
 
 
+def _malformed_position_code_response(exc):
+    """Explicit refusal of a stored payload with the wrong JSON type (422)."""
+    return JsonResponse(
+        {"error": "; ".join(exc.messages), "code": exc.code},
+        status=422,
+    )
+
+
 @login_required
 @require_safe
 def equipment_live(request):
@@ -192,7 +201,10 @@ def equipment_live(request):
                 {"error": "site_id must be a number."},
                 status=400,
             )
-    payload, etag = build_live_equipment_payload(site_id=site_id or None)
+    try:
+        payload, etag = build_live_equipment_payload(site_id=site_id or None)
+    except MalformedPositionCodeError as exc:
+        return _malformed_position_code_response(exc)
     if if_none_match(request, etag):
         response = HttpResponseNotModified()
     else:
@@ -216,7 +228,10 @@ def equipment_live_detail(request, equipment_id):
 @login_required
 @require_safe
 def _equipment_live_detail(request, equipment_id):
-    result = build_equipment_live_detail_payload(equipment_id)
+    try:
+        result = build_equipment_live_detail_payload(equipment_id)
+    except MalformedPositionCodeError as exc:
+        return _malformed_position_code_response(exc)
     if result is None:
         raise Http404("Not found.")
     payload, etag = result
