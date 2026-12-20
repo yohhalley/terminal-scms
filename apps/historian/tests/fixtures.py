@@ -238,3 +238,31 @@ def make_equipment_state_changed(
         payload["reset_epoch"] = reset_epoch
     topic = f"scms/v2/enterprise-a/site-a/oes/equipment/{che_id}/state-changed"
     return topic, json.dumps(payload).encode("utf-8")
+
+
+def make_site_configuration_published(
+    *,
+    event_id: str = "11111111-1111-4111-8111-111111111106",
+    configuration_revision: int = 3,
+    reset_epoch: str | None = "20261218T100000Z-aaaa1111",
+) -> tuple[str, bytes]:
+    """Mirror of MiniTOS site_sync.publish_site_configuration() outbox payload."""
+    payload: dict = {
+        "schema": "scms.site.configuration.published.v1",
+        "event_id": event_id,
+        "occurred_at": "2026-12-18T10:00:06+00:00",
+        "enterprise": ENTERPRISE,
+        "site": SITE,
+        "data": {
+            "configuration_revision": configuration_revision,
+            "layout_version_id": 7,
+            "lifecycle_status": "published",
+            "simulation_enabled": True,
+            "snapshot_schema": "scms.site.execution_snapshot.v1",
+            "snapshot_checksum": "0" * 64,
+        },
+    }
+    if reset_epoch is not None:
+        payload["reset_epoch"] = reset_epoch
+    topic = "scms/v2/enterprise-a/site-a/tos/configuration/published"
+    return topic, json.dumps(payload).encode("utf-8")
