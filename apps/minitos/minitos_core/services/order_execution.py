@@ -295,7 +295,11 @@ def release_order(order_id, released_at=None):
     if not _active_legs(order).exists():
         raise ValidationError('The active route plan contains no executable legs.')
     # D-127: no release for a vessel visit that is no longer In Operation.
-    refusal = visit_completion.release_refusal(order)
+    # Lock order: Order (above, and in discharge_release / discharge_release_all)
+    # -> CarrierVisit (by pk, via tied_vessel_visits). Visit status transitions in
+    # views.py and admin.py lock only CarrierVisit (never Order), so this
+    # serializes release against an uncommitted override/departure without ABBA.
+    refusal = visit_completion.release_refusal(order, lock=True)
     if refusal is not None:
         raise refusal
     order.status = Order.RELEASED

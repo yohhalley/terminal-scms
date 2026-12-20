@@ -16,11 +16,14 @@ minimum and no product maximum reason length (3 A), and
 'migrate minitos_core' alone works on a fresh database (n-3).
 """
 
+import threading
+import time
+
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
-from django.db import connection
+from django.db import connection, connections, transaction
 from django.db.migrations.loader import MigrationLoader
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 from rest_framework.test import APIClient
 
@@ -302,3 +305,117 @@ class MigrateAppAloneTests(TestCase):
         self.assertIn(('auth', '0002_alter_permission_name_max_length'), plan)
         longest = max(len(name) for _, name in CarrierVisit._meta.permissions)
         self.assertGreater(longest, 50)
+
+
+@skipUnlessDBFeature('has_select_for_update')
+class ClosedVisitReleaseRaceTests(TransactionTestCase):
+    """Real PostgreSQL concurrency tests (QA #161 n-1): release waits for an
+    uncommitted visit close/override and then refuses with visit_not_in_operation."""
+
+    def setUp(self):
+        reset_scenario('import_v1', containers=1)
+        run_step('import_v1', 'visit-in-operation')
+        self.location = Location.objects.get(name=import_v1.LOCATION_NAME)
+        self.visit = CarrierVisit.objects.get(name=import_v1.VISIT_NAME, location=self.location)
+        self.order = Order.objects.filter(
+            order_type=Order.MOVE_IN, status=Order.PLANNED, container_number__ib_carrier=self.visit,
+        ).order_by('priority', 'pk').first()
+        self.assertIsNotNone(self.order)
+        self.admin_user = User.objects.create_superuser(
+            username='d127-race-admin', password='test-password',
+        )
+
+    def wait_until_blocked_on_a_lock(self, thread, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not thread.is_alive():
+                return False
+            with connection.cursor() as cursor:
+                cursor.execute('SELECT pg_stat_clear_snapshot()')
+                cursor.execute(
+                    "SELECT count(*) FROM pg_stat_activity"
+                    " WHERE datname = current_database()"
+                    " AND wait_event_type = 'Lock'"
+                    " AND pid <> pg_backend_pid()"
+                )
+                if cursor.fetchone()[0] > 0:
+                    return True
+            time.sleep(0.02)
+        return False
+
+    def _run_close_versus_release(self, release_fn):
+        if connection.vendor != 'postgresql':
+            self.skipTest('needs PostgreSQL row locks to interleave two transactions')
+
+        complete_held = threading.Event()
+        release_closer = threading.Event()
+        errors = {}
+        release_outcome = {}
+
+        def closer():
+            connections.close_all()
+            try:
+                with transaction.atomic():
+                    visit = CarrierVisit.objects.select_for_update().get(pk=self.visit.pk)
+                    with visit_completion.work_complete_override_scope(self.admin_user) as scope:
+                        scope.arm(visit.pk, 'Concurrent D-113 override')
+                        visit.status = CarrierVisit.COMPLETE
+                        visit.save()
+                    complete_held.set()
+                    release_closer.wait(30)
+            except Exception as exc:  # noqa: BLE001 - reported below
+                errors['closer'] = exc
+                complete_held.set()
+            finally:
+                connections.close_all()
+
+        def releaser():
+            connections.close_all()
+            try:
+                release_fn()
+                release_outcome['released'] = True
+            except ValidationError as exc:
+                release_outcome['validation_error'] = exc
+            except Exception as exc:  # noqa: BLE001 - reported below
+                errors['releaser'] = exc
+            finally:
+                connections.close_all()
+
+        closer_thread = threading.Thread(target=closer, name='d127-minitos-closer')
+        closer_thread.start()
+        releaser_thread = None
+        blocked = False
+        try:
+            self.assertTrue(complete_held.wait(10), 'closer never locked and updated the visit')
+            self.assertEqual(errors, {}, errors)
+            releaser_thread = threading.Thread(target=releaser, name='d127-minitos-releaser')
+            releaser_thread.start()
+            blocked = self.wait_until_blocked_on_a_lock(releaser_thread)
+        finally:
+            release_closer.set()
+            closer_thread.join(30)
+            if releaser_thread is not None:
+                releaser_thread.join(30)
+
+        self.assertFalse(closer_thread.is_alive(), 'closer thread hung')
+        self.assertIsNotNone(releaser_thread)
+        self.assertFalse(releaser_thread.is_alive(), 'releaser thread hung')
+        self.assertEqual(errors, {}, errors)
+        self.assertTrue(
+            blocked,
+            f'release did not wait on the CarrierVisit row lock: {release_outcome}',
+        )
+        self.assertIn('validation_error', release_outcome, release_outcome)
+        self.assertEqual(release_outcome['validation_error'].code, CODE)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, Order.PLANNED)
+        self.assertEqual(IntegrationOutbox.objects.filter(schema=RELEASED_SCHEMA).count(), 0)
+        self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.COMPLETE)
+
+    def test_release_order_waits_for_uncommitted_visit_close_and_refuses(self):
+        self._run_close_versus_release(lambda: release_order(self.order.pk))
+
+    def test_release_next_waits_for_uncommitted_visit_close_without_deadlock(self):
+        self._run_close_versus_release(
+            lambda: release_next_planned_discharge(visit=self.visit)
+        )
