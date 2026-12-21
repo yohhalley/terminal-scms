@@ -949,7 +949,12 @@ class ImportV1SimulatorClockAndSeedTests(TestCase):
         target = re.search(r'(?ms)^scenario-reset:.*?(?=^\S)', makefile).group(0)
         self.assertIn('SIMULATOR_SEED=$(SEED)', target)
         self.assertIn('terminal-oes python manage.py scenario_reset $(SCENARIO) --noinput --seed $(SEED)', target)
-        self.assertIn('--seed $(SEED) --containers $(CONTAINERS)', target)
+        # D-132 TL M-1 (#176): --containers is passed only when CONTAINERS is
+        # given, so each scenario keeps its own default.
+        self.assertIn(
+            '--seed $(SEED) $(if $(strip $(CONTAINERS)),--containers $(CONTAINERS) )--reset-epoch',
+            target,
+        )
         # QA M2: both services get the same reset epoch in one make run.
         self.assertRegex(makefile, r'(?m)^SCENARIO_RESET_EPOCH := ')
         self.assertEqual(target.count('--reset-epoch $(SCENARIO_RESET_EPOCH)'), 2)

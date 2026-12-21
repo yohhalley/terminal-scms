@@ -413,8 +413,11 @@ def free_yard_slots_for_grids(grids):
 def open_discharge_order_counts(grids):
     """Count of open discharge (MOVE_IN) orders destined to each grid in ``grids``.
 
-    Counts distinct non-closed MOVE_IN orders whose ``to_position`` (or an
-    active leg's ``end_position``) points to a slot on that grid.
+    Counts distinct non-closed MOVE_IN orders whose ``to_position`` (or a
+    current leg's ``end_position``) points to a slot on that grid. A leg is
+    current when it is on the order's ACTIVE route plan (or has no route plan)
+    and is not itself cancelled or failed, so legs left on a superseded route
+    plan or cancelled legs do not skew the count (TL n-5 on #176).
     """
     grid_ids = [grid.pk for grid in grids]
     counts = {gid: 0 for gid in grid_ids}
@@ -429,7 +432,11 @@ def open_discharge_order_counts(grids):
     for order_pk, gid in OrderLeg.objects.filter(
         order__order_type=Order.MOVE_IN,
         end_position__stack_position__pile__storage_grid_id__in=grid_ids,
-    ).exclude(order__status__in=CLOSED_ORDER_STATUSES).values_list(
+    ).exclude(order__status__in=CLOSED_ORDER_STATUSES).filter(
+        Q(route_plan__isnull=True) | Q(route_plan__status=OrderRoutePlan.ACTIVE),
+    ).exclude(
+        status__in=(OrderLeg.CANCELLED, OrderLeg.FAILED),
+    ).values_list(
         'order_id', 'end_position__stack_position__pile__storage_grid_id',
     ):
         by_grid[gid].add(order_pk)
