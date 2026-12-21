@@ -2,7 +2,9 @@ COMPOSE ?= docker compose
 SCENARIO ?= import_v1
 STEP ?=
 SEED ?= 1
-CONTAINERS ?= 1
+# D-132 TL M-1: no global default. When CONTAINERS is not given, scenario_reset
+# uses the scenario's own default (1 for import_v1, 100 for import_100_v1).
+CONTAINERS ?=
 SIM ?= 0
 SITE ?= test-terminal
 TIME_SCALE ?= 1.0
@@ -47,8 +49,10 @@ help:
 		'  make sim-start [SITE=test-terminal] [TIME_SCALE=1.0]' \
 		'                      Start a simulation session; the runner service launches Godot' \
 		'  make sim-stop       Stop every active simulation session and wait for the runner' \
-		'  make scenario-reset [SCENARIO=import_v1] [SEED=n] [CONTAINERS=1-10] [SIM=1]' \
+		'  make scenario-reset [SCENARIO=import_v1|import_100_v1] [SEED=n] [CONTAINERS=n] [SIM=1]' \
 		'                      Wipe OES + MiniTOS data, clear retained MQTT, seed and publish the Site' \
+		'                      CONTAINERS: optional; default is the scenario default (import_v1: 1,' \
+		'                      range 1-10; import_100_v1: 100, range 1-100)' \
 		'  make scenario-step STEP=visit-in-operation|release-discharge|dispatch-next [ORDER=id]' \
 		'                      Run one scripted demo step (MiniTOS visit/release, OES dispatch)' \
 		'  make scenario-dump  Print canonical-state checksums of both databases' \
@@ -233,10 +237,15 @@ endif
 # POL-14 m-2: refuse a bad CONTAINERS before any service is wiped. A typo
 # used to reset OES and clear retained MQTT, then fail in MiniTOS, leaving
 # the two services on different runs. Accept only the integers 1..10
-# (no leading zeros, no decimals). Keep in step with import_v1.MAX_CONTAINERS.
+# (no leading zeros, no decimals). Keep in step with import_v1.MAX_CONTAINERS
+# and import_100_v1.MAX_CONTAINERS. D-132 TL M-1: an empty CONTAINERS is valid
+# and means "scenario default"; only the scenario name is checked then.
 define CHECK_CONTAINERS
-	@case "$(CONTAINERS)" in \
-	  [1-9]|10) ;; \
+	@case "$(SCENARIO):$(CONTAINERS)" in \
+	  import_v1:|import_100_v1:) ;; \
+	  import_v1:[1-9]|import_v1:10) ;; \
+	  import_100_v1:[1-9]|import_100_v1:[1-9][0-9]|import_100_v1:100) ;; \
+	  import_100_v1:*) echo "scenario-reset: CONTAINERS must be an integer from 1 to 100 for import_100_v1 (got '$(CONTAINERS)')." >&2; exit 1;; \
 	  *) echo "scenario-reset: CONTAINERS must be an integer from 1 to 10 (got '$(CONTAINERS)')." >&2; exit 1;; \
 	esac
 endef
@@ -252,7 +261,7 @@ scenario-reset: init
 		--reset-epoch $(SCENARIO_RESET_EPOCH) || $(call SCENARIO_RESET_FAILED,terminal-oes)
 	$(COMPOSE) exec -T minitos python manage.py clear_retained_mqtt
 	$(COMPOSE) exec -T minitos python manage.py scenario_reset $(SCENARIO) --noinput \
-		--seed $(SEED) --containers $(CONTAINERS) --reset-epoch $(SCENARIO_RESET_EPOCH) \
+		--seed $(SEED) $(if $(strip $(CONTAINERS)),--containers $(CONTAINERS) )--reset-epoch $(SCENARIO_RESET_EPOCH) \
 		|| $(call SCENARIO_RESET_FAILED,minitos)
 	$(COMPOSE) exec -T terminal-oes python manage.py scenario_wait_ready --timeout 60
 	@if [ '$(SIM)' = '1' ]; then $(COMPOSE) exec -T terminal-oes python manage.py simulation_start \
@@ -287,7 +296,7 @@ scenario-dump: init
 # POL-14 (b): live compose 10-box auto run (tests/live/README.md). Manual or
 # workflow_dispatch only (.github/workflows/pol14-live.yml); never a PR gate.
 # The required PR gate stays the 1-box s1-slice job. POL14_CONTAINERS, not
-# CONTAINERS, so the global CONTAINERS ?= 1 default of scenario-reset is not
+# CONTAINERS, so this target never depends on the CONTAINERS value of scenario-reset and is not
 # what this target runs. COMPOSE is passed through (the testing server uses
 # COMPOSE="docker compose -f compose.yaml -f compose.staging.yaml").
 PROFILE ?=

@@ -5,10 +5,11 @@ A scenario module exposes ``NAME``, ``DEFAULT_SEED``, ``seed(rng, **options)`` a
 scenarios the ``scenario_reset`` and ``scenario_step`` commands accept.
 """
 
-from . import import_v1
+from . import import_100_v1, import_v1
 
 SCENARIOS = {
     import_v1.NAME: import_v1,
+    import_100_v1.NAME: import_100_v1,
 }
 
 
@@ -20,7 +21,7 @@ def get_scenario(name):
         raise LookupError(f'Unknown scenario {name!r}. Known scenarios: {known}.') from exc
 
 
-def reset_scenario(name, *, seed=None, containers=1, reset_epoch=None):
+def reset_scenario(name, *, seed=None, containers=None, reset_epoch=None):
     """Wipe the MiniTOS app tables, restore catalogs and seed ``name``.
 
     Runs in one transaction: a failing seed leaves the previous state intact.
@@ -47,6 +48,7 @@ def reset_scenario(name, *, seed=None, containers=1, reset_epoch=None):
 
     scenario = get_scenario(name)
     seed = scenario.DEFAULT_SEED if seed is None else int(seed)
+    containers = getattr(scenario, 'DEFAULT_CONTAINERS', 1) if containers is None else containers
     if reset_epoch:
         reset_epoch = validate_epoch(reset_epoch)
     with status_event_source(SOURCE_SCENARIO), transaction.atomic():
