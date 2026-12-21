@@ -785,6 +785,21 @@ def closed_visits_of(order, *, lock=False):
     ``InOperation`` while a concurrent ``ingest_visit_status_changed`` is
     committing ``Complete`` or ``Departed`` (QA #161 m-1).
     """
+    return [
+        projection
+        for projection in tied_visits_of(order, lock=lock)
+        if projection.status in CarrierVisitProjection.CLOSED_STATUSES
+    ]
+
+
+def tied_visits_of(order, *, lock=False):
+    """The projections OES has for the vessel visits ``order`` is tied to
+    (``carrier_visit_ids``), by source_visit_id. A visit OES has no status for
+    has no row here and is never refused.
+
+    When ``lock=True`` every such projection row is locked in
+    ``source_visit_id`` order (see ``closed_visits_of``).
+    """
     visit_ids = (order.source_payload or {}).get("carrier_visit_ids") or []
     try:
         visit_ids = [int(visit_id) for visit_id in visit_ids]
@@ -797,11 +812,7 @@ def closed_visits_of(order, *, lock=False):
     ).order_by("source_visit_id")
     if lock:
         queryset = queryset.select_for_update()
-    return [
-        projection
-        for projection in queryset
-        if projection.status in CarrierVisitProjection.CLOSED_STATUSES
-    ]
+    return list(queryset)
 
 
 def _refuse_closed_visit(order):
@@ -816,15 +827,31 @@ def _refuse_closed_visit(order):
     """
     if order.status != ExecutionOrder.RELEASED:
         return
-    closed = closed_visits_of(order, lock=True)
-    if not closed:
-        return
-    visits = ", ".join(f"{visit.source_visit_id} is {visit.status}" for visit in closed)
-    raise ValidationError(
-        f"TOS order {order.tos_order_id} is not dispatched: vessel visit {visits}. Work "
-        "instructions are only dispatched while the visit is In Operation.",
-        code=DISPATCH_VISIT_NOT_IN_OPERATION,
-    )
+    tied = tied_visits_of(order, lock=True)
+    closed = [
+        visit for visit in tied if visit.status in CarrierVisitProjection.CLOSED_STATUSES
+    ]
+    if closed:
+        visits = ", ".join(f"{visit.source_visit_id} is {visit.status}" for visit in closed)
+        raise ValidationError(
+            f"TOS order {order.tos_order_id} is not dispatched: vessel visit {visits}. Work "
+            "instructions are only dispatched while the visit is In Operation.",
+            code=DISPATCH_VISIT_NOT_IN_OPERATION,
+        )
+    # D-131 (D-127 Q2 C): MiniTOS may release a work instruction before its
+    # visit is In Operation (pre-planning); OES holds the dispatch until then.
+    early = [
+        visit for visit in tied
+        if visit.status != CarrierVisitProjection.IN_OPERATION
+    ]
+    if early:
+        visits = ", ".join(f"{visit.source_visit_id} is {visit.status}" for visit in early)
+        raise ValidationError(
+            f"TOS order {order.tos_order_id} is not dispatched: vessel visit {visits}. The "
+            "visit is not yet In Operation; work instructions are only dispatched while "
+            "the visit is In Operation.",
+            code=DISPATCH_VISIT_NOT_IN_OPERATION,
+        )
 
 
 @transaction.atomic

@@ -287,6 +287,14 @@ def _queue_released_order(order):
 def release_order(order_id, released_at=None):
     order = Order.objects.select_for_update().get(pk=order_id)
     if order.status == Order.RELEASED:
+        # D-131 (D-127 Q4 B): a repeated release of an already-released work
+        # instruction whose vessel visit is closed (Work complete, Departed)
+        # gets the same closed-visit refusal instead of a silent no-op. While
+        # the visit is not closed the repeat stays idempotent. Same lock order
+        # as below: Order (above) -> CarrierVisit (by pk).
+        refusal = visit_completion.release_refusal(order, lock=True)
+        if refusal is not None:
+            raise refusal
         return order
     if order.status != Order.PLANNED:
         raise ValidationError('Only a planned order can be released.')

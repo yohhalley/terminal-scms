@@ -135,29 +135,28 @@ class VesselVisitReleaseNextTests(TestCase):
             IntegrationOutbox.objects.filter(schema=RELEASED_SCHEMA).count(), 1,
         )
 
-    def test_visit_without_planning_is_refused_as_not_in_operation(self):
+    def test_visit_without_planning_has_nothing_to_release(self):
+        # D-131 (D-127 Q2 C): no longer refused before In Operation; with no
+        # planned orders the call is a 200 'no_planned_orders'.
         reset_scenario('import_v1')
         self.location = Location.objects.get(name=import_v1.LOCATION_NAME)
         self.visit = CarrierVisit.objects.get(name=import_v1.VISIT_NAME, location=self.location)
         self.url = release_url(self.location, self.visit)
         self.assertEqual(self.visit.status, CarrierVisit.ARRIVED)
         response = self.post()
-        self.assertEqual(response.status_code, 409, response.content)
-        self.assertEqual(response.json()['reason'], 'visit_not_in_operation')
-        self.assertEqual(response.json()['visit_status'], CarrierVisit.ARRIVED)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()['reason'], 'no_planned_orders')
         self.assertEqual(response.json()['remaining_planned'], 0)
         self.assertFalse(response.json()['released'])
         self.assertFalse(IntegrationOutbox.objects.filter(schema=RELEASED_SCHEMA).exists())
 
-    def test_visit_that_is_not_in_operation_is_409(self):
-        # Same statuses, reason, visit_status and detail wording as release-all.json.
-        # There is no "Scheduled" status; Created (PLANNED) is the pre-operation one.
+    def test_closed_visit_is_409(self):
+        # Same reason, visit_status and detail wording as release-all.json.
+        # D-131 (D-127 Q2 C): before In Operation the panel now releases (see
+        # test_d131_visit_release); only a closed visit is refused.
         planned = Order.objects.filter(order_type=Order.MOVE_IN, status=Order.PLANNED).count()
         self.assertGreater(planned, 0)
-        for status in (
-            CarrierVisit.PLANNED, CarrierVisit.ANNOUNCED, CarrierVisit.ARRIVED,
-            CarrierVisit.COMPLETE, CarrierVisit.DEPARTED,
-        ):
+        for status in (CarrierVisit.COMPLETE, CarrierVisit.DEPARTED):
             CarrierVisit.objects.filter(pk=self.visit.pk).update(status=status)
             self.visit.refresh_from_db()
             response = self.post()

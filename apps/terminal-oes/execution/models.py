@@ -235,6 +235,7 @@ class CarrierVisitProjection(models.Model):
     """
 
     # MiniTOS CarrierVisit status values (stored values, not display labels).
+    IN_OPERATION = "InOperation"
     COMPLETE = "Complete"
     DEPARTED = "Departed"
     CLOSED_STATUSES = (COMPLETE, DEPARTED)
