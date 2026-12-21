@@ -212,7 +212,12 @@ class VesselVisitReleaseAllVisitStatusTests(TestCase):
             self.assertEqual(body['released_count'], 0)
             self.assertEqual(body['order_ids'], [])
             self.assertEqual(body['remaining_planned'], 2)
-            self.assertIn('In Operation', body['detail'])
+            self.assertEqual(
+                body['detail'],
+                f'Visit {self.visit.name} is {CarrierVisit.status_label(status)}; '
+                'work instructions cannot be released once the visit is '
+                'Work complete or Departed.',
+            )
             self.assertEqual(self.planned(), 2)
         self.assertFalse(IntegrationOutbox.objects.filter(schema=RELEASED_SCHEMA).exists())
 

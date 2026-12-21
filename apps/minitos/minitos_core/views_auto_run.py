@@ -52,8 +52,8 @@ def vessel_visit_release_all_view(request, location_id, visit_id):
                 'reason': VISIT_NOT_IN_OPERATION,
                 'visit_status': visit.status,
                 'detail': (
-                    f'Visit {visit.name} is {visit.get_status_display()}; discharge orders '
-                    'can only be released while the visit is In Operation.'
+                    f'Visit {visit.name} is {visit.get_status_display()}; work instructions '
+                    'cannot be released once the visit is Work complete or Departed.'
                 ),
                 'remaining_planned': planned_discharge_count(visit),
             },

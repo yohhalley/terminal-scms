@@ -235,7 +235,10 @@ def ingest_visit_status_changed(topic, payload):
                     "processed_at": timezone.now(),
                 },
             )
-            if status == CarrierVisitProjection.IN_OPERATION:
+            # The stored status, not the event's: a stale In Operation event that
+            # the revision guard rejected leaves a closed visit closed and must
+            # not schedule a sweep (#171 QA n-2).
+            if projection.status == CarrierVisitProjection.IN_OPERATION:
                 # D-131 (D-127 Q2 C): orders released early are held until the
                 # visit is In Operation; sweep them once it is (no-op while
                 # auto mode is off).

@@ -116,7 +116,9 @@ class ClosedVisitReleaseTests(TestCase):
         message = ' '.join(caught.exception.messages)
         self.assertIn(import_v1.VISIT_NAME, message)
         self.assertIn('Work complete', message)
-        self.assertIn('In Operation', message)
+        self.assertIn(
+            'cannot be released once the visit is Work complete or Departed', message,
+        )
         self.assert_nothing_released()
 
     def test_release_order_refused_after_departed(self):
@@ -148,7 +150,10 @@ class ClosedVisitReleaseTests(TestCase):
         order = self.planned()[0]
         response = self.api.post(self.release_url(order), {}, format='json')
         self.assertEqual(response.status_code, 400, response.content)
-        self.assertIn('In Operation', ' '.join(response.json()['status']))
+        self.assertIn(
+            'cannot be released once the visit is Work complete or Departed',
+            ' '.join(response.json()['status']),
+        )
         self.assert_nothing_released()
 
     def test_api_release_is_a_400_after_departed(self):
@@ -177,7 +182,10 @@ class ClosedVisitReleaseTests(TestCase):
         self.force_work_complete()
         with self.assertRaises(ReleaseAllRefused) as caught:
             release_all_planned_discharge(self.visit)
-        self.assertIn('In Operation', ' '.join(caught.exception.messages))
+        self.assertIn(
+            'cannot be released once the visit is Work complete or Departed',
+            ' '.join(caught.exception.messages),
+        )
         self.assert_nothing_released()
 
 
