@@ -118,6 +118,7 @@ func _initialize():
 	_test_d128_b_block_check_metric()
 	_test_d128_c_unknown_block_refused()
 	_test_d129_unreadable_lane_refused()
+	_test_d132_rtg_slot_fail_closed()
 	# TCL-034: timing profiles, W2/W3 no-shows, leg stall clock, margins.
 	_test_hold_derived_from_cycle()
 	_test_import_spec_cycle_matches_constants()
@@ -1898,6 +1899,56 @@ func _test_d129_unreadable_lane_refused():
 	result = _d128_rtg_leg(omitted, {"Command/TransferPositionCode": null, "Command/DestinationPositionCode": "BLOCK01.5.1.01"})
 	_assert(omitted._active_commands.has(RTG_ID) and str(result.get("Command/Result/Event", "")) != "failed", "D-129 edge: no lane code sent and a readable BLOCK01 slot is still accepted")
 	_free_simulator(omitted)
+
+
+
+## D-132 readiness: `_rtg_slot` must not fall back to a silent BLOCK01-DUMMY-nn
+## slot when an RTG leg has no destination slot and no readable lane or RTG
+## block (POL-16 G3). `_rtg_block_check` refuses those legs at receipt today,
+## so `_rtg_slot` is probed directly: it is the last line if a leg ever gets
+## past the check (a bypass, a restored leg, a future caller).
+func _test_d132_rtg_slot_fail_closed():
+	var simulator = _new_chain_simulator(42, QC_LAT)
+	var no_dest := {"destination_inventory_position_id": 0, "destination_position_id": 0, "destination_position_code": ""}
+	# No destination, no lane, RTG without a block.
+	var unnamed: Dictionary = simulator._ches[RTG_ID].duplicate(true)
+	unnamed.erase("block_code")
+	unnamed.erase("current_asset_name")
+	var slot: Dictionary = simulator._rtg_slot(unnamed, no_dest.duplicate(), "leg:4103")
+	_assert(not str(slot.get("position_code", "")).begins_with("BLOCK01-DUMMY-"), "D-132 G3: no destination, no lane, RTG without a block never yields a silent BLOCK01 dummy slot (%s)" % [slot])
+	_assert(bool(slot.get("refused", false)), "D-132 G3: that leg is refused instead of dropped in a dummy slot (%s)" % [slot])
+	# No destination, an unreadable lane code, RTG without a block.
+	var bad_lane = no_dest.duplicate()
+	bad_lane["transfer_position_code"] = "BLOCK01-TL.01"
+	slot = simulator._rtg_slot(unnamed, bad_lane, "leg:4103")
+	_assert(not str(slot.get("position_code", "")).begins_with("BLOCK01-DUMMY-") and bool(slot.get("refused", false)), "D-132 G3: an unreadable lane and an RTG without a block is refused, no BLOCK01 dummy (%s)" % [slot])
+	# No destination, RTG without a block, but a readable lane: the dummy slot
+	# takes the lane's own block (BLOCK02), never BLOCK01.
+	var lane02 = no_dest.duplicate()
+	lane02["transfer_position_code"] = "BLOCK02-TL"
+	slot = simulator._rtg_slot(unnamed, lane02, "leg:4103")
+	_assert(str(slot.get("position_code", "")).begins_with("BLOCK02-DUMMY-"), "D-132 G3: a readable BLOCK02 lane names the dummy slot's block (%s)" % [slot])
+	# Unchanged (D-009): no destination, readable own lane, RTG in BLOCK01 ->
+	# the seeded BLOCK01 dummy slot, same on a rerun.
+	var own_lane = no_dest.duplicate()
+	own_lane["transfer_position_code"] = "BLOCK01-TL"
+	var a: Dictionary = simulator._rtg_slot(simulator._ches[RTG_ID], own_lane, "leg:4103")
+	var b: Dictionary = simulator._rtg_slot(simulator._ches[RTG_ID], own_lane, "leg:4103")
+	var seeded = SimRandom.new(42).draw_wait_s("RTG01", "slot:leg:4103", 0, 1, 20)
+	_assert(str(a.get("position_code", "")) == "BLOCK01-DUMMY-%02d" % seeded and a == b and not a.has("refused"), "D-009 unchanged: no destination with the readable own lane keeps the seeded dummy slot (%s)" % [a])
+	# Unchanged: a commanded destination slot is echoed as is.
+	var commanded = {"destination_inventory_position_id": 0, "destination_position_id": 5012, "destination_position_code": "BLOCK01.5.1.01"}
+	slot = simulator._rtg_slot(unnamed, commanded, "leg:4103")
+	_assert(int(slot.get("position_id", 0)) == 5012 and str(slot.get("position_code", "")) == "BLOCK01.5.1.01", "Commanded slot echoed (%s)" % [slot])
+	_free_simulator(simulator)
+	# Command path (already fail closed by D-128 C): no destination and no lane
+	# is a visible failed / rtg_block_unknown, and nothing is dropped.
+	var chain = _new_chain_simulator(42, QC_LAT)
+	_run_chain(chain, false, {"Command/TransferPositionCode": null})
+	var results = _results(chain)
+	var failed = _find(results, "RTG01", "failed")
+	_assert(str(failed.get("Command/Result/Reason", "")) == "rtg_block_unknown" and _find(results, "RTG01", "container_dropped").is_empty(), "D-128 C: RTG leg with no destination and no lane fails rtg_block_unknown and drops nothing (%s)" % [failed])
+	_free_simulator(chain)
 
 
 # --- TCL-034: timing profiles, no-shows on every side, leg stall clock --------

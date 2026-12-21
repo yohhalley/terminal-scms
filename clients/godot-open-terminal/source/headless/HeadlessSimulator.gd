@@ -848,7 +848,15 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 	elif rtg_leg:
 		var rtg_key = _command_seed_key(command)
 		var rtg_hold_s = _draw_rtg_wait_s(che, rtg_key, 0, "hold")
-		var rtg_events = RtgStack.start(command, rtg_hold_s * 1000, _rtg_slot(che, command, rtg_key), rtg_no_show_timeout_ms(), _rtg_positioning_s * 1000, _clock.now_ms)
+		var rtg_slot = _rtg_slot(che, command, rtg_key)
+		if bool(rtg_slot.get("refused", false)):
+			# Unreachable after _rtg_leg_rejection (D-128 C); kept fail closed.
+			_mark_che_idle(che)
+			_ches[che_id] = che
+			_active_commands.erase(che_id)
+			_fail(che_id, command_id, str(rtg_slot.reason), str(rtg_slot.detail))
+			return
+		var rtg_events = RtgStack.start(command, rtg_hold_s * 1000, rtg_slot, rtg_no_show_timeout_ms(), _rtg_positioning_s * 1000, _clock.now_ms)
 		_active_commands[che_id] = command
 		_mark_checkpoint_dirty()
 		_publish_events(che_id, command, rtg_events)
@@ -1065,7 +1073,9 @@ func _draw_rtg_wait_s(che: Dictionary, command_key: String, wait_index: int, ste
 ## Destination slot (O6, contract §4 steps 10/13): OES always sends the RTG
 ## leg's destination PositionId / PositionCode (MiniTOS picks the slot), and
 ## container_dropped echoes it. Only when both are absent: the deterministic
-## dummy slot BLOCKxx-DUMMY-nn drawn from the seed (D-009).
+## dummy slot BLOCKxx-DUMMY-nn drawn from the seed (D-009), in the lane's block
+## or else the RTG's block. If neither block can be read, {"refused": true,
+## "reason": rtg_block_unknown, "detail": ...} instead of a BLOCK01 default.
 func _rtg_slot(che: Dictionary, command: Dictionary, command_key: String) -> Dictionary:
 	var position_id = int(command.get("destination_inventory_position_id", 0))
 	if position_id <= 0:
@@ -1077,7 +1087,10 @@ func _rtg_slot(che: Dictionary, command: Dictionary, command_key: String) -> Dic
 	if block.is_empty():
 		block = _rtg_block_code(che)
 	if block.is_empty():
-		block = "BLOCK01"
+		# D-132 readiness (POL-16 G3): no silent BLOCK01 default. With no
+		# destination slot and no readable lane or RTG block the slot is
+		# refused (fail closed, like D-128 C); the caller fails the leg.
+		return {"refused": true, "reason": REASON_RTG_BLOCK_UNKNOWN, "detail": "Block of the move is unknown"}
 	var slot = _random.draw_wait_s(SimIds.seed_key(che), "slot:" + command_key, 0, 1, RTG_DUMMY_SLOT_COUNT)
 	return {"position_id": 0, "position_code": "%s-DUMMY-%02d" % [block, slot]}
 
