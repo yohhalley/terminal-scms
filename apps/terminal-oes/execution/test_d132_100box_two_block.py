@@ -18,7 +18,6 @@ from .services import auto_dispatch as auto_dispatch_service
 from .services.dispatch import snapshot_lane_code
 from .services.ingestion import ingest_released_order
 from .services.simulations import che_block_codes
-from .sparkplug import decode_payload
 from .test_handoffs import QC_TYPE, RESULT_NS, RTG_TYPE, TT_TYPE, HandoffTestBase
 
 BLOCK01_ASSET, BLOCK02_ASSET = 6, 7
@@ -185,10 +184,6 @@ class D132TwoBlockAutoDispatchTests(HandoffTestBase):
             orders.append(order)
         return orders
 
-    def _dcmd_metrics(self, command):
-        decoded = decode_payload(command.payload_bytes)
-        return {m["name"]: m["value"] for m in decoded["metrics"]}
-
     def test_bootstrap_assigns_rtg01_to_block01_and_rtg02_to_block02(self):
         blocks = che_block_codes(self.snapshot)
         self.assertEqual(blocks.get(21), "BLOCK01")
@@ -220,8 +215,8 @@ class D132TwoBlockAutoDispatchTests(HandoffTestBase):
         rtg_op_b1 = ExecutionOperation.objects.get(order=order_b1, sequence=3)
         self.assertEqual(rtg_op_b1.status, ExecutionOperation.DISPATCHED)
         cmd_rtg1 = EquipmentCommand.objects.filter(assignment__operation=rtg_op_b1).latest("pk")
-        self.assertEqual(cmd_rtg1.equipment.name, "RTG01")
-        metrics_rtg1 = self._dcmd_metrics(cmd_rtg1)
+        self.assertEqual(cmd_rtg1.assignment.equipment.name, "RTG01")
+        metrics_rtg1 = self.dcmd_metrics(cmd_rtg1)
         self.assertEqual(metrics_rtg1.get("Command/TransferPositionCode"), "BLOCK01-TL")
 
         # Complete H1 for order 1 (BLOCK02) -> H2 must pick RTG02 with BLOCK02-TL.
@@ -238,6 +233,6 @@ class D132TwoBlockAutoDispatchTests(HandoffTestBase):
         rtg_op_b2 = ExecutionOperation.objects.get(order=order_b2, sequence=3)
         self.assertEqual(rtg_op_b2.status, ExecutionOperation.DISPATCHED)
         cmd_rtg2 = EquipmentCommand.objects.filter(assignment__operation=rtg_op_b2).latest("pk")
-        self.assertEqual(cmd_rtg2.equipment.name, "RTG02")
-        metrics_rtg2 = self._dcmd_metrics(cmd_rtg2)
+        self.assertEqual(cmd_rtg2.assignment.equipment.name, "RTG02")
+        metrics_rtg2 = self.dcmd_metrics(cmd_rtg2)
         self.assertEqual(metrics_rtg2.get("Command/TransferPositionCode"), "BLOCK02-TL")

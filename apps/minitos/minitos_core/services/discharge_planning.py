@@ -286,6 +286,68 @@ def _block_lane(visit, layout):
     _fail(visit, CODE_NO_BLOCK_LANE, 'no yard block truck lane in the current layout')
 
 
+def _block_lanes(visit, layout):
+    """All yard block truck lanes in ``layout`` with a usable lane position.
+
+    Returns one ``(interface, position)`` per distinct ``StorageGrid``, ordered
+    by ``storage_grid.name`` then ``interface.code``. Raises
+    ``discharge_no_block_lane`` when none exist.
+    """
+    lanes = TransferInterface.objects.filter(
+        asset__layout_version=layout, interface_kind=TransferInterface.VEHICLE_LANE,
+        storage_grid__isnull=False,
+    ).select_related('storage_grid', 'storage_grid__layout_asset').order_by(
+        'storage_grid__name', 'code',
+    )
+    selected = []
+    seen_grids = set()
+    for interface in lanes:
+        if interface.storage_grid_id in seen_grids:
+            continue
+        position = _first_lane_position(interface)
+        if position is not None:
+            seen_grids.add(interface.storage_grid_id)
+            selected.append((interface, position))
+    if not selected:
+        _fail(visit, CODE_NO_BLOCK_LANE, 'no yard block truck lane in the current layout')
+    return selected
+
+
+def _plan_multi_block_slots(visit, block_lanes, free_by_grid, pending, rng):
+    """POL-16 Y3 dynamic spreading across 2+ yard blocks."""
+    entries = []
+    total_free = 0
+    for interface, tl_position in block_lanes:
+        grid = interface.storage_grid
+        free = free_by_grid.get(grid.pk, [])
+        total_free += len(free)
+        pile_ids = list(grid.piles.values_list('pk', flat=True))
+        held_keys = yard_planning.held_slot_keys(pile_ids) if pile_ids else set()
+        fill_key = yard_planning.slot_fill_key(grid.layout_asset.metadata)
+        entries.append((interface, tl_position, grid, free, held_keys, fill_key))
+    if total_free < len(pending):
+        block_names = ', '.join(interface.storage_grid.name for interface, _ in block_lanes)
+        _fail(
+            visit, CODE_NO_FREE_SLOT,
+            f'{len(pending)} container(s) need a yard slot but blocks {block_names} have {total_free} free slot(s)',
+        )
+    try:
+        return yard_planning.choose_slots_across_blocks(entries, pending, rng)
+    except ValueError as exc:
+        available = getattr(exc, 'available', 0)
+        block_names = ', '.join(interface.storage_grid.name for interface, _ in block_lanes)
+        if getattr(exc, 'size_mismatch', False):
+            detail = f' that fit the container sizes ({exc})'
+        elif available < total_free:
+            detail = ' reachable without a floating stack'
+        else:
+            detail = ''
+        _fail(
+            visit, CODE_NO_FREE_SLOT,
+            f'{len(pending)} container(s) need a yard slot but blocks {block_names} have {available} free slot(s){detail}',
+        )
+
+
 def _equipment_types(visit):
     types = {}
     for code in (EquipmentType.STS, EquipmentType.TT, EquipmentType.RTG):
@@ -430,16 +492,24 @@ def check_discharge_plannable(visit):
         return
     layout = _layout(visit)
     _qc_lane(visit, layout)
-    block_interface, _ = _block_lane(visit, layout)
+    block_lanes = _block_lanes(visit, layout)
     _equipment_types(visit)
     _work_queue(visit)
-    grid = block_interface.storage_grid
-    free = list(free_yard_slots(grid))
-    if len(free) < len(pending):
-        _no_free_slot(visit, grid, len(pending), len(free))
-    # Same reachability rule as the real draw (TL N1 / BE S-1 on #38); the
-    # RNG does not change how many slots are reachable, only which.
-    _choose_slots(visit, grid, free, pending, random.Random(0))
+    if len(block_lanes) == 1:
+        block_interface, _ = block_lanes[0]
+        grid = block_interface.storage_grid
+        free = list(free_yard_slots(grid))
+        if len(free) < len(pending):
+            _no_free_slot(visit, grid, len(pending), len(free))
+        # Same reachability rule as the real draw (TL N1 / BE S-1 on #38); the
+        # RNG does not change how many slots are reachable, only which.
+        _choose_slots(visit, grid, free, pending, random.Random(0))
+        return
+    grids = [interface.storage_grid for interface, _ in block_lanes]
+    free_by_grid = {}
+    for slot in yard_planning.free_yard_slots_for_grids(grids):
+        free_by_grid.setdefault(slot.pile.storage_grid_id, []).append(slot)
+    _plan_multi_block_slots(visit, block_lanes, free_by_grid, pending, random.Random(0))
 
 
 def _no_free_slot(visit, grid, needed, free, detail=''):
@@ -578,23 +648,56 @@ def plan_visit_discharge(visit, rng=None):
 
     layout = _layout(visit)
     qc_interface, qc_position = _qc_lane(visit, layout)
-    block_interface, tl_position = _block_lane(visit, layout)
+    block_lanes = _block_lanes(visit, layout)
     types = _equipment_types(visit)
     work_queue = _work_queue(visit)
-    grid = block_interface.storage_grid
-    free = list(free_yard_slots(grid).select_for_update(of=('self',)))
-    if len(free) < len(pending):
-        _no_free_slot(visit, grid, len(pending), len(free))
     rng = rng or default_rng(visit)
-    slots = _choose_slots(visit, grid, free, pending, rng)
-    road = _road_edges(visit, layout, qc_position, tl_position)
+
+    if len(block_lanes) == 1:
+        block_interface, tl_position = block_lanes[0]
+        grid = block_interface.storage_grid
+        free = list(free_yard_slots(grid).select_for_update(of=('self',)))
+        if len(free) < len(pending):
+            _no_free_slot(visit, grid, len(pending), len(free))
+        slots = _choose_slots(visit, grid, free, pending, rng)
+        road = _road_edges(visit, layout, qc_position, tl_position)
+        assignments = [(block_interface, tl_position, slot, road) for slot in slots]
+    else:
+        grids = [interface.storage_grid for interface, _ in block_lanes]
+        # Lock free slots across all eligible blocks in deterministic pk order
+        # to avoid cross-block lock-order deadlocks on PostgreSQL.
+        locked_free = list(
+            yard_planning.free_yard_slots_for_grids(grids).select_for_update(of=('self',))
+        )
+        free_by_grid = {}
+        for slot in locked_free:
+            free_by_grid.setdefault(slot.pile.storage_grid_id, []).append(slot)
+        routable_lanes = []
+        road_by_grid = {}
+        first_route_error = None
+        for interface, tl_position in block_lanes:
+            try:
+                road_by_grid[interface.storage_grid_id] = _road_edges(
+                    visit, layout, qc_position, tl_position,
+                )
+                routable_lanes.append((interface, tl_position))
+            except DischargePlanningError as exc:
+                if first_route_error is None:
+                    first_route_error = exc
+        if not routable_lanes:
+            raise first_route_error
+        chosen = _plan_multi_block_slots(visit, routable_lanes, free_by_grid, pending, rng)
+        assignments = [
+            (interface, tl_position, slot, road_by_grid[interface.storage_grid_id])
+            for interface, tl_position, slot in chosen
+        ]
 
     next_priority = FIRST_PRIORITY + Order.objects.filter(
         container_number__ib_carrier=visit, order_type=Order.MOVE_IN,
     ).count()
     created = {}
     for index, container_visit in enumerate(pending):
-        slot = slots[index]
+        _block_interface, tl_position, slot, road = assignments[index]
         yard_position = slot.operational_position
         vessel_slot = _vessel_slot(visit, layout, qc_interface, qc_position, container_visit)
         order = Order.objects.create(

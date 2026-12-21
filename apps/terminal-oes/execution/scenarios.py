@@ -22,7 +22,7 @@ from .models import ExecutionOrder, SimulationSession, SiteProjection
 from .services.reset_epoch import current_epoch, set_epoch, validate_epoch
 
 APP_LABEL = "execution"
-SCENARIOS = ("import_v1",)
+SCENARIOS = ("import_v1", "import_100_v1")
 
 # Values that legitimately differ between two resets (D-016). QA M1: the
 # canonical dump masks exactly this allow-list; every other value is compared

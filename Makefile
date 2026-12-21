@@ -234,8 +234,10 @@ endif
 # the two services on different runs. Accept only the integers 1..10
 # (no leading zeros, no decimals). Keep in step with import_v1.MAX_CONTAINERS.
 define CHECK_CONTAINERS
-	@case "$(CONTAINERS)" in \
-	  [1-9]|10) ;; \
+	@case "$(SCENARIO):$(CONTAINERS)" in \
+	  import_v1:[1-9]|import_v1:10) ;; \
+	  import_100_v1:[1-9]|import_100_v1:[1-9][0-9]|import_100_v1:100) ;; \
+	  import_100_v1:*) echo "scenario-reset: CONTAINERS must be an integer from 1 to 100 for import_100_v1 (got '$(CONTAINERS)')." >&2; exit 1;; \
 	  *) echo "scenario-reset: CONTAINERS must be an integer from 1 to 10 (got '$(CONTAINERS)')." >&2; exit 1;; \
 	esac
 endef

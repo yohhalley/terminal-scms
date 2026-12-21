@@ -384,6 +384,162 @@ def prefer_import_block(lanes):
     return import_lanes or lanes
 
 
+def free_yard_slots_for_grids(grids):
+    """Unheld slots across ``grids`` up to each grid's ``max_tier``.
+
+    Ordered strictly by ``Position.pk`` so ``select_for_update`` across
+    multiple blocks always acquires row locks in deterministic order.
+    """
+    grid_list = list(grids)
+    if not grid_list:
+        return Position.objects.none()
+    tier_filter = Q()
+    for grid in grid_list:
+        tier_filter |= Q(pile__storage_grid=grid, tier__lte=grid.max_tier)
+    return (
+        Position.objects.filter(
+            tier_filter,
+            container_visit__isnull=True,
+            is_reserved=False,
+            is_occupied=False,
+            operational_position__isnull=False,
+        )
+        .exclude(open_order_destination_q())
+        .select_related('operational_position', 'pile', 'pile__storage_grid')
+        .order_by('pk')
+    )
+
+
+def open_discharge_order_counts(grids):
+    """Count of open discharge (MOVE_IN) orders destined to each grid in ``grids``.
+
+    Counts distinct non-closed MOVE_IN orders whose ``to_position`` (or an
+    active leg's ``end_position``) points to a slot on that grid.
+    """
+    grid_ids = [grid.pk for grid in grids]
+    counts = {gid: 0 for gid in grid_ids}
+    if not grid_ids:
+        return counts
+    by_grid = {gid: set() for gid in grid_ids}
+    open_orders = Order.objects.filter(order_type=Order.MOVE_IN).exclude(status__in=CLOSED_ORDER_STATUSES)
+    for order_pk, gid in open_orders.filter(
+        to_position__stack_position__pile__storage_grid_id__in=grid_ids,
+    ).values_list('pk', 'to_position__stack_position__pile__storage_grid_id'):
+        by_grid[gid].add(order_pk)
+    for order_pk, gid in OrderLeg.objects.filter(
+        order__order_type=Order.MOVE_IN,
+        end_position__stack_position__pile__storage_grid_id__in=grid_ids,
+    ).exclude(order__status__in=CLOSED_ORDER_STATUSES).values_list(
+        'order_id', 'end_position__stack_position__pile__storage_grid_id',
+    ):
+        by_grid[gid].add(order_pk)
+    for gid, pks in by_grid.items():
+        counts[gid] = len(pks)
+    return counts
+
+
+def _lowest_tier_candidates(remaining_slots, held_keys, container_visit):
+    """Reachable, length-compatible free slots on the lowest available tier."""
+    by_tier = {}
+    compatible_total = 0
+    for slot in remaining_slots.values():
+        if not slot.pile.can_accept_container(container_visit)[0]:
+            continue
+        compatible_total += 1
+        by_tier.setdefault(slot.tier, []).append(slot)
+    for tier in sorted(by_tier):
+        candidates = [
+            slot for slot in by_tier[tier]
+            if all((slot.pile_id, lower) in held_keys for lower in range(1, tier))
+        ]
+        if candidates:
+            return candidates, compatible_total
+    return [], compatible_total
+
+
+def choose_slots_across_blocks(block_entries, containers, rng, *, open_order_counts=None):
+    """POL-16 Y3 dynamic spreading across eligible yard blocks.
+
+    ``block_entries`` is a list of ``(interface, tl_position, grid, free_slots,
+    held_keys, fill_key)`` tuples. For each container in discharge sequence:
+
+    1. Consider every block with at least one reachable, compatible free slot.
+    2. Pick the block with the fewest open discharge orders destined to it
+       (DB open orders + orders assigned earlier in this pass).
+    3. Tie-break by fewest occupied/held ground (tier-1) slots (DB held
+       ground slots + ground slots assigned earlier in this pass).
+    4. Tie-break by lower block code (``grid.name``, e.g. BLOCK01 < BLOCK02).
+    5. Pick one lowest-tier slot in that block (by ``fill_key`` if configured,
+       else ``rng.choice``), and update counts immediately.
+
+    Returns ``[(interface, tl_position, slot), ...]``, one per container.
+    Raises ``SlotShortageError`` when no eligible block has a reachable
+    compatible slot for a container.
+    """
+    containers = list(containers)
+    if not containers:
+        return []
+    grids = [entry[2] for entry in block_entries]
+    if open_order_counts is None:
+        open_order_counts = open_discharge_order_counts(grids)
+    state = {}
+    for interface, tl_position, grid, free_slots, held_keys, fill_key in block_entries:
+        held = set(held_keys)
+        ground_count = len({pile_id for pile_id, tier in held if tier == 1})
+        state[grid.pk] = {
+            'interface': interface,
+            'tl_position': tl_position,
+            'grid': grid,
+            'remaining': {slot.pk: slot for slot in free_slots},
+            'held': held,
+            'fill_key': fill_key,
+            'open_orders': int(open_order_counts.get(grid.pk, 0)),
+            'occupied_ground': ground_count,
+        }
+
+    chosen = []
+    for index, container_visit in enumerate(containers):
+        eligible = []
+        any_compatible = False
+        for entry in state.values():
+            candidates, compatible_total = _lowest_tier_candidates(
+                entry['remaining'], entry['held'], container_visit,
+            )
+            if compatible_total > 0:
+                any_compatible = True
+            if candidates:
+                eligible.append((
+                    (entry['open_orders'], entry['occupied_ground'], entry['grid'].name),
+                    entry,
+                    candidates,
+                ))
+        if not eligible:
+            if not any_compatible:
+                raise SlotShortageError(
+                    f"{len(containers) - index} {container_length(container_visit)}' container(s) "
+                    'need a slot, no compatible free slot remains across eligible blocks (bay rule).',
+                    needed=len(containers), available=index, size_mismatch=True,
+                )
+            raise SlotShortageError(
+                f'{len(containers)} slot(s) needed, only {index} reachable without a floating stack.',
+                needed=len(containers), available=index,
+            )
+        eligible.sort(key=lambda item: item[0])
+        _rank, winner, candidates = eligible[0]
+        fill_key = winner['fill_key']
+        if fill_key is not None:
+            slot = min(candidates, key=fill_key)
+        else:
+            slot = rng.choice(candidates)
+        del winner['remaining'][slot.pk]
+        winner['held'].add((slot.pile_id, slot.tier))
+        winner['open_orders'] += 1
+        if slot.tier == 1:
+            winner['occupied_ground'] += 1
+        chosen.append((winner['interface'], winner['tl_position'], slot))
+    return chosen
+
+
 def reserved_slot_for_order(order):
     """The inventory slot this order reserved, or None.
 
