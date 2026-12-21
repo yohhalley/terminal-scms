@@ -22,6 +22,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError as DRFValidationError
+from minitos_core.services import visit_completion
 from rest_framework.viewsets import ModelViewSet
 from django_filters import rest_framework as filters
 
@@ -600,7 +601,8 @@ def vessel_visit_release_next_view(request, location_id, visit_id):
     - 403: authenticated but without ``can_manage_berth_plan``.
     - 404: unknown location, or not a vessel visit of this terminal, or the
       optional ``order_id`` / ``work_queue_id`` is not on this visit/terminal.
-    - 409 ``visit_not_in_operation``: the visit is not In Operation (same
+    - 409 ``visit_not_in_operation``: the visit is closed, Work complete or
+      Departed (D-131: before In Operation release is allowed; same
       guard, status, reason, ``visit_status`` and detail wording as
       ``release-all.json``); nothing is released.
     - 409 ``release_refused``: ``release_order`` refused (for example no
@@ -611,7 +613,7 @@ def vessel_visit_release_next_view(request, location_id, visit_id):
     visit = get_object_or_404(
         CarrierVisit, pk=visit_id, location=location, visit_type__in=VESSEL_VISIT_PANEL_TYPES,
     )
-    if visit.status != CarrierVisit.IN_OPERATION:
+    if visit.status in visit_completion.CLOSED_VISIT_STATUSES:
         remaining = Order.objects.filter(
             order_type=Order.MOVE_IN, container_number__ib_carrier=visit,
             status=Order.PLANNED,

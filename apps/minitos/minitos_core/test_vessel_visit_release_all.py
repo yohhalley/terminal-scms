@@ -199,11 +199,10 @@ class VesselVisitReleaseAllVisitStatusTests(TestCase):
     def planned(self):
         return Order.objects.filter(order_type=Order.MOVE_IN, status=Order.PLANNED).count()
 
-    def test_visit_that_is_not_in_operation_is_409(self):
-        for status in (
-            CarrierVisit.PLANNED, CarrierVisit.ANNOUNCED, CarrierVisit.ARRIVED,
-            CarrierVisit.COMPLETE, CarrierVisit.DEPARTED,
-        ):
+    def test_closed_visit_is_409(self):
+        # D-131 (D-127 Q2 C): before In Operation the panel now releases (see
+        # test_d131_visit_release); only a closed visit is refused.
+        for status in (CarrierVisit.COMPLETE, CarrierVisit.DEPARTED):
             CarrierVisit.objects.filter(pk=self.visit.pk).update(status=status)
             response = self.post()
             self.assertEqual(response.status_code, 409, (status, response.content))
@@ -221,15 +220,17 @@ class VesselVisitReleaseAllVisitStatusTests(TestCase):
         self.assertEqual(self.visit.status, CarrierVisit.IN_OPERATION)
         self.assertEqual(self.post().status_code, 200)
 
-    def test_before_in_operation_there_are_no_orders_and_the_visit_is_refused(self):
+    def test_before_in_operation_there_are_no_orders_and_nothing_is_released(self):
+        # D-131 (D-127 Q2 C): no longer refused before In Operation; with no
+        # planned orders the call is a 200 that releases nothing.
         reset_scenario('import_v1')
         location = Location.objects.get(name=import_v1.LOCATION_NAME)
         visit = CarrierVisit.objects.get(name=import_v1.VISIT_NAME, location=location)
         response = self.client.post(
             release_all_url(location, visit), json.dumps({}), content_type='application/json',
         )
-        self.assertEqual(response.status_code, 409, response.content)
-        self.assertEqual(response.json()['reason'], 'visit_not_in_operation')
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()['released_count'], 0)
         self.assertEqual(response.json()['remaining_planned'], 0)
 
 

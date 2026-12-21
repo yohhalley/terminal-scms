@@ -131,8 +131,14 @@ class ClosedVisitReleaseTests(TestCase):
         order = self.planned()[0]
         release_order(order.pk)
         self.force_work_complete()
-        again = release_order(order.pk)  # idempotent no-op: no second event
-        self.assertEqual(again.status, Order.RELEASED)
+        # D-131 (D-127 Q4 B) changed this: a repeated release of an already-released
+        # work instruction on a closed visit is refused with the closed-visit
+        # refusal instead of the former silent idempotent no-op.
+        with self.assertRaises(ValidationError) as caught:
+            release_order(order.pk)
+        self.assertEqual(caught.exception.code, CODE)
+        order.refresh_from_db()
+        self.assertEqual(order.status, Order.RELEASED)
         self.assertEqual(self.released_events().count(), 1)
 
     # --- API ---

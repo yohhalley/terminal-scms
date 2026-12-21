@@ -9,6 +9,7 @@ from django.shortcuts import get_object_or_404
 from django.views.decorators.http import require_POST
 
 from .models import CarrierVisit
+from .services import visit_completion
 from .services.discharge_release_all import (
     RELEASE_REFUSED, VISIT_NOT_IN_OPERATION, ReleaseAllRefused, planned_discharge_count,
     release_all_planned_discharge,
@@ -28,7 +29,8 @@ def vessel_visit_release_all_view(request, location_id, visit_id):
       repeat answers ``released_count: 0`` and ``order_ids: []``.
     - 409 ``{reason: "visit_not_in_operation", visit_status, detail,
       released_count: 0, order_ids: [], remaining_planned}``: the visit is not
-      In Operation (not started, finished or departed); nothing was released.
+      closed (Work complete or Departed; D-131 allows release before In
+      Operation); nothing was released.
     - 409 ``{reason: "release_refused", order_id, container_number, detail,
       released_count: 0, order_ids: [], remaining_planned}``: ``release_order``
       refused one order (for example no active route); nothing was released.
@@ -42,7 +44,7 @@ def vessel_visit_release_all_view(request, location_id, visit_id):
     visit = get_object_or_404(
         CarrierVisit, pk=visit_id, location=location, visit_type__in=VESSEL_VISIT_PANEL_TYPES,
     )
-    if visit.status != CarrierVisit.IN_OPERATION:
+    if visit.status in visit_completion.CLOSED_VISIT_STATUSES:
         return JsonResponse(
             {
                 'released_count': 0,
