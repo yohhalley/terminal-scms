@@ -176,15 +176,36 @@ test("release all: zero released says already released", () => {
     assert.equal(outcome.text, "All planned orders are already released.");
 });
 
-test("release all: 409 visit_not_in_operation is an amber warning naming the status", () => {
+test("release all: 409 visit_not_in_operation for a closed visit is an amber warning naming the status", () => {
+    const outcome = dc.describeReleaseAll({ kind: "http", status: 409, body: {
+        released_count: 0, order_ids: [], reason: "visit_not_in_operation", visit_status: "Complete",
+        detail: "Visit V1 is Work complete; discharge orders can only be released while the visit is In Operation.",
+        remaining_planned: 10,
+    } });
+    assert.equal(outcome.tone, "warn");
+    assert.match(outcome.text, /^Closed visits cannot release work instructions \(current status: Work complete\)\. Visit V1 is Work complete;/);
+    assert.equal(outcome.remaining, 10);
+});
+
+test("D-131: 409 visit_not_in_operation for a Departed visit names Departed", () => {
+    const outcome = dc.describeReleaseNext({ kind: "http", status: 409, body: {
+        released: false, reason: "visit_not_in_operation", visit_status: "Departed",
+        detail: "Visit V1 is Departed; discharge orders can only be released while the visit is In Operation.",
+        remaining_planned: 10,
+    } });
+    assert.equal(outcome.tone, "warn");
+    assert.match(outcome.text, /^Closed visits cannot release work instructions \(current status: Departed\)\./);
+});
+
+test("D-131: 409 visit_not_in_operation that still reports a pre-In-Operation status does not claim the visit must be In Operation", () => {
     const outcome = dc.describeReleaseAll({ kind: "http", status: 409, body: {
         released_count: 0, order_ids: [], reason: "visit_not_in_operation", visit_status: "Arrived",
         detail: "Visit V1 is Arrived; discharge orders can only be released while the visit is In Operation.",
         remaining_planned: 10,
     } });
     assert.equal(outcome.tone, "warn");
-    assert.match(outcome.text, /^Visit must be In Operation before releasing \(current status: Arrived\)\. Visit V1 is Arrived;/);
-    assert.equal(outcome.remaining, 10);
+    assert.match(outcome.text, /^Release refused \(current visit status: Arrived\)\. Visit V1 is Arrived;/);
+    assert.doesNotMatch(outcome.text, /must be In Operation/);
 });
 
 test("release all: 409 release_refused names the container once", () => {
@@ -273,7 +294,7 @@ function factsPage({ status = "Arrived", label = "Arrived", titleStale = false }
     const root = bar({ status, label });
     const hint = new El("p", { "data-dc-role": "status-hint" });
     hint.hidden = status === "InOperation";
-    hint.textContent = `Visit is ${label}. Discharge orders can only be released while the visit is In Operation; set it on the Vessel Visits panel first.`;
+    hint.textContent = `Visit is ${label}. Work instructions can be released before the visit is In Operation; OES holds dispatch until the visit is In Operation.`;
     root.appendChild(hint);
     const field = new El("span", { "data-field": "visit-status" });
     field.textContent = label;
@@ -309,51 +330,99 @@ function attach(page, fetchImpl) {
     }));
 }
 
-/* ---------- G18: release buttons are off unless the visit is In Operation ---------- */
+/* ---------- D-131 Q2 C: release buttons are off only for closed visits (Complete, Departed) ---------- */
 
-test("G18: an Arrived visit keeps both release buttons disabled with a tooltip, also after setBusy(false)", async () => {
-    const root = bar({ status: "Arrived", label: "Arrived" });
-    let calls = 0;
-    const controls = dc.createControls(root, deps(async () => { calls += 1; return jsonResponse(200, {}); }));
-    const buttons = root.querySelectorAll("[data-dc-action]");
-    assert.equal(controls.isReleasable(), false);
-    buttons.forEach((button) => {
-        assert.equal(button.disabled, true);
-        assert.equal(button.getAttribute("aria-disabled"), "true");
-        assert.match(button.getAttribute("title"), /^Visit is Arrived\. Discharge orders can only be released while the visit is In Operation/);
-    });
-    // clicking and running do nothing: no request, so no 409 can be triggered from the UI
-    buttons[0].click();
-    assert.equal(await controls.run("release-all"), null);
-    assert.equal(await controls.run("release-next"), null);
-    await new Promise((r) => setTimeout(r, 5));
-    assert.equal(calls, 0);
-    assert.equal(controls.isBusy(), false);
-    buttons.forEach((button) => assert.equal(button.disabled, true));
+const EARLY = "Work instructions can be released before the visit is In Operation; OES holds dispatch until the visit is In Operation.";
+const CLOSED = "Closed visits cannot release work instructions.";
+
+test("D-131: Created, Announced, Arrived and In Operation enable both release buttons", async () => {
+    for (const [status, label] of [["Created", "Created"], ["Announced", "Announced"], ["Arrived", "Arrived"], ["InOperation", "In Operation"]]) {
+        const root = bar({ status, label });
+        const urls = [];
+        const controls = dc.createControls(root, deps(async (url) => {
+            urls.push(url);
+            return jsonResponse(200, { released: false, reason: "no_planned_orders", remaining_planned: 0 });
+        }));
+        assert.equal(controls.isReleasable(), true, status);
+        const buttons = root.querySelectorAll("[data-dc-action]");
+        assert.equal(buttons.length, 2);
+        buttons.forEach((button) => {
+            assert.equal(button.disabled, false, status);
+            assert.equal(button.getAttribute("aria-disabled"), "false", status);
+            assert.equal(button.getAttribute("title"), button.getAttribute("data-dc-title"), status);
+        });
+        // both buttons send their request
+        assert.notEqual(await controls.run("release-all"), null, status);
+        assert.notEqual(await controls.run("release-next"), null, status);
+        assert.deepEqual(urls, [
+            "/terminals/1/vessel-visits/2/release-all.json",
+            "/terminals/1/vessel-visits/2/release-next.json",
+        ], status);
+    }
 });
 
-test("G18: every status except In Operation disables the buttons", () => {
-    ["Planned", "Announced", "Arrived", "Complete", "Departed"].forEach((status) => {
-        const root = bar({ status, label: status });
-        dc.createControls(root, deps(async () => jsonResponse(200, {})));
-        root.querySelectorAll("[data-dc-action]").forEach((button) => assert.equal(button.disabled, true, status));
-    });
+test("D-131: before In Operation the hint says early release is allowed and OES holds dispatch; tooltips stay the normal ones", () => {
+    for (const status of ["Created", "Announced", "Arrived"]) {
+        const page = factsPage({ status, label: status });
+        attach(page);
+        assert.equal(page.hint.hidden, false, status);
+        assert.equal(page.hint.textContent, `Visit is ${status}. ${EARLY}`, status);
+        page.root.querySelectorAll("[data-dc-action]").forEach((button) => {
+            assert.equal(button.getAttribute("title"), button.getAttribute("data-dc-title"), status);
+        });
+        assert.doesNotMatch(page.hint.textContent, /discharge orders/i);
+    }
 });
 
-test("G18: an In Operation visit enables the buttons and restores the normal tooltips", () => {
-    const root = bar({ status: "InOperation" });
-    const [all, next] = root.querySelectorAll("[data-dc-action]");
+test("D-131: an In Operation visit hides the hint and keeps the normal tooltips", () => {
+    const page = factsPage({ status: "InOperation", label: "In Operation" });
+    const [all, next] = page.root.querySelectorAll("[data-dc-action]");
     // m-1: start from a stale title so a missing restore (title left untouched or cleared) is caught
-    all.setAttribute("title", "Visit is Arrived. Stale tooltip.");
-    next.setAttribute("title", "Visit is Arrived. Stale tooltip.");
-    const controls = dc.createControls(root, deps(async () => jsonResponse(200, {})));
+    all.setAttribute("title", "Visit is Work complete. Stale tooltip.");
+    next.setAttribute("title", "Visit is Work complete. Stale tooltip.");
+    const controls = attach(page);
     assert.equal(controls.isReleasable(), true);
     assert.equal(all.disabled, false);
-    assert.equal(all.getAttribute("title"), all.getAttribute("data-dc-title"));
-    assert.equal(next.getAttribute("title"), next.getAttribute("data-dc-title"));
     assert.equal(all.getAttribute("title"), "Release all tip");
     assert.equal(next.getAttribute("title"), "Release next tip");
     assert.equal(all.getAttribute("aria-disabled"), "false");
+    assert.equal(page.hint.hidden, true);
+});
+
+test("D-131: Complete and Departed keep both release buttons disabled with the closed-visit tooltip and hint, also after setBusy(false)", async () => {
+    for (const [status, label] of [["Complete", "Work complete"], ["Departed", "Departed"]]) {
+        const page = factsPage({ status, label });
+        let calls = 0;
+        const controls = dc.createControls(page.root, deps(async () => { calls += 1; return jsonResponse(200, {}); }, {
+            document: page.document, window: page.win, MutationObserver: page.FakeMutationObserver,
+        }));
+        const buttons = page.root.querySelectorAll("[data-dc-action]");
+        assert.equal(controls.isReleasable(), false, status);
+        buttons.forEach((button) => {
+            assert.equal(button.disabled, true, status);
+            assert.equal(button.getAttribute("aria-disabled"), "true", status);
+            assert.equal(button.getAttribute("title"), `Visit is ${label}. ${CLOSED}`, status);
+        });
+        assert.equal(page.hint.hidden, false, status);
+        assert.equal(page.hint.textContent, `Visit is ${label}. ${CLOSED}`, status);
+        // clicking and running do nothing: no request, so no 409 can be triggered from the UI
+        buttons[0].click();
+        buttons[1].click();
+        assert.equal(await controls.run("release-all"), null, status);
+        assert.equal(await controls.run("release-next"), null, status);
+        await new Promise((r) => setTimeout(r, 5));
+        assert.equal(calls, 0, status);
+        assert.equal(controls.isBusy(), false, status);
+        buttons.forEach((button) => assert.equal(button.disabled, true, status));
+    }
+});
+
+test("D-131: a Complete visit recognised only by its facts-line label (Work complete) is closed too", () => {
+    const page = factsPage({ status: "Complete", label: "Work complete" });
+    page.root.setAttribute("data-dc-visit-status", "Work complete");
+    const controls = attach(page);
+    assert.equal(controls.isReleasable(), false);
+    page.root.querySelectorAll("[data-dc-action]").forEach((button) => assert.equal(button.disabled, true));
 });
 
 test("G18: a page without a status attribute leaves the decision to the server", () => {
@@ -362,33 +431,35 @@ test("G18: a page without a status attribute leaves the decision to the server",
     root.querySelectorAll("[data-dc-action]").forEach((button) => assert.equal(button.disabled, false));
 });
 
-test("G18: a stale page that gets 409 visit_not_in_operation turns the buttons off with the reported status", async () => {
+test("D-131: a stale page that gets 409 visit_not_in_operation for a closed visit turns the buttons off with the reported status", async () => {
     const root = bar();
     const controls = dc.createControls(root, deps(async () => jsonResponse(409, {
-        released_count: 0, order_ids: [], reason: "visit_not_in_operation", visit_status: "Arrived", detail: "Not yet.", remaining_planned: 10,
+        released_count: 0, order_ids: [], reason: "visit_not_in_operation", visit_status: "Complete", detail: "Closed.", remaining_planned: 10,
     })));
     await controls.run("release-all");
     assert.equal(controls.isReleasable(), false);
     root.querySelectorAll("[data-dc-action]").forEach((button) => {
         assert.equal(button.disabled, true);
-        assert.match(button.getAttribute("title"), /^Visit is Arrived\./);
+        assert.equal(button.getAttribute("title"), `Visit is Work complete. ${CLOSED}`);
     });
-    assert.equal(root.getAttribute("data-dc-visit-status"), "Arrived");
+    assert.equal(root.getAttribute("data-dc-visit-status"), "Complete");
 });
 
-test("G18: statusLabel splits CamelCase backend statuses", () => {
+test("G18: statusLabel splits CamelCase backend statuses and shows Complete as Work complete", () => {
     assert.equal(dc.statusLabel("InOperation"), "In Operation");
     assert.equal(dc.statusLabel("Arrived"), "Arrived");
+    assert.equal(dc.statusLabel("Complete"), "Work complete");
     assert.equal(dc.statusLabel(null), "");
 });
 
 
-test("S-1: a live status flip from Arrived to In Operation re-enables the buttons, and the reverse", () => {
+test("D-131: a live status flip from Arrived to In Operation keeps the buttons on and hides the early-release hint, and the reverse", () => {
     const page = factsPage({ status: "Arrived", label: "Arrived" });
     const controls = attach(page);
     const [all, next] = page.root.querySelectorAll("[data-dc-action]");
-    assert.equal(all.disabled, true);
+    assert.equal(all.disabled, false);
     assert.equal(page.hint.hidden, false);
+    assert.equal(page.hint.textContent, `Visit is Arrived. ${EARLY}`);
     page.field.textContent = "In Operation";
     assert.equal(controls.syncFromFacts(), true);
     assert.equal(controls.isReleasable(), true);
@@ -402,32 +473,55 @@ test("S-1: a live status flip from Arrived to In Operation re-enables the button
 
     page.field.textContent = "Arrived";
     assert.equal(controls.syncFromFacts(), true);
-    assert.equal(controls.isReleasable(), false);
-    assert.equal(all.disabled, true);
-    assert.equal(next.disabled, true);
-    assert.match(all.getAttribute("title"), /^Visit is Arrived\. Discharge orders can only be released while the visit is In Operation/);
+    assert.equal(controls.isReleasable(), true);
+    assert.equal(all.disabled, false);
+    assert.equal(next.disabled, false);
     assert.equal(page.hint.hidden, false);
-    assert.match(page.hint.textContent, /^Visit is Arrived\./);
+    assert.equal(page.hint.textContent, `Visit is Arrived. ${EARLY}`);
     assert.equal(page.root.getAttribute("data-dc-visit-status"), "Arrived");
 });
 
-test("S-1: MutationObserver on the facts-line status re-enables the buttons", () => {
-    const page = factsPage({ status: "Arrived", label: "Arrived" });
+test("D-131: a live status flip from In Operation to Work complete turns the buttons off, and Departed keeps them off", () => {
+    const page = factsPage({ status: "InOperation", label: "In Operation" });
+    const controls = attach(page);
+    const [all, next] = page.root.querySelectorAll("[data-dc-action]");
+    assert.equal(all.disabled, false);
+    page.field.textContent = "Work complete";
+    page.observed.observer.fire();
+    assert.equal(controls.isReleasable(), false);
+    assert.equal(all.disabled, true);
+    assert.equal(next.disabled, true);
+    assert.equal(all.getAttribute("title"), `Visit is Work complete. ${CLOSED}`);
+    assert.equal(page.hint.hidden, false);
+    assert.equal(page.hint.textContent, `Visit is Work complete. ${CLOSED}`);
+    assert.equal(page.root.getAttribute("data-dc-visit-status"), "Complete");
+
+    page.field.textContent = "Departed";
+    page.observed.observer.fire();
+    assert.equal(controls.isReleasable(), false);
+    assert.equal(all.disabled, true);
+    assert.equal(next.getAttribute("title"), `Visit is Departed. ${CLOSED}`);
+    assert.equal(page.root.getAttribute("data-dc-visit-status"), "Departed");
+});
+
+test("S-1: MutationObserver on the facts-line status turns the buttons off when the visit closes", () => {
+    const page = factsPage({ status: "InOperation", label: "In Operation" });
     const controls = attach(page);
     assert.ok(page.observed.observer);
     assert.equal(page.observed.observer.target, page.field);
-    assert.equal(controls.isReleasable(), false);
-    page.field.textContent = "In Operation";
-    page.observed.observer.fire();
     assert.equal(controls.isReleasable(), true);
-    page.root.querySelectorAll("[data-dc-action]").forEach((button) => assert.equal(button.disabled, false));
+    page.field.textContent = "Work complete";
+    page.observed.observer.fire();
+    assert.equal(controls.isReleasable(), false);
+    page.root.querySelectorAll("[data-dc-action]").forEach((button) => assert.equal(button.disabled, true));
 });
 
 test("S-1: pageshow from bfcache re-reads the facts line", () => {
-    const page = factsPage({ status: "Arrived", label: "Arrived" });
+    const page = factsPage({ status: "Complete", label: "Work complete" });
     const controls = attach(page);
     assert.equal(page.pageshow.length, 1);
-    page.field.textContent = "In Operation";
+    assert.equal(controls.isReleasable(), false);
+    page.field.textContent = "Arrived";
     page.pageshow[0]({ persisted: false });
     assert.equal(controls.isReleasable(), false);
     page.pageshow[0]({ persisted: true });
@@ -438,14 +532,14 @@ test("S-1: pageshow from bfcache re-reads the facts line", () => {
     });
 });
 
-test("S-1: after a 409, a later facts-line flip back to In Operation re-enables the buttons", async () => {
+test("D-131: after a 409 for a closed visit, a later facts-line flip to Arrived re-enables the buttons", async () => {
     const page = factsPage({ status: "InOperation", label: "In Operation" });
     const controls = attach(page, async () => jsonResponse(409, {
-        released_count: 0, order_ids: [], reason: "visit_not_in_operation", visit_status: "Arrived", detail: "Not yet.", remaining_planned: 10,
+        released_count: 0, order_ids: [], reason: "visit_not_in_operation", visit_status: "Complete", detail: "Closed.", remaining_planned: 10,
     }));
     await controls.run("release-all");
     assert.equal(controls.isReleasable(), false);
-    page.field.textContent = "In Operation";
+    page.field.textContent = "Arrived";
     controls.syncFromFacts();
     assert.equal(controls.isReleasable(), true);
     page.root.querySelectorAll("[data-dc-action]").forEach((button) => assert.equal(button.disabled, false));
@@ -454,20 +548,20 @@ test("S-1: after a 409, a later facts-line flip back to In Operation re-enables 
 test("m-1: after a stale 409, the facts line shows the adopted status, then a live In Operation update re-enables the buttons", async () => {
     const page = factsPage({ status: "InOperation", label: "In Operation" });
     const controls = attach(page, async () => jsonResponse(409, {
-        released_count: 0, order_ids: [], reason: "visit_not_in_operation", visit_status: "Arrived",
-        detail: "Visit V1 is Arrived; discharge orders can only be released while the visit is In Operation.",
+        released_count: 0, order_ids: [], reason: "visit_not_in_operation", visit_status: "Complete",
+        detail: "Visit V1 is Work complete; discharge orders can only be released while the visit is In Operation.",
         remaining_planned: 10,
     }));
     assert.equal(page.field.textContent, "In Operation");
     await controls.run("release-all");
     assert.equal(controls.isReleasable(), false);
-    // The residual: facts must change to Arrived so a later live In Operation is a real rewrite.
-    assert.equal(page.field.textContent, "Arrived");
-    assert.equal(page.root.getAttribute("data-dc-visit-status"), "Arrived");
-    assert.equal(page.root.getAttribute("data-dc-visit-status-label"), "Arrived");
+    // The residual: facts must change to the adopted status so a later live In Operation is a real rewrite.
+    assert.equal(page.field.textContent, "Work complete");
+    assert.equal(page.root.getAttribute("data-dc-visit-status"), "Complete");
+    assert.equal(page.root.getAttribute("data-dc-visit-status-label"), "Work complete");
     page.root.querySelectorAll("[data-dc-action]").forEach((button) => {
         assert.equal(button.disabled, true);
-        assert.match(button.getAttribute("title"), /^Visit is Arrived\./);
+        assert.equal(button.getAttribute("title"), `Visit is Work complete. ${CLOSED}`);
     });
 
     page.field.textContent = "In Operation";
@@ -495,6 +589,8 @@ test("S-1: statusFromLabel maps the facts-line display back to the stored status
     assert.equal(dc.statusFromLabel("In Operation"), "InOperation");
     assert.equal(dc.statusFromLabel("  Arrived  "), "Arrived");
     assert.equal(dc.statusFromLabel("Created"), "Created");
+    assert.equal(dc.statusFromLabel("Work complete"), "Complete");
+    assert.equal(dc.statusFromLabel("Departed"), "Departed");
     assert.equal(dc.statusFromLabel(""), "");
 });
 
