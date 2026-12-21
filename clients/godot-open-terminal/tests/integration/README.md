@@ -92,8 +92,9 @@ profile only**; the simulator exits 2 and the runner raises otherwise) is
 `freeze:TT01@120,freeze:QC01`: that CHE stops moving, working, pairing and
 publishing telemetry from that sim second (default 0), while its commands are
 still acknowledged and the stall and no-show clocks keep running. NBIRTH
-`Sim/FaultInject` (String) echoes it, empty when unset; `Contract/Version`
-stays `tcl-002.5`. See `NOTES-TCL-014a.md` and `NOTES-TCL-014b.md` for open
+`Sim/FaultInject` (String) echoes it, empty when unset; it adds no
+`Contract/Version` bump (the version is `tcl-002.6` since D-128 B, the RTG
+`Command/Result/BlockCheck`). See `NOTES-TCL-014a.md` and `NOTES-TCL-014b.md` for open
 points.
 
 ## Rail movement checks

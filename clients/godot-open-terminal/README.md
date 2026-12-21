@@ -106,6 +106,19 @@ A leftover `/tmp/godot-userdata.*` directory after a SIGKILL can be removed
 safely. A direct `godot` run does not get this isolation and must set a
 fresh `XDG_DATA_HOME=$(mktemp -d)` itself.
 
+RTG block check (D-011, D-128; `Contract/Version` `tcl-002.6`): an RTG
+receiver leg is checked against the RTG's bootstrap `block_code`. The move's
+block is the destination slot's block (`Command/DestinationPositionCode`), else,
+only when no destination code is sent, the `-TL` lane's block. Refusals are
+`failed` results: `rtg_block_mismatch` for a real mismatch ("RTG does not serve
+block X"), `rtg_block_unknown` when a block cannot be read ("RTG block is
+unknown", "Block of the move is unknown", and since D-129 "Lane of the move is
+unknown" when a lane code is sent but yields no block, even with a readable
+destination slot; a session bootstrapped without `block_code` refuses until it
+is reset). A passed check is recorded on the RTG
+`started` result as `Command/Result/BlockCheck` (`BLOCK01=BLOCK01`). Pin:
+`contracts/sparkplug/tcl-002.6-block-check.json`.
+
 The headless simulator intentionally uses a simple straight-line motion model.
 Road-graph path execution, crane-specific actions, collision handling and
 acknowledged manual state commands remain later execution features.

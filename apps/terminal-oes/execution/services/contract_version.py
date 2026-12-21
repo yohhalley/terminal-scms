@@ -20,6 +20,13 @@ LEGACY_VERSION = (2, 4)
 # First version whose simulator applies D-056 skips.
 SKIP_MIN_VERSION = (2, 5)
 
+# D-128 B: first version whose simulator publishes Command/Result/BlockCheck on
+# an accepted RTG leg's ``started`` ("<RTG block>=<move block>"). Optional and
+# informational: OES applies the result as before and keeps the value in
+# ``CommandResultReceipt.raw_metrics``; there is no version gate on it.
+BLOCK_CHECK_MIN_VERSION = (2, 6)
+BLOCK_CHECK_METRIC = "Command/Result/BlockCheck"
+
 # Receipt reason for a result that carries a skip-only metric in a session below 002.5 (C6).
 UNSUPPORTED_VERSION_REASON = "synthetic_unsupported_version"
 
@@ -71,3 +78,16 @@ def supports_skip_results(session):
 def skip_only_metrics_in(metrics):
     """The skip-only metric names present in ``metrics``, in contract order."""
     return [name for name in SKIP_ONLY_METRICS if name in metrics]
+
+
+def block_check_of(receipt):
+    """D-128 B: the recorded RTG block-check pass of a result receipt, else None.
+
+    ``"BLOCK01=BLOCK01"`` means Godot checked the leg's block and it passed; None
+    means the result carries no check (any result other than an RTG ``started``,
+    or a simulator below tcl-002.6).
+    """
+    if receipt is None:
+        return None
+    value = (receipt.raw_metrics or {}).get(BLOCK_CHECK_METRIC)
+    return str(value) if value not in (None, "") else None
