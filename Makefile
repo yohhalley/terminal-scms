@@ -134,6 +134,7 @@ test-runner:
 # it. Scripts are mounted at /ci-scripts and run with bash (bookworm-slim).
 GODOT_TEST_SUITES := \
 	tests/unit/test_headless_sim.gd \
+	tests/unit/test_d132_multiblock.gd \
 	tests/unit/test_terminal_integration.gd \
 	tests/unit/test_che_rails.gd \
 	tests/unit/test_cancel_regression.gd \
