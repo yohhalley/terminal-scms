@@ -418,14 +418,14 @@ def _rtg_block_rule(operation, session):
     block = rtg_leg_block(operation, snapshot)
     if not block:
         raise ValidationError(
-            "D-128 D: the destination block of this RTG leg is unknown; "
+            "The destination block of this RTG leg is unknown; "
             "no RTG can be chosen for it.",
             code=DISPATCH_RTG_DESTINATION_BLOCK_UNKNOWN,
         )
     serving = {che_id for che_id, served in blocks.items() if served == block}
     if not serving:
         raise ValidationError(
-            f"D-128 D: no RTG serves destination block {block}.",
+            f"No RTG serves destination block {block}.",
             code=DISPATCH_NO_RTG_SERVES_BLOCK,
         )
     return block, serving
@@ -502,7 +502,7 @@ def _refuse_wrong_block_rtg(equipment_id, order, operation, session):
     served = blocks.get(named.tos_che_id)
     where = f"serves block {served}" if served else "has no block"
     raise ValidationError(
-        f"D-128 D: {named.name} {where}; this RTG leg is for destination block {block}.",
+        f"{named.name} {where}; this RTG leg is for destination block {block}.",
         code=DISPATCH_RTG_BLOCK_MISMATCH,
     )
 

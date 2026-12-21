@@ -282,6 +282,8 @@ class RtgBlockSelectionTests(TwoBlockSiteMixin, HandoffTestBase):
         exc = self.refusal(order)
         self.assertEqual(exc.code, "no_rtg_serves_block")
         self.assertIn("BLOCK03", "; ".join(exc.messages))
+        # #172 SME #20 / TL n-1: operator wording without the decision id.
+        self.assertEqual(exc.messages, ["No RTG serves destination block BLOCK03."])
         self.assert_nothing_dispatched(order)
 
     def test_unreadable_destination_block_is_refused_on_a_block_configured_site(self):
@@ -290,6 +292,10 @@ class RtgBlockSelectionTests(TwoBlockSiteMixin, HandoffTestBase):
         self.bring_to_h2(order)
         exc = self.refusal(order)
         self.assertEqual(exc.code, "rtg_destination_block_unknown")
+        self.assertEqual(exc.messages, [
+            "The destination block of this RTG leg is unknown; "
+            "no RTG can be chosen for it.",
+        ])
         self.assert_nothing_dispatched(order)
 
     def test_older_slot_format_names_its_block(self):
@@ -314,6 +320,9 @@ class RtgBlockSelectionTests(TwoBlockSiteMixin, HandoffTestBase):
         self.assertEqual(exc.code, "rtg_block_mismatch")
         self.assertIn("RTG01", "; ".join(exc.messages))
         self.assertIn("BLOCK02", "; ".join(exc.messages))
+        self.assertEqual(exc.messages, [
+            "RTG01 serves block BLOCK01; this RTG leg is for destination block BLOCK02.",
+        ])
         self.assert_nothing_dispatched(order)
 
     def test_manual_dispatch_to_the_right_block_rtg_is_accepted(self):

@@ -444,6 +444,6 @@ def release_refusal(order, *, lock=False):
     )
     return ValidationError(
         f'Order {order.pk} cannot be released: vessel visit {visits}. Work instructions '
-        'can only be released while the visit is In Operation.',
+        'cannot be released once the visit is Work complete or Departed.',
         code=VISIT_NOT_IN_OPERATION,
     )

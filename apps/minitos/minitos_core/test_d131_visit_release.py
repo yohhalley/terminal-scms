@@ -211,7 +211,10 @@ class RepeatedReleaseOnClosedVisitTests(D131FixtureMixin, TestCase):
                 order = self.released_then_closed(status)
                 response = self.api.post(self.release_url(order), {}, format='json')
                 self.assertEqual(response.status_code, 400, (status, response.content))
-                self.assertIn('In Operation', ' '.join(response.json()['status']))
+                self.assertIn(
+                    'cannot be released once the visit is Work complete or Departed',
+                    ' '.join(response.json()['status']),
+                )
                 self.assertEqual(self.released_events().count(), 1)
 
     def test_panel_release_next_explicit_repeat_is_refused_on_closed_visit(self):

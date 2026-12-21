@@ -169,7 +169,7 @@ class VesselVisitReleaseNextTests(TestCase):
             self.assertEqual(
                 body['detail'],
                 f'Visit {self.visit.name} is {self.visit.get_status_display()}; '
-                'discharge orders can only be released while the visit is In Operation.',
+                'work instructions cannot be released once the visit is Work complete or Departed.',
             )
             self.assertEqual(
                 Order.objects.filter(order_type=Order.MOVE_IN, status=Order.PLANNED).count(),
