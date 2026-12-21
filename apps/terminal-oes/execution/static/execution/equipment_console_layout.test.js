@@ -1257,6 +1257,44 @@ test("D-124: a failed or missing poll gap over 5 s, then a move: it snaps", () =
     assert.equal(drawnTT(skip).longitude, eastOf(start, 150).longitude, "150 m in ~2 s jumps");
 });
 
+test("D-124: a 304 heartbeat while the tab is hidden is ignored", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const start = TT();
+    push(page, withTT(() => start), { generated_at: "2026-12-14T10:00:00.000Z" });
+    page.tick(2000);
+    page.doc.hidden = true;
+    page.docListeners.visibilitychange();
+    page.tick(1500);
+    unchanged(page);
+    assert.equal(page.handle.state.heartbeatNow, null, "a 304 while hidden does not record a heartbeat");
+    // Returning to the tab and getting a 304 records a heartbeat normally.
+    page.doc.hidden = false;
+    page.docListeners.visibilitychange();
+    page.tick(1500);
+    unchanged(page);
+    assert.equal(page.handle.state.heartbeatNow, 5000, "a 304 while visible records the heartbeat");
+});
+
+test("D-124: an update during a short hidden spell (1-2 s) snaps rather than starting a glide", () => {
+    const page = fakePage({ intervalMs: 2000 });
+    const start = TT();
+    push(page, withTT(() => eastOf(start, 6)), { generated_at: "2026-12-14T10:00:00.000Z" });
+    page.tick(500);
+    assert.ok(page.handle.state.tween, "gliding while visible");
+    page.doc.hidden = true;
+    page.docListeners.visibilitychange();
+    assert.equal(page.handle.state.tween, null, "hiding settles the glide");
+    // Short hidden spell (1.5 s): total gap is 2 s, well below the 5 s stale-gap threshold.
+    page.tick(1500);
+    assert.equal(page.frames.length, 0);
+    const target = eastOf(start, 12);
+    push(page, withTT(() => target), { generated_at: "2026-12-14T10:00:02.000Z" });
+    assert.equal(page.handle.state.tween, null, "snaps while hidden even when the gap is not stale");
+    assert.equal(page.handle.state.drawn, null);
+    assert.equal(drawnTT(page).longitude, target.longitude, "at the new point at once");
+    assert.equal(page.frames.length, 0, "no animation frame while hidden");
+});
+
 /* ---------- QA proposals (PR #129 review) ---------- */
 
 test("QA: the jump limit is exact to the millimetre, per kind, with the config interval", () => {
