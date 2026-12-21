@@ -1802,10 +1802,11 @@ func _test_d128_c_unknown_block_refused():
 		result = _d128_rtg_leg(open, {"Command/TransferPositionCode": lane})
 		_assert(_d128_refused(open, result, "Block of the move is unknown", "rtg_block_unknown"), "D-128 C: no destination and lane '%s' is refused" % [lane])
 		_free_simulator(open)
-	# A readable destination decides; the lane format is then not needed.
+	# A readable destination with a position-code lane was accepted under D-128 C;
+	# D-129 (Yael, 21 Dec 2026) refuses it. See _test_d129_unreadable_lane_refused.
 	var dest_ok = _new_chain_simulator(42, QC_LAT)
 	result = _d128_rtg_leg(dest_ok, {"Command/TransferPositionCode": "BLOCK01-TL.01", "Command/DestinationPositionCode": "BLOCK01.5.1.01"})
-	_assert(dest_ok._active_commands.has(RTG_ID) and str(result.get("Command/Result/Event", "")) != "failed", "D-128 C: a BLOCK01 destination with a position-code lane is accepted")
+	_assert(_d128_refused(dest_ok, result, "Lane of the move is unknown", "rtg_block_unknown"), "D-129: a BLOCK01 destination with a position-code lane is refused")
 	_free_simulator(dest_ok)
 	# rtg_block_unknown is only for unreadable blocks; a real mismatch keeps rtg_block_mismatch.
 	var real = _new_chain_simulator(42, QC_LAT)

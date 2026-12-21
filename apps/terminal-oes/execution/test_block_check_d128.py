@@ -52,7 +52,7 @@ class BlockCheckContractPinTests(SimpleTestCase):
         self.assertEqual(refusals["event"], "failed")
         self.assertEqual(refusals["mismatch"]["reason"], "rtg_block_mismatch")
         self.assertEqual(refusals["unknown"]["reason"], "rtg_block_unknown")
-        self.assertEqual(refusals["unknown"]["details"], ["RTG block is unknown", "Block of the move is unknown"])
+        self.assertEqual(refusals["unknown"]["details"], ["RTG block is unknown", "Block of the move is unknown", "Lane of the move is unknown"])
 
     def test_oes_constants_match_the_pin(self):
         self.assertEqual(contract_version.BLOCK_CHECK_METRIC, METRIC)

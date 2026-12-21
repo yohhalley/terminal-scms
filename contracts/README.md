@@ -275,7 +275,11 @@ on QC and TT results, and on a refused leg.
   block (D-128 C) uses the new reason `rtg_block_unknown`, detail
   `RTG block is unknown` (no `block_code`) or `Block of the move is unknown`
   (a destination code that names no block, or neither a destination nor a
-  `-TL` lane code). A session bootstrapped without `block_code` refuses every
+  `-TL` lane code), or `Lane of the move is unknown` (D-129: a
+  `Command/TransferPositionCode` that is sent but yields no block, e.g.
+  `BLOCK01-TL.01`, `BLOCK01.TL`, `QC01-L1` or empty, even when the destination
+  slot is readable; no lane code sent at all with a readable destination still
+  lets the destination decide). A session bootstrapped without `block_code` refuses every
   RTG leg with `rtg_block_unknown` until it is reset. OES passes both reasons
   through unchanged (order `failure_reason`, `leg_failed` `reason`).
 - **Consumers:** OES applies the result as before, keeps the value in

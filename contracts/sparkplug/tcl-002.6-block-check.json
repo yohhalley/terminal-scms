@@ -40,9 +40,10 @@
       "reason": "rtg_block_unknown",
       "details": [
         "RTG block is unknown",
-        "Block of the move is unknown"
+        "Block of the move is unknown",
+        "Lane of the move is unknown"
       ],
-      "notes": "D-128 C, new in tcl-002.6: the RTG has no block_code (including a session bootstrapped without block_code, which refuses every RTG leg until it is reset), the destination code names no block, or there is neither a destination code nor a -TL lane code."
+      "notes": "D-128 C, new in tcl-002.6: the RTG has no block_code (including a session bootstrapped without block_code, which refuses every RTG leg until it is reset), the destination code names no block, or there is neither a destination code nor a -TL lane code. D-129 (21 Dec 2026): 'Lane of the move is unknown' when Command/TransferPositionCode is sent but yields no block (e.g. BLOCK01-TL.01, BLOCK01.TL, QC01-L1, empty), even when the destination slot is readable. No lane code sent at all with a readable destination: the destination still decides. Contract/Version stays tcl-002.6 (no metric change; a new detail of an existing reason)."
     }
   }
 }

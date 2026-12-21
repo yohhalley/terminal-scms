@@ -175,8 +175,11 @@ file preserves active commands and recent CHE state across process restart.
     is the code minus a trailing `-TL`; nothing else links the lane to the
     block. Since D-128 C a lane named any other way no longer switches the
     check off: with no destination code the RTG leg is refused
-    (`rtg_block_unknown`, "Block of the move is unknown"); with a readable
-    destination code the lane is not needed.
+    (`rtg_block_unknown`, "Block of the move is unknown"). Since D-129 (Yael,
+    21 Dec 2026) a lane code that is sent but yields no block is refused
+    (`rtg_block_unknown`, "Lane of the move is unknown") even when the
+    destination code is readable. If no lane code is sent at all, a readable
+    destination still decides.
   - **Before 0051 (BL-53a).** An OES whose Site projection synced before
     migration 0051 still holds the old lane codes (`BLOCK01.TL`, `QC01.LANE`)
     until the next publish. OES then sends `BLOCK01.TL`, which does not end in
@@ -196,8 +199,10 @@ file preserves active commands and recent CHE state across process restart.
   lane that names another block is also refused. A real mismatch is `failed` /
   `rtg_block_mismatch`, detail `RTG does not serve block <block>`. Unknown is
   refused too (D-128 C), with the separate reason `rtg_block_unknown`: detail
-  `RTG block is unknown` (no `block_code`) or `Block of the move is unknown` (a
-  destination code that names no block, or neither code). A session
+  `RTG block is unknown` (no `block_code`), `Block of the move is unknown` (a
+  destination code that names no block, or neither code) or, since D-129,
+  `Lane of the move is unknown` (a lane code that is sent but yields no
+  block, even with a readable destination slot). A session
   bootstrapped without `block_code` (an OES from before BL-53c) refuses every
   RTG leg with `rtg_block_unknown` until it is reset. OES does not map either
   reason: it stores it as the order's `failure_reason` and sends it in

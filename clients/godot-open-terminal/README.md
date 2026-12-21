@@ -112,8 +112,10 @@ block is the destination slot's block (`Command/DestinationPositionCode`), else,
 only when no destination code is sent, the `-TL` lane's block. Refusals are
 `failed` results: `rtg_block_mismatch` for a real mismatch ("RTG does not serve
 block X"), `rtg_block_unknown` when a block cannot be read ("RTG block is
-unknown", "Block of the move is unknown"; a session bootstrapped without
-`block_code` refuses until it is reset). A passed check is recorded on the RTG
+unknown", "Block of the move is unknown", and since D-129 "Lane of the move is
+unknown" when a lane code is sent but yields no block, even with a readable
+destination slot; a session bootstrapped without `block_code` refuses until it
+is reset). A passed check is recorded on the RTG
 `started` result as `Command/Result/BlockCheck` (`BLOCK01=BLOCK01`). Pin:
 `contracts/sparkplug/tcl-002.6-block-check.json`.
 

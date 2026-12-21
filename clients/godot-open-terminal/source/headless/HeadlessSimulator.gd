@@ -1019,6 +1019,10 @@ static func destination_block_code(position_code: String) -> String:
 ## without block data refuses until it is reset), a destination code that names
 ## no block, or neither a destination nor a `-TL` lane code. A lane that names
 ## another block is still refused (rtg_block_mismatch, real mismatches only).
+## D-129: a Command/TransferPositionCode that is sent but yields no block
+## (BLOCK01-TL.01, BLOCK01.TL, QC01-L1, ...) is refused too, rtg_block_unknown
+## "Lane of the move is unknown", even with a readable destination slot. When no
+## lane code is sent at all, a readable destination still decides.
 func _rtg_block_check(che: Dictionary, metrics: Dictionary) -> Dictionary:
 	var served = _rtg_block_code(che)
 	if served.is_empty():
@@ -1030,6 +1034,11 @@ func _rtg_block_check(che: Dictionary, metrics: Dictionary) -> Dictionary:
 		return {"reason": REASON_RTG_BLOCK_UNKNOWN, "detail": "Block of the move is unknown"}
 	if move_block != served:
 		return {"reason": REASON_RTG_BLOCK_MISMATCH, "detail": "RTG does not serve block %s" % move_block}
+	# D-129 (Yael, 21 Dec 2026, option A): a lane code that is sent but yields no
+	# block is refused even when the destination slot is readable. An unreadable
+	# block source, so rtg_block_unknown (D-128 C), not a real mismatch.
+	if metrics.has("Command/TransferPositionCode") and lane_block.is_empty():
+		return {"reason": REASON_RTG_BLOCK_UNKNOWN, "detail": "Lane of the move is unknown"}
 	if not lane_block.is_empty() and lane_block != served:
 		return {"reason": REASON_RTG_BLOCK_MISMATCH, "detail": "RTG does not serve block %s" % lane_block}
 	return {"value": "%s=%s" % [served, move_block]}
