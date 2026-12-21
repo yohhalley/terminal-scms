@@ -11,9 +11,11 @@ still dispatches as before.
 """
 
 from django.core.exceptions import ValidationError
+from unittest import mock
+
 from django.test import TestCase
 
-from execution.models import EquipmentCommand, ExecutionOrder
+from execution.models import CarrierVisitProjection, EquipmentCommand, ExecutionOrder
 from execution.services import auto_dispatch
 from execution.services.dispatch import dispatch_next_operation
 from execution.test_d127_closed_visit_dispatch import CODE, VISIT_ID, VisitEventsMixin
@@ -95,3 +97,66 @@ class PreInOperationAutoDispatchTests(VisitEventsMixin, AutoDispatchTestBase):
         self.assertIn(self.box2.pk, result.dispatched_order_ids)
         self.box1.refresh_from_db()
         self.assertEqual(self.box1.status, ExecutionOrder.RELEASED)
+
+
+
+class VisitInOperationSweepTriggerTests(VisitEventsMixin, AutoDispatchTestBase):
+    """#171 QA n-1 / n-2: the sweep scheduled by \`ingest_visit_status_changed\`.
+
+    n-1: a visit that becomes In Operation schedules one auto-dispatch sweep
+    (after commit), and other visit statuses do not.
+    n-2: the decision uses the stored projection, so a stale In Operation event
+    that the revision guard rejects (stored status Complete or Departed) does
+    not schedule a sweep.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.site.auto_dispatch_enabled = True
+        self.site.save(update_fields=["auto_dispatch_enabled"])
+        self.tie(self.box1, VISIT_ID)
+
+    def sweeps_for(self, *events):
+        """Number of on-commit sweeps registered while ingesting \`events\`."""
+        with mock.patch.object(
+            auto_dispatch, "run_scheduled_sweep", wraps=auto_dispatch.run_scheduled_sweep,
+        ) as sweep:
+            with self.captureOnCommitCallbacks(execute=True):
+                for args in events:
+                    self.visit_event(*args[0], **args[1])
+        return sweep.call_count
+
+    def stored(self):
+        projection = CarrierVisitProjection.objects.get(source_visit_id=VISIT_ID)
+        return projection.status, projection.revision
+
+    def test_in_operation_event_schedules_the_sweep_and_dispatches_the_held_order(self):
+        self.visit_event("Arrived", 1)
+        self.box1.refresh_from_db()
+        self.assertEqual(self.box1.status, ExecutionOrder.RELEASED)
+        count = self.sweeps_for((("InOperation", 2), {"from_status": "Arrived"}))
+        self.assertEqual(count, 1)
+        self.assertEqual(self.stored(), ("InOperation", 2))
+        self.box1.refresh_from_db()
+        self.assertEqual(self.box1.status, ExecutionOrder.IN_PROGRESS)
+
+    def test_other_visit_statuses_do_not_schedule_the_sweep(self):
+        for revision, status in enumerate(("Created", "Announced", "Arrived"), start=1):
+            with self.subTest(status=status):
+                self.assertEqual(self.sweeps_for(((status, revision), {})), 0)
+
+    def test_first_event_in_operation_creates_the_projection_and_schedules_the_sweep(self):
+        self.assertEqual(self.sweeps_for((("InOperation", 1), {})), 1)
+        self.assertEqual(self.stored(), ("InOperation", 1))
+
+    def test_stale_in_operation_event_after_close_does_not_schedule_the_sweep(self):
+        for closed in ("Complete", "Departed"):
+            with self.subTest(closed=closed):
+                CarrierVisitProjection.objects.all().delete()
+                self.visit_event("Arrived", 1)
+                self.visit_event("InOperation", 2, from_status="Arrived")
+                self.visit_event(closed, 6, from_status="InOperation")
+                self.assertEqual(self.stored(), (closed, 6))
+                count = self.sweeps_for((("InOperation", 3), {"from_status": "Arrived"}))
+                self.assertEqual(self.stored(), (closed, 6))
+                self.assertEqual(count, 0)

@@ -388,6 +388,51 @@ class RtgBlockSelectionTests(TwoBlockSiteMixin, HandoffTestBase):
         self.assertEqual(self.rtg_of(order), self.rtg02)
 
 
+
+class D128FollowUpTests(TwoBlockSiteMixin, HandoffTestBase):
+    """#172 follow-ups: TL n-2 / SME two-order sweep (no head-of-line blocking)
+    and QA n-1 (a malformed, non-string destination_position_code)."""
+
+    def setUp(self):
+        super().setUp()
+        self.order.delete()  # the base order (BLOCK01-C-1-1) is not used here
+
+    def test_two_order_sweep_skips_the_busy_block_and_dispatches_the_other(self):
+        self.site.auto_dispatch_enabled = True
+        self.site.save(update_fields=["auto_dispatch_enabled"])
+        # Order 1 (lower tos order id, swept first) is for BLOCK02, whose RTG is busy.
+        first = self.release_to(71, "BLOCK02")
+        second = self.release_to(72, "BLOCK01")
+        self.bring_to_h2(first)
+        self.bring_to_h2(second, at_ms=25_000)
+        self.set_busy(self.rtg02)
+        sweep = auto_dispatch_service.auto_dispatch_sweep(self.site.pk)
+        self.assertEqual(sweep.skipped.get(first.pk), "no_equipment")
+        self.assertNotIn(first.pk, sweep.dispatched_order_ids)
+        self.assert_nothing_dispatched(first)
+        self.assertIn(second.pk, sweep.dispatched_order_ids)
+        self.assertEqual(self.rtg_of(second), self.rtg01)
+        self.assertNotEqual(self.rtg_of(first), self.rtg01)
+
+    def test_non_string_destination_position_code_is_refused(self):
+        for index, bad in enumerate((123, [])):
+            with self.subTest(code=bad):
+                order = self.release_to(
+                    80 + index, "BLOCK02", destination_code=bad, destination_position=False,
+                )
+                self.bring_to_h2(order, at_ms=20_000 + index * 5_000)
+                exc = self.refusal(order)
+                self.assertEqual(exc.code, "rtg_destination_block_unknown")
+                self.assert_nothing_dispatched(order)
+                for rtg in (self.rtg01, self.rtg02):
+                    rtg.refresh_from_db()
+                    self.assertFalse(rtg.is_dispatched)
+                # Free the TT waiting at H2 for this refused order before the next case.
+                EquipmentState.objects.filter(equipment_type_code="TT").update(
+                    working=False, is_dispatched=False, is_available=True,
+                )
+
+
 class LegacySiteWithoutBlocksTests(HandoffTestBase):
     """A Site whose snapshot names no RTG block keeps choosing any idle RTG."""
 

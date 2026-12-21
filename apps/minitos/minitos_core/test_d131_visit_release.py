@@ -243,3 +243,58 @@ class RepeatedReleaseOnClosedVisitTests(D131FixtureMixin, TestCase):
                 self.assertEqual(panel.status_code, 200, (status, panel.content))
                 self.assertTrue(panel.json()['released'])
                 self.assertEqual(self.released_events().count(), 1)
+
+
+CLOSED_RELEASE_SENTENCE = (
+    'Work instructions cannot be released once the visit is Work complete or Departed.'
+)
+
+
+class ClosedVisitRefusalWordingTests(D131FixtureMixin, TestCase):
+    """#171 / #173 SME and QA follow-up: after D-131 Q2 C a work instruction can
+    be released before In Operation, so the closed-visit refusal must name the
+    closed rule, not say release is only possible while In Operation."""
+
+    def test_service_refusal_names_the_closed_rule(self):
+        for status in CLOSED:
+            with self.subTest(status=status):
+                self.reset()
+                self.set_visit(status)
+                order = self.planned()[0]
+                with self.assertRaises(ValidationError) as caught:
+                    release_order(order.pk)
+                self.assertEqual(
+                    ' '.join(caught.exception.messages),
+                    f'Order {order.pk} cannot be released: vessel visit '
+                    f'{self.visit.name} is {CarrierVisit.status_label(status)}. '
+                    + CLOSED_RELEASE_SENTENCE,
+                )
+
+    def test_repeated_release_refusal_names_the_closed_rule(self):
+        for status in CLOSED:
+            with self.subTest(status=status):
+                self.reset()
+                order = self.planned()[0]
+                release_order(order.pk)
+                self.set_visit(status)
+                with self.assertRaises(ValidationError) as caught:
+                    release_order(order.pk)
+                message = ' '.join(caught.exception.messages)
+                self.assertTrue(message.endswith(CLOSED_RELEASE_SENTENCE), message)
+                self.assertNotIn('can only be released', message)
+
+    def test_panel_refusals_name_the_closed_rule_in_work_instructions(self):
+        for status in CLOSED:
+            with self.subTest(status=status):
+                self.reset()
+                self.set_visit(status)
+                expected = (
+                    f'Visit {self.visit.name} is {CarrierVisit.status_label(status)}; '
+                    'work instructions cannot be released once the visit is '
+                    'Work complete or Departed.'
+                )
+                for response in (self.panel_next(), self.panel_all()):
+                    self.assertEqual(response.status_code, 409, response.content)
+                    detail = response.json()['detail']
+                    self.assertEqual(detail, expected)
+                    self.assertNotIn('discharge orders', detail)
