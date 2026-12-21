@@ -139,4 +139,5 @@ class DischargePlanVersusReleaseLockOrderTests(TransactionTestCase):
                 order_type=Order.MOVE_IN, container_number__ib_carrier=self.visit,
             ).exclude(status=Order.CANCELLED).order_by('priority', 'pk')
         )
-        self.assertEqual(len(live), 3)
+        # middle order (released) + the re-planned bottom order; top stays cancelled.
+        self.assertEqual(len(live), 2)
