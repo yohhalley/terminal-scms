@@ -117,6 +117,7 @@ func _initialize():
 	_test_d128_a_destination_block_refused()
 	_test_d128_b_block_check_metric()
 	_test_d128_c_unknown_block_refused()
+	_test_d129_unreadable_lane_refused()
 	# TCL-034: timing profiles, W2/W3 no-shows, leg stall clock, margins.
 	_test_hold_derived_from_cycle()
 	_test_import_spec_cycle_matches_constants()
@@ -1838,6 +1839,64 @@ func _test_d128_c_unknown_block_refused():
 	_send(others, TT_ID, _command(TT_ID, tt))
 	_assert(others._active_commands.has(QC_ID) and others._active_commands.has(TT_ID), "D-128 C: QC and TT legs are not block-checked")
 	_free_simulator(others)
+
+
+## D-129 (Yael, 21 Dec 2026, option A): an unreadable yard lane code refuses the
+## RTG leg even when the destination slot is readable. Refusal is the D-128 C
+## visible `failed` / `rtg_block_unknown` (an unreadable block source, not a real
+## mismatch), detail "Lane of the move is unknown"; no BlockCheck is recorded.
+func _test_d129_unreadable_lane_refused():
+	# (a) Valid destination slot in the RTG's block, lane code that yields no block:
+	# a position code, the pre-0051 code, a QC lane, garbage, an empty code.
+	for lane in ["BLOCK01-TL.01", "BLOCK01.TL", "QC01-L1", "garbage", "", "-TL"]:
+		var bad = _new_chain_simulator(42, QC_LAT)
+		var result = _d128_rtg_leg(bad, {"Command/TransferPositionCode": lane, "Command/DestinationPositionId": 5012, "Command/DestinationPositionCode": "BLOCK01.5.1.01"})
+		_assert(_d128_refused(bad, result, "Lane of the move is unknown", "rtg_block_unknown"), "D-129: a BLOCK01 destination with unreadable lane '%s' is refused with rtg_block_unknown (%s)" % [lane, result])
+		_assert(not result.has(D128_BLOCK_CHECK_METRIC), "D-129: a leg refused for lane '%s' carries no BlockCheck" % lane)
+		_free_simulator(bad)
+	# Older slot format, same rule.
+	var old_fmt = _new_chain_simulator(42, QC_LAT)
+	var result = _d128_rtg_leg(old_fmt, {"Command/TransferPositionCode": "BLOCK01-TL.01", "Command/DestinationPositionCode": "BLOCK01-05-01-2"})
+	_assert(_d128_refused(old_fmt, result, "Lane of the move is unknown", "rtg_block_unknown"), "D-129: an older-format BLOCK01 slot with a position-code lane is refused (%s)" % [result])
+	_free_simulator(old_fmt)
+	# Whole chain: the box is never dropped and the RTG never completes.
+	var chain = _new_chain_simulator(42, QC_LAT)
+	_run_chain(chain, false, {"Command/TransferPositionCode": "BLOCK01-TL.01", "Command/DestinationPositionId": 5012, "Command/DestinationPositionCode": "BLOCK01.5.1.01"})
+	var results = _results(chain)
+	_assert(_find(results, "RTG01", "container_dropped").is_empty(), "D-129: no container_dropped when the lane code is unreadable")
+	_assert(_find(results, "RTG01", "completed").is_empty(), "D-129: the RTG does not complete a leg with an unreadable lane code")
+	_assert(str(_find(results, "RTG01", "failed").get("Command/Result/Reason", "")) == "rtg_block_unknown", "D-129: the RTG leg ends as a visible failed / rtg_block_unknown")
+	_free_simulator(chain)
+	# Refused until the leg is sent again with a readable lane (same session).
+	var retry = _new_chain_simulator(42, QC_LAT)
+	result = _d128_rtg_leg(retry, {"Command/TransferPositionCode": "BLOCK01.TL", "Command/DestinationPositionCode": "BLOCK01.5.1.01"})
+	_assert(_d128_refused(retry, result, "Lane of the move is unknown", "rtg_block_unknown"), "D-129: the pre-0051 lane BLOCK01.TL with a BLOCK01 slot is refused")
+	result = _d128_rtg_leg(retry, {"Command/DestinationPositionCode": "BLOCK01.5.1.01"})
+	_assert(retry._active_commands.has(RTG_ID) and str(result.get("Command/Result/Event", "")) != "failed", "D-129: the same slot with the readable lane BLOCK01-TL is accepted afterwards")
+	_free_simulator(retry)
+	# Order of checks: an unreadable RTG block is still "RTG block is unknown";
+	# a readable foreign slot is still a real mismatch.
+	var unnamed = _new_chain_simulator(42, QC_LAT)
+	unnamed._ches[RTG_ID].erase("block_code")
+	result = _d128_rtg_leg(unnamed, {"Command/TransferPositionCode": "BLOCK01-TL.01", "Command/DestinationPositionCode": "BLOCK01.5.1.01"})
+	_assert(_d128_refused(unnamed, result, "RTG block is unknown", "rtg_block_unknown"), "D-129: an RTG without a block keeps 'RTG block is unknown'")
+	_free_simulator(unnamed)
+	var foreign = _new_chain_simulator(42, QC_LAT)
+	result = _d128_rtg_leg(foreign, {"Command/TransferPositionCode": "BLOCK01-TL.01", "Command/DestinationPositionCode": "BLOCK02.7.3.01"})
+	_assert(_d128_refused(foreign, result, "RTG does not serve block BLOCK02"), "D-129: a readable BLOCK02 slot stays rtg_block_mismatch even with an unreadable lane")
+	_free_simulator(foreign)
+	# (b) Valid destination slot with a valid lane passes and records the check.
+	var ok = _new_chain_simulator(42, QC_LAT)
+	_run_chain(ok, false, {"Command/TransferPositionCode": "BLOCK01-TL", "Command/DestinationPositionId": 5012, "Command/DestinationPositionCode": "BLOCK01.5.1.01"})
+	_assert(ok._active_commands.is_empty() and str(_find(_results(ok), "RTG01", "container_dropped").get("Command/Result/PositionCode", "")) == "BLOCK01.5.1.01", "D-129: a BLOCK01 destination with the valid lane BLOCK01-TL is accepted and dropped")
+	_assert(str(_find(_results(ok), "RTG01", "started").get(D128_BLOCK_CHECK_METRIC, "")) == "BLOCK01=BLOCK01", "D-129: the valid slot and valid lane record BlockCheck BLOCK01=BLOCK01")
+	_free_simulator(ok)
+	# No lane code at all (OES omits it when the lane is unknown) with a readable
+	# slot: unchanged, the destination decides (pinned; see PR open question).
+	var omitted = _new_chain_simulator(42, QC_LAT)
+	result = _d128_rtg_leg(omitted, {"Command/TransferPositionCode": null, "Command/DestinationPositionCode": "BLOCK01.5.1.01"})
+	_assert(omitted._active_commands.has(RTG_ID) and str(result.get("Command/Result/Event", "")) != "failed", "D-129 edge: no lane code sent and a readable BLOCK01 slot is still accepted")
+	_free_simulator(omitted)
 
 
 # --- TCL-034: timing profiles, no-shows on every side, leg stall clock --------
