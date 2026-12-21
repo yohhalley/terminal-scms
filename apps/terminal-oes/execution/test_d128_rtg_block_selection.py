@@ -17,7 +17,7 @@ import threading
 import uuid
 
 from django.core.exceptions import ValidationError
-from django.db import connections
+from django.db import connections, transaction
 from django.test import TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
 
@@ -156,6 +156,10 @@ class TwoBlockSiteMixin:
 
     # --- driving an order to the H2 (TT -> RTG) dispatch -------------------
     def bring_to_h2(self, order, at_ms=20_000):
+        with transaction.atomic():  # result ingest locks rows (no-op inside TestCase)
+            return self._bring_to_h2(order, at_ms)
+
+    def _bring_to_h2(self, order, at_ms=20_000):
         dispatch_next_operation(order.pk)  # QC + TT
         tt_leg = order.operations.get(sequence=2)
         qc_leg = order.operations.get(sequence=1)
@@ -181,6 +185,10 @@ class TwoBlockSiteMixin:
         return assignment.equipment if assignment else None
 
     def finish_rtg(self, order, at_ms=130_000):
+        with transaction.atomic():
+            return self._finish_rtg(order, at_ms)
+
+    def _finish_rtg(self, order, at_ms=130_000):
         """Complete the RTG leg and the TT leg of a dispatched H2."""
         rtg = self.rtg_of(order)
         rtg_cmd = self.leg_command(order.operations.get(sequence=3))
@@ -395,9 +403,21 @@ class LegacySiteWithoutBlocksTests(HandoffTestBase):
 
 
 @skipUnlessDBFeature("has_select_for_update")
-class ConcurrentTwoBlockDispatchTests(TwoBlockSiteMixin, HandoffTestBase, TransactionTestCase):
+class ConcurrentTwoBlockDispatchTests(TwoBlockSiteMixin, TransactionTestCase):
+    # HandoffTestBase is a TestCase (one transaction per test), which threads
+    # cannot see; borrow its helpers on a TransactionTestCase instead.
+    che = HandoffTestBase.che
+    release = HandoffTestBase.release
+    result = HandoffTestBase.result
+    command_for = HandoffTestBase.command_for
+
     def setUp(self):
-        super().setUp()
+        HandoffTestBase.setUp(self)
+        snapshot, self.slots, self.lanes = two_block_snapshot()
+        self.snapshot = snapshot
+        self.save_snapshot(snapshot)
+        self.rtg01 = self.rtg
+        self.rtg02 = self.che(22, "RTG02", RTG_TYPE, "RTG")
         self.order.delete()
 
     def _dispatch_in_thread(self, order, barrier, outcomes):
@@ -408,6 +428,8 @@ class ConcurrentTwoBlockDispatchTests(TwoBlockSiteMixin, HandoffTestBase, Transa
                 outcomes[order.pk] = "dispatched"
             except ValidationError as exc:
                 outcomes[order.pk] = exc.code
+            except Exception as exc:  # surfaced by the assertion
+                outcomes[order.pk] = f"{type(exc).__name__}: {exc}"
             finally:
                 connections.close_all()
         return threading.Thread(target=run)

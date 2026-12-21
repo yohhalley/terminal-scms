@@ -1,5 +1,6 @@
 import logging
 import random
+import re
 import uuid
 from datetime import datetime, timedelta
 from datetime import timezone as datetime_timezone
@@ -70,6 +71,20 @@ DISPATCH_INVALID_REQUEST = "invalid_request"
 # TL review S-1: a leg is in flight, but its session is stopped or offline, so
 # the leg can never progress; a re-call must not look like a healthy no-op.
 DISPATCH_SIMULATION_NOT_RUNNING = "simulation_not_running"
+# D-128 part D (Yael, 14 Dec 2026): OES picks the RTG that serves the
+# destination block instead of any idle RTG. No RTG of the session serves it.
+DISPATCH_NO_RTG_SERVES_BLOCK = "no_rtg_serves_block"
+# D-128 part D: the RTG leg's destination block cannot be read on a Site whose
+# RTGs have blocks (fail closed, like the simulator's rtg_block_unknown, C).
+DISPATCH_RTG_DESTINATION_BLOCK_UNKNOWN = "rtg_destination_block_unknown"
+# D-128 part D: a manual dispatch names an RTG that does not serve the block.
+DISPATCH_RTG_BLOCK_MISMATCH = "rtg_block_mismatch"
+RTG_EQUIPMENT_TYPE_CODES = {"RTG"}
+# Godot destination_block_code (D-128 A): BLOCK01.7.3.01 (MiniTOS) and the
+# older BLOCK01-03-02-1. A lane or lane-position code names no slot block.
+_SLOT_BLOCK_RE = re.compile(
+    r"^([A-Za-z][A-Za-z0-9]*)(?:\.[0-9]+\.[0-9]+\.[0-9]+|-[0-9]+-[0-9]+-[0-9]+)$"
+)
 SIMULATION_NOT_RUNNING_MESSAGE = (
     "A leg of this order is still dispatched, but its simulation session is not "
     "running and connected (stopped, or the Edge Node is offline). The leg cannot "
@@ -245,6 +260,177 @@ def _eligible_equipment(operation, session):
     return list(query)
 
 
+def _is_rtg(equipment):
+    return (equipment.equipment_type_code or "").upper() in RTG_EQUIPMENT_TYPE_CODES
+
+
+def _session_site_snapshot(session, site):
+    """The Site snapshot the simulator was bootstrapped with (frozen on the
+    session), else the Site's current snapshot. Godot reads each RTG's
+    ``block_code`` from that bootstrap, so OES uses the same data."""
+    boot = getattr(session, "bootstrap_payload", None)
+    projection = boot.get("projection") if isinstance(boot, dict) else None
+    if isinstance(projection, dict) and projection:
+        return projection
+    snapshot = getattr(site, "snapshot_payload", None)
+    return snapshot if isinstance(snapshot, dict) else {}
+
+
+def _session_rtg_blocks(operation, session):
+    """``{tos_che_id: block code}`` of the session's RTGs that have a block.
+
+    BL-53c ``che_block_codes``: an RTG's block is the yard block that is its
+    MiniTOS ``current_asset``. Empty when no RTG of the Site has a block (legacy
+    or test Sites): D-128 D then does not apply and any idle RTG is chosen.
+    """
+    site = operation.order.site
+    from execution.services.simulations import che_block_codes  # circular at import
+
+    blocks = che_block_codes(_session_site_snapshot(session, site))
+    if not blocks:
+        return {}
+    rtg_ids = {
+        che_id for che_id, type_code in EquipmentState.objects.filter(
+            site=site, simulation_session=session,
+        ).values_list("tos_che_id", "equipment_type_code")
+        if (type_code or "").upper() in RTG_EQUIPMENT_TYPE_CODES
+    }
+    return {che_id: code for che_id, code in blocks.items() if che_id in rtg_ids}
+
+
+def _operation_is_rtg_leg(operation, session):
+    type_id = operation.required_equipment_type_id
+    if type_id is None:
+        return False
+    return any(
+        (code or "").upper() in RTG_EQUIPMENT_TYPE_CODES
+        for code in EquipmentState.objects.filter(
+            site=operation.order.site, simulation_session=session, equipment_type_id=type_id,
+        ).values_list("equipment_type_code", flat=True)
+    )
+
+
+def _snapshot_position(snapshot, position_id):
+    if position_id is None:
+        return None
+    layout = snapshot.get("layout") or {}
+    if not isinstance(layout, dict):
+        return None
+    return next(
+        (row for row in layout.get("operational_positions") or ()
+         if isinstance(row, dict) and row.get("id") == position_id),
+        None,
+    )
+
+
+def _position_block(snapshot, position_id):
+    """Block of a yard slot position in the snapshot, else None."""
+    row = _snapshot_position(snapshot, position_id)
+    if row is None:
+        return None
+    address = row.get("logical_address")
+    if isinstance(address, dict):
+        block = str(address.get("block") or "").strip()
+        if block:
+            return block
+    if row.get("position_kind") == "yard_slot":
+        layout = snapshot.get("layout") or {}
+        asset = next(
+            (a for a in layout.get("assets") or ()
+             if isinstance(a, dict) and a.get("id") == row.get("asset_id")),
+            None,
+        )
+        if asset and asset.get("asset_kind") == "yard_block":
+            return str(asset.get("code") or "").strip() or None
+    code = row.get("code")
+    found = _SLOT_BLOCK_RE.match(code.strip()) if isinstance(code, str) else None
+    return found.group(1) if found else None
+
+
+def _lane_block(snapshot, position_id):
+    """Block of the ``BLOCKxx-TL`` transfer lane holding ``position_id``, else None."""
+    code = snapshot_lane_code_from(snapshot, position_id)
+    if code and code.endswith("-TL"):
+        return code[:-3].strip() or None
+    return None
+
+
+def snapshot_lane_code_from(snapshot, position_id):
+    """``snapshot_lane_code`` on a given snapshot dict."""
+    class _Site:
+        snapshot_payload = snapshot
+    return snapshot_lane_code(_Site, position_id)
+
+
+def rtg_leg_block(operation, snapshot):
+    """D-128 D: the block an RTG leg works in, else None.
+
+    A discharge RTG leg ends on its yard slot, so the destination decides: the
+    destination position when it is a yard slot in the snapshot, else the
+    leg's ``destination_position_code`` (both slot formats). A destination code
+    that is sent but is not a slot code is not replaced by a guess (None).
+
+    Only when no destination is given at all does the source decide: the
+    source yard slot (a yard pickup) or the ``BLOCKxx-TL`` lane the leg starts
+    at (the discharge H2 lane). None when nothing names a block.
+    """
+    block = _position_block(snapshot, operation.destination_position_id)
+    if block:
+        return block
+    payload = operation.source_payload if isinstance(operation.source_payload, dict) else {}
+    raw = payload.get("destination_position_code")
+    if raw is not None and not isinstance(raw, str):
+        return None  # malformed (#163): never read as "no code"
+    code = (raw or "").strip()
+    if code:
+        found = _SLOT_BLOCK_RE.match(code)
+        return found.group(1) if found else None
+    if _snapshot_position(snapshot, operation.destination_position_id) is not None:
+        # A known destination that is not a yard slot (a transfer lane): the
+        # block the RTG picks the box up from.
+        return (
+            _position_block(snapshot, operation.source_position_id)
+            or _lane_block(snapshot, operation.destination_position_id)
+        )
+    if operation.destination_position_id is not None:
+        return None
+    block = _position_block(snapshot, operation.source_position_id)
+    if block:
+        return block
+    source = payload.get("source_position_code")
+    if isinstance(source, str):
+        found = _SLOT_BLOCK_RE.match(source.strip())
+        if found:
+            return found.group(1)
+    return _lane_block(snapshot, operation.source_position_id)
+
+
+def _rtg_block_rule(operation, session):
+    """``(block, serving_che_ids)`` when D-128 D applies to ``operation``, else None.
+
+    Raises when the destination block is unknown or no RTG of the session
+    serves it.
+    """
+    blocks = _session_rtg_blocks(operation, session)
+    if not blocks or not _operation_is_rtg_leg(operation, session):
+        return None
+    snapshot = _session_site_snapshot(session, operation.order.site)
+    block = rtg_leg_block(operation, snapshot)
+    if not block:
+        raise ValidationError(
+            "D-128 D: the destination block of this RTG leg is unknown; "
+            "no RTG can be chosen for it.",
+            code=DISPATCH_RTG_DESTINATION_BLOCK_UNKNOWN,
+        )
+    serving = {che_id for che_id, served in blocks.items() if served == block}
+    if not serving:
+        raise ValidationError(
+            f"D-128 D: no RTG serves destination block {block}.",
+            code=DISPATCH_NO_RTG_SERVES_BLOCK,
+        )
+    return block, serving
+
+
 def session_event_ms(session, event_ms=None):
     """Event time on the simulator clock (TL review S-3 / A-6).
 
@@ -303,11 +489,38 @@ def _explicit_equipment(equipment_id, order, operation, session):
     return equipment
 
 
+def _refuse_wrong_block_rtg(equipment_id, order, operation, session):
+    """D-128 D on manual dispatch: the named CHE must serve the RTG leg's block."""
+    rule = _rtg_block_rule(operation, session)
+    if rule is None:
+        return
+    block, serving = rule
+    named = EquipmentState.objects.filter(pk=equipment_id, site=order.site).first()
+    if named is None or not _is_rtg(named) or named.tos_che_id in serving:
+        return
+    blocks = _session_rtg_blocks(operation, session)
+    served = blocks.get(named.tos_che_id)
+    where = f"serves block {served}" if served else "has no block"
+    raise ValidationError(
+        f"D-128 D: {named.name} {where}; this RTG leg is for destination block {block}.",
+        code=DISPATCH_RTG_BLOCK_MISMATCH,
+    )
+
+
 def _choose(operation, session, order, *, exclude=()):
     candidates = [
         item for item in _eligible_equipment(operation, session)
         if item.pk not in exclude and not _pending_handoff_for(item, session)
     ]
+    rule = _rtg_block_rule(operation, session)
+    if rule is not None:
+        block, serving = rule
+        candidates = [item for item in candidates if item.tos_che_id in serving]
+        if not candidates:
+            raise ValidationError(
+                f"No RTG serving destination block {block} is available.",
+                code=DISPATCH_NO_EQUIPMENT,
+            )
     equipment = select_equipment(candidates, seed=session.seed, order_id=order.tos_order_id)
     if equipment is None:
         raise ValidationError(NO_EQUIPMENT_MESSAGE, code=DISPATCH_NO_EQUIPMENT)
@@ -857,6 +1070,8 @@ def dispatch_next_operation(order_id, *, equipment_id=None):
             raise ValidationError(
                 "Q18: the CHE already has an active hand-off.", code=DISPATCH_WAITING_FOR_HANDOFF,
             )
+        if equipment_id is not None:
+            _refuse_wrong_block_rtg(equipment_id, order, receiver_operation, session)
         receiver = (
             _explicit_equipment(equipment_id, order, receiver_operation, session)
             if equipment_id is not None
@@ -878,6 +1093,7 @@ def dispatch_next_operation(order_id, *, equipment_id=None):
     if equipment_id is None:
         equipment = _choose(first, session, order)
     else:
+        _refuse_wrong_block_rtg(equipment_id, order, first, session)
         equipment = _explicit_equipment(equipment_id, order, first, session)
     if equipment is None:
         raise ValidationError(EQUIPMENT_INVALID_MESSAGE, code=DISPATCH_EQUIPMENT_INVALID)
