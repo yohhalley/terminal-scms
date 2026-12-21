@@ -22,8 +22,12 @@
 
     const TIMEOUT_MS = 15000;
     const RELEASED_EVENT = "minitos:discharge-released";
-    // The one status in which MiniTOS accepts a release (anything else is a 409 visit_not_in_operation).
-    const RELEASABLE_STATUS = "InOperation";
+    const IN_OPERATION_STATUS = "InOperation";
+    // D-131 Q2 C: MiniTOS accepts a release before the visit is In Operation (Created, Announced, Arrived);
+    // only closed visits (Complete, Departed) are refused with 409 visit_not_in_operation.
+    const CLOSED_STATUSES = ["Complete", "Departed"];
+    // Kept for callers of the exported API: the status in which OES dispatches released work instructions.
+    const RELEASABLE_STATUS = IN_OPERATION_STATUS;
 
     function plural(count, one, many) {
         return `${count} ${count === 1 ? one : many}`;
@@ -49,22 +53,41 @@
         return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
     }
 
-    // "InOperation" -> "In Operation"; other statuses ("Arrived") pass through.
+    // "InOperation" -> "In Operation"; "Complete" -> "Work complete" (the discharge list label); others pass through.
     function statusLabel(status) {
+        if (status === "Complete") return "Work complete";
         return typeof status === "string" ? status.replace(/([a-z])([A-Z])/g, "$1 $2") : "";
     }
 
-    // The facts line shows the display label ("In Operation"); only that one differs from the stored status.
+    // The facts line shows display labels: "In Operation", and "Work complete" for the stored status Complete.
     function statusFromLabel(label) {
         const trimmed = typeof label === "string" ? label.trim() : "";
         if (!trimmed) return "";
-        return trimmed === "In Operation" ? RELEASABLE_STATUS : trimmed;
+        if (trimmed === "In Operation") return IN_OPERATION_STATUS;
+        if (trimmed === "Work complete" || trimmed === "Completed") return "Complete";
+        return trimmed;
     }
 
-    // Why the release buttons are off for a visit that is not In Operation (tooltip text).
+    function isClosedStatus(status, label) {
+        const shown = typeof label === "string" ? label.trim() : "";
+        return CLOSED_STATUSES.includes(status) || shown === "Work complete" || shown === "Completed";
+    }
+
+    function isInOperation(status, label) {
+        const shown = typeof label === "string" ? label.trim() : "";
+        return status === IN_OPERATION_STATUS || shown === "In Operation";
+    }
+
+    // Why the release buttons are off for a closed visit (tooltip and hint text).
     function blockedReason(status, label) {
         const shown = joinText(typeof label === "string" ? label : "") || statusLabel(status);
-        return `Visit is ${shown || "not In Operation"}. Discharge orders can only be released while the visit is In Operation; set it on the Vessel Visits panel first.`;
+        return `Visit is ${shown || "closed"}. Closed visits cannot release work instructions.`;
+    }
+
+    // Hint for a visit that is not yet In Operation: early release is allowed, OES holds dispatch (D-131 Q2 C).
+    function earlyReleaseNote(status, label) {
+        const shown = joinText(typeof label === "string" ? label : "") || statusLabel(status);
+        return `Visit is ${shown || "not yet In Operation"}. Work instructions can be released before the visit is In Operation; OES holds dispatch until the visit is In Operation.`;
     }
 
     /* ---------- errors shared by both buttons ---------- */
@@ -115,15 +138,17 @@
         };
     }
 
+    // 409 visit_not_in_operation: under D-131 the server sends it only for a closed visit. A server that
+    // still refuses visits before In Operation reports that status, and its detail is shown as it is.
     function describeNotInOperation(body) {
         const status = body && typeof body.visit_status === "string" ? body.visit_status : "";
         const detail = body && typeof body.detail === "string" ? body.detail : "";
+        const head = isClosedStatus(status, "")
+            ? `Closed visits cannot release work instructions (current status: ${statusLabel(status)}).`
+            : `Release refused${status ? ` (current visit status: ${statusLabel(status)})` : ""}.`;
         return {
             tone: "warn",
-            text: joinText(
-                `Visit must be In Operation before releasing${status ? ` (current status: ${status})` : ""}.`,
-                sentence(detail),
-            ),
+            text: joinText(head, sentence(detail)),
             visitStatus: status,
         };
     }
@@ -250,29 +275,47 @@
             "release-next": root.getAttribute("data-dc-release-next-url"),
         };
         let busy = false;
-        // G18: the release buttons stay off unless the visit is In Operation (the server answers 409 otherwise).
+        // D-131 Q2 C: the release buttons are off only for a closed visit (Complete, Departed); the server
+        // answers 409 visit_not_in_operation then. Before In Operation they stay on.
         // No status attribute at all means "unknown": leave it to the server.
         let visitStatus = root.getAttribute("data-dc-visit-status");
         let visitLabel = root.getAttribute("data-dc-visit-status-label");
         const baseTitles = new Map(buttons.map((button) => [button, button.getAttribute("data-dc-title") || button.getAttribute("title")]));
 
+        function known() {
+            return !(visitStatus === null || visitStatus === "");
+        }
+
+        function closed() {
+            return known() && isClosedStatus(visitStatus, visitLabel);
+        }
+
         function releasable() {
-            return visitStatus === null || visitStatus === "" || visitStatus === RELEASABLE_STATUS;
+            return !closed();
+        }
+
+        function early() {
+            return known() && !closed() && !isInOperation(visitStatus, visitLabel);
         }
 
         function refreshHint() {
             const hint = root.querySelector('[data-dc-role="status-hint"]');
             if (!hint) return;
-            if (releasable()) {
-                hint.hidden = true;
+            if (closed()) {
+                hint.hidden = false;
+                hint.textContent = blockedReason(visitStatus, visitLabel);
                 return;
             }
-            hint.hidden = false;
-            hint.textContent = blockedReason(visitStatus, visitLabel);
+            if (early()) {
+                hint.hidden = false;
+                hint.textContent = earlyReleaseNote(visitStatus, visitLabel);
+                return;
+            }
+            hint.hidden = true;
         }
 
         function refreshButtons() {
-            const blocked = !releasable();
+            const blocked = closed();
             buttons.forEach((button) => {
                 button.disabled = busy || blocked;
                 const title = blocked ? blockedReason(visitStatus, visitLabel) : baseTitles.get(button);
@@ -331,7 +374,7 @@
             const label = typeof field.textContent === "string" ? field.textContent.trim() : "";
             const status = statusFromLabel(label);
             if (!status) return false;
-            setVisit(status, status === RELEASABLE_STATUS ? "In Operation" : label);
+            setVisit(status, status === IN_OPERATION_STATUS ? "In Operation" : label);
             return true;
         }
 
@@ -416,6 +459,7 @@
 
     return {
         RELEASED_EVENT,
+        CLOSED_STATUSES,
         RELEASABLE_STATUS,
         TIMEOUT_MS,
         autoInit,

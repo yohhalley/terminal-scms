@@ -66,24 +66,80 @@ class DischargeDemoControlsTests(TestCase):
         self.assertIn('<noscript>', bar)
         self.assertIn('need JavaScript', bar)
 
-    def test_g18_buttons_explain_why_they_are_off_unless_in_operation(self):
-        # G18: the server answers 409 visit_not_in_operation for any other status, so the
-        # buttons carry the reason as a tooltip (and the status for the script).
-        self.assertNotEqual(self.visit.status, CarrierVisit.IN_OPERATION)
+    def set_status(self, status):
+        # Status set directly: these tests pin what the bar renders for each status, not the transitions.
+        CarrierVisit.objects.filter(pk=self.visit.pk).update(status=status)
+        self.visit.refresh_from_db()
+
+    def buttons(self, bar):
+        return re.findall(r'<button[^>]*data-dc-action="release-(?:all|next)"[^>]*>', bar)
+
+    def hint(self, bar):
+        match = re.search(r'<p class="dc-hint" data-dc-role="status-hint"([^>]*)>(.*?)</p>', bar, re.S)
+        self.assertIsNotNone(match, 'status hint missing')
+        return match.group(1), match.group(2)
+
+    def test_d131_before_in_operation_the_tooltips_are_the_normal_ones_and_the_hint_explains_early_release(self):
+        # D-131 Q2 C: Created, Announced and Arrived can release; OES holds dispatch until In Operation.
+        # The server-rendered buttons are disabled until the script enables them (see noscript test).
+        for status in (CarrierVisit.PLANNED, CarrierVisit.ANNOUNCED, CarrierVisit.ARRIVED):
+            with self.subTest(status=status):
+                self.set_status(status)
+                bar = self.bar(self.page())
+                label = self.visit.get_status_display()
+                buttons = self.buttons(bar)
+                self.assertEqual(len(buttons), 2)
+                self.assertIn('title="Release every planned work instruction of this visit (all or nothing)"', buttons[0])
+                self.assertIn('title="Internal testing: release only the next planned work instruction"', buttons[1])
+                self.assertNotIn('Closed visits', bar)
+                attrs, text = self.hint(bar)
+                self.assertNotIn('hidden', attrs)
+                self.assertEqual(
+                    text,
+                    f'Visit is {label}. Work instructions can be released before the visit is In Operation; '
+                    'OES holds dispatch until the visit is In Operation.',
+                )
+                self.assertIn(f'data-dc-visit-status="{status}"', bar)
+                self.assertIn(f'data-dc-visit-status-label="{label}"', bar)
+
+    def test_d131_closed_visits_explain_in_tooltips_and_hint_that_they_cannot_release(self):
+        for status in (CarrierVisit.COMPLETE, CarrierVisit.DEPARTED):
+            with self.subTest(status=status):
+                self.set_status(status)
+                bar = self.bar(self.page())
+                label = self.visit.get_status_display()
+                reason = f'Visit is {label}. Closed visits cannot release work instructions.'
+                buttons = self.buttons(bar)
+                self.assertEqual(len(buttons), 2)
+                for button in buttons:
+                    self.assertIn(f'title="{reason}"', button)
+                    self.assertIn('disabled', button)
+                attrs, text = self.hint(bar)
+                self.assertNotIn('hidden', attrs)
+                self.assertEqual(text, reason)
+                self.assertIn(f'data-dc-visit-status="{status}"', bar)
+
+    def test_d131_complete_is_shown_with_the_discharge_list_label(self):
+        # The discharge list facts line shows Complete as "Work complete" (Yael's Q4 A); the bar matches it.
+        self.set_status(CarrierVisit.COMPLETE)
         bar = self.bar(self.page())
-        reason = f'Visit is {self.visit.get_status_display()}. Discharge orders can only be released while the visit is In Operation'
-        self.assertEqual(bar.count(f'title="{reason}'), 2)
-        self.assertIn(f'data-dc-visit-status="{self.visit.status}"', bar)
-        self.assertIn(f'data-dc-visit-status-label="{self.visit.get_status_display()}"', bar)
-        self.assertIn('data-dc-title="Release every planned discharge order of this visit (all or nothing)"', bar)
+        self.assertIn('data-dc-visit-status-label="Work complete"', bar)
+        self.assertIn('Visit is Work complete. Closed visits cannot release work instructions.', bar)
 
     def test_g18_in_operation_keeps_the_normal_tooltips(self):
         run_step('import_v1', 'visit-in-operation')
         bar = self.bar(self.page())
-        self.assertNotIn('can only be released while the visit is In Operation; set it', bar.split('data-dc-role="remaining"')[0])
-        self.assertIn('title="Release every planned discharge order of this visit (all or nothing)"', bar)
-        self.assertIn('title="Internal testing: release only the next planned discharge order"', bar)
+        self.assertNotIn('Closed visits', bar)
+        self.assertIn('title="Release every planned work instruction of this visit (all or nothing)"', bar)
+        self.assertIn('title="Internal testing: release only the next planned work instruction"', bar)
+        self.assertIn('data-dc-title="Release every planned work instruction of this visit (all or nothing)"', bar)
         self.assertIn('data-dc-visit-status="InOperation"', bar)
+
+    def test_d131_controls_copy_says_work_instructions_not_discharge_orders(self):
+        for status in (CarrierVisit.ARRIVED, CarrierVisit.IN_OPERATION, CarrierVisit.COMPLETE, CarrierVisit.DEPARTED):
+            with self.subTest(status=status):
+                self.set_status(status)
+                self.assertNotIn('discharge order', self.bar(self.page()).lower())
 
     def test_planned_count_is_shown(self):
         run_step('import_v1', 'visit-in-operation')
@@ -92,15 +148,15 @@ class DischargeDemoControlsTests(TestCase):
         bar = self.bar(self.page())
         self.assertIn(f'<b data-dc-role="remaining">{count}</b>', bar)
 
-    def test_status_hint_only_when_not_in_operation(self):
+    def test_status_hint_hidden_only_in_operation(self):
+        # D-131: before In Operation the hint explains early release; for a closed visit it says why the buttons are off.
         self.assertNotEqual(self.visit.status, CarrierVisit.IN_OPERATION)
-        bar = self.bar(self.page())
-        self.assertIn('data-dc-role="status-hint"', bar)
-        self.assertIn(f'Visit is {self.visit.get_status_display()}.', bar)
-        self.assertIn('In Operation', bar)
+        attrs, _ = self.hint(self.bar(self.page()))
+        self.assertNotIn('hidden', attrs)
         run_step('import_v1', 'visit-in-operation')
         # The hint stays in the DOM so the script can show it again after a live status flip, but it is hidden.
-        self.assertRegex(self.bar(self.page()), r'data-dc-role="status-hint"[^>]*\bhidden\b')
+        attrs, _ = self.hint(self.bar(self.page()))
+        self.assertIn('hidden', attrs)
 
     def test_hidden_without_manage_capability(self):
         capabilities = {'can_view_terminal': True, 'can_edit_terminal': False, 'can_manage_berth_plan': False}
@@ -130,7 +186,7 @@ class DischargeDemoControlsTests(TestCase):
 
     def test_script_cache_bust_is_pinned(self):
         # m-2: this exact query string is what makes a browser that cached the previous JS pick up the change.
-        self.assertIn('discharge_demo_controls.js?v=20261207-1', self.page())
+        self.assertIn('discharge_demo_controls.js?v=20261221-1', self.page())
 
     def test_page_stays_form_free(self):
         self.assertNotIn('<form', self.page())
