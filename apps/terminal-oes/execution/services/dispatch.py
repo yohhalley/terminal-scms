@@ -11,6 +11,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from execution.models import (
+    CarrierVisitProjection,
     DispatchAssignment,
     EquipmentCommand,
     EquipmentState,
@@ -54,6 +55,9 @@ DISPATCH_OPERATION_NOT_PLANNABLE = "operation_not_plannable"
 DISPATCH_NO_SIMULATION = "no_simulation"
 DISPATCH_NO_EQUIPMENT = "no_equipment"
 DISPATCH_EQUIPMENT_INVALID = "equipment_invalid"
+# D-127 (Yael, 4 A): a released order of a vessel visit that is no longer In
+# Operation (forced to Work complete, or Departed) is not dispatched.
+DISPATCH_VISIT_NOT_IN_OPERATION = "visit_not_in_operation"
 # TL TCL-028: the failure_reason / leg_failed ``reason`` of a failed leg whose
 # result carries no Command/Result/Reason (missing, null or blank).
 DEFAULT_FAILURE_REASON = "UNSPECIFIED"
@@ -769,6 +773,60 @@ def _lock_command_session(command_id):
         SimulationSession.objects.select_for_update().get(pk=session_id)
 
 
+def closed_visits_of(order, *, lock=False):
+    """D-127: the projections of the order's vessel visits that are no longer
+    In Operation. An order released before D-127 has no ``carrier_visit_ids``
+    and is never refused; a visit OES has no status for is not closed.
+
+    When ``lock=True`` (inside ``dispatch_next_operation``), every projection
+    row for ``carrier_visit_ids`` is locked in ``source_visit_id`` order before
+    checking ``CLOSED_STATUSES`` in Python. Filtering by closed status in SQL
+    would let PostgreSQL READ COMMITTED skip a row still committed as
+    ``InOperation`` while a concurrent ``ingest_visit_status_changed`` is
+    committing ``Complete`` or ``Departed`` (QA #161 m-1).
+    """
+    visit_ids = (order.source_payload or {}).get("carrier_visit_ids") or []
+    try:
+        visit_ids = [int(visit_id) for visit_id in visit_ids]
+    except (TypeError, ValueError):
+        return []
+    if not visit_ids:
+        return []
+    queryset = CarrierVisitProjection.objects.filter(
+        site_id=order.site_id, source_visit_id__in=visit_ids,
+    ).order_by("source_visit_id")
+    if lock:
+        queryset = queryset.select_for_update()
+    return [
+        projection
+        for projection in queryset
+        if projection.status in CarrierVisitProjection.CLOSED_STATUSES
+    ]
+
+
+def _refuse_closed_visit(order):
+    """D-127: refuse a released order (nothing dispatched yet) of a closed visit.
+
+    An order already in progress keeps going, so a box that is already lifted
+    is never stranded (conservative; open question for Yael).
+
+    Lock order: SimulationSession -> ExecutionOrder -> CarrierVisitProjection
+    (by source_visit_id). ``ingest_visit_status_changed`` locks only
+    CarrierVisitProjection, so this serializes without ABBA deadlock.
+    """
+    if order.status != ExecutionOrder.RELEASED:
+        return
+    closed = closed_visits_of(order, lock=True)
+    if not closed:
+        return
+    visits = ", ".join(f"{visit.source_visit_id} is {visit.status}" for visit in closed)
+    raise ValidationError(
+        f"TOS order {order.tos_order_id} is not dispatched: vessel visit {visits}. Work "
+        "instructions are only dispatched while the visit is In Operation.",
+        code=DISPATCH_VISIT_NOT_IN_OPERATION,
+    )
+
+
 @transaction.atomic
 def dispatch_next_operation(order_id, *, equipment_id=None):
     """Dispatch the next step of an order and return the first new assignment.
@@ -786,6 +844,7 @@ def dispatch_next_operation(order_id, *, equipment_id=None):
         raise ValidationError(
             "Only released or active orders can be dispatched.", code=DISPATCH_ORDER_NOT_RELEASED,
         )
+    _refuse_closed_visit(order)
     first, receiver_operation, chained = _plan_dispatch(order)
     if session is None:
         raise ValidationError(

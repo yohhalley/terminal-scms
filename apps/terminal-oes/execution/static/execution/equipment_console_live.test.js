@@ -885,10 +885,18 @@ test("init wires the poll, the map event, the stamp and the visibility handler",
 
     // a 304 leaves the DOM and the map alone
     const before = p.tbody.children.map((row) => row.textContent);
+    const heartbeats = [];
+    p.doc.addEventListener("oes:equipment-live-unchanged", () => heartbeats.push(1));
     await poller.poll();
     assert.equal(requests[1][1].headers["If-None-Match"], '"e1"');
     assert.equal(mapEvents.length, 1);
+    assert.equal(heartbeats.length, 1, "D-124: a 304 is reported to the map as a heartbeat");
     assert.deepEqual(p.tbody.children.map((row) => row.textContent), before);
+
+    // a failed poll is not a heartbeat
+    replies.push(response(500, null));
+    await poller.poll();
+    assert.equal(heartbeats.length, 1, "a failed poll sends no heartbeat");
 
     // hidden tab: pause
     p.doc.hidden = true;

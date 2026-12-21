@@ -53,6 +53,8 @@ VOLATILE_FIELDS = {
     "outboxevent": {"created_at"},
     "commandresultreceipt": {"received_at"},
     "handoff": {"created_at", "updated_at"},
+    # D-127: when the consumer applied the visit status event.
+    "carriervisitprojection": {"updated_at"},
     # QA M2: one fresh run marker per reset (only its presence is compared).
     "scenarioresetepoch": {"epoch", "created_at"},
 }

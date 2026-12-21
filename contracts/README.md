@@ -36,6 +36,13 @@ MiniTOS <-> OES envelope that reaches the other service's consumer must be
 stamped (`services.reset_epoch.stamp()`), or it is dropped after every fenced
 `make scenario-reset` (BE review N-4/N-6 on #28).
 
+D-127 (additive, still v1): `scms.order.released.v1` `data.order` carries
+`carrier_visit_ids`, the MiniTOS vessel visits the order is tied to, so OES can
+stop dispatching it once one of them is no longer In Operation (see
+`apps/terminal-oes/docs/UNS_CONTRACT.md`). Producer check:
+`minitos_core/test_d127_closed_visit_release.py`; consumer check:
+`execution/test_d127_closed_visit_dispatch.py`.
+
 ## `schemas/scms.visit.status_changed.v1.schema.json`
 TCL-003b (S2 slice of D-026, timestamps per D-024): the MiniTOS -> UNS visit
 milestone event. One event per saved status change of a carrier visit (vessel,
@@ -81,6 +88,10 @@ Producer `minitos_core/services/status_events.py`; contract test
 and topic and the per-aggregate revisions (skips without this folder, fails
 under `SCMS_CONTRACT_STRICT=1`) and checks the status/source enums against the
 models.
+Consumer (D-127): OES `execution/services/ingestion.py`
+`ingest_visit_status_changed` keeps carrier-visit statuses only (container-visit
+events are ignored); `execution/test_d127_closed_visit_dispatch.py` validates
+its test payload against this schema.
 
 D-056 CT-1 / BL-37b (still v1): optional `data.milestone`, `data.synthetic`,
 `data.skip_id` and `data.discharged_at_ms` carry the Discharged milestone at a

@@ -16,6 +16,7 @@ but OES consumes only v2.
 | OES | `.../oes/orders/{order_id}/execution` | `scms.execution.event.v1` |
 | MiniTOS | `scms/v2/.../tos/site/created` | `scms.site.created.v1` |
 | MiniTOS | `scms/v2/.../tos/configuration/published` | `scms.site.configuration.published.v1` |
+| MiniTOS | `.../tos/carrier-visits/{visit_id}/status-changed` | `scms.visit.status_changed.v1` (OES consumes carrier visits only, D-127) |
 
 Messages use QoS 1 and an `event_id` UUID. Consumers must be idempotent because
 QoS 1 permits duplicate delivery. Business events are not retained.
@@ -43,7 +44,8 @@ its identity and checksum, and only then sets the projection to `ready`.
       "container_number": 101,
       "from_position": 11,
       "to_position": 12,
-      "released_at": "2026-10-12T10:00:00Z"
+      "released_at": "2026-10-12T10:00:00Z",
+      "carrier_visit_ids": [7]
     },
     "legs": [{
       "id": 4101,
@@ -64,6 +66,24 @@ its identity and checksum, and only then sets the projection to `ready`.
   }
 }
 ```
+
+`data.order.carrier_visit_ids` (D-127, additive, still v1) lists the MiniTOS
+vessel visits the order is tied to (the D-113 rules: discharge, load, the
+visit's work queues, its vessel slots); it is `[]` for a yard-only move and
+absent from orders released before D-127.
+
+## Carrier visit status (D-127)
+
+OES subscribes to `scms/v2/+/+/tos/carrier-visits/+/status-changed`
+(`scms.visit.status_changed.v1`, schema in `contracts/schemas/`) and keeps the
+latest status per visit in `CarrierVisitProjection` (highest
+`aggregate.revision` wins; idempotent on `event_id`; container-visit events
+are ignored). `dispatch_next_operation` refuses a **released** order (nothing
+dispatched yet) when one of its `carrier_visit_ids` is `Complete` or
+`Departed`: code `visit_not_in_operation`, HTTP 409 on the dispatch APIs, and
+the auto-dispatch sweep skips the order. An order already in progress keeps
+going. An order without `carrier_visit_ids`, or a visit OES has no status
+for, dispatches as before. MiniTOS refuses the release itself (same code).
 
 ## Sparkplug runtime boundary
 

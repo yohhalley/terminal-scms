@@ -120,7 +120,12 @@ class ModelSaveTests(TestCase):
         self.assertEqual(error.message_dict["status"], [error.transition_message])
         self.assertIn(old, error.transition_message)
         self.assertIn(new, error.transition_message)
-        self.assertIn("D-025", error.transition_message)
+        if code == CarrierVisit.STATUS_BACKWARD:
+            # D-126: the backward refusal no longer cites "(D-025)".
+            self.assertIn("vessel visit status only moves forward.", error.transition_message)
+            self.assertNotIn("D-025", error.transition_message)
+        else:
+            self.assertIn("D-025", error.transition_message)
         self.assertEqual(CarrierVisit.objects.get(pk=visit.pk).status, old)
         # clean() (used by ModelForm / the admin) refuses the same way.
         with self.assertRaises(ValidationError) as clean_ctx:
@@ -168,8 +173,8 @@ class ModelSaveTests(TestCase):
             visit.save()
         self.assertEqual(
             ctx.exception.transition_message,
-            "Visit V-D025 cannot go back from Departed to Completed: vessel-visit status only "
-            "moves forward (D-025). Departed is the final status.",
+            "Visit V-D025 cannot go back from Departed to Completed: vessel visit status only "
+            "moves forward. Departed is the final status.",
         )
 
     def test_same_status_save_is_allowed(self):
@@ -245,7 +250,12 @@ class TransitionStatusApiTests(APITestCase):
         self.assertEqual(response.data["from_status"], old)
         self.assertEqual(response.data["to_status"], new)
         self.assertEqual(response.data["allowed_next"], CarrierVisit.allowed_next_statuses(old))
-        self.assertIn("D-025", response.data["message"])
+        if code == CarrierVisit.STATUS_BACKWARD:
+            # D-126: the backward refusal no longer cites "(D-025)".
+            self.assertIn("vessel visit status only moves forward.", response.data["message"])
+            self.assertNotIn("D-025", response.data["message"])
+        else:
+            self.assertIn("D-025", response.data["message"])
         self.assertEqual(CarrierVisit.objects.get(pk=visit.pk).status, old)
 
     def test_backward_is_409_visit_status_backward(self):
@@ -319,7 +329,12 @@ class CarrierVisitRestApiTests(APITestCase):
     def assert_patch_400(self, new, code):
         response = self.client.patch(self.url(), {"status": new}, format="json")
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
-        self.assertIn("D-025", str(response.data["status"][0]))
+        if code == "visit_status_backward":
+            # D-126: the backward refusal no longer cites "(D-025)".
+            self.assertIn("vessel visit status only moves forward.", str(response.data["status"][0]))
+            self.assertNotIn("D-025", str(response.data["status"][0]))
+        else:
+            self.assertIn("D-025", str(response.data["status"][0]))
         self.assertEqual(response.data["status"][0].code, code)
         self.visit.refresh_from_db()
         self.assertEqual(self.visit.status, CarrierVisit.ARRIVED)
@@ -462,8 +477,12 @@ class AdminPanelTests(TestCase):
     def test_admin_change_page_refuses_backward_with_the_message(self):
         response = self.client.post(self.change_url(), self.form_data(status="Created"))
         self.assertEqual(response.status_code, 200)  # form re-rendered with errors
-        self.assertContains(response, "cannot go back from Arrived to Created")
-        self.assertContains(response, "D-025")
+        self.assertContains(
+            response,
+            "cannot go back from Arrived to Created: vessel visit status only "
+            "moves forward.",
+        )
+        self.assertNotContains(response, "vessel-visit status only moves forward")
         self.assertEqual(CarrierVisit.objects.get(pk=self.visit.pk).status, CarrierVisit.ARRIVED)
 
     def test_admin_change_page_skip_follows_the_switch(self):
@@ -601,7 +620,9 @@ class SeededVisitDemoTests(APITestCase):
 class RefusalCompletedWordingTests(TestCase):
     """D-117 addendum (Yael, 13 Dec 2026): the out-of-order refusal messages
     name the status 'Complete' as "Completed". Only the message wording
-    changes; the hyphen in "vessel-visit" and "(D-025)" stay."""
+    changes; the hyphen in "vessel-visit" and "(D-025)" stay.
+    D-126 (Yael, 14 Dec 2026): the backward refusal now says "vessel visit"
+    (no hyphen) and drops "(D-025)"; see D126WordingTests."""
 
     def message(self, from_status, to_status):
         return CarrierVisit.status_transition_error("V001", from_status, to_status)
@@ -610,8 +631,8 @@ class RefusalCompletedWordingTests(TestCase):
         error = self.message(CarrierVisit.COMPLETE, CarrierVisit.IN_OPERATION)
         self.assertEqual(
             error.transition_message,
-            "Visit V001 cannot go back from Completed to InOperation: vessel-visit status only "
-            "moves forward (D-025). The only allowed next status is Departed.",
+            "Visit V001 cannot go back from Completed to InOperation: vessel visit status only "
+            "moves forward. The only allowed next status is Departed.",
         )
         self.assertEqual(error.from_status, "Complete")
         self.assertEqual(error.to_status, "InOperation")
@@ -640,8 +661,8 @@ class RefusalCompletedWordingTests(TestCase):
         error = self.message(CarrierVisit.ARRIVED, CarrierVisit.PLANNED)
         self.assertEqual(
             error.transition_message,
-            "Visit V001 cannot go back from Arrived to Created: vessel-visit status only "
-            "moves forward (D-025). "
+            "Visit V001 cannot go back from Arrived to Created: vessel visit status only "
+            "moves forward. "
             + ("The only allowed next status is InOperation." if skips_refused()
                else "Allowed next statuses: InOperation, Completed, Departed."),
         )
@@ -650,3 +671,144 @@ class RefusalCompletedWordingTests(TestCase):
         self.assertEqual(CarrierVisit.COMPLETE, "Complete")
         self.assertEqual(dict(CarrierVisit.STATUS_CHOICES)["Complete"], "Complete")
         self.assertEqual(CarrierVisit.status_label("Complete"), "Work complete")
+
+
+class D126WordingTests(TestCase):
+    """D-126 (Yael, 14 Dec 2026, 22:30 Madrid; 1 A, 2 A, 3 A):
+    1. the backward refusal says "vessel visit" (no hyphen), without "(D-025)";
+    2. the Django admin vessel-visit list shows "Completed"; the API `status`
+       value stays 'Complete';
+    3. the Record work complete tooltip and the open-work refusal say
+       "N work instructions are not Done"."""
+
+    def setUp(self):
+        self.admin_user = User.objects.create_superuser(
+            username="d126-admin", email="admin@terminal-scms.invalid", password="test-password",
+        )
+        self.location = make_location("D-126 Terminal")
+
+    def make_visit(self, name, status):
+        return CarrierVisit.objects.create(name=name, location=self.location, status=status)
+
+    # 1. Backward refusal
+    def test_backward_refusal_from_complete_matches_yaels_example(self):
+        error = CarrierVisit.status_transition_error("V001", CarrierVisit.COMPLETE, CarrierVisit.IN_OPERATION)
+        self.assertTrue(
+            error.transition_message.startswith(
+                "Visit V001 cannot go back from Completed to InOperation: "
+                "vessel visit status only moves forward."
+            ),
+            error.transition_message,
+        )
+        self.assertNotIn("vessel-visit", error.transition_message)
+        self.assertNotIn("D-025", error.transition_message)
+
+    def test_every_backward_refusal_drops_the_hyphen_and_d025(self):
+        order = CarrierVisit.STATUS_ORDER
+        for i, old in enumerate(order):
+            for new in order[:i]:
+                with self.subTest(step=f"{old}->{new}"):
+                    message = CarrierVisit.status_transition_error("V001", old, new).transition_message
+                    self.assertIn(": vessel visit status only moves forward.", message)
+                    self.assertNotIn("vessel-visit", message)
+                    self.assertNotIn("D-025", message)
+
+    def test_skip_refusal_keeps_its_current_wording(self):
+        if not skips_refused():
+            self.skipTest("REFUSE_SKIPPED_STEPS is off: no skip message")
+        message = CarrierVisit.status_transition_error(
+            "V001", CarrierVisit.ARRIVED, CarrierVisit.COMPLETE,
+        ).transition_message
+        self.assertIn("vessel-visit status moves one step at a time", message)
+        self.assertIn("D-025", message)
+
+    def test_panel_backward_refusal_uses_the_new_sentence(self):
+        visit = self.make_visit("V001", CarrierVisit.COMPLETE)
+        self.client.force_login(self.admin_user)
+        response = self.client.post(
+            reverse("vessel_visit_transition", args=[self.location.pk, visit.pk]),
+            {"status": "InOperation"},
+        )
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertContains(
+            response,
+            "Visit V001 cannot go back from Completed to InOperation: vessel visit status only moves forward.",
+            status_code=409,
+        )
+        self.assertNotContains(response, "(D-025)", status_code=409)
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, "Complete")
+
+    # 2. Admin list label
+    def changelist_html(self):
+        self.client.force_login(self.admin_user)
+        response = self.client.get(reverse("admin:minitos_core_carriervisit_changelist"))
+        self.assertEqual(response.status_code, 200)
+        return response.content.decode()
+
+    def test_admin_vessel_visit_list_shows_completed(self):
+        self.make_visit("V001", CarrierVisit.COMPLETE)
+        html = self.changelist_html()
+        self.assertIn('<td class="field-status_display">Completed</td>', html)
+        self.assertNotIn('<td class="field-status_display">Complete</td>', html)
+        self.assertIn("Status", html)
+
+    def test_admin_vessel_visit_list_keeps_the_other_status_labels(self):
+        for value, label in CarrierVisit.STATUS_CHOICES:
+            if value != CarrierVisit.COMPLETE:
+                self.make_visit(f"V-{value}", value)
+        html = self.changelist_html()
+        for value, label in CarrierVisit.STATUS_CHOICES:
+            if value != CarrierVisit.COMPLETE:
+                self.assertIn(f'<td class="field-status_display">{label}</td>', html)
+
+    def test_admin_change_form_status_choices_are_unchanged(self):
+        visit = self.make_visit("V001", CarrierVisit.COMPLETE)
+        self.client.force_login(self.admin_user)
+        html = self.client.get(
+            reverse("admin:minitos_core_carriervisit_change", args=[visit.pk])
+        ).content.decode()
+        self.assertIn('<option value="Complete" selected>Complete</option>', html)
+
+    def test_api_status_stays_complete(self):
+        visit = self.make_visit("V001", CarrierVisit.COMPLETE)
+        client = APIClient()
+        client.force_authenticate(user=self.admin_user)
+        detail = reverse(
+            "minitos_core:carrier-visit-detail",
+            kwargs={"location_pk": self.location.pk, "pk": visit.pk},
+        )
+        response = client.get(detail)
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        self.assertEqual(response.data["status"], "Complete")
+        listing = client.get(
+            reverse("minitos_core:carrier-visit-list", kwargs={"location_pk": self.location.pk})
+        )
+        self.assertEqual(listing.status_code, status.HTTP_200_OK, listing.content)
+        rows = listing.data["results"] if isinstance(listing.data, dict) else listing.data
+        self.assertEqual([row["status"] for row in rows if row["name"] == "V001"], ["Complete"])
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, "Complete")
+        self.assertEqual(CarrierVisit.COMPLETE, "Complete")
+        self.assertEqual(dict(CarrierVisit.STATUS_CHOICES)["Complete"], "Complete")
+
+    # 3. Tooltip and open-work refusal
+    def test_tooltip_and_refusal_say_work_instructions_not_done(self):
+        from minitos_core.services.visit_completion import OpenWork, blocked_reason, refusal_message
+
+        self.assertEqual(
+            blocked_reason(OpenWork(open=2)),
+            "Cannot record work complete while 2 work instructions are not Done (2 open).",
+        )
+        self.assertEqual(
+            blocked_reason(OpenWork(failed=1)),
+            "Cannot record work complete while 1 work instruction is not Done (1 failed).",
+        )
+        self.assertEqual(
+            refusal_message("V001", OpenWork(open=3)),
+            "Visit V001 cannot move to Work complete while 3 work instructions are not Done (3 open).",
+        )
+        self.assertEqual(
+            refusal_message("V001", OpenWork(open=1), to_label="Departed"),
+            "Visit V001 cannot move to Departed while 1 work instruction is not Done (1 open).",
+        )

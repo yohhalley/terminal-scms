@@ -8,7 +8,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from execution.models import (
-    ExecutionOperation, ExecutionOrder, InboxEvent, SiteProjection,
+    CarrierVisitProjection, ExecutionOperation, ExecutionOrder, InboxEvent, SiteProjection,
 )
 
 
@@ -182,3 +182,61 @@ def ingest_released_order(topic, payload):
     except Exception as exc:
         _record_failure(event_id, topic, payload, exc)
         raise
+
+
+VISIT_STATUS_SCHEMA = "scms.visit.status_changed.v1"
+CARRIER_VISIT = "carrier_visit"
+
+
+def ingest_visit_status_changed(topic, payload):
+    """D-127: keep the latest status of a MiniTOS carrier visit.
+
+    Container-visit events (same schema) are ignored and return None. Idempotent
+    on ``event_id``; an event with an older ``aggregate.revision`` than the stored
+    one (a late or replayed event) does not move the status back.
+    """
+    data = payload.get("data") or {}
+    if data.get("entity_type") != CARRIER_VISIT:
+        return None
+    event_id = _event_id(payload)
+    if InboxEvent.objects.filter(event_id=event_id, status=InboxEvent.PROCESSED).exists():
+        return CarrierVisitProjection.objects.filter(
+            site=_site(payload), source_visit_id=int(data["entity_id"]),
+        ).first()
+    try:
+        with transaction.atomic():
+            if payload.get("schema") != VISIT_STATUS_SCHEMA:
+                raise ValidationError("Unsupported visit status schema.")
+            site = _site(payload)
+            try:
+                visit_id = int(data["entity_id"])
+                status = str(data["to_status"])
+                revision = int((payload.get("aggregate") or {}).get("revision") or 0)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValidationError(
+                    "A carrier visit status event requires data.entity_id and data.to_status."
+                ) from exc
+            projection, created = CarrierVisitProjection.objects.select_for_update().get_or_create(
+                site=site, source_visit_id=visit_id,
+                defaults={"status": status, "revision": revision},
+            )
+            if not created and revision >= projection.revision:
+                projection.status = status
+                projection.revision = revision
+                projection.save(update_fields=["status", "revision", "updated_at"])
+            InboxEvent.objects.update_or_create(
+                event_id=event_id,
+                defaults={
+                    "topic": topic,
+                    "schema": payload["schema"],
+                    "payload": payload,
+                    "status": InboxEvent.PROCESSED,
+                    "error": "",
+                    "processed_at": timezone.now(),
+                },
+            )
+            return projection
+    except Exception as exc:
+        _record_failure(event_id, topic, payload, exc)
+        raise
+

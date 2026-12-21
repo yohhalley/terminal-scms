@@ -102,6 +102,8 @@ def check_schema(instance, schema, path="$"):
         errors.append(f"{path}: expected const {schema['const']!r}, got {instance!r}")
     if "enum" in schema and instance not in schema["enum"]:
         errors.append(f"{path}: {instance!r} not in enum")
+    if "minLength" in schema and isinstance(instance, str) and len(instance) < schema["minLength"]:
+        errors.append(f"{path}: shorter than minLength {schema['minLength']}")
     if schema.get("format") == "uuid" and isinstance(instance, str):
         try:
             uuid.UUID(instance)

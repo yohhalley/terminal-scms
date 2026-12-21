@@ -17,7 +17,7 @@ from minitos_core.models import (
     OrderRoutePlan,
     Position,
 )
-from minitos_core.services import skip_events
+from minitos_core.services import skip_events, visit_completion
 from minitos_core.services.status_events import current_context, queue_discharged_milestone
 from minitos_core.services.layout import resolved_interface_point
 from minitos_core.services.reset_epoch import stamp as stamp_reset_epoch
@@ -254,6 +254,9 @@ def _queue_released_order(order):
                 'from_position': order.from_position_id,
                 'to_position': order.to_position_id,
                 'released_at': order.released_at.isoformat(),
+                # D-127 (additive, still v1): the vessel visits the order is tied
+                # to, so OES can stop dispatching it once one leaves In Operation.
+                'carrier_visit_ids': visit_completion.vessel_visit_ids_for_order(order),
             },
             'legs': legs,
         },
@@ -291,6 +294,14 @@ def release_order(order_id, released_at=None):
         raise ValidationError('The order requires an active route plan before release.')
     if not _active_legs(order).exists():
         raise ValidationError('The active route plan contains no executable legs.')
+    # D-127: no release for a vessel visit that is no longer In Operation.
+    # Lock order: Order (above, and in discharge_release / discharge_release_all)
+    # -> CarrierVisit (by pk, via tied_vessel_visits). Visit status transitions in
+    # views.py and admin.py lock only CarrierVisit (never Order), so this
+    # serializes release against an uncommitted override/departure without ABBA.
+    refusal = visit_completion.release_refusal(order, lock=True)
+    if refusal is not None:
+        raise refusal
     order.status = Order.RELEASED
     order.released_at = _event_time(released_at)
     order.save(update_fields=['status', 'released_at'])

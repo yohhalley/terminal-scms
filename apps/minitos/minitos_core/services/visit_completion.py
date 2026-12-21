@@ -37,6 +37,7 @@ operator sees.
 """
 
 import contextvars
+import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -82,14 +83,16 @@ class OpenWork:
         return ', '.join(parts)
 
 
-def _orders_text(count):
-    return f'{count} order{"" if count == 1 else "s"}'
+def _work_instructions_text(count):
+    # D-126 (Yael, 14 Dec 2026): "N work instructions are not Done" instead of
+    # "N orders are not Done"; singular "1 work instruction is not Done".
+    return f'{count} work instruction{"" if count == 1 else "s"}'
 
 
 def blocked_reason(work):
     """The tooltip text of a disabled Record work complete button."""
     return (
-        f'Cannot record work complete while {_orders_text(work.total)} '
+        f'Cannot record work complete while {_work_instructions_text(work.total)} '
         f'{"is" if work.total == 1 else "are"} not Done ({work.reasons_text()}).'
     )
 
@@ -97,7 +100,7 @@ def blocked_reason(work):
 def refusal_message(visit_name, work, to_label='Work complete'):
     """The message of the 409 (panel notice and API JSON)."""
     return (
-        f'Visit {visit_name} cannot move to {to_label} while {_orders_text(work.total)} '
+        f'Visit {visit_name} cannot move to {to_label} while {_work_instructions_text(work.total)} '
         f'{"is" if work.total == 1 else "are"} not Done ({work.reasons_text()}).'
     )
 
@@ -207,14 +210,40 @@ class OpenWorkInstructionsError(ValidationError):
         super().__init__({'status': ValidationError(message, code=OPEN_WORK_INSTRUCTIONS)})
 
 
+# D-127 (n-1): characters that show nothing. Every Unicode format character
+# (category Cf: zero-width space/joiners, word joiner, BOM, soft hyphen, the
+# bidi marks...) plus the other default-ignorable or blank-looking code points
+# that are not Cf: combining grapheme joiner, Hangul fillers, Khmer inherent
+# vowels, variation selectors and the blank Braille pattern.
+INVISIBLE_CHARACTERS = frozenset(
+    [chr(0x034F), chr(0x115F), chr(0x1160), chr(0x17B4), chr(0x17B5), chr(0x2800),
+     chr(0x3164), chr(0xFFA0)]
+    + [chr(code) for code in range(0xFE00, 0xFE10)]
+)
+
+
+def visible_text(text):
+    """``text`` without whitespace and invisible/format characters (n-1)."""
+    return ''.join(
+        ch for ch in (text or '')
+        if not ch.isspace()
+        and ch not in INVISIBLE_CHARACTERS
+        and unicodedata.category(ch) != 'Cf'
+        and not 0xE0100 <= ord(ch) <= 0xE01EF  # variation selectors supplement
+    )
+
+
 def override_reason_error(reason):
     """The error message for an override reason, or None if it is acceptable.
 
     The reason is trimmed first; it must be non-blank and at least
-    ``WORK_COMPLETE_OVERRIDE_REASON_MIN_LENGTH`` characters long.
+    ``WORK_COMPLETE_OVERRIDE_REASON_MIN_LENGTH`` characters long. D-127 (n-1):
+    a reason made only of whitespace and invisible or format characters
+    (``visible_text`` is empty) counts as blank. There is no maximum length
+    (Yael, D-127 3 A); the audit column is a ``TextField``.
     """
     reason = (reason or '').strip()
-    if not reason:
+    if not visible_text(reason):
         return 'Give a reason to override the open-work guard.'
     if len(reason) < WORK_COMPLETE_OVERRIDE_REASON_MIN_LENGTH:
         return (
@@ -337,3 +366,84 @@ def record_work_complete_override(visit, stored_status, work):
     )
     scope.recorded = True
     return record
+
+
+# D-127 (Yael, 4 A): the open work instructions of a visit that left In
+# Operation (forced to Work complete by the override, or Departed) stay open
+# and untouched, but they can no longer be released (MiniTOS) or dispatched
+# (OES). The tie rules are the ones above (open_work_for_visits): discharge,
+# load, the visit's work queues and its vessel slots. Visits before In
+# Operation are not covered by this rule.
+VISIT_NOT_IN_OPERATION = 'visit_not_in_operation'
+CLOSED_VISIT_STATUSES = (CarrierVisit.COMPLETE, CarrierVisit.DEPARTED)
+TIED_VISIT_TYPES = (CarrierVisit.VESSEL,)
+
+
+def _tied_visits_query(order):
+    """The ``Q`` over CarrierVisit for the vessel visits ``order`` is tied to, or None."""
+    ids = set()
+    container = order.container_number if order.container_number_id else None
+    if container is not None:
+        if order.order_type == Order.MOVE_IN and container.ib_carrier_id:
+            ids.add(container.ib_carrier_id)
+        if order.order_type == Order.MOVE_OUT and container.ob_carrier_id:
+            ids.add(container.ob_carrier_id)
+    if order.work_queue_id and order.work_queue.carrier_visit_id:
+        ids.add(order.work_queue.carrier_visit_id)
+    query = models.Q(pk__in=ids) if ids else None
+    for position in (order.from_position, order.to_position):
+        if position is None or position.position_kind != OperationalPosition.VESSEL_SLOT:
+            continue
+        address = position.logical_address if isinstance(position.logical_address, dict) else {}
+        name = address.get('carrier_visit')
+        if not name:
+            continue
+        slot = models.Q(name=name)  # CarrierVisit.name is unique
+        query = slot if query is None else query | slot
+    return query
+
+
+def tied_vessel_visits(order):
+    """The vessel visits ``order`` is tied to (a queryset, by pk)."""
+    query = _tied_visits_query(order)
+    if query is None:
+        return CarrierVisit.objects.none()
+    return CarrierVisit.objects.filter(query, visit_type__in=TIED_VISIT_TYPES).order_by('pk')
+
+
+def vessel_visit_ids_for_order(order):
+    """Sorted pks of the vessel visits ``order`` is tied to (the released event's
+    ``data.order.carrier_visit_ids``)."""
+    return list(tied_vessel_visits(order).values_list('pk', flat=True))
+
+
+def closed_visits_for_order(order, *, lock=False):
+    """The tied vessel visits that are no longer In Operation (Work complete or Departed).
+
+    When ``lock=True`` (inside ``release_order``), every tied vessel visit row
+    is locked in ``pk`` order before checking ``CLOSED_VISIT_STATUSES`` in
+    Python. Filtering by closed status in SQL would let PostgreSQL READ
+    COMMITTED skip a row still committed as ``InOperation`` while a concurrent
+    status change or D-113 override is committing ``Complete`` or ``Departed``
+    (QA #161 n-1).
+    """
+    queryset = tied_vessel_visits(order)
+    if lock:
+        queryset = queryset.select_for_update()
+    return [visit for visit in queryset if visit.status in CLOSED_VISIT_STATUSES]
+
+
+def release_refusal(order, *, lock=False):
+    """A ``ValidationError`` (code ``visit_not_in_operation``) if ``order`` is
+    tied to a vessel visit that is no longer In Operation, else None."""
+    closed = closed_visits_for_order(order, lock=lock)
+    if not closed:
+        return None
+    visits = ', '.join(
+        f'{visit.name} is {CarrierVisit.status_label(visit.status)}' for visit in closed
+    )
+    return ValidationError(
+        f'Order {order.pk} cannot be released: vessel visit {visits}. Work instructions '
+        'can only be released while the visit is In Operation.',
+        code=VISIT_NOT_IN_OPERATION,
+    )

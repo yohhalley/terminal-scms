@@ -6,7 +6,7 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import connection, models
-from django.http import HttpResponseNotModified, JsonResponse
+from django.http import Http404, HttpResponseNotModified, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST, require_safe
@@ -51,9 +51,11 @@ from .services.dispatch import (
 from .services.live_equipment import (
     action_details_for,
     action_summary_for,
+    build_equipment_live_detail_payload,
     build_live_equipment_payload,
     current_action_for,
     if_none_match,
+    MalformedPositionCodeError,
     no_result_view_for,
     prefetched_equipment_queryset,
 )
@@ -173,7 +175,17 @@ def equipment_console(request):
         "selected_action_summary": selected_action_summary,
         "selected_no_result": selected_no_result,
         "selected_action_details": selected_action_details,
+        # D-119 spike: the template reads this to show the React islands.
+        "oes_react_console_spike_enabled": settings.OES_REACT_CONSOLE_SPIKE_ENABLED,
     })
+
+
+def _malformed_position_code_response(exc):
+    """Explicit refusal of a stored payload with the wrong JSON type (422)."""
+    return JsonResponse(
+        {"error": "; ".join(exc.messages), "code": exc.code},
+        status=422,
+    )
 
 
 @login_required
@@ -189,7 +201,40 @@ def equipment_live(request):
                 {"error": "site_id must be a number."},
                 status=400,
             )
-    payload, etag = build_live_equipment_payload(site_id=site_id or None)
+    try:
+        payload, etag = build_live_equipment_payload(site_id=site_id or None)
+    except MalformedPositionCodeError as exc:
+        return _malformed_position_code_response(exc)
+    if if_none_match(request, etag):
+        response = HttpResponseNotModified()
+    else:
+        response = JsonResponse(payload)
+    response["ETag"] = etag
+    response["Cache-Control"] = "private, no-cache"
+    return response
+
+
+def equipment_live_detail(request, equipment_id):
+    """D-119 spike: ``GET /equipment/<id>/live.json``, one CHE for the React detail panel.
+
+    404 unless ``OES_REACT_CONSOLE_SPIKE_ENABLED`` is on (checked before the
+    login, so a flag-off server answers like a route that does not exist).
+    """
+    if not settings.OES_REACT_CONSOLE_SPIKE_ENABLED:
+        raise Http404("Not found.")
+    return _equipment_live_detail(request, equipment_id)
+
+
+@login_required
+@require_safe
+def _equipment_live_detail(request, equipment_id):
+    try:
+        result = build_equipment_live_detail_payload(equipment_id)
+    except MalformedPositionCodeError as exc:
+        return _malformed_position_code_response(exc)
+    if result is None:
+        raise Http404("Not found.")
+    payload, etag = result
     if if_none_match(request, etag):
         response = HttpResponseNotModified()
     else:

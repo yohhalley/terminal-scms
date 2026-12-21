@@ -131,7 +131,12 @@
   .action-details dt { color: var(--muted); font-size: 11px; text-transform: uppercase; }
   .action-details dd { margin: 1px 0 0; font-variant-numeric: tabular-nums; }
   .connection-lost[hidden], .action-tag[hidden], .equipment-table .action-tag[hidden], .stale-flag[hidden], .action-details[hidden], .empty-state[hidden] { display: none; }
-</style>
+</style>{% if oes_react_console_spike_enabled %}
+<style>
+  /* D-119 React console (flag on only). D-125: React is the default, so the old list and inspector are hidden. */
+  .legacy-console-hidden { display: none; }
+  .react-spike-island .equipment-table tr { cursor: pointer; }
+</style>{% endif %}
 {% endblock %}
 {% block content %}
 <section class="console-toolbar">
@@ -152,8 +157,9 @@
 {% include "execution/_demo_controls.html" %}
 
 <div class="console-grid">
-  <aside class="equipment-list">
-    <div class="section-heading"><h2>CHE fleet</h2><span class="count" data-role="equipment-count">{{ equipment|length }}</span></div>
+  <aside class="equipment-list">{% if oes_react_console_spike_enabled %}<div id="oes-react-fleet" class="react-spike-island" data-site-id="{{ site_id }}"></div>{% endif %}
+{% if oes_react_console_spike_enabled %}    <div class="legacy-console-hidden" data-role="legacy-fleet" hidden>
+{% endif %}    <div class="section-heading"><h2>CHE fleet</h2><span class="count" data-role="equipment-count">{{ equipment|length }}</span></div>
     <table class="equipment-table">
       <tbody data-role="equipment-rows">
       {% for item in equipment %}
@@ -172,7 +178,8 @@
       </tbody>
     </table>
     <div class="empty-state" data-role="equipment-empty"{% if equipment %} hidden{% endif %}>No equipment state received.</div>
-  </aside>
+{% if oes_react_console_spike_enabled %}    </div>
+{% endif %}  </aside>
 
   <section class="map-pane">
     <div class="map-frame">
@@ -192,8 +199,9 @@
     </div>
   </section>
 
-  <aside class="inspector">
-    <div class="section-heading"><h2>Equipment state</h2>{% if selected %}<span class="count">#{{ selected.tos_che_id }}</span>{% endif %}</div>
+  <aside class="inspector">{% if oes_react_console_spike_enabled %}<div id="oes-react-detail" class="react-spike-island" data-detail-url="{% url 'equipment-live-detail' 0 %}" data-selected-id="{{ selected.pk|default_if_none:'' }}"></div>{% endif %}
+{% if oes_react_console_spike_enabled %}    <div class="legacy-console-hidden" data-role="legacy-inspector" hidden>
+{% endif %}    <div class="section-heading"><h2>Equipment state</h2>{% if selected %}<span class="count">#{{ selected.tos_che_id }}</span>{% endif %}</div>
     {% if selected %}
     <div class="inspector-body" data-role="inspector-live" data-equipment-id="{{ selected.pk }}">
       <div>
@@ -258,7 +266,8 @@
       </form>
     </div>
     {% else %}<div class="empty-state">No equipment selected.</div>{% endif %}
-  </aside>
+{% if oes_react_console_spike_enabled %}    </div>
+{% endif %}  </aside>
 </div>
 {{ map_data|json_script:"equipment-map-data" }}
 {% load equipment_live_tags %}
@@ -272,7 +281,21 @@
 {% block scripts %}
 {% equipment_console_basemap_script %}
 {% equipment_console_layout_script %}
-<script>EquipmentConsoleLayout.createMap(window, document);</script>
+<script>EquipmentConsoleLayout.createMap(window, document{% if oes_react_console_spike_enabled %}, {
+  // D-119: a click on a CHE selects it in the React islands instead of reloading the page.
+  navigate: function (url) { if (window.OesReactConsoleSpike) { window.OesReactConsoleSpike.navigate(url); } else { window.location.href = url; } },
+}{% endif %});</script>
 {% equipment_console_live_script %}
-<script>EquipmentConsoleLive.init(window, document);</script>
+<script>{% if oes_react_console_spike_enabled %}window.OesLegacyLivePoller = {% endif %}EquipmentConsoleLive.init(window, document);</script>{% if oes_react_console_spike_enabled %}
+{% equipment_console_react_spike_script %}
+<script>
+  // D-125: React took over the fleet list and the detail panel, so stop the old
+  // fleet poll (the React fleet poll feeds the map). If the bundle did not run,
+  // show the old list and inspector again; the old poll keeps them and the map live.
+  if (window.OesReactConsoleSpike) {
+    if (window.OesLegacyLivePoller) { window.OesLegacyLivePoller.stop(); }
+  } else {
+    document.querySelectorAll(".legacy-console-hidden").forEach(function (node) { node.hidden = false; node.classList.remove("legacy-console-hidden"); });
+  }
+</script>{% endif %}
 {% endblock %}
