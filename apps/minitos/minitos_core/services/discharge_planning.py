@@ -509,6 +509,47 @@ def _recompute_live_priorities(visit):
             order.save(update_fields=['priority'])
 
 
+def _lock_orders_then_visit(visit):
+    """Lock the visit's existing discharge orders (by pk), then the visit row.
+
+    #168 m-1: release_order locks Order before CarrierVisit (D-127, #168), so
+    planning takes the same order: Order (by pk) -> CarrierVisit. Locking the
+    visit first and only later updating existing PLANNED orders in
+    _recompute_live_priorities inverted that order and could deadlock (ABBA)
+    with a concurrent release on PostgreSQL.
+
+    Orders committed by a concurrent planner while this one waits are not in
+    the first snapshot. If, once the visit is locked, an order of the visit
+    exists that was not locked, the locks taken here are released (savepoint
+    rollback) and the snapshot is retried, so no Order row is ever locked
+    after the CarrierVisit row. Rows this transaction itself inserted are not
+    visible to others, and rows a concurrent planner inserted are only
+    visible after it committed and released its locks.
+    """
+    while True:
+        sid = transaction.savepoint()
+        order_ids = set(
+            Order.objects.filter(
+                container_number__ib_carrier_id=visit.pk, order_type=Order.MOVE_IN,
+            ).values_list('pk', flat=True)
+        )
+        # One row at a time in pk order, so the lock order is deterministic.
+        for pk in sorted(order_ids):
+            list(Order.objects.select_for_update().filter(pk=pk).values_list('pk', flat=True))
+        locked_visit = CarrierVisit.objects.select_for_update().get(pk=visit.pk)
+        current_ids = set(
+            Order.objects.filter(
+                container_number__ib_carrier_id=locked_visit.pk, order_type=Order.MOVE_IN,
+            ).values_list('pk', flat=True)
+        )
+        if current_ids <= order_ids:
+            transaction.savepoint_commit(sid)
+            return locked_visit
+        # A concurrent planner committed new orders while we waited. Drop the
+        # locks taken since the savepoint and lock the larger set first.
+        transaction.savepoint_rollback(sid)
+
+
 @transaction.atomic
 def plan_visit_discharge(visit, rng=None):
     """Create (or adopt) the discharge order of every container on ``visit``.
@@ -520,7 +561,7 @@ def plan_visit_discharge(visit, rng=None):
     appended after the boxes under it. Raises DischargePlanningError (nothing is written)
     if any container cannot be planned.
     """
-    visit = CarrierVisit.objects.select_for_update().get(pk=visit.pk)
+    visit = _lock_orders_then_visit(visit)
     containers = list(discharge_container_visits(visit))
     results = []
     pending = []
