@@ -146,6 +146,10 @@ across four pillars:
 
 1. **(a) Cold-subscriber parity** at `post-reset`, `mid-run`, `post-completion`, and `post-re-reset`.
 2. **(b) Stale / ghost retained topic detection** after completion, cancellation, or reset (including tombstone checks).
+   Terminal statuses are per entity type: a CarrierVisit is terminal only at
+   `Departed` (or cancelled); `Complete` ("Work complete") still means the vessel is
+   at berth, so its retained state stays until `Departed` (D-117/D-130). A
+   ContainerVisit is terminal at `Completed` or `Departed` (or cancelled).
 3. **(c) Per-CHE Sparkplug B `DBIRTH`/`DDATA` vs OES `EquipmentState` parity** (zero missing CHEs, zero ghost CHEs, zero metric drift).
 4. **(d) Automated retain-flag policy audit** (runtime traffic + static audit of MiniTOS, OES, and Godot publishers).
 

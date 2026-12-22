@@ -176,7 +176,7 @@ def _build_checkpoint_fixture(checkpoint: str) -> tuple[BrokerSnapshot, DbSnapsh
             session_id=SESSION_1,
             session_active=True,
             carrier_visits={10: {"id": 10, "status": "arrived"}},
-            container_visits={100: {"id": 100, "status": "on_vessel"}},
+            container_visits={100: {"id": 100, "status": "OnVessel"}},
             minitos_orders={},
             oes_orders={},
             equipment=fleet,
@@ -185,7 +185,7 @@ def _build_checkpoint_fixture(checkpoint: str) -> tuple[BrokerSnapshot, DbSnapsh
         retained = [
             _host_online(),
             _json_msg(f"{ROOT}/tos/carrier-visits/10/state", {"status": "arrived", "reset_epoch": epoch}, retain=True),
-            _json_msg(f"{ROOT}/tos/container-visits/100/state", {"status": "on_vessel", "reset_epoch": epoch}, retain=True),
+            _json_msg(f"{ROOT}/tos/container-visits/100/state", {"status": "OnVessel", "reset_epoch": epoch}, retain=True),
             *[
                 _json_msg(f"{ROOT}/oes/equipment/{cid}/state", {"status": "idle", "reset_epoch": epoch}, retain=True)
                 for cid in fleet
@@ -204,8 +204,8 @@ def _build_checkpoint_fixture(checkpoint: str) -> tuple[BrokerSnapshot, DbSnapsh
             reset_epoch=epoch,
             session_id=SESSION_1,
             session_active=True,
-            carrier_visits={10: {"id": 10, "status": "in_operation"}},
-            container_visits={100: {"id": 100, "status": "in_transit"}},
+            carrier_visits={10: {"id": 10, "status": "InOperation"}},
+            container_visits={100: {"id": 100, "status": "OnEquipment"}},
             minitos_orders={501: {"id": 501, "status": "in_progress"}},
             oes_orders={501: {"id": 501, "status": "in_progress"}},
             equipment=fleet,
@@ -213,8 +213,8 @@ def _build_checkpoint_fixture(checkpoint: str) -> tuple[BrokerSnapshot, DbSnapsh
         )
         retained = [
             _host_online(),
-            _json_msg(f"{ROOT}/tos/carrier-visits/10/state", {"status": "in_operation", "reset_epoch": epoch}, retain=True),
-            _json_msg(f"{ROOT}/tos/container-visits/100/state", {"status": "in_transit", "reset_epoch": epoch}, retain=True),
+            _json_msg(f"{ROOT}/tos/carrier-visits/10/state", {"status": "InOperation", "reset_epoch": epoch}, retain=True),
+            _json_msg(f"{ROOT}/tos/container-visits/100/state", {"status": "OnEquipment", "reset_epoch": epoch}, retain=True),
             _json_msg(f"{ROOT}/tos/orders/501/state", {"status": "in_progress", "reset_epoch": epoch}, retain=True),
             _json_msg(f"{ROOT}/oes/orders/501/state", {"status": "in_progress", "reset_epoch": epoch}, retain=True),
             *[
@@ -243,20 +243,22 @@ def _build_checkpoint_fixture(checkpoint: str) -> tuple[BrokerSnapshot, DbSnapsh
             reset_epoch=epoch,
             session_id=SESSION_1,
             session_active=True,
-            carrier_visits={10: {"id": 10, "status": "complete"}},
-            container_visits={100: {"id": 100, "status": "in_yard"}},
-            minitos_orders={501: {"id": 501, "status": "completed"}},
+            carrier_visits={10: {"id": 10, "status": "Complete"}},
+            container_visits={100: {"id": 100, "status": "AtYard"}},
+            minitos_orders={501: {"id": 501, "status": "complete"}},
             oes_orders={501: {"id": 501, "status": "completed"}},
             equipment=fleet,
             minitos_state_loaded=True,
         )
         retained = [
             _host_online(),
-            # Terminal visit & completed orders are tombstoned (empty retained payload)
-            _tombstone(f"{ROOT}/tos/carrier-visits/10/state"),
+            # CarrierVisit 'Complete' (Work complete) is still at berth: stays retained
+            # until 'Departed' (SME post-merge review of PR #177, D-117/D-130).
+            _json_msg(f"{ROOT}/tos/carrier-visits/10/state", {"status": "Complete", "reset_epoch": epoch}, retain=True),
+            # Completed orders are tombstoned (empty retained payload)
             _tombstone(f"{ROOT}/tos/orders/501/state"),
             _tombstone(f"{ROOT}/oes/orders/501/state"),
-            _json_msg(f"{ROOT}/tos/container-visits/100/state", {"status": "in_yard", "reset_epoch": epoch}, retain=True),
+            _json_msg(f"{ROOT}/tos/container-visits/100/state", {"status": "AtYard", "reset_epoch": epoch}, retain=True),
             *[
                 _json_msg(f"{ROOT}/oes/equipment/{cid}/state", {"status": "idle", "reset_epoch": epoch}, retain=True)
                 for cid in fleet
@@ -276,7 +278,7 @@ def _build_checkpoint_fixture(checkpoint: str) -> tuple[BrokerSnapshot, DbSnapsh
             session_id=SESSION_2,
             session_active=True,
             carrier_visits={20: {"id": 20, "status": "arrived"}},
-            container_visits={200: {"id": 200, "status": "on_vessel"}},
+            container_visits={200: {"id": 200, "status": "OnVessel"}},
             minitos_orders={},
             oes_orders={},
             equipment=fleet,
@@ -285,7 +287,7 @@ def _build_checkpoint_fixture(checkpoint: str) -> tuple[BrokerSnapshot, DbSnapsh
         retained = [
             _host_online(),
             _json_msg(f"{ROOT}/tos/carrier-visits/20/state", {"status": "arrived", "reset_epoch": epoch}, retain=True),
-            _json_msg(f"{ROOT}/tos/container-visits/200/state", {"status": "on_vessel", "reset_epoch": epoch}, retain=True),
+            _json_msg(f"{ROOT}/tos/container-visits/200/state", {"status": "OnVessel", "reset_epoch": epoch}, retain=True),
             *[
                 _json_msg(f"{ROOT}/oes/equipment/{cid}/state", {"status": "idle", "reset_epoch": epoch}, retain=True)
                 for cid in fleet
@@ -425,7 +427,7 @@ class TestPillarBStaleGhostRetained(unittest.TestCase):
         )
         snap.retained_messages[f"{ROOT}/tos/container-visits/200/state"] = _json_msg(
             f"{ROOT}/tos/container-visits/200/state",
-            {"status": "on_vessel", "reset_epoch": "epoch-1"},
+            {"status": "OnVessel", "reset_epoch": "epoch-1"},
             retain=True,
         )
         findings = check_stale_ghost_retained(snap, db, checkpoint=CHECKPOINT_POST_RE_RESET)
@@ -589,6 +591,114 @@ class TestPillarDRetainPolicyAudit(unittest.TestCase):
             self.assertEqual(doc["error_count"], 0)
             self.assertIn("UNS Current-State Verification Report", mpath.read_text(encoding="utf-8"))
 
+
+
+
+class TestSmeCarrierVisitTerminalStatuses(unittest.TestCase):
+    """SME post-merge review of PR #177 (Rabbid, D-021): CarrierVisit 'Complete'
+    ("Work complete") is still at berth and stays retained until 'Departed'
+    (D-117/D-130). ContainerVisit 'Completed'/'Departed' are terminal."""
+
+    CV_TOPIC = f"{ROOT}/tos/carrier-visits/10/state"
+    CTV_TOPIC = f"{ROOT}/tos/container-visits/100/state"
+
+    def _post_completion(self, carrier_status, *, carrier_retained=True, container_status=None,
+                         container_retained=True):
+        snap, db = _build_checkpoint_fixture(CHECKPOINT_POST_COMPLETION)
+        db.carrier_visits[10]["status"] = carrier_status
+        if carrier_retained:
+            snap.retained_messages[self.CV_TOPIC] = _json_msg(
+                self.CV_TOPIC, {"status": carrier_status, "reset_epoch": "epoch-1"}, retain=True)
+        else:
+            # A tombstone clears the retained topic (BrokerSnapshot.from_messages drops it).
+            snap.retained_messages.pop(self.CV_TOPIC, None)
+        if container_status is not None:
+            db.container_visits[100]["status"] = container_status
+            if container_retained:
+                snap.retained_messages[self.CTV_TOPIC] = _json_msg(
+                    self.CTV_TOPIC, {"status": container_status, "reset_epoch": "epoch-1"}, retain=True)
+            else:
+                snap.retained_messages.pop(self.CTV_TOPIC, None)
+        return snap, db
+
+    @staticmethod
+    def _errors(findings):
+        return [f for f in findings if f.severity == "error"]
+
+    def _pillar_a(self, snap, db, strict=True):
+        return check_cold_subscriber_parity(
+            snap, db, checkpoint=CHECKPOINT_POST_COMPLETION, require_retained_business_state=strict)
+
+    def _pillar_b(self, snap, db):
+        return check_stale_ghost_retained(snap, db, checkpoint=CHECKPOINT_POST_COMPLETION)
+
+    def test_terminal_sets_are_split(self):
+        self.assertNotIn("complete", uns.TERMINAL_CARRIER_VISIT_STATUSES)
+        self.assertNotIn("completed", uns.TERMINAL_CARRIER_VISIT_STATUSES)
+        self.assertIn("departed", uns.TERMINAL_CARRIER_VISIT_STATUSES)
+        self.assertIn("completed", uns.TERMINAL_CONTAINER_VISIT_STATUSES)
+        self.assertIn("departed", uns.TERMINAL_CONTAINER_VISIT_STATUSES)
+
+    def test_carrier_visit_complete_retained_is_active(self):
+        snap, db = self._post_completion("Complete")
+        a = self._pillar_a(snap, db, strict=True)
+        self.assertEqual(self._errors(a), [], [f.message for f in a])
+        self.assertNotIn("missing_retained_entity_state", {f.code for f in a if self.CV_TOPIC == f.topic})
+        b = self._pillar_b(snap, db)
+        self.assertNotIn("stale_terminal_retained_entity", {f.code for f in b if f.topic == self.CV_TOPIC})
+        self.assertEqual(self._errors(b), [], [f.message for f in b])
+
+    def test_carrier_visit_complete_missing_retained_state_is_flagged_in_strict_mode(self):
+        snap, db = self._post_completion("Complete", carrier_retained=False)
+        a = self._pillar_a(snap, db, strict=True)
+        missing = {f.topic for f in a if f.code == "missing_retained_entity_state" and f.severity == "error"}
+        self.assertIn(self.CV_TOPIC, missing)
+
+    def test_carrier_visit_departed_retained_is_stale_terminal(self):
+        snap, db = self._post_completion("Departed")
+        b = self._pillar_b(snap, db)
+        stale = {f.topic for f in b if f.code == "stale_terminal_retained_entity"}
+        self.assertEqual(stale, {self.CV_TOPIC})
+
+    def test_carrier_visit_departed_tombstoned_passes(self):
+        snap, db = self._post_completion("Departed", carrier_retained=False)
+        b = self._pillar_b(snap, db)
+        self.assertEqual(self._errors(b), [], [f.message for f in b])
+        a = self._pillar_a(snap, db, strict=True)
+        self.assertNotIn(self.CV_TOPIC, {f.topic for f in a if f.code == "missing_retained_entity_state"})
+
+    def test_carrier_visit_cancelled_retained_is_stale_terminal(self):
+        for status in ("cancelled", "canceled"):
+            snap, db = self._post_completion(status)
+            stale = {f.topic for f in self._pillar_b(snap, db) if f.code == "stale_terminal_retained_entity"}
+            self.assertEqual(stale, {self.CV_TOPIC}, status)
+
+    def test_container_visit_terminal_statuses_still_flagged_when_retained(self):
+        for status in ("Completed", "completed", "Departed", "cancelled"):
+            snap, db = self._post_completion("Complete", container_status=status)
+            stale = {f.topic for f in self._pillar_b(snap, db) if f.code == "stale_terminal_retained_entity"}
+            self.assertEqual(stale, {self.CTV_TOPIC}, status)
+
+    def test_container_visit_terminal_tombstoned_passes(self):
+        for status in ("Completed", "Departed"):
+            snap, db = self._post_completion("Complete", container_status=status, container_retained=False)
+            self.assertEqual(self._errors(self._pillar_b(snap, db)), [], status)
+
+    def test_container_visit_active_statuses_are_not_terminal(self):
+        for status in ("Preadvised", "OnEquipment", "AtYard", "OnVessel"):
+            snap, db = self._post_completion("Complete", container_status=status)
+            self.assertEqual(self._errors(self._pillar_b(snap, db)), [], status)
+            a = self._pillar_a(snap, db, strict=True)
+            self.assertEqual(self._errors(a), [], (status, [f.message for f in a]))
+
+    def test_post_completion_fixture_keeps_carrier_visit_complete_retained(self):
+        snap, db = _build_checkpoint_fixture(CHECKPOINT_POST_COMPLETION)
+        self.assertEqual(db.carrier_visits[10]["status"], "Complete")
+        msg = snap.retained_messages[self.CV_TOPIC]
+        self.assertTrue(msg.payload)
+        report = verify_uns_current_state(
+            snap, db, checkpoint=CHECKPOINT_POST_COMPLETION, require_retained_business_state=True)
+        self.assertTrue(report.passed, [f.message for f in report.findings if f.severity == "error"])
 
 if __name__ == "__main__":
     unittest.main()
