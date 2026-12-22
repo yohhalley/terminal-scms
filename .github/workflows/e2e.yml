@@ -87,16 +87,33 @@ jobs:
       - name: Reset to import_v1
         run: make scenario-reset SCENARIO=import_v1
 
+      - name: UNS current-state verification (post-reset)
+        run: |
+          mkdir -p "$E2E_REPORT_DIR"
+          python tests/e2e/uns_current_state.py --checkpoint post-reset --include-source-audit \
+            --report-json "$E2E_REPORT_DIR/uns_post_reset.json" \
+            --report-md "$E2E_REPORT_DIR/uns_post_reset.md"
+
       - name: Visit InOperation (creates the discharge orders)
         run: make scenario-step SCENARIO=import_v1 STEP=visit-in-operation
 
       - name: Run the S1 slice
         run: python tests/e2e/s1_slice.py --report-dir "$E2E_REPORT_DIR"
 
+      - name: UNS current-state verification (post-completion)
+        run: |
+          python tests/e2e/uns_current_state.py --checkpoint post-completion \
+            --report-json "$E2E_REPORT_DIR/uns_post_completion.json" \
+            --report-md "$E2E_REPORT_DIR/uns_post_completion.md"
+
       - name: Reset and rerun (D-016)
         if: env.E2E_RERUN == '1'
         run: |
           make scenario-reset SCENARIO=import_v1
+          mkdir -p "$E2E_REPORT_DIR/rerun"
+          python tests/e2e/uns_current_state.py --checkpoint post-re-reset \
+            --report-json "$E2E_REPORT_DIR/rerun/uns_post_re_reset.json" \
+            --report-md "$E2E_REPORT_DIR/rerun/uns_post_re_reset.md"
           make scenario-step SCENARIO=import_v1 STEP=visit-in-operation
           python tests/e2e/s1_slice.py --report-dir "$E2E_REPORT_DIR/rerun" \
             --compare-with "$E2E_REPORT_DIR/s1_slice.json"

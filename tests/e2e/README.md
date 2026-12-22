@@ -137,3 +137,24 @@ Tokens come only from the environment. The runner never reads `.env`.
 
 The job is not a required check. It stays allowed to fail until it has been green on
 main 3 runs in a row.
+
+## UNS Current-State Verification Suite (Plan 1)
+
+`tests/e2e/uns_current_state.py` verifies that the MQTT Unified Namespace
+(`scms/v2/...` and `spBv1.0/...`) matches live MiniTOS + Terminal OES state
+across four pillars:
+
+1. **(a) Cold-subscriber parity** at `post-reset`, `mid-run`, `post-completion`, and `post-re-reset`.
+2. **(b) Stale / ghost retained topic detection** after completion, cancellation, or reset (including tombstone checks).
+3. **(c) Per-CHE Sparkplug B `DBIRTH`/`DDATA` vs OES `EquipmentState` parity** (zero missing CHEs, zero ghost CHEs, zero metric drift).
+4. **(d) Automated retain-flag policy audit** (runtime traffic + static audit of MiniTOS, OES, and Godot publishers).
+
+```sh
+# Offline CI & static publisher audit (no broker needed)
+SCMS_CONTRACT_STRICT=1 python3 -m unittest discover -v -s tests/e2e -p 'test_*.py'
+python3 tests/e2e/uns_current_state.py --audit-source-only
+
+# Live broker + OES check (add --strict-retained-state once retained scms/v2/.../state publishers land)
+OES_API_TOKEN=... python3 tests/e2e/uns_current_state.py \
+  --checkpoint post-reset --include-source-audit --request-rebirth
+```
