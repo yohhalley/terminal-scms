@@ -97,7 +97,9 @@ jobs:
       - name: Visit InOperation (creates the discharge orders)
         run: make scenario-step SCENARIO=import_v1 STEP=visit-in-operation
 
-      - name: Run the S1 slice
+      - name: Run the S1 slice (with the mid-run UNS current-state check)
+        env:
+          UNS_VERIFY_MID_RUN: "1"
         run: python tests/e2e/s1_slice.py --report-dir "$E2E_REPORT_DIR"
 
       - name: UNS current-state verification (post-completion)
@@ -115,7 +117,7 @@ jobs:
             --report-json "$E2E_REPORT_DIR/rerun/uns_post_re_reset.json" \
             --report-md "$E2E_REPORT_DIR/rerun/uns_post_re_reset.md"
           make scenario-step SCENARIO=import_v1 STEP=visit-in-operation
-          python tests/e2e/s1_slice.py --report-dir "$E2E_REPORT_DIR/rerun" \
+          UNS_VERIFY_MID_RUN=1 python tests/e2e/s1_slice.py --report-dir "$E2E_REPORT_DIR/rerun" \
             --compare-with "$E2E_REPORT_DIR/s1_slice.json"
 
       - name: Collect logs

@@ -23,10 +23,13 @@ broker + OES/MiniTOS stack (local Docker Compose or testing server).
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import math
 import os
 import re
+import shlex
+import subprocess
 import sys
 import time
 import urllib.error
@@ -308,6 +311,8 @@ class BrokerSnapshot:
     host_states: dict[str, str] = field(default_factory=dict)
     nbirth_by_node: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     che_sparkplug_by_device: dict[str, CheSparkplugState] = field(default_factory=dict)
+    sparkplug_decode_failures: list[dict[str, str]] = field(default_factory=list)
+    sparkplug_messages_observed: int = 0
 
     @classmethod
     def from_messages(
@@ -339,10 +344,23 @@ class BrokerSnapshot:
             return
         try:
             parts = parse_sparkplug_topic(msg.topic)
+        except Exception as exc:  # noqa: BLE001 - reported as a decode failure (TL n-2)
+            self.sparkplug_decode_failures.append({"topic": msg.topic, "error": f"{type(exc).__name__}: {exc}"})
+            return
+        if parts.get("message_type") in ("NCMD", "DCMD"):
+            # Commands carry Sparkplug payloads too; they are not CHE state.
+            try:
+                decode_payload(msg.payload)
+            except Exception as exc:  # noqa: BLE001
+                self.sparkplug_decode_failures.append({"topic": msg.topic, "error": f"{type(exc).__name__}: {exc}"})
+            return
+        try:
             doc = decode_payload(msg.payload)
             metrics = metrics_by_name(doc)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - reported as a decode failure (TL n-2)
+            self.sparkplug_decode_failures.append({"topic": msg.topic, "error": f"{type(exc).__name__}: {exc}"})
             return
+        self.sparkplug_messages_observed += 1
         msg_type = parts["message_type"]
         group_id = parts["group_id"]
         node_id = parts["node_id"]
@@ -396,6 +414,9 @@ class DbSnapshot:
     minitos_orders: dict[int, dict[str, Any]] = field(default_factory=dict)
     oes_orders: dict[int, dict[str, Any]] = field(default_factory=dict)
     equipment: dict[int, dict[str, Any]] = field(default_factory=dict)
+    minitos_state_loaded: bool = False
+    minitos_state_source: str = ""
+    site_lifecycle_status: str | None = None
 
 
 @dataclass
@@ -418,12 +439,20 @@ class VerificationReport:
     def passed(self) -> bool:
         return len(self.errors) == 0
 
-    def summary_by_pillar(self) -> dict[str, dict[str, int | bool]]:
-        out: dict[str, dict[str, int | bool]] = {}
+    def summary_by_pillar(self) -> dict[str, dict[str, Any]]:
+        """Per-pillar status: PASS, FAIL, or NOT_OBSERVED (never a silent PASS, TL M-2)."""
+        not_observed = set(self.metadata.get("pillars_not_observed") or [])
+        out: dict[str, dict[str, Any]] = {}
         for pillar in ALL_PILLARS:
             errs = sum(1 for f in self.findings if f.pillar == pillar and f.severity == "error")
             warns = sum(1 for f in self.findings if f.pillar == pillar and f.severity == "warning")
-            out[pillar] = {"passed": errs == 0, "errors": errs, "warnings": warns}
+            if errs:
+                status = "FAIL"
+            elif pillar in not_observed:
+                status = "NOT_OBSERVED"
+            else:
+                status = "PASS"
+            out[pillar] = {"status": status, "passed": errs == 0, "errors": errs, "warnings": warns}
         return out
 
     def to_dict(self) -> dict[str, Any]:
@@ -450,7 +479,7 @@ class VerificationReport:
             "| --- | --- | ---: | ---: |",
         ]
         for pillar, stats in self.summary_by_pillar().items():
-            status = "PASS" if stats["passed"] else "FAIL"
+            status = stats["status"]
             lines.append(f"| {bt}{pillar}{bt} | {status} | {stats['errors']} | {stats['warnings']} |")
         if self.findings:
             lines.extend(["", "## Findings", ""])
@@ -487,6 +516,27 @@ def _extract_reset_epoch(payload: dict[str, Any]) -> str | None:
         if isinstance(val, str) and val.strip():
             return val.strip()
     return None
+
+
+def derived_equipment_status(row: dict[str, Any]) -> str:
+    """TL n-3: OES EquipmentState has no status column; derive one from its flags."""
+    if row.get("status"):
+        return str(row["status"]).strip().lower()
+    if not bool(row.get("device_connected", False)):
+        return "offline"
+    if bool(row.get("is_in_maintenance", False)):
+        return "maintenance"
+    if not bool(row.get("powered_on", False)):
+        return "powered_off"
+    if bool(row.get("working", False)):
+        return "working"
+    return "idle"
+
+
+def _db_status(label: str, row: dict[str, Any]) -> str:
+    if label == "equipment":
+        return derived_equipment_status(row)
+    return str(row.get("status") or "").strip().lower()
 
 
 def check_cold_subscriber_parity(
@@ -544,7 +594,7 @@ def check_cold_subscriber_parity(
 
     for subpath, entities, terminal_statuses, label in entity_specs:
         for entity_id, entity_row in sorted(entities.items()):
-            db_status = str(entity_row.get("status") or "").strip().lower()
+            db_status = _db_status(label, entity_row)
             is_terminal = bool(db_status and db_status in terminal_statuses)
             topic = f"{site_prefix}/{subpath}/{entity_id}/state"
             msg = snapshot.retained_messages.get(topic)
@@ -561,7 +611,7 @@ def check_cold_subscriber_parity(
                     topic=topic,
                     entity=f"{label}:{entity_id}",
                     message=(
-                        f"Active {label} {entity_id} (status={db_status or 'active'}) in DB has no "
+                        f"{label} {entity_id} (status={db_status or 'unknown'}) in DB has no "
                         f"retained UNS current-state topic at {topic} at checkpoint {checkpoint}."
                     ),
                     expected={"present": True, "status": db_status or None},
@@ -583,6 +633,21 @@ def check_cold_subscriber_parity(
 
             # Reset-epoch fencing check (critical at post-reset / post-re-reset)
             msg_epoch = _extract_reset_epoch(payload)
+            if db.reset_epoch and not msg_epoch:
+                # TL n-1: a retained state payload without reset_epoch cannot be fenced.
+                findings.append(Finding(
+                    pillar=PILLAR_A,
+                    severity=missing_severity,
+                    code="missing_reset_epoch_in_retained_state",
+                    topic=topic,
+                    entity=f"{label}:{entity_id}",
+                    message=(
+                        f"Retained state at {topic} carries no reset_epoch, so it cannot be fenced "
+                        f"against current reset_epoch={db.reset_epoch!r} at {checkpoint}."
+                    ),
+                    expected=db.reset_epoch,
+                    actual=None,
+                ))
             if db.reset_epoch and msg_epoch and msg_epoch != db.reset_epoch:
                 findings.append(Finding(
                     pillar=PILLAR_A,
@@ -615,6 +680,32 @@ def check_cold_subscriber_parity(
                         expected=db_status,
                         actual=msg_status,
                     ))
+
+    # n-4: tos/site/state (only once a site-state publisher exists and retains it).
+    site_topic = f"{site_prefix}/tos/site/state"
+    site_msg = snapshot.retained_messages.get(site_topic)
+    if site_msg is not None and site_msg.payload:
+        site_payload = site_msg.json_payload()
+        if site_payload is None:
+            findings.append(Finding(
+                pillar=PILLAR_A, severity="error", code="invalid_retained_json", topic=site_topic,
+                entity="site", message=f"Retained topic {site_topic} does not contain a valid JSON object.",
+            ))
+        else:
+            site_epoch = _extract_reset_epoch(site_payload)
+            if db.reset_epoch and site_epoch and site_epoch != db.reset_epoch:
+                findings.append(Finding(
+                    pillar=PILLAR_A, severity="error", code="reset_epoch_mismatch", topic=site_topic,
+                    entity="site", expected=db.reset_epoch, actual=site_epoch,
+                    message=f"Retained site state carries reset_epoch={site_epoch!r}, expected {db.reset_epoch!r}.",
+                ))
+            site_status = _extract_status(site_payload) or str(site_payload.get("lifecycle_status") or "").strip().lower() or None
+            if db.site_lifecycle_status and site_status and site_status != db.site_lifecycle_status.strip().lower():
+                findings.append(Finding(
+                    pillar=PILLAR_A, severity="error", code="entity_status_mismatch", topic=site_topic,
+                    entity="site", expected=db.site_lifecycle_status, actual=site_status,
+                    message=f"Retained site state status {site_status!r} != MiniTOS {db.site_lifecycle_status!r}.",
+                ))
 
     return findings
 
@@ -698,8 +789,21 @@ def check_stale_ghost_retained(
 
         # Reset-epoch staleness check on any scms/v2 retained state payload
         payload = msg.json_payload()
-        if payload is not None and db.reset_epoch:
+        if payload is not None and db.reset_epoch and rule.category == "state":
             msg_epoch = _extract_reset_epoch(payload)
+            if not msg_epoch:
+                findings.append(Finding(
+                    pillar=PILLAR_B,
+                    severity="warning",
+                    code="missing_reset_epoch_in_retained_state",
+                    topic=topic,
+                    message=(
+                        f"Retained state topic {topic!r} carries no reset_epoch; cannot confirm it "
+                        f"belongs to the current run {db.reset_epoch!r} at {checkpoint}."
+                    ),
+                    expected=db.reset_epoch,
+                    actual=None,
+                ))
             if msg_epoch and msg_epoch != db.reset_epoch:
                 findings.append(Finding(
                     pillar=PILLAR_B,
@@ -719,6 +823,19 @@ def check_stale_ghost_retained(
             entities, terminal_statuses, label = entity_lookup[rule.name]
             entity_id = int(groups["entity_id"])
             entity_row = entities.get(entity_id)
+            if entity_row is None and label in MINITOS_LABELS and not db.minitos_state_loaded:
+                findings.append(Finding(
+                    pillar=PILLAR_B,
+                    severity="warning",
+                    code="minitos_state_not_loaded",
+                    topic=topic,
+                    entity=f"{label}:{entity_id}",
+                    message=(
+                        f"Retained topic {topic!r} cannot be checked for ghosts: MiniTOS state was "
+                        f"not loaded (load it with the MiniTOS probe; see --minitos-probe)."
+                    ),
+                ))
+                continue
             if entity_row is None:
                 findings.append(Finding(
                     pillar=PILLAR_B,
@@ -798,15 +915,59 @@ def _match_che_sparkplug(
     return None
 
 
+MINITOS_LABELS = frozenset({"carrier_visit", "container_visit", "minitos_order"})
+
+
+def oes_current_block_id(che_row: dict[str, Any]) -> Any:
+    """TL m-1: OES keeps the last device metrics in EquipmentState.raw_state.
+
+    There is no current_block_id column; Godot's Location/CurrentBlockId is stored
+    in raw_state (sparkplug_runtime._apply_device_metrics sets raw_state = metrics).
+    """
+    if che_row.get("current_block_id") is not None:
+        return che_row.get("current_block_id")
+    raw = che_row.get("raw_state")
+    if isinstance(raw, dict):
+        return raw.get("Location/CurrentBlockId")
+    return None
+
+
 def check_che_sparkplug_parity(
     snapshot: BrokerSnapshot,
     db: DbSnapshot,
     *,
     checkpoint: str = CHECKPOINT_MID_RUN,
+    strict: bool = False,
 ) -> list[Finding]:
     """Pillar (c): verify per-CHE Sparkplug B DBIRTH/DDATA matches OES EquipmentState."""
     findings: list[Finding] = []
     matched_devices: set[str] = set()
+
+    # TL n-2: undecodable Sparkplug payloads are reported, never silently dropped.
+    for failure in snapshot.sparkplug_decode_failures:
+        findings.append(Finding(
+            pillar=PILLAR_C,
+            severity="error",
+            code="sparkplug_decode_failed",
+            topic=failure.get("topic", ""),
+            message=f"Sparkplug payload on {failure.get('topic')!r} could not be decoded: {failure.get('error')}",
+        ))
+
+    observed = bool(snapshot.che_sparkplug_by_device)
+    if db.equipment and not observed:
+        # TL M-2: no Sparkplug DBIRTH/DDATA seen at all -> explicit finding, never a silent PASS.
+        findings.append(Finding(
+            pillar=PILLAR_C,
+            severity="error" if strict else "warning",
+            code="sparkplug_not_observed",
+            message=(
+                f"No Sparkplug B DBIRTH/DDATA/DDEATH observed for {len(db.equipment)} OES CHE(s) at "
+                f"{checkpoint} (session_active={db.session_active}); per-CHE parity was NOT checked. "
+                "Sparkplug births are not retained: run mid-run with --request-rebirth."
+            ),
+            expected="DBIRTH/DDATA for every OES CHE",
+            actual=None,
+        ))
 
     for che_id, che_row in sorted(db.equipment.items()):
         che_name = str(che_row.get("name") or f"CHE_{che_id}")
@@ -814,7 +975,10 @@ def check_che_sparkplug_parity(
         spb = _match_che_sparkplug(che_id, che_row, snapshot.che_sparkplug_by_device)
 
         if spb is None:
-            if db.session_active or bool(che_row.get("device_connected")):
+            if not observed and db.equipment:
+                # Covered once by sparkplug_not_observed above.
+                continue
+            if observed or db.session_active or bool(che_row.get("device_connected")):
                 findings.append(Finding(
                     pillar=PILLAR_C,
                     severity="error",
@@ -934,11 +1098,12 @@ def check_che_sparkplug_parity(
                     actual=spb_work,
                 ))
 
-        # 6. Current block parity (when both sides report it)
-        if "Location/CurrentBlockId" in metrics and che_row.get("current_block_id") is not None:
+        # 6. Current block parity (TL m-1: OES side read from raw_state)
+        db_block_raw = oes_current_block_id(che_row)
+        if "Location/CurrentBlockId" in metrics and db_block_raw is not None:
             try:
                 spb_block = int(metrics["Location/CurrentBlockId"])
-                db_block = int(che_row["current_block_id"])
+                db_block = int(db_block_raw)
             except (TypeError, ValueError):
                 spb_block = db_block = 0
             if spb_block != db_block:
@@ -950,7 +1115,7 @@ def check_che_sparkplug_parity(
                     entity=entity_label,
                     message=(
                         f"CHE {che_name} Location/CurrentBlockId={spb_block}, "
-                        f"but OES current_block_id={db_block}."
+                        f"but OES raw_state Location/CurrentBlockId={db_block}."
                     ),
                     expected=db_block,
                     actual=spb_block,
@@ -982,12 +1147,18 @@ def check_che_sparkplug_parity(
 
 
 def audit_retain_policy(snapshot: BrokerSnapshot) -> list[Finding]:
-    """Pillar (d) runtime audit: verify every observed message obeys retain policy."""
+    """Pillar (d) runtime audit: verify every observed message obeys retain policy.
+
+    TL m-3: the MQTT retain flag on a *live* delivery only says "newly published",
+    so a live update of a retained state topic arrives with retain=0 and is not a
+    violation. Live deliveries are therefore checked only for illegal retain=1 on
+    topics whose policy is retain=False; retained deliveries (retain=1) are checked
+    in both directions.
+    """
     findings: list[Finding] = []
     seen_violations: set[tuple[str, str]] = set()
 
-    all_messages = list(snapshot.retained_messages.values()) + list(snapshot.live_messages)
-    for msg in all_messages:
+    def _check(msg: BrokerMessage, *, retained_delivery: bool) -> None:
         rule, _ = classify_topic(msg.topic)
         if rule is None:
             key = ("unclassified_topic", msg.topic)
@@ -1000,14 +1171,17 @@ def audit_retain_policy(snapshot: BrokerSnapshot) -> list[Finding]:
                     topic=msg.topic,
                     message=f"Topic {msg.topic!r} does not match any canonical SCMS/Sparkplug retain policy rule.",
                 ))
-            continue
+            return
 
-        # Empty-payload tombstone with retain=True is valid ONLY for retained-state topics
-        is_tombstone = msg.retain and len(msg.payload) == 0
-        if is_tombstone and rule.expected_retain:
-            continue
+        if retained_delivery:
+            # Empty-payload tombstone with retain=True is valid ONLY for retained-state topics
+            if len(msg.payload) == 0 and rule.expected_retain:
+                return
+            violation = msg.retain != rule.expected_retain
+        else:
+            violation = bool(msg.retain) and not rule.expected_retain
 
-        if msg.retain != rule.expected_retain:
+        if violation:
             key = ("retain_flag_violation", msg.topic)
             if key not in seen_violations:
                 seen_violations.add(key)
@@ -1017,168 +1191,483 @@ def audit_retain_policy(snapshot: BrokerSnapshot) -> list[Finding]:
                     code="retain_flag_violation",
                     topic=msg.topic,
                     message=(
-                        f"Topic {msg.topic!r} ({rule.name}) published with retain={msg.retain}, "
-                        f"policy requires retain={rule.expected_retain}."
+                        f"Topic {msg.topic!r} ({rule.name}) "
+                        f"{'retained on the broker' if retained_delivery else 'delivered live'} "
+                        f"with retain={msg.retain}, policy requires retain={rule.expected_retain}."
                     ),
                     expected=rule.expected_retain,
                     actual=msg.retain,
                 ))
 
+    for msg in snapshot.retained_messages.values():
+        _check(msg, retained_delivery=True)
+    for msg in snapshot.live_messages:
+        _check(msg, retained_delivery=False)
+
     return findings
 
 
+_PY_SCAN_ROOTS = ("apps/minitos", "apps/terminal-oes", "apps/historian", "apps/simulator-runner")
+_GD_SCAN_ROOTS = ("clients/godot-open-terminal",)
+_SKIP_DIR_PARTS = frozenset({"migrations", "tests", "node_modules", "addons", ".godot", "__pycache__"})
+
+
+def _is_skipped(path: Path, root: Path) -> bool:
+    rel = path.relative_to(root)
+    if any(part in _SKIP_DIR_PARTS for part in rel.parts[:-1]):
+        return True
+    name = rel.name
+    return name.startswith("test_") or name.endswith("_test.py") or name.startswith("tests")
+
+
+def _string_fragments(node: ast.AST | None) -> str:
+    if node is None:
+        return ""
+    return "".join(
+        sub.value for sub in ast.walk(node) if isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+    )
+
+
+class _RetainSite:
+    def __init__(self, path, lineno, kind, retain_node, topic_text, empty_payload):
+        self.path = path
+        self.lineno = lineno
+        self.kind = kind  # "publish" | "will" | "outbox"
+        self.retain_node = retain_node
+        self.topic_text = topic_text
+        self.empty_payload = empty_payload
+
+
+def _call_name(call: ast.Call) -> str:
+    func = call.func
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    if isinstance(func, ast.Name):
+        return func.id
+    return ""
+
+
+def _dict_retain_value(node: ast.AST) -> ast.AST | None:
+    if isinstance(node, ast.Dict):
+        for k, v in zip(node.keys, node.values):
+            if isinstance(k, ast.Constant) and k.value == "retain":
+                return v
+    return None
+
+
+def _retain_arg(call: ast.Call, positional_index: int) -> ast.AST | None:
+    for kw in call.keywords:
+        if kw.arg == "retain":
+            return kw.value
+        if kw.arg is None:  # **{"retain": ...}
+            val = _dict_retain_value(kw.value)
+            if val is not None:
+                return val
+    if len(call.args) > positional_index:
+        return call.args[positional_index]
+    return None
+
+
+def _assignments_by_scope(tree: ast.AST) -> dict[int, dict[str, list[ast.AST]]]:
+    scopes: dict[int, dict[str, list[ast.AST]]] = {id(tree): {}}
+
+    def visit(node: ast.AST, scope: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                scopes.setdefault(id(child), {})
+                visit(child, child)
+                continue
+            if isinstance(child, ast.Assign):
+                for target in child.targets:
+                    if isinstance(target, ast.Name):
+                        scopes.setdefault(id(scope), {}).setdefault(target.id, []).append(child.value)
+            elif isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name) and child.value is not None:
+                scopes.setdefault(id(scope), {}).setdefault(child.target.id, []).append(child.value)
+            visit(child, scope)
+
+    visit(tree, tree)
+    return scopes
+
+
+def _names_in(node: ast.AST) -> list[str]:
+    names = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name):
+            names.append(sub.id)
+        elif isinstance(sub, ast.Attribute):
+            names.append(sub.attr)
+        elif isinstance(sub, ast.Call):
+            names.append(_call_name(sub))
+    return names
+
+
+def _resolve_topic_text(node, local, module_scope, depth=0) -> str:
+    if node is None:
+        return ""
+    text = _string_fragments(node)
+    names = _names_in(node)
+    if depth < 3:
+        for nm in names:
+            for value in list(local.get(nm, [])) + list(module_scope.get(nm, [])):
+                text += " " + _resolve_topic_text(value, local, module_scope, depth + 1)
+    for nm in names:
+        text += " " + nm
+    return text
+
+
+def _is_outbox_create(call: ast.Call) -> bool:
+    f = call.func
+    return (
+        isinstance(f, ast.Attribute) and f.attr == "create"
+        and isinstance(f.value, ast.Attribute) and f.value.attr == "objects"
+        and isinstance(f.value.value, ast.Name) and f.value.value.id in ("IntegrationOutbox", "OutboxEvent")
+    )
+
+
+def _collect_python_sites(path: Path, root: Path, findings: list[Finding]):
+    rel = str(path.relative_to(root))
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+    except SyntaxError as exc:
+        findings.append(Finding(
+            pillar=PILLAR_D, severity="error", code="source_parse_failed", entity=rel,
+            message=f"Could not parse {rel}: {exc}",
+        ))
+        return []
+    scopes = _assignments_by_scope(tree)
+    module_scope = scopes.get(id(tree), {})
+    out = []
+
+    def walk(node: ast.AST, scope: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            child_scope = child if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else scope
+            if isinstance(child, ast.Call):
+                name = _call_name(child)
+                local = scopes.get(id(scope), {})
+                if name in ("publish", "will_set") and child.args:
+                    topic_node = child.args[0]
+                    payload_node = child.args[1] if len(child.args) > 1 else next(
+                        (kw.value for kw in child.keywords if kw.arg == "payload"), None)
+                    empty = isinstance(payload_node, ast.Constant) and payload_node.value in (b"", "")
+                    out.append((_RetainSite(
+                        rel, child.lineno, "will" if name == "will_set" else "publish",
+                        _retain_arg(child, 3), _resolve_topic_text(topic_node, local, module_scope), empty,
+                    ), local, module_scope))
+                elif _is_outbox_create(child):
+                    topic_node = next((kw.value for kw in child.keywords if kw.arg == "topic"), None)
+                    retain_node = next((kw.value for kw in child.keywords if kw.arg == "retain"), None)
+                    if retain_node is None:
+                        for kw in child.keywords:
+                            if kw.arg is None:
+                                retain_node = _dict_retain_value(kw.value)
+                    out.append((_RetainSite(
+                        rel, child.lineno, "outbox", retain_node,
+                        _resolve_topic_text(topic_node, local, module_scope), False,
+                    ), local, module_scope))
+            walk(child, child_scope)
+
+    walk(tree, tree)
+    return out
+
+
+def _classify_static_topic(text: str) -> str:
+    """Return 'host_state', 'state', 'non_state', or 'unknown'."""
+    if "spBv1.0/STATE/" in text:
+        return "host_state"
+    if "spBv1.0" in text:
+        return "non_state"
+    if re.search(r"/state(?![-\w])", text) or re.search(r"\w*state_topic\b", text):
+        return "state"
+    if any(k in text for k in ("released", "execution", "status-changed", "state-changed",
+                               "created", "published", "command")):
+        return "non_state"
+    return "unknown"
+
+
+def _truth_values(node, local, module_scope, depth=0) -> set[str]:
+    """Possible truth values of a retain expression: subset of {true,false,forwarded,unknown}."""
+    if node is None:
+        return {"false"}  # paho default retain=False; outbox model default False
+    if isinstance(node, ast.Constant):
+        return {"true" if bool(node.value) else "false"}
+    if isinstance(node, ast.Name):
+        if depth > 3:
+            return {"unknown"}
+        values = list(local.get(node.id, [])) + list(module_scope.get(node.id, []))
+        if not values:
+            return {"unknown"}
+        out: set[str] = set()
+        for v in values:
+            out |= _truth_values(v, local, module_scope, depth + 1)
+        return out
+    if isinstance(node, ast.Attribute) and node.attr == "retain":
+        return {"forwarded"}  # outbox row flag; the row creators are audited separately
+    if isinstance(node, ast.IfExp):
+        return (_truth_values(node.body, local, module_scope, depth + 1)
+                | _truth_values(node.orelse, local, module_scope, depth + 1))
+    return {"unknown"}
+
+
+def _strip_gd_comments(text: str) -> str:
+    out_lines = []
+    for line in text.splitlines():
+        in_str = None
+        cut = len(line)
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            if in_str:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+            elif ch in ('"', "'"):
+                in_str = ch
+            elif ch == "#":
+                cut = i
+                break
+            i += 1
+        out_lines.append(line[:cut])
+    return "\n".join(out_lines)
+
+
+def _split_args(arg_text: str) -> list[str]:
+    args, depth, cur, in_str = [], 0, "", None
+    for ch in arg_text:
+        if in_str:
+            cur += ch
+            if ch == in_str:
+                in_str = None
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            cur += ch
+        elif ch in "([{":
+            depth += 1
+            cur += ch
+        elif ch in ")]}":
+            depth -= 1
+            cur += ch
+        elif ch == "," and depth == 0:
+            args.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        args.append(cur.strip())
+    return args
+
+
+def _gd_calls(text: str, callee: str) -> list[tuple[int, list[str]]]:
+    calls = []
+    for m in re.finditer(r"(?<![\w.])" + re.escape(callee) + r"\s*\(", text):
+        i = m.end()
+        depth, in_str, j = 1, None, m.end()
+        while j < len(text) and depth:
+            ch = text[j]
+            if in_str:
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+            elif ch in ('"', "'"):
+                in_str = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            j += 1
+        calls.append((text.count("\n", 0, m.start()) + 1, _split_args(text[i:j - 1])))
+    return calls
+
+
+def _gd_wrapper_called_retained(root: Path, param: str) -> bool:
+    """True if any Godot script passes literal true as a publish retain argument."""
+    for scan_root in _GD_SCAN_ROOTS:
+        base = root / scan_root
+        if not base.is_dir():
+            continue
+        for path in base.rglob("*.gd"):
+            if _is_skipped(path, root) or "mqttexample" in path.name:
+                continue
+            text = _strip_gd_comments(path.read_text(encoding="utf-8"))
+            for callee in ("publish", "_publish"):
+                for _lineno, args in _gd_calls(text, callee):
+                    idx = 2 if callee == "publish" else 4
+                    if len(args) > idx and args[idx].strip().lower() == "true":
+                        return True
+    return False
+
+
+def _audit_godot(root: Path, findings: list[Finding]) -> int:
+    scanned = 0
+    manager_rel = "clients/godot-open-terminal/source/sparkplugB/SparkPlugMQTTManager.gd"
+    for scan_root in _GD_SCAN_ROOTS:
+        base = root / scan_root
+        if not base.is_dir():
+            findings.append(Finding(pillar=PILLAR_D, severity="error", code="source_file_missing",
+                                    entity=scan_root, message=f"Expected Godot source dir {scan_root} not found."))
+            continue
+        for path in sorted(base.rglob("*.gd")):
+            if _is_skipped(path, root) or "mqttexample" in path.name:
+                continue
+            rel = str(path.relative_to(root))
+            text = _strip_gd_comments(path.read_text(encoding="utf-8"))
+            if not any(tok in text for tok in (".publish(", "_publish(", "set_last_will(")):
+                continue
+            scanned += 1
+            if rel == manager_rel and not re.search(r"func\s+_publish\s*\([^)]*retain\s*:=\s*false", text, re.S):
+                findings.append(Finding(
+                    pillar=PILLAR_D, severity="error", code="godot_sparkplug_default_retain_drift", entity=rel,
+                    message="Godot SparkPlugMQTTManager._publish must default retain := false.",
+                    expected="retain := false",
+                ))
+            # _publish(message_type, topic, payload, qos, retain := false): 5th arg explicit
+            for lineno, args in _gd_calls(text, "_publish"):
+                if len(args) >= 5 and args[4].strip().lower() not in ("false", "retain := false"):
+                    findings.append(Finding(
+                        pillar=PILLAR_D, severity="error", code="godot_sparkplug_message_retained",
+                        entity=f"{rel}:{lineno}",
+                        message=f"Godot Sparkplug _publish passes retain={args[4]!r}; Sparkplug messages must not be retained.",
+                        expected=False, actual=args[4],
+                    ))
+            # mqtt.publish(topic, payload, retain, qos): retain is the 3rd arg; the manager
+            # forwards its own "retain" parameter, whose default and callers are checked above.
+            for lineno, args in _gd_calls(text, "publish"):
+                if len(args) >= 3:
+                    val = args[2].strip().lower()
+                    if val == "false" or (val == "retain" and rel == manager_rel):
+                        continue
+                    if re.fullmatch(r"[a-z_]\w*", val) and not _gd_wrapper_called_retained(root, val):
+                        # Forwarded wrapper parameter (e.g. MqttUtils.publish(..., publishretain)):
+                        # only a drift if some caller passes literal true.
+                        continue
+                    findings.append(Finding(
+                        pillar=PILLAR_D, severity="error", code="godot_mqtt_publish_retained",
+                        entity=f"{rel}:{lineno}",
+                        message=f"Godot publish passes retain={args[2]!r}; expected false.",
+                        expected=False, actual=args[2],
+                    ))
+            for lineno, args in _gd_calls(text, "set_last_will"):
+                if len(args) >= 3 and args[2].strip().lower() != "false":
+                    findings.append(Finding(
+                        pillar=PILLAR_D, severity="error", code="godot_ndeath_lwt_retained",
+                        entity=f"{rel}:{lineno}",
+                        message=f"Godot set_last_will passes retain={args[2]!r}; Sparkplug wills must not be retained.",
+                        expected=False, actual=args[2],
+                    ))
+    if not (root / manager_rel).is_file():
+        findings.append(Finding(pillar=PILLAR_D, severity="error", code="source_file_missing",
+                                entity=manager_rel, message=f"Expected {manager_rel} not found."))
+    return scanned
+
+
 def audit_source_publishers(repo_root: Path | str = _REPO_ROOT) -> list[Finding]:
-    """Pillar (d) static codebase audit: verify publishers across MiniTOS, OES, and Godot."""
+    """Pillar (d) static codebase audit (advisory guard; the runtime audit is authoritative).
+
+    TL m-2: parses every Python module under the MiniTOS / OES / historian /
+    simulator-runner apps with ast (comments ignored) and every Godot script with
+    comments stripped. Flags retain that is literally True, a variable that can
+    be True, or unresolvable, on publish / will_set / outbox-create sites whose
+    topic is not a retained-state topic (spBv1.0/STATE/... or scms/v2/.../state)
+    and is not an empty-payload tombstone.
+    """
     root = Path(repo_root)
     findings: list[Finding] = []
+    scanned = 0
+    host_state_retained_sites = 0
 
-    def _read_text(rel_path: str) -> str | None:
-        path = root / rel_path
+    for scan_root in _PY_SCAN_ROOTS:
+        base = root / scan_root
+        if not base.is_dir():
+            findings.append(Finding(pillar=PILLAR_D, severity="error", code="source_file_missing",
+                                    entity=scan_root, message=f"Expected source dir {scan_root} not found."))
+            continue
+        for path in sorted(base.rglob("*.py")):
+            if _is_skipped(path, root):
+                continue
+            scanned += 1
+            for site, local, module_scope in _collect_python_sites(path, root, findings):
+                truths = _truth_values(site.retain_node, local, module_scope)
+                topic_kind = _classify_static_topic(site.topic_text)
+                where = f"{site.path}:{site.lineno}"
+                if "true" in truths or "unknown" in truths:
+                    if topic_kind == "host_state":
+                        host_state_retained_sites += 1
+                        continue
+                    if topic_kind == "state":
+                        continue  # Plan 1 retained current-state publishers may retain
+                    if site.empty_payload and "unknown" not in truths:
+                        continue  # tombstone that clears a retained topic
+                    findings.append(Finding(
+                        pillar=PILLAR_D, severity="error",
+                        code="static_retain_true_on_non_state_topic" if "true" in truths else "static_retain_unresolved",
+                        entity=where,
+                        message=(
+                            f"{site.kind} in {where} may publish with retain=True on a "
+                            f"{topic_kind} topic ({' '.join(site.topic_text.split())[:80]!r}); only retained-state "
+                            "topics and tombstones may be retained."
+                        ),
+                        expected=False, actual=sorted(truths),
+                    ))
+                elif topic_kind == "host_state" and truths == {"false"} and site.retain_node is not None:
+                    findings.append(Finding(
+                        pillar=PILLAR_D, severity="error", code="oes_host_state_missing_retain_true",
+                        entity=where,
+                        message=f"Sparkplug Host Application STATE publish in {where} must set retain=True.",
+                        expected=True, actual=False,
+                    ))
+
+    if host_state_retained_sites == 0:
+        findings.append(Finding(
+            pillar=PILLAR_D, severity="error", code="oes_host_state_missing_retain_true",
+            entity="apps/terminal-oes",
+            message="No retained Sparkplug Host Application STATE publish/will found in OES.",
+            expected=True, actual=False,
+        ))
+
+    for rel, code in (
+        ("apps/minitos/minitos_core/models.py", "minitos_outbox_default_retain_drift"),
+        ("apps/terminal-oes/execution/models.py", "oes_outbox_default_retain_drift"),
+    ):
+        path = root / rel
         if not path.is_file():
+            findings.append(Finding(pillar=PILLAR_D, severity="error", code="source_file_missing",
+                                    entity=rel, message=f"Expected {rel} not found."))
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        defaults = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "retain" for t in node.targets):
+                call = node.value
+                if isinstance(call, ast.Call) and _call_name(call) == "BooleanField":
+                    defaults.append(next((kw.value for kw in call.keywords if kw.arg == "default"), None))
+        if not defaults or any(not (isinstance(d, ast.Constant) and d.value is False) for d in defaults):
             findings.append(Finding(
-                pillar=PILLAR_D,
-                severity="error",
-                code="source_file_missing",
-                entity=rel_path,
-                message=f"Expected publisher source file {rel_path} not found.",
+                pillar=PILLAR_D, severity="error", code=code, entity=rel,
+                message=f"{rel}: outbox retain must default to False.", expected="default=False",
             ))
-            return None
-        return path.read_text(encoding="utf-8")
 
-    # 1. MiniTOS IntegrationOutbox default retain=False + event services never set retain=True
-    minitos_models = _read_text("apps/minitos/minitos_core/models.py")
-    if minitos_models is not None and not re.search(
-        r"retain\s*=\s*models\.BooleanField\(\s*default\s*=\s*False\s*\)", minitos_models
-    ):
+    gd_scanned = _audit_godot(root, findings)
+
+    reset_rel = "apps/minitos/minitos_core/scenarios/mqtt_reset.py"
+    reset_path = root / reset_rel
+    if not reset_path.is_file():
+        findings.append(Finding(pillar=PILLAR_D, severity="error", code="source_file_missing",
+                                entity=reset_rel, message=f"Expected {reset_rel} not found."))
+    elif "spBv1.0/STATE/" not in reset_path.read_text(encoding="utf-8"):
         findings.append(Finding(
-            pillar=PILLAR_D,
-            severity="error",
-            code="minitos_outbox_default_retain_drift",
-            entity="apps/minitos/minitos_core/models.py",
-            message="MiniTOS IntegrationOutbox.retain must default to False.",
-            expected="default=False",
+            pillar=PILLAR_D, severity="error", code="mqtt_reset_missing_state_protection", entity=reset_rel,
+            message="mqtt_reset.py must protect spBv1.0/STATE/ from retained-topic clearing.",
         ))
 
-    for rel in (
-        "apps/minitos/minitos_core/services/order_execution.py",
-        "apps/minitos/minitos_core/services/site_sync.py",
-        "apps/minitos/minitos_core/services/status_events.py",
-    ):
-        text = _read_text(rel)
-        if text is not None and re.search(r"retain\s*=\s*True", text):
-            findings.append(Finding(
-                pillar=PILLAR_D,
-                severity="error",
-                code="minitos_event_publisher_retain_true",
-                entity=rel,
-                message=f"MiniTOS event service {rel} sets retain=True on a non-retained business event.",
-                expected=False,
-                actual=True,
-            ))
-
-    # 2. OES OutboxEvent default retain=False + event/command producers never set retain=True
-    oes_models = _read_text("apps/terminal-oes/execution/models.py")
-    if oes_models is not None and not re.search(
-        r"retain\s*=\s*models\.BooleanField\(\s*default\s*=\s*False\s*\)", oes_models
-    ):
-        findings.append(Finding(
-            pillar=PILLAR_D,
-            severity="error",
-            code="oes_outbox_default_retain_drift",
-            entity="apps/terminal-oes/execution/models.py",
-            message="OES OutboxEvent.retain must default to False.",
-            expected="default=False",
-        ))
-
-    for rel in (
-        "apps/terminal-oes/execution/services/events.py",
-        "apps/terminal-oes/execution/services/equipment_state.py",
-        "apps/terminal-oes/execution/services/dispatch.py",
-    ):
-        text = _read_text(rel)
-        if text is not None and re.search(r"retain\s*=\s*True", text):
-            findings.append(Finding(
-                pillar=PILLAR_D,
-                severity="error",
-                code="oes_event_publisher_retain_true",
-                entity=rel,
-                message=f"OES event/command service {rel} sets retain=True on a non-retained topic.",
-                expected=False,
-                actual=True,
-            ))
-
-    # 3. OES Sparkplug Host Application STATE topic MUST set retain=True (LWT + ONLINE/OFFLINE)
-    for rel in (
-        "apps/terminal-oes/execution/mqtt.py",
-        "apps/terminal-oes/execution/management/commands/run_mqtt_consumer.py",
-    ):
-        text = _read_text(rel)
-        if text is not None and "spBv1.0/STATE/" in text:
-            if not re.search(r"retain\s*=\s*True", text):
-                findings.append(Finding(
-                    pillar=PILLAR_D,
-                    severity="error",
-                    code="oes_host_state_missing_retain_true",
-                    entity=rel,
-                    message=f"OES Host Application STATE publisher {rel} must set retain=True.",
-                    expected=True,
-                    actual=False,
-                ))
-
-    # 4. Godot SparkPlugMQTTManager.gd MUST default retain := false and never pass retain=true
-    godot_spb = _read_text("clients/godot-open-terminal/source/sparkplugB/SparkPlugMQTTManager.gd")
-    if godot_spb is not None:
-        if "retain := false" not in godot_spb:
-            findings.append(Finding(
-                pillar=PILLAR_D,
-                severity="error",
-                code="godot_sparkplug_default_retain_drift",
-                entity="clients/godot-open-terminal/source/sparkplugB/SparkPlugMQTTManager.gd",
-                message="Godot SparkPlugMQTTManager._publish must default retain := false.",
-                expected="retain := false",
-            ))
-        if re.search(r"set_last_will\([^)]*,\s*true\s*,", godot_spb):
-            findings.append(Finding(
-                pillar=PILLAR_D,
-                severity="error",
-                code="godot_ndeath_lwt_retained",
-                entity="clients/godot-open-terminal/source/sparkplugB/SparkPlugMQTTManager.gd",
-                message="Godot Sparkplug NDEATH LWT must have retain=false per Sparkplug 3.0.",
-                expected=False,
-                actual=True,
-            ))
-        for msg_type in ("NBIRTH", "NDEATH", "NDATA", "DBIRTH", "DDEATH", "DDATA"):
-            if re.search(rf'_publish\("{msg_type}"[^)]*,\s*true\s*\)', godot_spb):
-                findings.append(Finding(
-                    pillar=PILLAR_D,
-                    severity="error",
-                    code="godot_sparkplug_message_retained",
-                    entity="clients/godot-open-terminal/source/sparkplugB/SparkPlugMQTTManager.gd",
-                    message=f"Godot Sparkplug {msg_type} publish must not pass retain=true.",
-                    expected=False,
-                    actual=True,
-                ))
-
-    # 5. MiniTOS mqtt_reset.py MUST protect spBv1.0/STATE/ and publish retain=True tombstones
-    mqtt_reset = _read_text("apps/minitos/minitos_core/scenarios/mqtt_reset.py")
-    if mqtt_reset is not None:
-        if "spBv1.0/STATE/" not in mqtt_reset:
-            findings.append(Finding(
-                pillar=PILLAR_D,
-                severity="error",
-                code="mqtt_reset_missing_state_protection",
-                entity="apps/minitos/minitos_core/scenarios/mqtt_reset.py",
-                message="mqtt_reset.py must protect spBv1.0/STATE/ from retained-topic clearing.",
-            ))
-        if "retain=True" not in mqtt_reset:
-            findings.append(Finding(
-                pillar=PILLAR_D,
-                severity="error",
-                code="mqtt_reset_missing_tombstone_retain",
-                entity="apps/minitos/minitos_core/scenarios/mqtt_reset.py",
-                message="mqtt_reset.py must publish empty tombstones with retain=True.",
-            ))
-
+    audit_source_publishers.last_stats = {  # type: ignore[attr-defined]
+        "python_modules_scanned": scanned,
+        "godot_mqtt_scripts_scanned": gd_scanned,
+        "host_state_retained_sites": host_state_retained_sites,
+    }
     return findings
 
 
@@ -1196,9 +1685,14 @@ def verify_uns_current_state(
     require_retained_business_state: bool = True,
     include_source_audit: bool = False,
     repo_root: Path | str = _REPO_ROOT,
+    rebirth_requested: bool = False,
+    rebirth_target: tuple[str, str] | None = None,
+    extra_findings: Iterable[Finding] = (),
+    extra_metadata: dict[str, Any] | None = None,
 ) -> VerificationReport:
     """Run all four UNS current-state verification pillars and return a structured report."""
-    findings: list[Finding] = []
+    strict = require_retained_business_state
+    findings: list[Finding] = list(extra_findings)
     findings.extend(
         check_cold_subscriber_parity(
             snapshot,
@@ -1209,25 +1703,77 @@ def verify_uns_current_state(
         )
     )
     findings.extend(check_stale_ghost_retained(snapshot, db, checkpoint=checkpoint))
-    findings.extend(check_che_sparkplug_parity(snapshot, db, checkpoint=checkpoint))
+    findings.extend(check_che_sparkplug_parity(snapshot, db, checkpoint=checkpoint, strict=strict))
     findings.extend(audit_retain_policy(snapshot))
+    source_stats: dict[str, Any] | None = None
     if include_source_audit:
         findings.extend(audit_source_publishers(repo_root))
+        source_stats = getattr(audit_source_publishers, "last_stats", None)
 
-    return VerificationReport(
-        checkpoint=checkpoint,
-        findings=findings,
-        metadata={
-            "enterprise_code": db.enterprise_code,
-            "site_code": db.site_code,
-            "reset_epoch": db.reset_epoch,
-            "session_id": db.session_id,
-            "retained_topic_count": len(snapshot.retained_messages),
-            "sparkplug_che_count": len(snapshot.che_sparkplug_by_device),
-            "db_equipment_count": len(db.equipment),
-            "require_retained_business_state": require_retained_business_state,
-        },
-    )
+    # TL M-2: rebirth requested but no active session / rebirth target.
+    rebirth_answered: bool | None = None
+    if rebirth_requested:
+        if rebirth_target is None:
+            findings.append(Finding(
+                pillar=PILLAR_C,
+                severity="error" if strict else "warning",
+                code="rebirth_requested_without_active_session",
+                message=(
+                    "--request-rebirth was set but there is no active simulation session with "
+                    "Sparkplug group/node ids, so no NCMD Rebirth was sent."
+                ),
+            ))
+            rebirth_answered = False
+        else:
+            rebirth_answered = bool(snapshot.nbirth_by_node or snapshot.che_sparkplug_by_device)
+            if not rebirth_answered:
+                findings.append(Finding(
+                    pillar=PILLAR_C,
+                    severity="error" if strict else "warning",
+                    code="rebirth_not_answered",
+                    message=(
+                        f"NCMD Rebirth sent to spBv1.0/{rebirth_target[0]}/NCMD/{rebirth_target[1]} but no "
+                        "NBIRTH/DBIRTH/DDATA arrived within the rebirth wait."
+                    ),
+                ))
+
+    sparkplug_observed = bool(snapshot.che_sparkplug_by_device)
+    pillars_not_observed: list[str] = []
+    if db.equipment and not sparkplug_observed:
+        pillars_not_observed.append(PILLAR_C)
+    if not db.equipment and not sparkplug_observed:
+        pillars_not_observed.append(PILLAR_C)
+
+    metadata: dict[str, Any] = {
+        "enterprise_code": db.enterprise_code,
+        "site_code": db.site_code,
+        "reset_epoch": db.reset_epoch,
+        "session_id": db.session_id,
+        "session_active": db.session_active,
+        "minitos_state_loaded": db.minitos_state_loaded,
+        "minitos_state_source": db.minitos_state_source,
+        "minitos_carrier_visits": len(db.carrier_visits),
+        "minitos_container_visits": len(db.container_visits),
+        "minitos_orders": len(db.minitos_orders),
+        "oes_orders": len(db.oes_orders),
+        "retained_topic_count": len(snapshot.retained_messages),
+        "live_message_count": len(snapshot.live_messages),
+        "sparkplug_che_count": len(snapshot.che_sparkplug_by_device),
+        "sparkplug_observed": sparkplug_observed,
+        "sparkplug_decode_failures": len(snapshot.sparkplug_decode_failures),
+        "db_equipment_count": len(db.equipment),
+        "rebirth_requested": rebirth_requested,
+        "rebirth_target": list(rebirth_target) if rebirth_target else None,
+        "rebirth_answered": rebirth_answered,
+        "require_retained_business_state": require_retained_business_state,
+        "pillars_not_observed": pillars_not_observed,
+    }
+    if source_stats is not None:
+        metadata["static_audit"] = source_stats
+    if extra_metadata:
+        metadata.update(extra_metadata)
+
+    return VerificationReport(checkpoint=checkpoint, findings=findings, metadata=metadata)
 
 
 # ---------------------------------------------------------------------------
@@ -1309,6 +1855,78 @@ def _unwrap_results(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
+MINITOS_PROBE_MARKER = "UNS_MINITOS_JSON "
+
+
+class MinitosStateError(RuntimeError):
+    """MiniTOS state could not be loaded (fail loudly, TL M-1)."""
+
+
+def parse_minitos_probe_output(stdout: str) -> dict[str, Any]:
+    for line in stdout.splitlines():
+        line = line.strip()
+        if line.startswith(MINITOS_PROBE_MARKER):
+            return json.loads(line[len(MINITOS_PROBE_MARKER):])
+    raise MinitosStateError("MiniTOS probe printed no UNS_MINITOS_JSON line")
+
+
+def load_minitos_state_via_compose(
+    *,
+    site_code: str,
+    compose: str | None = None,
+    probe_path: Path | None = None,
+    timeout: float = 90.0,
+) -> dict[str, Any]:
+    """Run the read-only MiniTOS probe inside the minitos container (docker compose exec)."""
+    probe = probe_path or (_THIS_DIR / "probe_minitos_state.py")
+    command = shlex.split(compose or os.environ.get("COMPOSE", "docker compose")) + [
+        "exec", "-T", "-e", f"UNS_SITE_CODE={site_code}", "minitos", "python", "manage.py", "shell",
+    ]
+    try:
+        proc = subprocess.run(
+            command, input=probe.read_text(encoding="utf-8"), capture_output=True, text=True,
+            timeout=timeout, cwd=_REPO_ROOT,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise MinitosStateError(f"MiniTOS probe failed: {type(exc).__name__}: {exc}") from exc
+    if proc.returncode != 0:
+        raise MinitosStateError(
+            f"MiniTOS probe exit {proc.returncode}: {(proc.stderr or '')[-400:]}"
+        )
+    state = parse_minitos_probe_output(proc.stdout)
+    if not state.get("ok"):
+        raise MinitosStateError(f"MiniTOS probe error: {state.get('error')}")
+    return state
+
+
+def apply_minitos_state(db: DbSnapshot, state: dict[str, Any], source: str) -> None:
+    """Fill MiniTOS entities + reset_epoch from probe JSON (probe or legacy POL-14 shapes)."""
+    epoch = state.get("reset_epoch")
+    db.reset_epoch = str(epoch).strip() if isinstance(epoch, str) and epoch.strip() else None
+    site = state.get("site")
+    if isinstance(site, dict):
+        db.site_lifecycle_status = site.get("lifecycle_status")
+    db.carrier_visits = {}
+    db.container_visits = {}
+    db.minitos_orders = {}
+    visits = state.get("carrier_visits")
+    if isinstance(visits, list):
+        for v in visits:
+            if isinstance(v, dict) and v.get("id") is not None:
+                db.carrier_visits[int(v["id"])] = v
+    visit = state.get("visit")
+    if isinstance(visit, dict) and visit.get("id") is not None:
+        db.carrier_visits[int(visit["id"])] = visit
+    for cv in state.get("container_visits", state.get("containers", [])) or []:
+        if isinstance(cv, dict) and cv.get("id") is not None:
+            db.container_visits[int(cv["id"])] = cv
+    for order in state.get("orders", []) or []:
+        if isinstance(order, dict) and order.get("id") is not None:
+            db.minitos_orders[int(order["id"])] = order
+    db.minitos_state_loaded = True
+    db.minitos_state_source = source
+
+
 def fetch_live_db_snapshot(
     *,
     oes_url: str,
@@ -1317,8 +1935,9 @@ def fetch_live_db_snapshot(
     host_id: str = "TERMINAL-OES",
     oes_token: str | None = None,
     minitos_state: dict[str, Any] | None = None,
+    minitos_state_source: str = "",
 ) -> tuple[DbSnapshot, tuple[str, str] | None]:
-    """Build a DbSnapshot from live OES REST API + optional MiniTOS probe JSON."""
+    """Build a DbSnapshot from live OES REST API + MiniTOS probe JSON."""
     base = oes_url.rstrip("/")
     sites = _unwrap_results(_http_get_json(f"{base}/api/sites/", token=oes_token))
     site = next((s for s in sites if s.get("code") == site_code), sites[0] if sites else None)
@@ -1344,8 +1963,7 @@ def fetch_live_db_snapshot(
     for row in eq_rows:
         if site_pk is not None and row.get("site") not in (None, site_pk):
             continue
-        che_id = int(row["tos_che_id"])
-        equipment[che_id] = row
+        equipment[int(row["tos_che_id"])] = row
 
     order_rows = _unwrap_results(_http_get_json(f"{base}/api/orders/", token=oes_token))
     oes_orders: dict[int, dict[str, Any]] = {}
@@ -1354,47 +1972,24 @@ def fetch_live_db_snapshot(
             continue
         oes_orders[int(row["tos_order_id"])] = row
 
-    carrier_visits: dict[int, dict[str, Any]] = {}
-    container_visits: dict[int, dict[str, Any]] = {}
-    minitos_orders: dict[int, dict[str, Any]] = {}
-    reset_epoch: str | None = None
-
-    if minitos_state:
-        reset_epoch = minitos_state.get("reset_epoch")
-        visit = minitos_state.get("visit")
-        if isinstance(visit, dict) and visit.get("id") is not None:
-            carrier_visits[int(visit["id"])] = visit
-        for cv in minitos_state.get("containers", []):
-            if isinstance(cv, dict) and cv.get("id") is not None:
-                container_visits[int(cv["id"])] = cv
-        for order in minitos_state.get("orders", []):
-            if isinstance(order, dict) and order.get("id") is not None:
-                minitos_orders[int(order["id"])] = order
-
     db = DbSnapshot(
         enterprise_code=ent,
         site_code=s_code,
         host_id=host_id,
-        reset_epoch=reset_epoch,
         session_id=str(active_session["id"]) if active_session else None,
         session_active=active_session is not None,
-        carrier_visits=carrier_visits,
-        container_visits=container_visits,
-        minitos_orders=minitos_orders,
         oes_orders=oes_orders,
         equipment=equipment,
     )
+    if minitos_state is not None:
+        apply_minitos_state(db, minitos_state, minitos_state_source or "json")
     return db, rebirth_target
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="UNS Current-State Verification Suite CLI")
-    parser.add_argument(
-        "--checkpoint",
-        choices=VALID_CHECKPOINTS,
-        default=CHECKPOINT_MID_RUN,
-        help="Lifecycle checkpoint being verified.",
-    )
+    parser.add_argument("--checkpoint", choices=VALID_CHECKPOINTS, default=CHECKPOINT_MID_RUN,
+                        help="Lifecycle checkpoint being verified.")
     parser.add_argument("--audit-source-only", action="store_true", help="Run only Pillar (d) static codebase audit.")
     parser.add_argument("--include-source-audit", action="store_true", help="Include Pillar (d) static codebase audit.")
     parser.add_argument("--mqtt-host", default=os.environ.get("E2E_MQTT_HOST", os.environ.get("MQTT_HOST", "127.0.0.1")))
@@ -1410,12 +2005,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--site-code", default=os.environ.get("SCMS_SITE_CODE", "test-terminal"))
     parser.add_argument("--enterprise-code", default=os.environ.get("SCMS_ENTERPRISE_CODE", "terminal-velocity"))
     parser.add_argument("--host-id", default=os.environ.get("SPARKPLUG_HOST_ID", "TERMINAL-OES"))
-    parser.add_argument("--minitos-state-json", help="Optional path to MiniTOS probe JSON file.")
+    parser.add_argument("--minitos-state-json", help="MiniTOS probe JSON file (instead of running the probe).")
+    parser.add_argument(
+        "--minitos-probe", choices=("compose", "none"), default="compose",
+        help="How to load live MiniTOS state: 'compose' runs tests/e2e/probe_minitos_state.py via "
+             "docker compose exec (default); 'none' skips it (reported as a warning/error).",
+    )
+    parser.add_argument("--compose", default=os.environ.get("COMPOSE", "docker compose"))
     parser.add_argument("--request-rebirth", action="store_true", help="Send NCMD Rebirth to active Godot node.")
     parser.add_argument("--rebirth-wait-seconds", type=float, default=3.0)
     parser.add_argument(
-        "--strict-retained-state",
-        action="store_true",
+        "--require-sparkplug", action="store_true",
+        help="Fail if no Sparkplug DBIRTH/DDATA is observed (use at mid-run).",
+    )
+    parser.add_argument(
+        "--strict-retained-state", action="store_true",
         help="Fail (error) if retained scms/v2/.../state topics are missing (UNS Explorer acceptance mode).",
     )
     parser.add_argument("--report-json", help="Write JSON report to this path.")
@@ -1424,11 +2028,36 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.audit_source_only:
         findings = audit_source_publishers(_REPO_ROOT)
-        report = VerificationReport(checkpoint=args.checkpoint, findings=findings)
+        report = VerificationReport(
+            checkpoint=args.checkpoint, findings=findings,
+            metadata={"static_audit": getattr(audit_source_publishers, "last_stats", None)},
+        )
     else:
-        minitos_state = None
-        if args.minitos_state_json:
-            minitos_state = json.loads(Path(args.minitos_state_json).read_text(encoding="utf-8"))
+        strict = args.strict_retained_state
+        extra: list[Finding] = []
+        minitos_state: dict[str, Any] | None = None
+        source = ""
+        try:
+            if args.minitos_state_json:
+                minitos_state = json.loads(Path(args.minitos_state_json).read_text(encoding="utf-8"))
+                source = f"json:{args.minitos_state_json}"
+                if minitos_state.get("ok") is False:
+                    raise MinitosStateError(f"MiniTOS state file error: {minitos_state.get('error')}")
+            elif args.minitos_probe == "compose":
+                minitos_state = load_minitos_state_via_compose(site_code=args.site_code, compose=args.compose)
+                source = "compose-exec:minitos"
+        except (MinitosStateError, OSError, ValueError) as exc:
+            minitos_state = None
+            extra.append(Finding(
+                pillar=PILLAR_A, severity="error", code="minitos_state_load_failed",
+                message=f"MiniTOS state could not be loaded: {exc}",
+            ))
+        if minitos_state is None and not extra:
+            extra.append(Finding(
+                pillar=PILLAR_A, severity="error" if strict else "warning", code="minitos_state_not_loaded",
+                message="MiniTOS state was not loaded (--minitos-probe none); MiniTOS parity and reset_epoch fencing are skipped.",
+            ))
+
         oes_token = os.environ.get("OES_API_TOKEN")
         db, rebirth_target = fetch_live_db_snapshot(
             oes_url=args.oes_url,
@@ -1437,27 +2066,63 @@ def main(argv: list[str] | None = None) -> int:
             host_id=args.host_id,
             oes_token=oes_token,
             minitos_state=minitos_state,
+            minitos_state_source=source,
         )
+        if db.minitos_state_loaded and not db.reset_epoch:
+            extra.append(Finding(
+                pillar=PILLAR_A, severity="warning", code="no_reset_epoch_stored",
+                message="MiniTOS has no stored reset epoch (reset without --reset-epoch); epoch fencing is skipped.",
+            ))
+        send_rebirth = args.request_rebirth and rebirth_target is not None
         snapshot = collect_broker_snapshot(
             host=args.mqtt_host,
             port=args.mqtt_port,
             settle_seconds=args.settle_seconds,
-            rebirth_target=rebirth_target if args.request_rebirth else None,
+            rebirth_target=rebirth_target if send_rebirth else None,
             rebirth_wait_seconds=args.rebirth_wait_seconds,
         )
         report = verify_uns_current_state(
             snapshot,
             db,
             checkpoint=args.checkpoint,
-            require_retained_business_state=args.strict_retained_state,
+            require_retained_business_state=strict,
             include_source_audit=args.include_source_audit,
+            rebirth_requested=args.request_rebirth,
+            rebirth_target=rebirth_target if args.request_rebirth else None,
+            extra_findings=extra,
         )
+        if args.require_sparkplug and not snapshot.che_sparkplug_by_device:
+            report.findings.append(Finding(
+                pillar=PILLAR_C, severity="error", code="sparkplug_required_not_observed",
+                message=f"--require-sparkplug: no Sparkplug DBIRTH/DDATA observed at {args.checkpoint}.",
+            ))
 
     md = report.to_markdown()
     print(md)
+    meta = report.metadata
+    print(
+        "UNS_SUMMARY "
+        + json.dumps({
+            "checkpoint": report.checkpoint,
+            "passed": report.passed,
+            "pillars": {k: v["status"] for k, v in report.summary_by_pillar().items()},
+            "reset_epoch": meta.get("reset_epoch"),
+            "minitos_state_loaded": meta.get("minitos_state_loaded"),
+            "minitos_carrier_visits": meta.get("minitos_carrier_visits"),
+            "minitos_container_visits": meta.get("minitos_container_visits"),
+            "minitos_orders": meta.get("minitos_orders"),
+            "session_active": meta.get("session_active"),
+            "sparkplug_che_count": meta.get("sparkplug_che_count"),
+            "db_equipment_count": meta.get("db_equipment_count"),
+            "rebirth_requested": meta.get("rebirth_requested"),
+            "rebirth_answered": meta.get("rebirth_answered"),
+        }, sort_keys=True)
+    )
     if args.report_json:
+        Path(args.report_json).parent.mkdir(parents=True, exist_ok=True)
         Path(args.report_json).write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
     if args.report_md:
+        Path(args.report_md).parent.mkdir(parents=True, exist_ok=True)
         Path(args.report_md).write_text(md, encoding="utf-8")
     return 0 if report.passed else 1
 

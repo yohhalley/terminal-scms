@@ -106,7 +106,7 @@ def _spb_che_msg(
             {"name": "Energy/LevelPercent", "type": "Float", "value": che["energy_level"]},
             {"name": "Motion/DrivingSpeedMps", "type": "Float", "value": che["speed_mps"]},
             {"name": "Work/State", "type": "String", "value": che["work_state"]},
-            {"name": "Location/CurrentBlockId", "type": "Int32", "value": che["current_block_id"]},
+            {"name": "Location/CurrentBlockId", "type": "Int32", "value": che["raw_state"]["Location/CurrentBlockId"]},
         ]
         if overrides:
             by_name = {m["name"]: m for m in metrics}
@@ -156,7 +156,9 @@ def _fleet_equipment(*, working_ids: set[int] | None = None) -> dict[int, dict]:
             "energy_level": 100.0 if code in ("QC", "RTG") else 0.0,
             "speed_mps": 4.2 if (busy and code == "TT") else 0.0,
             "work_state": "working" if busy else "idle",
-            "current_block_id": block_id,
+            # OES EquipmentState has no current_block_id column (TL m-1): the last
+            # device metrics, including Location/CurrentBlockId, live in raw_state.
+            "raw_state": {"Location/CurrentBlockId": block_id},
         }
     return fleet
 
@@ -178,6 +180,7 @@ def _build_checkpoint_fixture(checkpoint: str) -> tuple[BrokerSnapshot, DbSnapsh
             minitos_orders={},
             oes_orders={},
             equipment=fleet,
+            minitos_state_loaded=True,
         )
         retained = [
             _host_online(),
@@ -206,6 +209,7 @@ def _build_checkpoint_fixture(checkpoint: str) -> tuple[BrokerSnapshot, DbSnapsh
             minitos_orders={501: {"id": 501, "status": "in_progress"}},
             oes_orders={501: {"id": 501, "status": "in_progress"}},
             equipment=fleet,
+            minitos_state_loaded=True,
         )
         retained = [
             _host_online(),
@@ -244,6 +248,7 @@ def _build_checkpoint_fixture(checkpoint: str) -> tuple[BrokerSnapshot, DbSnapsh
             minitos_orders={501: {"id": 501, "status": "completed"}},
             oes_orders={501: {"id": 501, "status": "completed"}},
             equipment=fleet,
+            minitos_state_loaded=True,
         )
         retained = [
             _host_online(),
@@ -275,6 +280,7 @@ def _build_checkpoint_fixture(checkpoint: str) -> tuple[BrokerSnapshot, DbSnapsh
             minitos_orders={},
             oes_orders={},
             equipment=fleet,
+            minitos_state_loaded=True,
         )
         retained = [
             _host_online(),
@@ -539,6 +545,7 @@ class TestPillarDRetainPolicyAudit(unittest.TestCase):
                 _json_msg(f"{ROOT}/oes/orders/1/execution", {"ok": True}, retain=True),
             ],
             live=[
+                # TL m-3: a live update of a retained state topic is delivered with retain=0.
                 _json_msg(f"{ROOT}/oes/orders/1/state", {"status": "released"}, retain=False),
                 _json_msg(f"{ROOT}/unclassified/custom", {"x": 1}, retain=False),
             ],
@@ -546,8 +553,21 @@ class TestPillarDRetainPolicyAudit(unittest.TestCase):
         findings = audit_retain_policy(snap)
         by_topic = {f.topic: f.code for f in findings}
         self.assertEqual(by_topic[f"{ROOT}/oes/orders/1/execution"], "retain_flag_violation")
-        self.assertEqual(by_topic[f"{ROOT}/oes/orders/1/state"], "retain_flag_violation")
+        self.assertNotIn(f"{ROOT}/oes/orders/1/state", by_topic)
         self.assertEqual(by_topic[f"{ROOT}/unclassified/custom"], "unclassified_topic")
+
+    def test_runtime_retain_audit_flags_live_event_delivered_with_retain_true(self):
+        snap = BrokerSnapshot.from_messages(
+            live=[_json_msg(f"{ROOT}/oes/orders/1/execution", {"ok": True}, retain=True)],
+        )
+        self.assertEqual([f.code for f in audit_retain_policy(snap)], ["retain_flag_violation"])
+
+    def test_runtime_retain_audit_flags_state_topic_retained_delivery_without_retain(self):
+        # A retained-state topic present in the retained snapshot but delivered retain=0 is drift.
+        snap = BrokerSnapshot(retained_messages={
+            f"{ROOT}/oes/orders/1/state": _json_msg(f"{ROOT}/oes/orders/1/state", {"status": "released"}, retain=False),
+        })
+        self.assertEqual([f.code for f in audit_retain_policy(snap)], ["retain_flag_violation"])
 
     def test_static_codebase_publisher_audit_passes_on_current_repo(self):
         findings = audit_source_publishers(_REPO_ROOT)
@@ -572,3 +592,236 @@ class TestPillarDRetainPolicyAudit(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# TL review of PR #177 (f3a04c3): M-1, M-2, m-1, m-2, n-1, n-2, n-3
+# ---------------------------------------------------------------------------
+
+import uns_current_state as uns  # noqa: E402
+
+
+def _copy_repo_sources(tmp_repo: Path) -> None:
+    import shutil
+    for scan_root in ("apps/minitos", "apps/terminal-oes", "apps/historian", "apps/simulator-runner",
+                      "clients/godot-open-terminal"):
+        src = _REPO_ROOT / scan_root
+        if src.is_dir():
+            shutil.copytree(src, tmp_repo / scan_root, ignore=shutil.ignore_patterns(
+                "__pycache__", "node_modules", ".godot"))
+
+
+class TestTlReviewFixes(unittest.TestCase):
+    # ---- M-1: MiniTOS state loading ----
+    def test_m1_probe_output_parser_reads_marker_line(self):
+        out = "some banner\nUNS_MINITOS_JSON {\"ok\": true, \"reset_epoch\": \"e1\"}\n"
+        self.assertEqual(uns.parse_minitos_probe_output(out)["reset_epoch"], "e1")
+        with self.assertRaises(uns.MinitosStateError):
+            uns.parse_minitos_probe_output("no marker here\n")
+
+    def test_m1_apply_minitos_state_fills_entities_and_epoch(self):
+        db = DbSnapshot(enterprise_code=ENT, site_code=SITE)
+        uns.apply_minitos_state(db, {
+            "ok": True, "reset_epoch": "epoch-9",
+            "site": {"lifecycle_status": "published"},
+            "carrier_visits": [{"id": 10, "status": "Arrived"}],
+            "container_visits": [{"id": 100, "status": "OnVessel"}, {"id": 101, "status": "OnVessel"}],
+            "orders": [{"id": 501, "status": "released"}],
+        }, "test")
+        self.assertTrue(db.minitos_state_loaded)
+        self.assertEqual(db.reset_epoch, "epoch-9")
+        self.assertEqual(set(db.carrier_visits), {10})
+        self.assertEqual(set(db.container_visits), {100, 101})
+        self.assertEqual(set(db.minitos_orders), {501})
+        self.assertEqual(db.site_lifecycle_status, "published")
+
+    def test_m1_retained_minitos_state_is_not_ghost_when_minitos_not_loaded(self):
+        snap, db = _build_checkpoint_fixture(CHECKPOINT_MID_RUN)
+        db.minitos_state_loaded = False
+        db.minitos_orders = {}
+        findings = check_stale_ghost_retained(snap, db, checkpoint=CHECKPOINT_MID_RUN)
+        codes = [f.code for f in findings]
+        self.assertNotIn("ghost_retained_entity", codes)
+        self.assertIn("minitos_state_not_loaded", codes)
+
+    def test_m1_retained_minitos_state_for_unknown_order_is_ghost_when_loaded(self):
+        snap, db = _build_checkpoint_fixture(CHECKPOINT_MID_RUN)
+        snap.retained_messages[f"{ROOT}/tos/orders/999/state"] = _json_msg(
+            f"{ROOT}/tos/orders/999/state", {"status": "released", "reset_epoch": "epoch-1"}, retain=True)
+        findings = check_stale_ghost_retained(snap, db, checkpoint=CHECKPOINT_MID_RUN)
+        self.assertIn("ghost_retained_entity", [f.code for f in findings])
+
+    def test_m1_probe_script_is_read_only(self):
+        text = (_THIS_DIR / "probe_minitos_state.py").read_text(encoding="utf-8")
+        for forbidden in (".save(", ".delete(", ".update(", ".create(", "reset_scenario"):
+            self.assertNotIn(forbidden, text)
+        self.assertIn("UNS_MINITOS_JSON", text)
+        self.assertIn("ScenarioResetEpoch", text)
+
+    # ---- M-2: pillar (c) never silently passes with 0 CHEs observed ----
+    def test_m2_no_sparkplug_observed_is_not_observed_not_pass(self):
+        snap, db = _build_checkpoint_fixture(CHECKPOINT_POST_RESET)
+        db.session_active = False
+        snap = BrokerSnapshot.from_messages(retained=list(snap.retained_messages.values()), live=[])
+        report = verify_uns_current_state(snap, db, checkpoint=CHECKPOINT_POST_RESET,
+                                          require_retained_business_state=False)
+        self.assertEqual(report.summary_by_pillar()[PILLAR_C]["status"], "NOT_OBSERVED")
+        self.assertIn("sparkplug_not_observed", [f.code for f in report.findings])
+        self.assertTrue(report.passed)  # warning in baseline mode
+        self.assertIn("NOT_OBSERVED", report.to_markdown())
+
+    def test_m2_no_sparkplug_observed_is_error_in_strict_mode(self):
+        snap, db = _build_checkpoint_fixture(CHECKPOINT_MID_RUN)
+        snap = BrokerSnapshot.from_messages(retained=list(snap.retained_messages.values()), live=[])
+        report = verify_uns_current_state(snap, db, checkpoint=CHECKPOINT_MID_RUN,
+                                          require_retained_business_state=True)
+        self.assertFalse(report.passed)
+        self.assertEqual(report.summary_by_pillar()[PILLAR_C]["status"], "FAIL")
+
+    def test_m2_observed_sparkplug_reports_pillar_c_pass(self):
+        snap, db = _build_checkpoint_fixture(CHECKPOINT_MID_RUN)
+        report = verify_uns_current_state(snap, db, checkpoint=CHECKPOINT_MID_RUN)
+        self.assertEqual(report.summary_by_pillar()[PILLAR_C]["status"], "PASS")
+        self.assertEqual(report.metadata["sparkplug_che_count"], 7)
+        self.assertTrue(report.metadata["session_active"])
+
+    def test_m2_rebirth_requested_without_active_session_warns(self):
+        snap, db = _build_checkpoint_fixture(CHECKPOINT_POST_RESET)
+        report = verify_uns_current_state(snap, db, checkpoint=CHECKPOINT_POST_RESET,
+                                          require_retained_business_state=False,
+                                          rebirth_requested=True, rebirth_target=None)
+        self.assertIn("rebirth_requested_without_active_session", [f.code for f in report.findings])
+        self.assertIs(report.metadata["rebirth_answered"], False)
+
+    def test_m2_rebirth_requested_but_unanswered_warns(self):
+        snap, db = _build_checkpoint_fixture(CHECKPOINT_MID_RUN)
+        snap = BrokerSnapshot.from_messages(retained=list(snap.retained_messages.values()), live=[])
+        report = verify_uns_current_state(snap, db, checkpoint=CHECKPOINT_MID_RUN,
+                                          require_retained_business_state=False,
+                                          rebirth_requested=True, rebirth_target=("g", "n"))
+        self.assertIn("rebirth_not_answered", [f.code for f in report.findings])
+
+    # ---- m-1: block parity from OES raw_state ----
+    def test_m1minor_block_parity_reads_raw_state(self):
+        snap, db = _build_checkpoint_fixture(CHECKPOINT_MID_RUN)
+        db.equipment[2]["raw_state"] = {"Location/CurrentBlockId": 2}  # Sparkplug says 1
+        findings = check_che_sparkplug_parity(snap, db, checkpoint=CHECKPOINT_MID_RUN)
+        self.assertEqual([f.code for f in findings], ["che_block_mismatch"])
+
+    def test_m1minor_oes_current_block_id_helper(self):
+        self.assertEqual(uns.oes_current_block_id({"raw_state": {"Location/CurrentBlockId": 3}}), 3)
+        self.assertIsNone(uns.oes_current_block_id({"raw_state": {}}))
+
+    # ---- n-1 / n-2 / n-3 ----
+    def test_n1_missing_reset_epoch_in_retained_state_warns_or_errors(self):
+        snap, db = _build_checkpoint_fixture(CHECKPOINT_POST_RE_RESET)
+        snap.retained_messages[f"{ROOT}/tos/carrier-visits/20/state"] = _json_msg(
+            f"{ROOT}/tos/carrier-visits/20/state", {"status": "arrived"}, retain=True)
+        compat = check_cold_subscriber_parity(snap, db, checkpoint=CHECKPOINT_POST_RE_RESET,
+                                              require_retained_business_state=False)
+        hit = [f for f in compat if f.code == "missing_reset_epoch_in_retained_state"]
+        self.assertEqual(len(hit), 1)
+        self.assertEqual(hit[0].severity, "warning")
+        strict = check_cold_subscriber_parity(snap, db, checkpoint=CHECKPOINT_POST_RE_RESET,
+                                              require_retained_business_state=True)
+        self.assertEqual([f.severity for f in strict if f.code == "missing_reset_epoch_in_retained_state"], ["error"])
+        b = check_stale_ghost_retained(snap, db, checkpoint=CHECKPOINT_POST_RE_RESET)
+        self.assertIn("missing_reset_epoch_in_retained_state", [f.code for f in b])
+
+    def test_n2_undecodable_sparkplug_payload_is_reported(self):
+        snap, db = _build_checkpoint_fixture(CHECKPOINT_MID_RUN)
+        bad = BrokerMessage(topic=f"spBv1.0/{GROUP}/DDATA/{NODE}/QC01", payload=b"\xff\xff\xffnot-protobuf", retain=False)
+        snap2 = BrokerSnapshot.from_messages(retained=list(snap.retained_messages.values()),
+                                             live=snap.live_messages + [bad])
+        self.assertEqual(len(snap2.sparkplug_decode_failures), 1)
+        findings = check_che_sparkplug_parity(snap2, db, checkpoint=CHECKPOINT_MID_RUN)
+        self.assertIn("sparkplug_decode_failed", [f.code for f in findings])
+
+    def test_n3_equipment_status_is_derived_from_flags(self):
+        self.assertEqual(uns.derived_equipment_status({"device_connected": False}), "offline")
+        self.assertEqual(uns.derived_equipment_status(
+            {"device_connected": True, "powered_on": True, "working": True}), "working")
+        self.assertEqual(uns.derived_equipment_status(
+            {"device_connected": True, "powered_on": True, "working": False}), "idle")
+        snap, db = _build_checkpoint_fixture(CHECKPOINT_MID_RUN)
+        snap.retained_messages[f"{ROOT}/oes/equipment/2/state"] = _json_msg(
+            f"{ROOT}/oes/equipment/2/state", {"status": "idle", "reset_epoch": "epoch-1"}, retain=True)
+        findings = check_cold_subscriber_parity(snap, db, checkpoint=CHECKPOINT_MID_RUN)
+        self.assertIn("entity_status_mismatch", [f.code for f in findings])  # TT01 is working mid-run
+        snap2, db2 = _build_checkpoint_fixture(CHECKPOINT_POST_RESET)
+        snap2.retained_messages.pop(f"{ROOT}/oes/equipment/1/state")
+        msg = [f for f in check_cold_subscriber_parity(snap2, db2, checkpoint=CHECKPOINT_POST_RESET)
+               if f.code == "missing_retained_entity_state"][0].message
+        self.assertNotIn("status=active", msg)
+
+
+class TestStaticAuditHardening(unittest.TestCase):
+    """TL m-2: AST-based static retain audit."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self._tmp.name) / "repo"
+        _copy_repo_sources(self.repo)
+        self.assertEqual(audit_source_publishers(self.repo), [])
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _mutate(self, rel, text, *, append=False):
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if append:
+            path.write_text(path.read_text(encoding="utf-8") + text, encoding="utf-8")
+        else:
+            path.write_text(text, encoding="utf-8")
+
+    def _codes(self):
+        return [f.code for f in audit_source_publishers(self.repo)]
+
+    def test_comment_with_retain_true_is_not_flagged(self):
+        self._mutate("apps/minitos/minitos_core/services/order_execution.py",
+                     "\n# never publish with retain=True here\n", append=True)
+        self.assertEqual(self._codes(), [])
+
+    def test_retain_true_in_new_module_is_caught(self):
+        self._mutate("apps/terminal-oes/execution/services/uns_events.py",
+                     "def emit(client):\n"
+                     "    client.publish('scms/v2/e/s/oes/orders/1/execution', b'{}', qos=1, retain=True)\n")
+        self.assertIn("static_retain_true_on_non_state_topic", self._codes())
+
+    def test_variable_retain_flag_is_caught(self):
+        self._mutate("apps/minitos/minitos_core/services/uns_extra.py",
+                     "def emit(client):\n"
+                     "    retain_flag = True\n"
+                     "    topic = 'scms/v2/e/s/tos/orders/1/released'\n"
+                     "    client.publish(topic, b'{}', qos=1, retain=retain_flag)\n")
+        self.assertIn("static_retain_true_on_non_state_topic", self._codes())
+
+    def test_dict_unpacked_retain_is_caught(self):
+        self._mutate("apps/terminal-oes/execution/services/uns_extra.py",
+                     "def emit(client):\n"
+                     "    client.publish('scms/v2/e/s/oes/orders/1/execution', b'{}', **{'retain': True})\n")
+        self.assertIn("static_retain_true_on_non_state_topic", self._codes())
+
+    def test_outbox_create_retain_true_on_event_is_caught(self):
+        self._mutate("apps/minitos/minitos_core/services/uns_extra.py",
+                     "def emit(topic):\n"
+                     "    IntegrationOutbox.objects.create(topic=f'{topic}/tos/orders/1/released', retain=True)\n")
+        self.assertIn("static_retain_true_on_non_state_topic", self._codes())
+
+    def test_future_retained_state_publisher_is_allowed(self):
+        self._mutate("apps/minitos/minitos_core/services/status_events.py",
+                     "\ndef publish_state(client, topic):\n"
+                     "    client.publish(f'{topic}/tos/container-visits/1/state', b'{}', qos=1, retain=True)\n"
+                     "\ndef queue_state():\n"
+                     "    IntegrationOutbox.objects.create(topic='scms/v2/e/s/tos/orders/1/state', retain=True)\n",
+                     append=True)
+        self.assertEqual(self._codes(), [])
+
+    def test_godot_comment_ignored_and_retained_publish_caught(self):
+        rel = "clients/godot-open-terminal/source/sparkplugB/SparkPlugMQTTManager.gd"
+        self._mutate(rel, "\n# example: mqtt.publish(topic, payload, true, qos)\n", append=True)
+        self.assertEqual(self._codes(), [])
+        self._mutate(rel, "\nfunc leak(topic, payload):\n\treturn _publish(\"DDATA\", topic, payload, 0, true)\n",
+                     append=True)
+        self.assertIn("godot_sparkplug_message_retained", self._codes())
