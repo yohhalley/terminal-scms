@@ -77,6 +77,7 @@ ALL_PILLARS = (PILLAR_A, PILLAR_B, PILLAR_C, PILLAR_D)
 
 # Terminal entity statuses that must not linger as un-tombstoned retained state
 # once an order/visit is completed, cancelled, or departed.
+# Statuses are compared lower-cased (MiniTOS stores e.g. 'Complete', 'Departed').
 TERMINAL_ORDER_STATUSES = frozenset({
     "completed",
     "complete",
@@ -85,13 +86,25 @@ TERMINAL_ORDER_STATUSES = frozenset({
     "canceled",
     "failed",
 })
-TERMINAL_VISIT_STATUSES = frozenset({
+# SME post-merge review of PR #177 (Rabbid, D-021), D-117/D-130:
+# CarrierVisit 'Complete' ("Work complete") means crane work is done but the vessel
+# is still at berth; the only next status is 'Departed'. So 'complete' stays
+# retained for carrier visits and is tombstoned only on 'Departed'.
+TERMINAL_CARRIER_VISIT_STATUSES = frozenset({
     "departed",
     "cancelled",
     "canceled",
-    "complete",
-    "completed",
 })
+# ContainerVisit 'Completed'/'Departed' both end the visit.
+TERMINAL_CONTAINER_VISIT_STATUSES = frozenset({
+    "departed",
+    "completed",
+    "complete",
+    "cancelled",
+    "canceled",
+})
+# Backwards-compatible alias (the pre-split shared set == container-visit set).
+TERMINAL_VISIT_STATUSES = TERMINAL_CONTAINER_VISIT_STATUSES
 
 # ---------------------------------------------------------------------------
 # Pillar (d) canonical retain-flag policy matrix
@@ -154,7 +167,7 @@ RETAIN_POLICY_RULES: tuple[TopicPolicyRule, ...] = (
         pattern=re.compile(rf"{_SCMS_V2}/tos/carrier-visits/(?P<entity_id>{_ID})/state$"),
         expected_retain=True,
         category="state",
-        description="Retained MiniTOS CarrierVisit current state (tombstoned on departure/reset).",
+        description="Retained MiniTOS CarrierVisit current state (stays retained at Complete/Work complete; tombstoned on departure/reset).",
     ),
     TopicPolicyRule(
         name="scms.tos.container_visit.state",
@@ -583,8 +596,8 @@ def check_cold_subscriber_parity(
 
     # 2. Check retained scms/v2/.../state topics against active MiniTOS + OES DB entities
     entity_specs: list[tuple[str, dict[int, dict[str, Any]], frozenset[str], str]] = [
-        ("tos/carrier-visits", db.carrier_visits, TERMINAL_VISIT_STATUSES, "carrier_visit"),
-        ("tos/container-visits", db.container_visits, TERMINAL_VISIT_STATUSES, "container_visit"),
+        ("tos/carrier-visits", db.carrier_visits, TERMINAL_CARRIER_VISIT_STATUSES, "carrier_visit"),
+        ("tos/container-visits", db.container_visits, TERMINAL_CONTAINER_VISIT_STATUSES, "container_visit"),
         ("tos/orders", db.minitos_orders, TERMINAL_ORDER_STATUSES, "minitos_order"),
         ("oes/orders", db.oes_orders, TERMINAL_ORDER_STATUSES, "oes_order"),
         ("oes/equipment", db.equipment, frozenset(), "equipment"),
@@ -727,8 +740,8 @@ def check_stale_ghost_retained(
 
     findings: list[Finding] = []
     entity_lookup: dict[str, tuple[dict[int, dict[str, Any]], frozenset[str], str]] = {
-        "scms.tos.carrier_visit.state": (db.carrier_visits, TERMINAL_VISIT_STATUSES, "carrier_visit"),
-        "scms.tos.container_visit.state": (db.container_visits, TERMINAL_VISIT_STATUSES, "container_visit"),
+        "scms.tos.carrier_visit.state": (db.carrier_visits, TERMINAL_CARRIER_VISIT_STATUSES, "carrier_visit"),
+        "scms.tos.container_visit.state": (db.container_visits, TERMINAL_CONTAINER_VISIT_STATUSES, "container_visit"),
         "scms.tos.order.state": (db.minitos_orders, TERMINAL_ORDER_STATUSES, "minitos_order"),
         "scms.oes.order.state": (db.oes_orders, TERMINAL_ORDER_STATUSES, "oes_order"),
         "scms.oes.equipment.state": (db.equipment, frozenset(), "equipment"),
