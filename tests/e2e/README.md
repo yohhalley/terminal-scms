@@ -137,3 +137,47 @@ Tokens come only from the environment. The runner never reads `.env`.
 
 The job is not a required check. It stays allowed to fail until it has been green on
 main 3 runs in a row.
+
+## UNS Current-State Verification Suite (Plan 1)
+
+`tests/e2e/uns_current_state.py` verifies that the MQTT Unified Namespace
+(`scms/v2/...` and `spBv1.0/...`) matches live MiniTOS + Terminal OES state
+across four pillars:
+
+1. **(a) Cold-subscriber parity** at `post-reset`, `mid-run`, `post-completion`, and `post-re-reset`.
+2. **(b) Stale / ghost retained topic detection** after completion, cancellation, or reset (including tombstone checks).
+3. **(c) Per-CHE Sparkplug B `DBIRTH`/`DDATA` vs OES `EquipmentState` parity** (zero missing CHEs, zero ghost CHEs, zero metric drift).
+4. **(d) Automated retain-flag policy audit** (runtime traffic + static audit of MiniTOS, OES, and Godot publishers).
+
+```sh
+# Offline CI & static publisher audit (no broker needed)
+SCMS_CONTRACT_STRICT=1 python3 -m unittest discover -v -s tests/e2e -p 'test_*.py'
+python3 tests/e2e/uns_current_state.py --audit-source-only
+
+# Live broker + OES + MiniTOS check. MiniTOS state (visits, container visits,
+# orders, reset_epoch) is loaded by default through the read-only probe
+# tests/e2e/probe_minitos_state.py via docker compose exec -T minitos python manage.py shell
+# (override with --minitos-state-json FILE; --minitos-probe none skips it and is reported).
+# A failed MiniTOS load is an error (minitos_state_load_failed).
+# Add --strict-retained-state once retained scms/v2/.../state publishers land.
+OES_API_TOKEN=... python3 tests/e2e/uns_current_state.py \
+  --checkpoint post-reset --include-source-audit
+
+# mid-run: while a simulation session is active, ask Godot for a rebirth so every
+# CHE's DBIRTH/DDATA is observed; fail if none is observed.
+OES_API_TOKEN=... python3 tests/e2e/uns_current_state.py \
+  --checkpoint mid-run --request-rebirth --require-sparkplug
+```
+
+Pillar status is PASS, FAIL, or NOT_OBSERVED. Pillar (c) is NOT_OBSERVED
+(with a sparkplug_not_observed warning, or an error in strict mode) when no
+Sparkplug DBIRTH/DDATA was seen, e.g. at post-reset / post-completion /
+post-re-reset when no simulation session is active. --request-rebirth without an
+active session is reported as rebirth_requested_without_active_session.
+
+In CI (s1-slice), the workflow runs the verifier at post-reset,
+post-completion and post-re-reset; mid-run runs inside s1_slice.py
+before it stops the session when UNS_VERIFY_MID_RUN=1 (set in e2e.yml), and
+writes uns_mid_run.json / uns_mid_run.md to the report dir. Each run prints a
+one-line UNS_SUMMARY {...} with reset_epoch, MiniTOS entity counts,
+session_active, sparkplug_che_count and the pillar statuses.

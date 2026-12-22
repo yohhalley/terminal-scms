@@ -1818,6 +1818,21 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 
+def run_uns_mid_run_check(report_dir: str) -> int:
+    """Run the UNS current-state verifier at mid-run (active session, NCMD Rebirth)."""
+    report_path = Path(report_dir)
+    report_path.mkdir(parents=True, exist_ok=True)
+    command = [
+        sys.executable, str(Path(__file__).resolve().with_name("uns_current_state.py")),
+        "--checkpoint", "mid-run", "--request-rebirth", "--require-sparkplug",
+        "--report-json", str(report_path / "uns_mid_run.json"),
+        "--report-md", str(report_path / "uns_mid_run.md"),
+    ]
+    print("UNS current-state verification (mid-run): " + " ".join(command[1:]), flush=True)
+    proc = subprocess.run(command, cwd=REPO_ROOT)
+    return proc.returncode
+
+
 def main(argv=None) -> int:
     args = parse_args(argv)
     run = SliceRun(args)
@@ -1842,6 +1857,16 @@ def main(argv=None) -> int:
     except (Exception, SystemExit) as exc:  # noqa: BLE001 - reported
         fatal = f"{type(exc).__name__}: {exc}"
     finally:
+        # Plan 1 QA (TL PR #177 M-2): mid-run UNS current-state check while the
+        # simulation session is still active, before teardown stops it. Read-only
+        # apart from one NCMD Rebirth request. Enabled by UNS_VERIFY_MID_RUN=1.
+        mid_run_rc = 0
+        if os.environ.get("UNS_VERIFY_MID_RUN") == "1":
+            try:
+                mid_run_rc = run_uns_mid_run_check(args.report_dir)
+            except Exception as exc:  # noqa: BLE001 - reported
+                mid_run_rc = 1
+                run.setup_notes.append(f"UNS mid-run check error: {type(exc).__name__}: {exc}")
         try:
             run.teardown()
         except Exception as exc:  # noqa: BLE001
@@ -1849,10 +1874,11 @@ def main(argv=None) -> int:
         if client is not None:
             client.loop_stop()
             client.disconnect()
-    return 0 if write_reports(
+    passed = write_reports(
         args, run.results, run.setup_notes, run.stream, fatal,
         bounds=getattr(run, "bounds", None), tt_name=getattr(run, "tt_name", None),
-    ) else 1
+    )
+    return 0 if passed and mid_run_rc == 0 else 1
 
 
 if __name__ == "__main__":
