@@ -2,6 +2,7 @@ import logging
 import random
 import re
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from datetime import timezone as datetime_timezone
 
@@ -21,6 +22,7 @@ from execution.models import (
     Handoff,
     OutboxEvent,
     SimulationSession,
+    SiteProjection,
 )
 from execution.services.events import finalize_outbox_event, queue_execution_event
 from execution.sparkplug import encode_payload
@@ -264,11 +266,44 @@ def _is_rtg(equipment):
     return (equipment.equipment_type_code or "").upper() in RTG_EQUIPMENT_TYPE_CODES
 
 
-def _session_site_snapshot(session, site):
-    """The Site snapshot the simulator was bootstrapped with (frozen on the
-    session), else the Site's current snapshot. Godot reads each RTG's
-    ``block_code`` from that bootstrap, so OES uses the same data."""
-    boot = getattr(session, "bootstrap_payload", None)
+@dataclass
+class SweepContext:
+    """Per-sweep cache shared across orders in one ``auto_dispatch_sweep``.
+
+    Avoids reloading the ~319 KB ``SimulationSession.bootstrap_payload`` or
+    ``SiteProjection.snapshot_payload`` per order while staying strictly scoped
+    to a single sweep (never stale across sweeps or tests).
+    """
+    session_id: object = None
+    site_id: int | None = None
+    _snapshot_loaded: bool = False
+    _session_snapshot: dict = field(default_factory=dict)
+    _rtg_blocks_loaded: bool = False
+    _rtg_blocks: dict = field(default_factory=dict)
+    _rtg_type_ids_loaded: bool = False
+    _rtg_type_ids: set = field(default_factory=set)
+    last_assigned_equipment_ids: list = field(default_factory=list)
+
+    def get_session_snapshot(self, session, site):
+        if not self._snapshot_loaded:
+            self._session_snapshot = _load_session_site_snapshot(session, site)
+            self._snapshot_loaded = True
+        return self._session_snapshot
+
+
+def _load_session_site_snapshot(session, site):
+    """Read the session's frozen bootstrap snapshot (without locking the row),
+    falling back to the Site's current snapshot."""
+    boot = None
+    if isinstance(session, SimulationSession):
+        if "bootstrap_payload" in session.get_deferred_fields():
+            boot = SimulationSession.objects.values_list(
+                "bootstrap_payload", flat=True,
+            ).get(pk=session.pk)
+        else:
+            boot = session.bootstrap_payload
+    else:
+        boot = getattr(session, "bootstrap_payload", None)
     projection = boot.get("projection") if isinstance(boot, dict) else None
     if isinstance(projection, dict) and projection:
         return projection
@@ -276,36 +311,62 @@ def _session_site_snapshot(session, site):
     return snapshot if isinstance(snapshot, dict) else {}
 
 
-def _session_rtg_blocks(operation, session):
+def _session_site_snapshot(session, site, *, sweep_context=None):
+    """The Site snapshot the simulator was bootstrapped with (frozen on the
+    session), else the Site's current snapshot. Godot reads each RTG's
+    ``block_code`` from that bootstrap, so OES uses the same data."""
+    if sweep_context is not None:
+        return sweep_context.get_session_snapshot(session, site)
+    return _load_session_site_snapshot(session, site)
+
+
+def _session_rtg_blocks(operation, session, *, sweep_context=None):
     """``{tos_che_id: block code}`` of the session's RTGs that have a block.
 
     BL-53c ``che_block_codes``: an RTG's block is the yard block that is its
     MiniTOS ``current_asset``. Empty when no RTG of the Site has a block (legacy
     or test Sites): D-128 D then does not apply and any idle RTG is chosen.
     """
+    if sweep_context is not None and sweep_context._rtg_blocks_loaded:
+        return sweep_context._rtg_blocks
     site = operation.order.site
     from execution.services.simulations import che_block_codes  # circular at import
 
-    blocks = che_block_codes(_session_site_snapshot(session, site))
+    blocks = che_block_codes(_session_site_snapshot(session, site, sweep_context=sweep_context))
     if not blocks:
-        return {}
-    rtg_ids = {
-        che_id for che_id, type_code in EquipmentState.objects.filter(
-            site=site, simulation_session=session,
-        ).values_list("tos_che_id", "equipment_type_code")
-        if (type_code or "").upper() in RTG_EQUIPMENT_TYPE_CODES
-    }
-    return {che_id: code for che_id, code in blocks.items() if che_id in rtg_ids}
+        result = {}
+    else:
+        rtg_ids = {
+            che_id for che_id, type_code in EquipmentState.objects.filter(
+                site_id=operation.order.site_id, simulation_session=session,
+            ).values_list("tos_che_id", "equipment_type_code")
+            if (type_code or "").upper() in RTG_EQUIPMENT_TYPE_CODES
+        }
+        result = {che_id: code for che_id, code in blocks.items() if che_id in rtg_ids}
+    if sweep_context is not None:
+        sweep_context._rtg_blocks = result
+        sweep_context._rtg_blocks_loaded = True
+    return result
 
 
-def _operation_is_rtg_leg(operation, session):
+def _operation_is_rtg_leg(operation, session, *, sweep_context=None):
     type_id = operation.required_equipment_type_id
     if type_id is None:
         return False
+    if sweep_context is not None:
+        if not sweep_context._rtg_type_ids_loaded:
+            sweep_context._rtg_type_ids = {
+                tid for tid, code in EquipmentState.objects.filter(
+                    site_id=operation.order.site_id, simulation_session=session,
+                ).values_list("equipment_type_id", "equipment_type_code")
+                if tid is not None and (code or "").upper() in RTG_EQUIPMENT_TYPE_CODES
+            }
+            sweep_context._rtg_type_ids_loaded = True
+        return type_id in sweep_context._rtg_type_ids
     return any(
         (code or "").upper() in RTG_EQUIPMENT_TYPE_CODES
         for code in EquipmentState.objects.filter(
-            site=operation.order.site, simulation_session=session, equipment_type_id=type_id,
+            site_id=operation.order.site_id, simulation_session=session, equipment_type_id=type_id,
         ).values_list("equipment_type_code", flat=True)
     )
 
@@ -405,16 +466,18 @@ def rtg_leg_block(operation, snapshot):
     return _lane_block(snapshot, operation.source_position_id)
 
 
-def _rtg_block_rule(operation, session):
+def _rtg_block_rule(operation, session, *, sweep_context=None):
     """``(block, serving_che_ids)`` when D-128 D applies to ``operation``, else None.
 
     Raises when the destination block is unknown or no RTG of the session
     serves it.
     """
-    blocks = _session_rtg_blocks(operation, session)
-    if not blocks or not _operation_is_rtg_leg(operation, session):
+    if not _operation_is_rtg_leg(operation, session, sweep_context=sweep_context):
         return None
-    snapshot = _session_site_snapshot(session, operation.order.site)
+    blocks = _session_rtg_blocks(operation, session, sweep_context=sweep_context)
+    if not blocks:
+        return None
+    snapshot = _session_site_snapshot(session, operation.order.site, sweep_context=sweep_context)
     block = rtg_leg_block(operation, snapshot)
     if not block:
         raise ValidationError(
@@ -507,12 +570,12 @@ def _refuse_wrong_block_rtg(equipment_id, order, operation, session):
     )
 
 
-def _choose(operation, session, order, *, exclude=()):
+def _choose(operation, session, order, *, exclude=(), sweep_context=None):
     candidates = [
         item for item in _eligible_equipment(operation, session)
         if item.pk not in exclude and not _pending_handoff_for(item, session)
     ]
-    rule = _rtg_block_rule(operation, session)
+    rule = _rtg_block_rule(operation, session, sweep_context=sweep_context)
     if rule is not None:
         block, serving = rule
         candidates = [item for item in candidates if item.tos_che_id in serving]
@@ -964,7 +1027,7 @@ def _lock_active_session(site_id):
     order first and the session second deadlocked against a concurrent DDATA
     result for the same order (ABBA on ``execution_simulationsession``).
     """
-    return SimulationSession.objects.select_for_update().filter(
+    return SimulationSession.objects.select_for_update().defer("bootstrap_payload").filter(
         site_id=site_id,
         desired_state=SimulationSession.RUNNING_DESIRED,
         actual_state=SimulationSession.RUNNING,
@@ -983,7 +1046,8 @@ def _lock_command_session(command_id):
         "simulation_session_id", flat=True,
     ).get(pk=command_id)
     if session_id is not None:
-        SimulationSession.objects.select_for_update().get(pk=session_id)
+        return SimulationSession.objects.select_for_update().defer("bootstrap_payload").get(pk=session_id)
+    return None
 
 
 def closed_visits_of(order, *, lock=False):
@@ -1068,7 +1132,7 @@ def _refuse_closed_visit(order):
 
 
 @transaction.atomic
-def dispatch_next_operation(order_id, *, equipment_id=None):
+def dispatch_next_operation(order_id, *, equipment_id=None, _sweep_context=None):
     """Dispatch the next step of an order and return the first new assignment.
 
     T-006/B1: a leg that ends in a hand-off is dispatched together with the
@@ -1102,7 +1166,9 @@ def dispatch_next_operation(order_id, *, equipment_id=None):
         receiver = (
             _explicit_equipment(equipment_id, order, receiver_operation, session)
             if equipment_id is not None
-            else _choose(receiver_operation, session, order, exclude={giver.pk})
+            else _choose(
+                receiver_operation, session, order, exclude={giver.pk}, sweep_context=_sweep_context,
+            )
         )
         if receiver is None:
             raise ValidationError(EQUIPMENT_INVALID_MESSAGE, code=DISPATCH_EQUIPMENT_INVALID)
@@ -1115,10 +1181,12 @@ def dispatch_next_operation(order_id, *, equipment_id=None):
             handoffs=[(handoff, Handoff.RECEIVER, giver)], anchor_sim_ms=anchor,
         )
         _mark_dispatched(order, receiver_operation, receiver)
+        if _sweep_context is not None:
+            _sweep_context.last_assigned_equipment_ids = [receiver.pk]
         return assignment
 
     if equipment_id is None:
-        equipment = _choose(first, session, order)
+        equipment = _choose(first, session, order, sweep_context=_sweep_context)
     else:
         _refuse_wrong_block_rtg(equipment_id, order, first, session)
         equipment = _explicit_equipment(equipment_id, order, first, session)
@@ -1133,7 +1201,7 @@ def dispatch_next_operation(order_id, *, equipment_id=None):
     receiver = None
     handoff = None
     if receiver_operation is not None:
-        receiver = _choose(receiver_operation, session, order, exclude={equipment.pk})
+        receiver = _choose(receiver_operation, session, order, exclude={equipment.pk}, sweep_context=_sweep_context)
         handoff = _create_handoff(session, order, first, receiver_operation, equipment, receiver)
 
     assignment = _assign(first, equipment)
@@ -1153,6 +1221,10 @@ def dispatch_next_operation(order_id, *, equipment_id=None):
             handoffs=[(handoff, Handoff.RECEIVER, equipment)],
         )
         _mark_dispatched(order, receiver_operation, receiver)
+    if _sweep_context is not None:
+        _sweep_context.last_assigned_equipment_ids = (
+            [equipment.pk, receiver.pk] if receiver is not None else [equipment.pk]
+        )
     return assignment
 
 
@@ -1179,10 +1251,12 @@ def apply_command_event(
     ``dispatch_next_operation`` (operation before order against order before
     operation on the same order).
     """
-    _lock_command_session(command_id)
+    locked_session = _lock_command_session(command_id)
     command = EquipmentCommand.objects.select_for_update().select_related(
         "assignment__operation__order", "assignment__equipment",
     ).get(pk=command_id)
+    if locked_session is not None:
+        command.simulation_session = locked_session
     assignment = command.assignment
     operation = assignment.operation
     order = operation.order

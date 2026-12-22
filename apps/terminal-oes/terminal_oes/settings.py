@@ -103,6 +103,14 @@ MINITOS_URL = os.getenv("MINITOS_URL", "http://localhost:8000")
 MINITOS_OES_TOKEN = os.getenv("MINITOS_OES_TOKEN", OES_API_TOKEN)
 MINITOS_HTTP_TIMEOUT_SECONDS = float(os.getenv("MINITOS_HTTP_TIMEOUT_SECONDS", "10"))
 EQUIPMENT_STALE_SECONDS = int(os.getenv("EQUIPMENT_STALE_SECONDS", "60"))
+# D-138: Coalesce burst order releases / CHE events on the MQTT consumer into
+# a single background auto-dispatch sweep so paho's network loop never stalls.
+AUTO_DISPATCH_COALESCE_DELAY_SECONDS = float(
+    os.getenv("AUTO_DISPATCH_COALESCE_DELAY_SECONDS", "0.05")
+)
+AUTO_DISPATCH_COALESCE_MAX_DELAY_SECONDS = float(
+    os.getenv("AUTO_DISPATCH_COALESCE_MAX_DELAY_SECONDS", "0.25")
+)
 # OT-1 (b): read-only "No result" operator hint. A dispatched leg with no
 # command result for this many seconds of *simulator* time (Sim/TimeMs) shows
 # the hint. Default 180 s = 3 x the 60 s crane cycle (D-054 / D-102). 0 or

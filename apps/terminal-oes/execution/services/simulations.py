@@ -132,7 +132,7 @@ def start_simulation(site_id, *, simulator_version="local", time_scale=1.0):
 
 @transaction.atomic
 def stop_simulation(session_id):
-    session = SimulationSession.objects.select_for_update().get(pk=session_id)
+    session = SimulationSession.objects.select_for_update().defer("bootstrap_payload").get(pk=session_id)
     if session.actual_state in {SimulationSession.STOPPED, SimulationSession.FAILED}:
         return session
     session.desired_state = SimulationSession.STOPPED_DESIRED
@@ -154,6 +154,12 @@ def claim_next_session(runner_identity):
     session = (
         SimulationSession.objects.select_for_update()
         .select_related("site__enterprise")
+        .defer(
+            "bootstrap_payload",
+            "site__snapshot_payload",
+            "site__source_payload",
+            "site__enterprise__source_payload",
+        )
         .filter(
             desired_state=SimulationSession.RUNNING_DESIRED,
             actual_state=SimulationSession.PENDING,
@@ -254,7 +260,7 @@ def bootstrap_document(session, token):
 
 @transaction.atomic
 def report_runner_status(session_id, runner_identity, runner_status, failure_reason=""):
-    session = SimulationSession.objects.select_for_update().get(pk=session_id)
+    session = SimulationSession.objects.select_for_update().defer("bootstrap_payload").get(pk=session_id)
     if not session.runner_identity or not hmac.compare_digest(
         session.runner_identity, runner_identity,
     ):
@@ -286,7 +292,7 @@ def report_runner_status(session_id, runner_identity, runner_status, failure_rea
 
 @transaction.atomic
 def record_session_heartbeat(session, token):
-    locked = SimulationSession.objects.select_for_update().get(pk=session.pk)
+    locked = SimulationSession.objects.select_for_update().defer("bootstrap_payload").get(pk=session.pk)
     if not validate_session_token(locked, token):
         raise ValidationError("The simulation session token is invalid or expired.")
     locked.heartbeat_at = timezone.now()

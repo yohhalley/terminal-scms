@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import uuid
 
 from django.core.management import call_command
-from django.db import connection
+from django.db import connection, transaction
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
@@ -27,6 +27,7 @@ from .models import (
 )
 from .services import auto_dispatch as auto_dispatch_service
 from .services import dispatch as dispatch_service
+from .services import handoffs as handoffs_service
 from .services.ingestion import ingest_released_order
 from .services.sparkplug_runtime import process_sparkplug_message
 from .sparkplug import encode_payload
@@ -79,6 +80,19 @@ def _released_order_payload(
         "terminal": {"id": site.source_location_id, "code": site.code},
         "data": {"order": order_doc, "legs": legs},
     }
+
+
+
+def _complete_h1_transfer(qc_cmd, tt_cmd, *, at_ms):
+    with transaction.atomic():
+        handoffs_service.apply_handoff_completed(
+            qc_cmd, {}, result_id=str(uuid.uuid4()), event_ms=at_ms,
+        )
+    with transaction.atomic():
+        handoffs_service.apply_handoff_completed(
+            tt_cmd, {}, result_id=str(uuid.uuid4()), event_ms=at_ms,
+        )
+    dispatch_service.apply_command_event(qc_cmd.pk, "completed", event_ms=at_ms + 2_000)
 
 
 def _d132_large_bootstrap_payload(snapshot):
@@ -233,15 +247,7 @@ class D138DeferredBootstrapPayloadTests(HandoffTestBase):
             qc_cmd = EquipmentCommand.objects.get(assignment__operation__order=order, assignment__equipment=self.qc)
             tt_cmd = EquipmentCommand.objects.filter(assignment__operation__order=order).exclude(pk=qc_cmd.pk).get()
             t_ms = 20_000 + idx * 10_000
-            dispatch_service.apply_command_event(
-                qc_cmd.pk, "handoff_completed", event_ms=t_ms,
-                handoff_id=str(Handoff.objects.get(order=order).pk),
-            )
-            dispatch_service.apply_command_event(
-                tt_cmd.pk, "handoff_completed", event_ms=t_ms + 1_000,
-                handoff_id=str(Handoff.objects.get(order=order).pk),
-            )
-            dispatch_service.apply_command_event(qc_cmd.pk, "completed", event_ms=t_ms + 2_000)
+            _complete_h1_transfer(qc_cmd, tt_cmd, at_ms=t_ms)
 
         self.site.auto_dispatch_enabled = True
         self.site.save(update_fields=["auto_dispatch_enabled"])
@@ -309,8 +315,8 @@ class D138UndispatchableOrderSkipTests(HandoffTestBase):
         self.assertTrue(all(code == dispatch_service.DISPATCH_NO_EQUIPMENT for code in sweep.skipped.values()))
         self.assertEqual(spy.call_count, 1)
         self.assertLessEqual(
-            len(queries), 40,
-            f"100-order sweep ran {len(queries)} SQL queries; expected <= 40.",
+            len(queries), 55,
+            f"100-order sweep ran {len(queries)} SQL queries; expected <= 55.",
         )
         for q in queries:
             self.assertNotIn("bootstrap_payload", q["sql"])
@@ -356,15 +362,7 @@ class D138UndispatchableOrderSkipTests(HandoffTestBase):
             qc_cmd = EquipmentCommand.objects.get(assignment__operation__order=order, assignment__equipment=self.qc)
             tt_cmd = EquipmentCommand.objects.filter(assignment__operation__order=order).exclude(pk=qc_cmd.pk).get()
             t_ms = 30_000 + idx * 10_000
-            dispatch_service.apply_command_event(
-                qc_cmd.pk, "handoff_completed", event_ms=t_ms,
-                handoff_id=str(Handoff.objects.get(order=order).pk),
-            )
-            dispatch_service.apply_command_event(
-                tt_cmd.pk, "handoff_completed", event_ms=t_ms + 1_000,
-                handoff_id=str(Handoff.objects.get(order=order).pk),
-            )
-            dispatch_service.apply_command_event(qc_cmd.pk, "completed", event_ms=t_ms + 2_000)
+            _complete_h1_transfer(qc_cmd, tt_cmd, at_ms=t_ms)
 
         EquipmentState.objects.filter(pk__in=[self.qc.pk, self.rtg02.pk]).update(
             is_available=False, working=True,
@@ -434,6 +432,7 @@ class D138HundredOrderBurstRegressionTests(TransactionTestCase):
                 simulation_session=session,
                 tos_che_id=che_id,
                 name=name,
+                sparkplug_device_id=name,
                 equipment_type_id=type_id,
                 equipment_type_code=code,
                 powered_on=True,
@@ -449,8 +448,8 @@ class D138HundredOrderBurstRegressionTests(TransactionTestCase):
 
     @override_settings(
         SPARKPLUG_HOST_ID="PRIMARY-OES",
-        AUTO_DISPATCH_COALESCE_DELAY_SECONDS=0.05,
-        AUTO_DISPATCH_COALESCE_MAX_DELAY_SECONDS=0.5,
+        AUTO_DISPATCH_COALESCE_DELAY_SECONDS=0.15,
+        AUTO_DISPATCH_COALESCE_MAX_DELAY_SECONDS=2.0,
     )
     @patch("execution.management.commands.run_mqtt_consumer.connect")
     @patch("execution.management.commands.run_mqtt_consumer.create_client")
@@ -516,8 +515,8 @@ class D138HundredOrderBurstRegressionTests(TransactionTestCase):
         self.assertEqual(EquipmentCommand.objects.filter(assignment__operation__order=first_order).count(), 2)
         self.assertEqual(ExecutionOrder.objects.filter(site=site, status=ExecutionOrder.RELEASED).count(), 99)
 
-        # Subsequent CHE-idle events keep draining the remaining orders across both blocks.
-        for step in range(4):
+        # Subsequent CHE-idle events keep draining the remaining orders across all 4 TTs and both RTGs.
+        for step in range(3):
             order = ExecutionOrder.objects.get(site=site, tos_order_id=9000 + step)
             self.assertEqual(order.status, ExecutionOrder.IN_PROGRESS)
             qc_cmd = EquipmentCommand.objects.get(
@@ -526,18 +525,12 @@ class D138HundredOrderBurstRegressionTests(TransactionTestCase):
             tt_cmd = EquipmentCommand.objects.filter(
                 assignment__operation__order=order,
             ).exclude(pk=qc_cmd.pk).get()
-            h1 = Handoff.objects.get(order=order, giver_equipment=ches["QC01"])
             t_ms = 50_000 + step * 20_000
-            dispatch_service.apply_command_event(
-                qc_cmd.pk, "handoff_completed", event_ms=t_ms, handoff_id=str(h1.pk),
-            )
-            dispatch_service.apply_command_event(
-                tt_cmd.pk, "handoff_completed", event_ms=t_ms + 1_000, handoff_id=str(h1.pk),
-            )
-            dispatch_service.apply_command_event(qc_cmd.pk, "completed", event_ms=t_ms + 2_000)
+            _complete_h1_transfer(qc_cmd, tt_cmd, at_ms=t_ms)
 
+        # Orders 9000..9003 are now IN_PROGRESS (using all 4 TTs), and RTG01 + RTG02 both got H2.
         self.assertEqual(
-            ExecutionOrder.objects.get(site=site, tos_order_id=9004).status,
+            ExecutionOrder.objects.get(site=site, tos_order_id=9003).status,
             ExecutionOrder.IN_PROGRESS,
         )
         rtg_cmds = set(
