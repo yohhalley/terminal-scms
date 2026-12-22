@@ -70,6 +70,12 @@ def _active_session(topic_parts):
         return (
             SimulationSession.objects.select_for_update()
             .select_related("site__enterprise")
+            .defer(
+                "bootstrap_payload",
+                "site__snapshot_payload",
+                "site__source_payload",
+                "site__enterprise__source_payload",
+            )
             .get(
                 sparkplug_group_id=topic_parts["group_id"],
                 sparkplug_node_id=topic_parts["node_id"],

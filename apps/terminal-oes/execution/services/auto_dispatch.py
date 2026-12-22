@@ -1,52 +1,44 @@
-"""POL-13 / D-101: OES auto-dispatch behind the "Run scenario" button.
+"""POL-13 / D-101 / D-138: OES auto-dispatch behind the "Run scenario" button.
 
 Auto mode is a per-Site switch (``SiteProjection.auto_dispatch_enabled``, off
 by default). While it is on, ``auto_dispatch_sweep`` dispatches every step that
 can run right now, always through ``dispatch_next_operation``, so auto mode
-keeps every manual-dispatch rule (``Design/POL-13-sim-check.md`` §5):
+keeps every manual-dispatch rule (``Design/POL-13-sim-check.md`` §5).
 
-1. A CHE gets a new DCMD only after its last leg ended with a terminal result
-   (``completed`` / ``failed`` / ``cancelled``): the ``_choose`` eligibility
-   gate (available, not working, not dispatched, fresh, no pending hand-off)
-   is the only gate, and auto mode never frees a CHE itself.
-2. Every DCMD gets a fresh ``Command/Id`` (a new ``EquipmentCommand`` row).
-3. Every transfer gets a fresh ``HandoffId`` (a new ``Handoff`` row).
-4. A chained H2 that found RTG01 busy (``no_equipment``) is retried by the
-   sweep that RTG01's terminal ``completed`` triggers, so the second truck never
-   waits at the truck lane forever.
-5. ``Command/ExpiresAtMs`` is stamped when the DCMD is built and queued, in the
-   same transaction (no DCMD is built early and sent later).
-
-Sweeps are triggered after commit (``schedule_auto_dispatch``) by: auto mode
-switched on, a released order ingested from MiniTOS, an H1 hand-off that
-transferred (the order is ready for H2, Q18), any terminal command result (the
-CHE is free again), a hand-off time-out (both CHEs freed by the cancels), the
-session becoming RUNNING (NBIRTH), and a CHE that becomes ready without a job
-result (first valid data, back from stale / fault / maintenance, F2). Never by
-``handoff_completed`` on its own (the giver QC/RTG is still busy until
-``completed``) or by DDATA ``State/IsAvailable`` of a CHE that has a live leg.
-A premature rejection ("equipment not ready") starts no sweep either.
-
-The switch lives on the Site rather than on ``SimulationSession``: the Site
-row matches the pages' ``?site_id=``, survives a simulator stop/start (a new
-session row each time), is never written by Site sync, and is wiped by
-``scenario_reset``, so a reset turns auto mode off again. It is never part of
-``SIMULATOR_SIM_SETTING_NAMES``: the simulator has no use for it, and the
-runner refuses unknown keys.
+D-138 Track 1 scaling & burst-coalescing:
+- When ``run_mqtt_consumer`` is active, it registers a
+  ``CoalescingAutoDispatchWorker`` via ``use_coalescing_dispatcher``. Burst
+  order releases and CHE events only enqueue ``site_id`` into a dirty set on
+  the worker thread, collapsing N burst messages into 1-2 background sweeps and
+  keeping paho's single-threaded network/keepalive loop unblocked.
+- Inside ``auto_dispatch_sweep``, a small fixed set of bulk read-only queries
+  pre-classifies undispatchable orders (visit not InOperation, next leg waiting
+  on hand-off or already active, or required CHE type pool exhausted) in memory
+  so only dispatchable orders enter ``dispatch_next_operation``'s transaction.
 """
 
-import logging
+from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-
 from datetime import timedelta
+import logging
+import threading
+import time
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import close_old_connections, connections, transaction
 from django.utils import timezone
 
 from execution.models import (
-    DispatchAssignment, ExecutionOrder, SimulationSession, SiteProjection,
+    CarrierVisitProjection,
+    DispatchAssignment,
+    EquipmentState,
+    ExecutionOperation,
+    ExecutionOrder,
+    Handoff,
+    SimulationSession,
+    SiteProjection,
 )
 from execution.services import dispatch as dispatch_service
 
@@ -56,6 +48,12 @@ AUTO_DISPATCH_DISABLED = "auto_dispatch_disabled"
 DISPATCHABLE_ORDER_STATES = (ExecutionOrder.RELEASED, ExecutionOrder.IN_PROGRESS)
 # Same order as ``scenario_step dispatch-next`` (``next_dispatchable_order``).
 SWEEP_ORDERING = ("priority", "tos_order_id", "pk")
+
+# Optional process-wide coalescing dispatcher registered by ``run_mqtt_consumer``.
+# None means ``schedule_auto_dispatch`` runs ``run_scheduled_sweep`` inline on
+# commit (preserving deterministic synchronous behavior for unit tests and views).
+_dispatcher_lock = threading.Lock()
+_active_dispatcher = None
 
 
 @dataclass
@@ -96,12 +94,7 @@ def equipment_is_ready(equipment, *, now=None):
 
 def schedule_if_equipment_became_ready(equipment, was_ready):
     """POL-13 / F2: a CHE that was unavailable, stale, faulted, in maintenance or
-    never seen is ready now (first valid data, or back in service).
-
-    Not a CHE that merely finished a job: while OES still has a live leg on it,
-    only its terminal result frees it (``SC`` rule 1; never ``IsAvailable``
-    alone). ``was_ready`` is ``equipment_is_ready`` before the telemetry applied.
-    """
+    never seen is ready now (first valid data, or back in service)."""
     if was_ready or not equipment_is_ready(equipment):
         return
     if DispatchAssignment.objects.filter(
@@ -129,17 +122,90 @@ def sweep_order_ids(site_id):
     )
 
 
+def _visit_refusal_code(order, visit_statuses):
+    if order.status != ExecutionOrder.RELEASED or not visit_statuses:
+        return None
+    visit_ids = (order.source_payload or {}).get("carrier_visit_ids") or []
+    try:
+        visit_ids = [int(vid) for vid in visit_ids]
+    except (TypeError, ValueError):
+        return None
+    for vid in visit_ids:
+        status = visit_statuses.get(vid)
+        if status is not None and status != CarrierVisitProjection.IN_OPERATION:
+            return dispatch_service.DISPATCH_VISIT_NOT_IN_OPERATION
+    return None
+
+
+def _plan_step_in_memory(operations, incoming_statuses, outgoing_ops):
+    """Mirror ``dispatch._plan_dispatch`` on pre-fetched rows (zero queries).
+
+    Returns ``(first_op, receiver_op, chained, refusal_code)``.
+    """
+    for index, operation in enumerate(operations):
+        status = operation["status"]
+        if status in dispatch_service.DONE_OPERATION_STATES:
+            continue
+        if status in dispatch_service.ACTIVE_OPERATION_STATES:
+            continue
+        if status != ExecutionOperation.PLANNED:
+            return None, None, False, dispatch_service.DISPATCH_OPERATION_NOT_PLANNABLE
+        previous = operations[index - 1] if index else None
+        following = operations[index + 1] if index + 1 < len(operations) else None
+        if previous is None or previous["status"] == ExecutionOperation.COMPLETE:
+            if any(
+                earlier["status"] not in dispatch_service.DONE_OPERATION_STATES
+                for earlier in operations[:index]
+            ):
+                return None, None, False, dispatch_service.DISPATCH_EARLIER_INCOMPLETE
+            if following is not None and operation["destination_inventory_position_id"] is None:
+                if following["status"] != ExecutionOperation.PLANNED:
+                    return None, None, False, dispatch_service.DISPATCH_OPERATION_NOT_PLANNABLE
+                return operation, following, False, None
+            return operation, None, False, None
+        if (
+            previous["status"] in dispatch_service.ACTIVE_OPERATION_STATES
+            and previous["destination_inventory_position_id"] is None
+        ):
+            inc_status = incoming_statuses.get(previous["pk"])
+            if inc_status is not None and inc_status != Handoff.TRANSFERRED:
+                return None, None, False, dispatch_service.DISPATCH_WAITING_FOR_HANDOFF
+            if previous["pk"] in outgoing_ops:
+                return None, None, False, dispatch_service.DISPATCH_ALREADY_DISPATCHED
+            return previous, operation, True, None
+        return None, None, False, dispatch_service.DISPATCH_EARLIER_INCOMPLETE
+    return None, None, False, dispatch_service.DISPATCH_NOTHING_TO_DISPATCH
+
+
+def _has_equipment_for_step(first_op, receiver_op, chained, available_by_type, all_available):
+    if chained:
+        req = receiver_op["required_equipment_type_id"]
+        pool = available_by_type.get(req, set()) if req else all_available
+        return bool(pool)
+    req1 = first_op["required_equipment_type_id"]
+    pool1 = available_by_type.get(req1, set()) if req1 else all_available
+    if not pool1:
+        return False
+    if receiver_op is None:
+        return True
+    req2 = receiver_op["required_equipment_type_id"]
+    pool2 = available_by_type.get(req2, set()) if req2 else all_available
+    if not pool2:
+        return False
+    if req1 == req2:
+        return len(pool1) >= 2
+    return len(pool1 | pool2) >= 2
+
+
 def auto_dispatch_sweep(site_or_session):
     """Dispatch every step of the Site's orders that can run right now.
 
     Idempotent and bounded: one pass over the released / in-progress orders in
-    priority order, at most one ``dispatch_next_operation`` call per order, so
-    it never busy-loops. A refusal (``no_equipment`` because a CHE is busy,
-    ``waiting_for_handoff`` for Q18, an in-flight step...) skips only that
-    order: ``dispatch_next_operation`` is atomic, so a refused step leaves no
-    hand-off, assignment or command behind, and a blocked H2 never starves an
-    H1 that can run (or the other way round). Does nothing while auto mode is
-    off or no session is running and connected.
+    priority order, at most one ``dispatch_next_operation`` call per dispatchable
+    order, so it never busy-loops. Undispatchable orders (closed/pre-planned
+    visit, waiting on hand-off, no idle CHE of the required type) are skipped
+    in memory from a small fixed number of bulk read-only queries so 100+
+    queued orders do not thrash session/order row locks.
     """
     site_id = _site_id(site_or_session)
     enabled = SiteProjection.objects.filter(pk=site_id, auto_dispatch_enabled=True).exists()
@@ -147,16 +213,118 @@ def auto_dispatch_sweep(site_or_session):
     if not enabled:
         result.reason = AUTO_DISPATCH_DISABLED
         return result
-    if not running_session_exists(site_id):
+    session_id = (
+        SimulationSession.objects.filter(
+            site_id=site_id,
+            desired_state=SimulationSession.RUNNING_DESIRED,
+            actual_state=SimulationSession.RUNNING,
+            node_connected=True,
+        )
+        .values_list("pk", flat=True)
+        .first()
+    )
+    if session_id is None:
         result.reason = dispatch_service.DISPATCH_NO_SIMULATION
         return result
-    for order_id in sweep_order_ids(site_id):
-        try:
-            dispatch_service.dispatch_next_operation(order_id)
-        except ValidationError as exc:
-            result.skipped[order_id] = getattr(exc, "code", None) or "dispatch_refused"
+
+    orders = list(
+        ExecutionOrder.objects.filter(site_id=site_id, status__in=DISPATCHABLE_ORDER_STATES)
+        .order_by(*SWEEP_ORDERING)
+        .only("pk", "status", "source_payload", "site_id")
+    )
+    if not orders:
+        return result
+
+    order_ids = [order.pk for order in orders]
+    visit_statuses = dict(
+        CarrierVisitProjection.objects.filter(site_id=site_id).values_list(
+            "source_visit_id", "status",
+        )
+    )
+
+    ops_by_order = defaultdict(list)
+    for op in (
+        ExecutionOperation.objects.filter(order_id__in=order_ids)
+        .order_by("order_id", "sequence")
+        .values(
+            "pk",
+            "order_id",
+            "sequence",
+            "status",
+            "destination_inventory_position_id",
+            "required_equipment_type_id",
+        )
+    ):
+        ops_by_order[op["order_id"]].append(op)
+
+    incoming_statuses = {}
+    outgoing_ops = set()
+    for giver_op_id, receiver_op_id, h_status in Handoff.objects.filter(
+        order_id__in=order_ids,
+    ).order_by("pk").values_list("giver_operation_id", "receiver_operation_id", "status"):
+        outgoing_ops.add(giver_op_id)
+        incoming_statuses.setdefault(receiver_op_id, h_status)
+
+    stale_seconds = int(getattr(settings, "EQUIPMENT_STALE_SECONDS", 60))
+    cutoff = timezone.now() - timedelta(seconds=stale_seconds)
+    busy_handoff_che_ids = set()
+    for g_id, r_id in Handoff.objects.filter(
+        status=Handoff.PENDING, simulation_session_id=session_id,
+    ).values_list("giver_equipment_id", "receiver_equipment_id"):
+        busy_handoff_che_ids.add(g_id)
+        busy_handoff_che_ids.add(r_id)
+
+    available_by_type = defaultdict(set)
+    all_available = set()
+    for che_pk, type_id in EquipmentState.objects.filter(
+        site_id=site_id,
+        simulation_session_id=session_id,
+        powered_on=True,
+        is_available=True,
+        working=False,
+        is_dispatched=False,
+        is_in_maintenance=False,
+        device_connected=True,
+        data_valid=True,
+        last_seen_at__gte=cutoff,
+    ).values_list("pk", "equipment_type_id"):
+        if che_pk in busy_handoff_che_ids:
             continue
-        result.dispatched_order_ids.append(order_id)
+        all_available.add(che_pk)
+        if type_id is not None:
+            available_by_type[type_id].add(che_pk)
+
+    sweep_context = dispatch_service.SweepContext(session_id=session_id, site_id=site_id)
+
+    for order in orders:
+        visit_refusal = _visit_refusal_code(order, visit_statuses)
+        if visit_refusal is not None:
+            result.skipped[order.pk] = visit_refusal
+            continue
+        first_op, receiver_op, chained, plan_refusal = _plan_step_in_memory(
+            ops_by_order.get(order.pk, ()), incoming_statuses, outgoing_ops,
+        )
+        if plan_refusal is not None:
+            result.skipped[order.pk] = plan_refusal
+            continue
+        if not _has_equipment_for_step(
+            first_op, receiver_op, chained, available_by_type, all_available,
+        ):
+            result.skipped[order.pk] = dispatch_service.DISPATCH_NO_EQUIPMENT
+            continue
+
+        sweep_context.last_assigned_equipment_ids = []
+        try:
+            dispatch_service.dispatch_next_operation(order.pk, _sweep_context=sweep_context)
+        except ValidationError as exc:
+            result.skipped[order.pk] = getattr(exc, "code", None) or "dispatch_refused"
+            continue
+        result.dispatched_order_ids.append(order.pk)
+        for che_pk in sweep_context.last_assigned_equipment_ids:
+            all_available.discard(che_pk)
+            for pool in available_by_type.values():
+                pool.discard(che_pk)
+
     if result.dispatched_order_ids:
         logger.info(
             "Auto-dispatch site %s: dispatched orders %s; skipped %s.",
@@ -175,8 +343,149 @@ def run_scheduled_sweep(site_id):
         return None
 
 
+class CoalescingAutoDispatchWorker:
+    """D-138: background worker that coalesces burst auto-dispatch triggers.
+
+    Multiple ``enqueue(site_id)`` calls within the debounce window collapse
+    into a single ``sweep_fn(site_id)`` execution off the MQTT consumer thread.
+    An enqueue that arrives while a sweep is already running marks ``site_id``
+    pending again so one follow-up sweep runs immediately after (no lost wakes).
+    """
+
+    def __init__(
+        self,
+        *,
+        sweep_fn=None,
+        debounce_seconds=None,
+        max_delay_seconds=None,
+    ):
+        self._sweep_fn = sweep_fn or run_scheduled_sweep
+        self.debounce_seconds = float(
+            getattr(settings, "AUTO_DISPATCH_COALESCE_DELAY_SECONDS", 0.05)
+            if debounce_seconds is None else debounce_seconds
+        )
+        self.max_delay_seconds = float(
+            getattr(settings, "AUTO_DISPATCH_COALESCE_MAX_DELAY_SECONDS", 0.25)
+            if max_delay_seconds is None else max_delay_seconds
+        )
+        self._cond = threading.Condition()
+        self._pending = set()
+        self._in_flight = set()
+        self._first_enqueued_at = None
+        self._last_enqueued_at = None
+        self._stopping = False
+        self._thread = None
+        self.enqueue_count = 0
+        self.sweep_count = 0
+
+    def start(self):
+        with self._cond:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stopping = False
+            self._thread = threading.Thread(
+                target=self._run, name="oes-auto-dispatch-worker", daemon=True,
+            )
+            self._thread.start()
+
+    def enqueue(self, site_id):
+        if site_id is None:
+            return
+        sid = int(site_id)
+        now = time.monotonic()
+        with self._cond:
+            if self._stopping:
+                return
+            if not self._pending:
+                self._first_enqueued_at = now
+            self._pending.add(sid)
+            self._last_enqueued_at = now
+            self.enqueue_count += 1
+            self._cond.notify_all()
+
+    def drain(self, timeout=5.0):
+        """Block until all enqueued and in-flight sweeps have completed."""
+        deadline = time.monotonic() + float(timeout)
+        with self._cond:
+            while self._pending or self._in_flight:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=remaining)
+            return True
+
+    def stop(self, timeout=5.0):
+        with self._cond:
+            self._stopping = True
+            self._cond.notify_all()
+            thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        with self._cond:
+            self._thread = None
+
+    def _run(self):
+        try:
+            self._run_loop()
+        finally:
+            connections.close_all()
+
+    def _run_loop(self):
+        while True:
+            with self._cond:
+                while not self._pending and not self._stopping:
+                    self._cond.wait()
+                if self._stopping:
+                    return
+                while self._pending and not self._stopping and self.debounce_seconds > 0:
+                    now = time.monotonic()
+                    quiet_left = (self._last_enqueued_at + self.debounce_seconds) - now
+                    cap_left = (
+                        (self._first_enqueued_at + self.max_delay_seconds) - now
+                        if self.max_delay_seconds > 0 else quiet_left
+                    )
+                    wait_for = min(quiet_left, cap_left)
+                    if wait_for <= 0:
+                        break
+                    self._cond.wait(timeout=wait_for)
+                if self._stopping:
+                    return
+                batch = sorted(self._pending)
+                self._pending.clear()
+                self._first_enqueued_at = None
+                self._last_enqueued_at = None
+                self._in_flight.update(batch)
+
+            for sid in batch:
+                try:
+                    close_old_connections()
+                    self._sweep_fn(sid)
+                except Exception:  # noqa: BLE001 - worker must never die on one sweep.
+                    logger.exception("Coalesced auto-dispatch sweep for site %s failed.", sid)
+                finally:
+                    close_old_connections()
+                    with self._cond:
+                        self._in_flight.discard(sid)
+                        self.sweep_count += 1
+                        self._cond.notify_all()
+
+
+@contextmanager
+def use_coalescing_dispatcher(worker):
+    """Route ``schedule_auto_dispatch`` commits to ``worker.enqueue``."""
+    global _active_dispatcher
+    with _dispatcher_lock:
+        previous = _active_dispatcher
+        _active_dispatcher = worker.enqueue
+    try:
+        yield worker
+    finally:
+        with _dispatcher_lock:
+            _active_dispatcher = previous
+
+
 def schedule_auto_dispatch(site_id):
-    """Run a sweep for ``site_id`` after the current transaction commits.
+    """Run (or coalesce) a sweep for ``site_id`` after the current transaction commits.
 
     Registered unconditionally (no extra query inside the caller's
     transaction); the sweep itself returns at once while auto mode is off.
@@ -184,4 +493,9 @@ def schedule_auto_dispatch(site_id):
     """
     if site_id is None:
         return
-    transaction.on_commit(lambda: run_scheduled_sweep(site_id))
+    with _dispatcher_lock:
+        dispatcher = _active_dispatcher
+    if dispatcher is not None:
+        transaction.on_commit(lambda: dispatcher(site_id))
+    else:
+        transaction.on_commit(lambda: run_scheduled_sweep(site_id))
