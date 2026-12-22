@@ -474,11 +474,15 @@ class D138HundredOrderBurstRegressionTests(TransactionTestCase):
             messages.append(Mock(topic=topic, payload=json.dumps(payload).encode("utf-8")))
 
         sweep_threads = []
+        sweep_done = threading.Event()
         original_sweep = auto_dispatch_service.auto_dispatch_sweep
 
         def counting_sweep(site_or_session):
             sweep_threads.append(threading.get_ident())
-            return original_sweep(site_or_session)
+            try:
+                return original_sweep(site_or_session)
+            finally:
+                sweep_done.set()
 
         consumer_thread_id = threading.get_ident()
 
@@ -486,9 +490,7 @@ class D138HundredOrderBurstRegressionTests(TransactionTestCase):
             client.on_connect(client, None, None, reason_code, None)
             for msg in messages:
                 client.on_message(client, None, msg)
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and not EquipmentCommand.objects.exists():
-                time.sleep(0.02)
+            self.assertTrue(sweep_done.wait(timeout=10.0))
             raise KeyboardInterrupt
 
         client.loop_forever.side_effect = run_loop

@@ -27,7 +27,7 @@ import time
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import close_old_connections, transaction
+from django.db import close_old_connections, connections, transaction
 from django.utils import timezone
 
 from execution.models import (
@@ -425,6 +425,12 @@ class CoalescingAutoDispatchWorker:
             self._thread = None
 
     def _run(self):
+        try:
+            self._run_loop()
+        finally:
+            connections.close_all()
+
+    def _run_loop(self):
         while True:
             with self._cond:
                 while not self._pending and not self._stopping:
