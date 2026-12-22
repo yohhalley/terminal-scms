@@ -119,6 +119,7 @@ func _initialize():
 	_test_d128_c_unknown_block_refused()
 	_test_d129_unreadable_lane_refused()
 	_test_d132_rtg_slot_fail_closed()
+	_test_d132_rtg_start_refusal_branch()
 	# TCL-034: timing profiles, W2/W3 no-shows, leg stall clock, margins.
 	_test_hold_derived_from_cycle()
 	_test_import_spec_cycle_matches_constants()
@@ -1917,11 +1918,13 @@ func _test_d132_rtg_slot_fail_closed():
 	var slot: Dictionary = simulator._rtg_slot(unnamed, no_dest.duplicate(), "leg:4103")
 	_assert(not str(slot.get("position_code", "")).begins_with("BLOCK01-DUMMY-"), "D-132 G3: no destination, no lane, RTG without a block never yields a silent BLOCK01 dummy slot (%s)" % [slot])
 	_assert(bool(slot.get("refused", false)), "D-132 G3: that leg is refused instead of dropped in a dummy slot (%s)" % [slot])
+	_assert(str(slot.get("reason", "")) == "rtg_block_unknown", "D-132 G3: the refusal reason is rtg_block_unknown (%s)" % [slot])
 	# No destination, an unreadable lane code, RTG without a block.
 	var bad_lane = no_dest.duplicate()
 	bad_lane["transfer_position_code"] = "BLOCK01-TL.01"
 	slot = simulator._rtg_slot(unnamed, bad_lane, "leg:4103")
 	_assert(not str(slot.get("position_code", "")).begins_with("BLOCK01-DUMMY-") and bool(slot.get("refused", false)), "D-132 G3: an unreadable lane and an RTG without a block is refused, no BLOCK01 dummy (%s)" % [slot])
+	_assert(str(slot.get("reason", "")) == "rtg_block_unknown", "D-132 G3: that refusal reason is rtg_block_unknown too (%s)" % [slot])
 	# No destination, RTG without a block, but a readable lane: the dummy slot
 	# takes the lane's own block (BLOCK02), never BLOCK01.
 	var lane02 = no_dest.duplicate()
@@ -1949,6 +1952,87 @@ func _test_d132_rtg_slot_fail_closed():
 	var failed = _find(results, "RTG01", "failed")
 	_assert(str(failed.get("Command/Result/Reason", "")) == "rtg_block_unknown" and _find(results, "RTG01", "container_dropped").is_empty(), "D-128 C: RTG leg with no destination and no lane fails rtg_block_unknown and drops nothing (%s)" % [failed])
 	_free_simulator(chain)
+
+
+## #174 QA n-1: the defence-in-depth refusal in the RTG start path (when
+## `_rtg_slot` returns refused) is unreachable through commands, because
+## `_rtg_leg_rejection` (D-128 C / D-129) refuses such legs at receipt. This
+## subclass accepts every RTG leg at receipt, standing in for a bypass, a
+## restored leg or a future caller, so the start path itself is exercised.
+class _D132BypassReceiptCheck:
+	extends "res://source/headless/HeadlessSimulator.gd"
+	var rtg_slot_calls := 0
+
+	func _rtg_leg_rejection(_che: Dictionary, _metrics: Dictionary) -> Array:
+		return []
+
+	func _rtg_slot(che: Dictionary, command: Dictionary, command_key: String) -> Dictionary:
+		rtg_slot_calls += 1
+		return super._rtg_slot(che, command, command_key)
+
+
+## Same setup as `_new_chain_simulator`, on the receipt-check bypass.
+func _d132_bypass_simulator() -> HeadlessSimulator:
+	_cleanup_state_file()
+	var simulator = _D132BypassReceiptCheck.new()
+	var fake = FakeSparkplugManager.new()
+	simulator._session_id = SESSION_ID
+	simulator._site_id = SITE_ID
+	simulator._configuration_revision = 7
+	simulator._configuration_checksum = "checksum-7"
+	simulator._mqtt._manager = fake
+	simulator._mqtt._connected = true
+	simulator._mqtt_connected = true
+	simulator._random = SimRandom.new(42, "test-run")
+	simulator._clock = SimClock.new(100, 1.0)
+	simulator._start_epoch_ms = 1764583200000
+	simulator.configure_timing_profile(_harness_profile())
+	simulator._ches = {
+		QC_ID: _che(QC_ID, "QC01", QC_LAT, QC_LON),
+		TT_ID: _che(TT_ID, "TT01", QC_LAT, QC_LON),
+	}
+	var rtg = _che(RTG_ID, "RTG01", BLOCK_LAT, QC_LON)
+	rtg["equipment_type_code"] = "RTG"
+	simulator._ches[RTG_ID] = rtg
+	return simulator
+
+
+func _test_d132_rtg_start_refusal_branch():
+	# RTG without a block, leg with no destination and no lane: `_rtg_slot`
+	# refuses, and the start path must fail the leg and release the RTG.
+	var simulator = _d132_bypass_simulator()
+	var metrics = _rtg_metrics()
+	metrics.erase("Command/TransferPositionCode")
+	_send(simulator, RTG_ID, _command(RTG_ID, metrics))
+	var result = _last_result(simulator)
+	var che: Dictionary = simulator._ches[RTG_ID]
+	_assert(int(simulator.rtg_slot_calls) == 1, "#174 n-1: the leg passed the receipt check and reached _rtg_slot (calls=%s)" % simulator.rtg_slot_calls)
+	_assert(
+		str(result.get("Command/Result/Event", "")) == "failed"
+		and str(result.get("Command/Result/Reason", "")) == "rtg_block_unknown"
+		and str(result.get("Command/Result/Detail", "")) == "Block of the move is unknown",
+		"#174 n-1: _rtg_slot refusal in the RTG start path publishes failed / rtg_block_unknown 'Block of the move is unknown' (%s)" % [result]
+	)
+	_assert(not simulator._active_commands.has(RTG_ID), "#174 n-1: the refused RTG leg is not left active")
+	_assert(
+		not bool(che.get("working", true)) and not bool(che.get("is_dispatched", true)) and bool(che.get("is_available", false)),
+		"#174 n-1: the RTG is released (idle, available) after the refusal (%s)" % [che]
+	)
+	_assert(_sequence(_results(simulator)) == ["RTG01 failed -"], "#174 n-1: the RTG stack is not started (no acknowledged / started) (%s)" % [_sequence(_results(simulator))])
+	# Released for real: the RTG accepts its next leg.
+	var retry = _rtg_metrics()
+	_send(simulator, RTG_ID, _command(RTG_ID, retry))
+	_assert(
+		simulator._active_commands.has(RTG_ID) and str(_last_result(simulator).get("Command/Result/Event", "")) == "started",
+		"#174 n-1: after the refusal the RTG accepts a valid BLOCK01 leg (%s)" % [_last_result(simulator)]
+	)
+	_free_simulator(simulator)
+	# Control: with the bypass, a valid leg still starts normally.
+	var ok = _d132_bypass_simulator()
+	ok._ches[RTG_ID]["block_code"] = "BLOCK01"
+	_send(ok, RTG_ID, _command(RTG_ID, _rtg_metrics()))
+	_assert(ok._active_commands.has(RTG_ID) and _sequence(_results(ok)) == ["RTG01 acknowledged gantry_to_bay", "RTG01 started gantry_to_bay"], "#174 n-1 control: a valid RTG leg through the bypass starts the RTG stack (%s)" % [_sequence(_results(ok))])
+	_free_simulator(ok)
 
 
 # --- TCL-034: timing profiles, no-shows on every side, leg stall clock --------

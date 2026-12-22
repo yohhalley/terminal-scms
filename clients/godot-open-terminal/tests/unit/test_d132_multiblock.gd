@@ -38,6 +38,9 @@ func _initialize():
 	_test_d132_cross_block_refusal()
 	_test_d132_same_seed_determinism()
 	_test_d132_checkpoint_restart_mid_run()
+	# #174 QA n-2: this suite alone must catch a restored silent BLOCK01
+	# fallback in `_rtg_slot` (inherited probes from test_headless_sim.gd).
+	_test_d132_rtg_slot_fail_closed()
 	if OS.get_environment("D132_MEASURE") == "1":
 		_d132_measure()
 	_cleanup_state_file()
