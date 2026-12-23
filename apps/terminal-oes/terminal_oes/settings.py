@@ -42,6 +42,7 @@ INSTALLED_APPS = [
     "rest_framework",
     "execution",
     "knowledge_graph",
+    "uns_explorer",
 ]
 
 MIDDLEWARE = [
@@ -99,6 +100,16 @@ MQTT_PASSWORD = os.getenv("MQTT_PASSWORD", "")
 MQTT_CLIENT_ID = os.getenv("MQTT_CLIENT_ID", "terminal-oes")
 MQTT_TLS = env_bool("MQTT_TLS", False)
 SPARKPLUG_HOST_ID = os.getenv("SPARKPLUG_HOST_ID", "TERMINAL-OES")
+# Plan 1 UNS Explorer (design v0.2 376afa8 §3.1-§3.6): read-only subscriber
+# service `oes-uns-explorer` (run_uns_explorer_subscriber) and its caps.
+UNS_EXPLORER_MESSAGES_PER_TOPIC = int(os.getenv("UNS_EXPLORER_MESSAGES_PER_TOPIC", "20"))
+UNS_EXPLORER_MAX_TOPICS = int(os.getenv("UNS_EXPLORER_MAX_TOPICS", "5000"))
+UNS_EXPLORER_MAX_PAYLOAD_BYTES = int(os.getenv("UNS_EXPLORER_MAX_PAYLOAD_BYTES", str(64 * 1024)))
+UNS_EXPLORER_SCAN_SETTLE_SECONDS = float(os.getenv("UNS_EXPLORER_SCAN_SETTLE_SECONDS", "1.5"))
+UNS_EXPLORER_SCAN_INTERVAL_SECONDS = float(os.getenv("UNS_EXPLORER_SCAN_INTERVAL_SECONDS", "7.5"))
+UNS_EXPLORER_SCAN_SUBACK_TIMEOUT_SECONDS = float(os.getenv("UNS_EXPLORER_SCAN_SUBACK_TIMEOUT_SECONDS", "5"))
+UNS_EXPLORER_HEARTBEAT_INTERVAL_SECONDS = float(os.getenv("UNS_EXPLORER_HEARTBEAT_INTERVAL_SECONDS", "2"))
+UNS_EXPLORER_HEARTBEAT_STALE_SECONDS = float(os.getenv("UNS_EXPLORER_HEARTBEAT_STALE_SECONDS", "10"))
 SITE_UNS_ROOT = os.getenv("SITE_UNS_ROOT", "scms/v2").strip("/")
 MINITOS_URL = os.getenv("MINITOS_URL", "http://localhost:8000")
 MINITOS_OES_TOKEN = os.getenv("MINITOS_OES_TOKEN", OES_API_TOKEN)

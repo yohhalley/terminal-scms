@@ -111,3 +111,15 @@ claims an OES-created session, launches the allowlisted image, and passes only
 the Site/session identity, configuration revision, MQTT identity, and a
 short-lived bootstrap token. The OES container does not receive the Docker
 socket.
+
+
+## Plan 1 UNS Explorer backend (read-only)
+
+Design v0.2 (vault `Dev Team Notes/Design/Plan 1 UNS Explorer - design 2026-12-22.md`).
+
+- `python manage.py run_uns_explorer_subscriber` runs in the `oes-uns-explorer` compose service (same image, `scms` network, no published port). Live client `<MQTT_CLIENT_ID>-uns-explorer` (clean session, no will, never publishes) subscribes `scms/#` + `spBv1.0/#` at QoS 1. A cold scan client `<MQTT_CLIENT_ID>-uns-explorer-scan-<ms>` collects the retained set (settle 1.5 s, `spBv1.0/STATE/` included) every `UNS_EXPLORER_SCAN_INTERVAL_SECONDS` (7.5) and after each (re)connect; it owns `retained` / `retained_checked_at`.
+- Tables live in the separate `uns_explorer` app, so `scenario_reset` keeps them (pre-reset rows are flagged, not deleted).
+- `GET /uns/api/snapshot.json` (filters `prefix`, `retained_only`, `reset_epoch`, `anomalies_only`; ETag/304) and `GET /uns/api/topics/messages.json?topic=<exact>&limit=`; login required, GET/HEAD only.
+- Caps (env): `UNS_EXPLORER_MESSAGES_PER_TOPIC` 20, `UNS_EXPLORER_MAX_TOPICS` 5000, `UNS_EXPLORER_MAX_PAYLOAD_BYTES` 65536; heartbeat stale after `UNS_EXPLORER_HEARTBEAT_STALE_SECONDS` 10.
+- `uns_explorer/policy.py` is a verbatim copy of `RETAIN_POLICY_RULES` from `tests/e2e/uns_current_state.py`; `execution/test_uns_policy_drift.py` fails on drift.
+
