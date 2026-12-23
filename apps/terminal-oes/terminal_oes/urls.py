@@ -4,5 +4,6 @@ from django.urls import include, path
 urlpatterns = [
     path("admin/", admin.site.urls),
     path("", include("execution.urls")),
+    path("analytics/api/graph/", include("knowledge_graph.urls")),
 ]
 

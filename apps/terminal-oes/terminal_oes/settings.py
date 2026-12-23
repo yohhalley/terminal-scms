@@ -41,6 +41,7 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     "rest_framework",
     "execution",
+    "knowledge_graph",
 ]
 
 MIDDLEWARE = [
@@ -220,3 +221,7 @@ LOGGING = {
         },
     },
 }
+
+# D-134 Slice 3 (D-133): internal read-only Neo4j Knowledge Graph service.
+KG_SERVICE_URL = os.getenv("KG_SERVICE_URL", "http://knowledge-graph:8000").rstrip("/")
+KG_HTTP_TIMEOUT_SECONDS = float(os.getenv("KG_HTTP_TIMEOUT_SECONDS", "5"))

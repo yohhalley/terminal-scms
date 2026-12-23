@@ -10,8 +10,7 @@ from knowledge_graph.schema import D133_NODE_LABELS, SCHEMA_STATEMENTS
 
 class CypherSafetyTests(unittest.TestCase):
     def test_schema_statements_cover_all_labels_and_are_idempotent(self):
-        joined = "
-".join(SCHEMA_STATEMENTS)
+        joined = "\n".join(SCHEMA_STATEMENTS)
         for label in D133_NODE_LABELS:
             self.assertIn(f":{label})", joined)
         for stmt in SCHEMA_STATEMENTS:
@@ -24,7 +23,7 @@ class CypherSafetyTests(unittest.TestCase):
                 continue
             stmt = getattr(cypher, name)
             self.assertIsInstance(stmt, str)
-            self.assertIsNone(re.search(r"%(|%[sd]|{}", stmt), f"{name} looks unparameterized")
+            self.assertIsNone(re.search(r"%\(|%[sd]|\{\}", stmt), f"{name} looks unparameterized")
             self.assertIn("$reset_epoch", stmt, f"{name} must scope by $reset_epoch")
 
     def test_validate_reset_epoch_rejects_injection(self):

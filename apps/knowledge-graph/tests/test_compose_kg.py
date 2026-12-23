@@ -22,8 +22,7 @@ def _extract_service_block(compose_text: str, service_name: str) -> str:
         if line and not line.startswith("    ") and not line.startswith("#"):
             break
         block.append(line)
-    return "
-".join(block)
+    return "\n".join(block)
 
 
 class ComposeKnowledgeGraphTests(unittest.TestCase):
@@ -36,14 +35,14 @@ class ComposeKnowledgeGraphTests(unittest.TestCase):
         self.assertIn('profiles: ["knowledge-graph"]', block)
         self.assertRegex(
             block,
-            r"image:s+neo4j:d+.d+.d+-community(?:@sha256:[0-9a-f]{64})?",
+            r"image:\s+neo4j:\d+\.\d+\.\d+-community(?:@sha256:[0-9a-f]{64})?",
         )
         self.assertNotIn("latest", block)
         self.assertIn("healthcheck:", block)
         self.assertIn("cypher-shell", block)
         self.assertIn("neo4j-data:/data", block)
         self.assertIn("networks: [scms]", block)
-        self.assertIsNone(re.search(r"^s+ports:", block, re.MULTILINE))
+        self.assertIsNone(re.search(r"^\s+ports:", block, re.MULTILINE))
 
     def test_knowledge_graph_service_behind_profile_and_no_host_port(self):
         block = _extract_service_block(self.compose_text, "knowledge-graph")
@@ -55,7 +54,7 @@ class ComposeKnowledgeGraphTests(unittest.TestCase):
         self.assertIn("healthcheck:", block)
         self.assertIn("/healthz", block)
         self.assertIn("networks: [scms]", block)
-        self.assertIsNone(re.search(r"^s+ports:", block, re.MULTILINE))
+        self.assertIsNone(re.search(r"^\s+ports:", block, re.MULTILINE))
 
     def test_neo4j_volume_declared(self):
         self.assertIn("  neo4j-data:", self.compose_text)

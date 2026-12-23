@@ -1,0 +1,528 @@
+"""Neo4j Community graph store adapter and deterministic in-memory test store."""
+from __future__ import annotations
+
+import hashlib
+import json
+import threading
+from collections import Counter, defaultdict
+from typing import Any
+
+from . import cypher
+from .projection import GraphSnapshot
+from .schema import SCHEMA_STATEMENTS
+
+
+class GraphUnavailableError(RuntimeError):
+    """Raised when Neo4j cannot be reached or the neo4j driver is unavailable."""
+
+
+def _compute_etag(payload: dict[str, Any]) -> str:
+    body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return f'"{hashlib.sha256(body).hexdigest()[:24]}"'
+
+
+def _strip_internal_props(props: dict[str, Any]) -> dict[str, Any]:
+    return dict(props)
+
+
+class InMemoryGraphStore:
+    """Thread-safe in-memory mirror of Neo4jGraphStore for unit tests."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._nodes_by_epoch: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+        self._edges_by_epoch: dict[str, list[dict[str, str]]] = defaultdict(list)
+
+    def ensure_schema(self) -> None:
+        return None
+
+    def ping(self) -> bool:
+        return True
+
+    def close(self) -> None:
+        return None
+
+    def clear_epoch(self, reset_epoch: str) -> None:
+        epoch = cypher.validate_reset_epoch(reset_epoch)
+        with self._lock:
+            self._nodes_by_epoch.pop(epoch, None)
+            self._edges_by_epoch.pop(epoch, None)
+
+    def replace_epoch(self, snapshot: GraphSnapshot) -> None:
+        epoch = cypher.validate_reset_epoch(snapshot.reset_epoch)
+        with self._lock:
+            self._nodes_by_epoch[epoch] = {n["key"]: dict(n) for n in snapshot.nodes}
+            self._edges_by_epoch[epoch] = [dict(e) for e in snapshot.edges]
+
+    def query_summary(self, reset_epoch: str) -> dict[str, Any]:
+        epoch = cypher.validate_reset_epoch(reset_epoch)
+        with self._lock:
+            nodes = list(self._nodes_by_epoch.get(epoch, {}).values())
+            edges = list(self._edges_by_epoch.get(epoch, []))
+
+        counts = Counter(n["label"] for n in nodes)
+        real_delays = [n for n in nodes if n["label"] == "Delay" and not n.get("excluded")]
+        excluded_delays = [n for n in nodes if n["label"] == "Delay" and n.get("excluded")]
+
+        by_cause: dict[tuple[str, str, int | None, str], list[int]] = defaultdict(list)
+        for d in real_delays + excluded_delays:
+            k = (
+                d.get("category", ""),
+                d.get("cause", ""),
+                d.get("wait_cause_che_id"),
+                d.get("wait_cause_che_name", ""),
+            )
+            by_cause[k].append(int(d.get("duration_ms") or 0))
+
+        top_causes = [
+            {
+                "category": cat,
+                "cause": cause,
+                "wait_cause_che_id": che_id,
+                "wait_cause_che_name": che_name,
+                "count": len(durs),
+                "total_duration_ms": sum(durs),
+            }
+            for (cat, cause, che_id, che_name), durs in by_cause.items()
+        ]
+        top_causes.sort(key=lambda r: (-r["total_duration_ms"], -r["count"], r["cause"]))
+
+        return {
+            "reset_epoch": epoch,
+            "node_count": len(nodes),
+            "edge_count": len(edges),
+            "counts": dict(sorted(counts.items())),
+            "real_delay_count": len(real_delays),
+            "excluded_delay_count": len(excluded_delays),
+            "total_real_delay_ms": sum(int(d.get("duration_ms") or 0) for d in real_delays),
+            "top_causes": top_causes[:20],
+        }
+
+    def query_subgraph(
+        self,
+        reset_epoch: str,
+        *,
+        carrier_visit_id: int | None = None,
+        container_visit_id: int | None = None,
+        include_excluded: bool = False,
+        max_nodes: int = cypher.DEFAULT_MAX_NODES,
+        max_edges: int = cypher.DEFAULT_MAX_EDGES,
+    ) -> dict[str, Any]:
+        epoch = cypher.validate_reset_epoch(reset_epoch)
+        with self._lock:
+            all_nodes = sorted(self._nodes_by_epoch.get(epoch, {}).values(), key=lambda n: n["key"])
+            all_edges = list(self._edges_by_epoch.get(epoch, []))
+
+        filtered_nodes = []
+        for n in all_nodes:
+            if not include_excluded and n["label"] == "Delay" and n.get("excluded"):
+                continue
+            if carrier_visit_id is not None and n["label"] != "CHE" and n.get("carrier_visit_id") != carrier_visit_id:
+                continue
+            if (
+                container_visit_id is not None
+                and n["label"] not in {"Vessel", "Visit", "Process", "ProcessStep", "CHE"}
+                and n.get("container_visit_id") != container_visit_id
+            ):
+                continue
+            filtered_nodes.append(n)
+
+        nodes_truncated = len(filtered_nodes) > max_nodes
+        capped_nodes = filtered_nodes[:max_nodes]
+        kept_keys = {n["key"] for n in capped_nodes}
+
+        filtered_edges = [
+            e for e in all_edges if e["source"] in kept_keys and e["target"] in kept_keys
+        ]
+        filtered_edges.sort(key=lambda e: (e["source"], e["type"], e["target"]))
+        edges_truncated = len(filtered_edges) > max_edges
+        capped_edges = filtered_edges[:max_edges]
+
+        return {
+            "reset_epoch": epoch,
+            "nodes": capped_nodes,
+            "edges": capped_edges,
+            "truncated": nodes_truncated or edges_truncated,
+            "max_nodes": max_nodes,
+            "max_edges": max_edges,
+        }
+
+    def query_container_delays(
+        self,
+        reset_epoch: str,
+        container_visit_id: int,
+        *,
+        include_excluded: bool = False,
+    ) -> dict[str, Any] | None:
+        epoch = cypher.validate_reset_epoch(reset_epoch)
+        cid = cypher.validate_positive_int(container_visit_id, name="container_visit_id")
+        with self._lock:
+            nodes = self._nodes_by_epoch.get(epoch, {})
+            edges = self._edges_by_epoch.get(epoch, [])
+            c_node = next(
+                (n for n in nodes.values() if n["label"] == "Container" and n.get("container_visit_id") == cid),
+                None,
+            )
+            if c_node is None:
+                return None
+
+            delay_keys = {e["target"] for e in edges if e["source"] == c_node["key"] and e["type"] == "HAS_DELAY"}
+            on_step = {e["source"]: e["target"] for e in edges if e["type"] == "ON_STEP"}
+            all_delays = [nodes[k] for k in delay_keys if k in nodes and nodes[k]["label"] == "Delay"]
+
+            excluded_count = sum(1 for d in all_delays if d.get("excluded"))
+            selected = all_delays if include_excluded else [d for d in all_delays if not d.get("excluded")]
+            selected.sort(key=lambda d: (-int(d.get("duration_ms") or 0), int(d.get("start_sim_time_ms") or 0), d["key"]))
+
+            out = []
+            for d in selected:
+                item = dict(d)
+                step_node = nodes.get(on_step.get(d["key"], ""))
+                item["process_step"] = step_node["step_kind"] if step_node else ""
+                out.append(item)
+
+        return {
+            "reset_epoch": epoch,
+            "container": dict(c_node),
+            "delays": out,
+            "real_delay_count": len(all_delays) - excluded_count,
+            "excluded_count": excluded_count,
+            "total_delay_ms": sum(int(d.get("duration_ms") or 0) for d in out if not d.get("excluded")),
+        }
+
+    def query_container_custody(
+        self,
+        reset_epoch: str,
+        container_visit_id: int,
+    ) -> dict[str, Any] | None:
+        epoch = cypher.validate_reset_epoch(reset_epoch)
+        cid = cypher.validate_positive_int(container_visit_id, name="container_visit_id")
+        with self._lock:
+            nodes = self._nodes_by_epoch.get(epoch, {})
+            edges = self._edges_by_epoch.get(epoch, [])
+            c_node = next(
+                (n for n in nodes.values() if n["label"] == "Container" and n.get("container_visit_id") == cid),
+                None,
+            )
+            if c_node is None:
+                return None
+
+            out_by_src: dict[tuple[str, str], list[str]] = defaultdict(list)
+            for e in edges:
+                out_by_src[(e["source"], e["type"])].append(e["target"])
+
+            visit_node = None
+            vessel_node = None
+            v_keys = out_by_src.get((c_node["key"], "ARRIVES_ON"), [])
+            if v_keys and v_keys[0] in nodes:
+                visit_node = dict(nodes[v_keys[0]])
+                vs_keys = out_by_src.get((visit_node["key"], "OF_VESSEL"), [])
+                if vs_keys and vs_keys[0] in nodes:
+                    vessel_node = dict(nodes[vs_keys[0]])
+
+            at_che_keys = out_by_src.get((c_node["key"], "AT_CHE"), [])
+            current_che = dict(nodes[at_che_keys[0]]) if at_che_keys and at_che_keys[0] in nodes else None
+
+            raw_moves = [
+                n for n in nodes.values()
+                if n["label"] == "Move" and n.get("container_visit_id") == cid
+            ]
+            raw_moves.sort(
+                key=lambda m: (
+                    int(m.get("sim_time_ms") or 0),
+                    m.get("occurred_at", ""),
+                    int(m.get("leg_id") or 0),
+                    m["key"],
+                )
+            )
+            moves_out = []
+            for m in raw_moves:
+                item = dict(m)
+                ps_keys = out_by_src.get((m["key"], "PART_OF"), [])
+                ps_node = nodes.get(ps_keys[0]) if ps_keys else None
+                item["process_step"] = ps_node["step_kind"] if ps_node else m.get("step_kind", "")
+                p_type = ""
+                if ps_node:
+                    p_keys = out_by_src.get((ps_node["key"], "OF"), [])
+                    p_node = nodes.get(p_keys[0]) if p_keys else None
+                    if p_node:
+                        p_type = p_node.get("process_type", "")
+                item["process_type"] = p_type
+                fc_keys = out_by_src.get((m["key"], "FROM_CHE"), [])
+                tc_keys = out_by_src.get((m["key"], "TO_CHE"), [])
+                item["from_che_name"] = nodes[fc_keys[0]]["che_name"] if fc_keys and fc_keys[0] in nodes else m.get("from_che_name", "")
+                item["to_che_name"] = nodes[tc_keys[0]]["che_name"] if tc_keys and tc_keys[0] in nodes else m.get("to_che_name", "")
+                moves_out.append(item)
+
+        return {
+            "reset_epoch": epoch,
+            "container": dict(c_node),
+            "visit": visit_node,
+            "vessel": vessel_node,
+            "current_che": current_che,
+            "moves": moves_out,
+        }
+
+
+class Neo4jGraphStore:
+    """Production Neo4j Community store backed by the official neo4j Bolt driver."""
+
+    def __init__(self, uri: str, user: str, password: str, *, database: str = "neo4j") -> None:
+        self._uri = uri
+        self._user = user
+        self._password = password
+        self._database = database
+        self._driver = None
+        self._lock = threading.Lock()
+
+    def _get_driver(self):
+        with self._lock:
+            if self._driver is not None:
+                return self._driver
+            try:
+                from neo4j import GraphDatabase
+            except ImportError as exc:
+                raise GraphUnavailableError("neo4j python driver is not installed") from exc
+            try:
+                self._driver = GraphDatabase.driver(self._uri, auth=(self._user, self._password))
+            except Exception as exc:
+                raise GraphUnavailableError(f"failed to initialize Neo4j driver: {exc}") from exc
+            return self._driver
+
+    def _run_read(self, query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        driver = self._get_driver()
+        try:
+            with driver.session(database=self._database) as session:
+                result = session.run(query, params)
+                return [record.data() for record in result]
+        except GraphUnavailableError:
+            raise
+        except Exception as exc:
+            raise GraphUnavailableError(f"Neo4j read failed: {exc}") from exc
+
+    def _run_write(self, query: str, params: dict[str, Any]) -> None:
+        driver = self._get_driver()
+        try:
+            with driver.session(database=self._database) as session:
+                session.run(query, params).consume()
+        except GraphUnavailableError:
+            raise
+        except Exception as exc:
+            raise GraphUnavailableError(f"Neo4j write failed: {exc}") from exc
+
+    def ensure_schema(self) -> None:
+        for stmt in SCHEMA_STATEMENTS:
+            self._run_write(stmt, {})
+
+    def ping(self) -> bool:
+        try:
+            rows = self._run_read("RETURN 1 AS ok", {})
+            return bool(rows and rows[0].get("ok") == 1)
+        except GraphUnavailableError:
+            return False
+
+    def close(self) -> None:
+        with self._lock:
+            if self._driver is not None:
+                self._driver.close()
+                self._driver = None
+
+    def clear_epoch(self, reset_epoch: str) -> None:
+        epoch = cypher.validate_reset_epoch(reset_epoch)
+        self._run_write(cypher.CLEAR_EPOCH_CYPHER, {"reset_epoch": epoch})
+
+    def replace_epoch(self, snapshot: GraphSnapshot) -> None:
+        epoch = cypher.validate_reset_epoch(snapshot.reset_epoch)
+        driver = self._get_driver()
+        node_queries = [
+            ("Vessel", cypher.UPSERT_VESSELS_CYPHER),
+            ("Visit", cypher.UPSERT_VISITS_CYPHER),
+            ("Container", cypher.UPSERT_CONTAINERS_CYPHER),
+            ("CHE", cypher.UPSERT_CHES_CYPHER),
+            ("Process", cypher.UPSERT_PROCESSES_CYPHER),
+            ("ProcessStep", cypher.UPSERT_PROCESS_STEPS_CYPHER),
+            ("Move", cypher.UPSERT_MOVES_CYPHER),
+            ("Delay", cypher.UPSERT_DELAYS_CYPHER),
+        ]
+        edges_by_type: dict[str, list[dict[str, str]]] = defaultdict(list)
+        for e in snapshot.edges:
+            edges_by_type[e["type"]].append(e)
+        keep_keys = [n["key"] for n in snapshot.nodes]
+
+        def _tx(tx):
+            for label, stmt in node_queries:
+                rows = snapshot.nodes_by_label(label)
+                if rows:
+                    tx.run(stmt, {"reset_epoch": epoch, "rows": rows}).consume()
+            tx.run(cypher.PRUNE_STALE_NODES_CYPHER, {"reset_epoch": epoch, "keep_keys": keep_keys}).consume()
+            tx.run(cypher.PRUNE_ALL_EDGES_CYPHER, {"reset_epoch": epoch}).consume()
+            for rel_type, rows in sorted(edges_by_type.items()):
+                stmt = cypher.UPSERT_EDGES_CYPHER_BY_TYPE.get(rel_type)
+                if stmt and rows:
+                    tx.run(stmt, {"reset_epoch": epoch, "rows": rows}).consume()
+
+        try:
+            with driver.session(database=self._database) as session:
+                session.execute_write(_tx)
+        except GraphUnavailableError:
+            raise
+        except Exception as exc:
+            raise GraphUnavailableError(f"Neo4j replace_epoch failed: {exc}") from exc
+
+    def query_summary(self, reset_epoch: str) -> dict[str, Any]:
+        epoch = cypher.validate_reset_epoch(reset_epoch)
+        node_rows = self._run_read(cypher.SUMMARY_NODES_CYPHER, {"reset_epoch": epoch})
+        delay_rows = self._run_read(cypher.SUMMARY_DELAYS_CYPHER, {"reset_epoch": epoch})
+        counts = {r["label"]: int(r["cnt"]) for r in node_rows if r.get("label")}
+        real_count = sum(int(r["cnt"]) for r in delay_rows if r.get("category") == "real_delay")
+        excl_count = sum(int(r["cnt"]) for r in delay_rows if r.get("category") != "real_delay")
+        total_real_ms = sum(int(r["total_duration_ms"] or 0) for r in delay_rows if r.get("category") == "real_delay")
+        top_causes = [
+            {
+                "category": r.get("category") or "",
+                "cause": r.get("cause") or "",
+                "wait_cause_che_id": r.get("wait_cause_che_id"),
+                "wait_cause_che_name": r.get("wait_cause_che_name") or "",
+                "count": int(r.get("cnt") or 0),
+                "total_duration_ms": int(r.get("total_duration_ms") or 0),
+            }
+            for r in delay_rows[:20]
+        ]
+        return {
+            "reset_epoch": epoch,
+            "node_count": sum(counts.values()),
+            "edge_count": 0,
+            "counts": counts,
+            "real_delay_count": real_count,
+            "excluded_delay_count": excl_count,
+            "total_real_delay_ms": total_real_ms,
+            "top_causes": top_causes,
+        }
+
+    def query_subgraph(
+        self,
+        reset_epoch: str,
+        *,
+        carrier_visit_id: int | None = None,
+        container_visit_id: int | None = None,
+        include_excluded: bool = False,
+        max_nodes: int = cypher.DEFAULT_MAX_NODES,
+        max_edges: int = cypher.DEFAULT_MAX_EDGES,
+    ) -> dict[str, Any]:
+        epoch = cypher.validate_reset_epoch(reset_epoch)
+        node_rows = self._run_read(
+            cypher.SUBGRAPH_NODES_CYPHER,
+            {
+                "reset_epoch": epoch,
+                "carrier_visit_id": carrier_visit_id,
+                "container_visit_id": container_visit_id,
+                "include_excluded": include_excluded,
+                "limit_plus_one": max_nodes + 1,
+            },
+        )
+        nodes_truncated = len(node_rows) > max_nodes
+        capped_rows = node_rows[:max_nodes]
+        nodes = [{**_strip_internal_props(r["props"]), "label": r["label"]} for r in capped_rows]
+        node_keys = [n["key"] for n in nodes]
+        edges_truncated = False
+        edges: list[dict[str, str]] = []
+        if node_keys:
+            edge_rows = self._run_read(
+                cypher.SUBGRAPH_EDGES_CYPHER,
+                {
+                    "reset_epoch": epoch,
+                    "node_keys": node_keys,
+                    "limit_plus_one": max_edges + 1,
+                },
+            )
+            edges_truncated = len(edge_rows) > max_edges
+            edges = [
+                {"source": r["source"], "type": r["rel_type"], "target": r["target"]}
+                for r in edge_rows[:max_edges]
+            ]
+        return {
+            "reset_epoch": epoch,
+            "nodes": nodes,
+            "edges": edges,
+            "truncated": nodes_truncated or edges_truncated,
+            "max_nodes": max_nodes,
+            "max_edges": max_edges,
+        }
+
+    def query_container_delays(
+        self,
+        reset_epoch: str,
+        container_visit_id: int,
+        *,
+        include_excluded: bool = False,
+    ) -> dict[str, Any] | None:
+        epoch = cypher.validate_reset_epoch(reset_epoch)
+        cid = cypher.validate_positive_int(container_visit_id, name="container_visit_id")
+        rows = self._run_read(
+            cypher.CONTAINER_DELAYS_CYPHER,
+            {"reset_epoch": epoch, "container_visit_id": cid},
+        )
+        if not rows:
+            return None
+        container = dict(rows[0]["container"])
+        all_delays: list[dict[str, Any]] = []
+        for r in rows:
+            if not r.get("delay"):
+                continue
+            item = dict(r["delay"])
+            item["process_step"] = r.get("process_step") or ""
+            if r.get("owner_che_name") and not item.get("owner_che_name"):
+                item["owner_che_name"] = r["owner_che_name"]
+            if r.get("cause_che_name") and not item.get("wait_cause_che_name"):
+                item["wait_cause_che_name"] = r["cause_che_name"]
+            all_delays.append(item)
+        excluded_count = sum(1 for d in all_delays if d.get("excluded"))
+        selected = all_delays if include_excluded else [d for d in all_delays if not d.get("excluded")]
+        return {
+            "reset_epoch": epoch,
+            "container": container,
+            "delays": selected,
+            "real_delay_count": len(all_delays) - excluded_count,
+            "excluded_count": excluded_count,
+            "total_delay_ms": sum(int(d.get("duration_ms") or 0) for d in selected if not d.get("excluded")),
+        }
+
+    def query_container_custody(
+        self,
+        reset_epoch: str,
+        container_visit_id: int,
+    ) -> dict[str, Any] | None:
+        epoch = cypher.validate_reset_epoch(reset_epoch)
+        cid = cypher.validate_positive_int(container_visit_id, name="container_visit_id")
+        rows = self._run_read(
+            cypher.CONTAINER_CUSTODY_CYPHER,
+            {"reset_epoch": epoch, "container_visit_id": cid},
+        )
+        if not rows:
+            return None
+        first = rows[0]
+        seen_moves: set[str] = set()
+        moves: list[dict[str, Any]] = []
+        for r in rows:
+            m = r.get("move")
+            if not m or m["key"] in seen_moves:
+                continue
+            seen_moves.add(m["key"])
+            item = dict(m)
+            item["process_step"] = r.get("process_step") or m.get("step_kind", "")
+            item["process_type"] = r.get("process_type") or ""
+            item["from_che_name"] = r.get("from_che_name") or m.get("from_che_name", "")
+            item["to_che_name"] = r.get("to_che_name") or m.get("to_che_name", "")
+            moves.append(item)
+        return {
+            "reset_epoch": epoch,
+            "container": dict(first["container"]),
+            "visit": dict(first["visit"]) if first.get("visit") else None,
+            "vessel": dict(first["vessel"]) if first.get("vessel") else None,
+            "current_che": dict(first["current_che"]) if first.get("current_che") else None,
+            "moves": moves,
+        }
+
+
+def compute_etag(payload: dict[str, Any]) -> str:
+    return _compute_etag(payload)

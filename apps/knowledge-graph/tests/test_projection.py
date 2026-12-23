@@ -356,6 +356,13 @@ class ProjectionModelTests(unittest.TestCase):
         self.assertTrue(skips[0]["synthetic"])
         self.assertTrue(skips[0]["excluded"])
         self.assertEqual(skips[0]["cause"], "SIMULATOR_FAILURE")
+        node_by_key = {n["key"]: n for n in snap.nodes}
+        skip_caused = [
+            node_by_key[e["target"]]["che_id"]
+            for e in snap.edges
+            if e["type"] == "CAUSED_BY" and e["source"] == skips[0]["key"]
+        ]
+        self.assertEqual(skip_caused, [12])
 
         self.assertEqual(len(failures), 1)
         self.assertTrue(failures[0]["is_simulator_failure"])
@@ -387,12 +394,25 @@ class ProjectionModelTests(unittest.TestCase):
     def test_reset_epoch_isolation_strict(self):
         ev_a, tr_a = _sample_epoch_inputs(EPOCH_A)
         ev_b, tr_b = _sample_epoch_inputs(EPOCH_B)
-        # Mutate epoch B container id to detect leaks.
+        # Mutate epoch B container id (columns + payload) to detect leaks.
         for row in ev_b:
             if row["container_visit_id"] == 101:
                 row["container_visit_id"] = 999
                 if row["entity_type"] == "container_visit":
                     row["entity_id"] = 999
+            data = row["payload"].get("data", {})
+            if data.get("container_visit_id") == 101:
+                data["container_visit_id"] = 999
+            if data.get("entity_type") == "container_visit" and data.get("entity_id") == 101:
+                data["entity_id"] = 999
+            if isinstance(data.get("order"), dict) and data["order"].get("container_number") == 101:
+                data["order"]["container_number"] = 999
+            agg = row["payload"].get("aggregate", {})
+            if agg.get("type") == "container_visit" and agg.get("id") == 101:
+                agg["id"] = 999
+        for tr in tr_b:
+            if tr.get("container_visit_id") == 101:
+                tr["container_visit_id"] = 999
         snap_a = project_epoch_snapshot(EPOCH_A, ev_a + ev_b, tr_a + tr_b)
         snap_b = project_epoch_snapshot(EPOCH_B, ev_a + ev_b, tr_a + tr_b)
 
