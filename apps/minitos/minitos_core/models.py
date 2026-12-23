@@ -3192,6 +3192,10 @@ class CarrierVisit(models.Model):
         with transaction.atomic():
             super().save(*args, **kwargs)
             discharge_planning.plan_visit_discharge(self)
+            # D-138 Track 2: rolling release hands the first batch of each QC
+            # work queue to OES once planning has created the orders.
+            from minitos_core.services import rolling_release
+            rolling_release.on_visit_in_operation(self)
 
 
 

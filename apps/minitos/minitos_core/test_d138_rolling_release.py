@@ -15,7 +15,7 @@ from minitos_core.scenarios import reset_scenario
 from minitos_core.scenarios.import_v1 import visit_in_operation
 from minitos_core.services.discharge_release import release_next_planned_discharge
 from minitos_core.services.discharge_release_all import release_all_planned_discharge
-from minitos_core.services.order_execution import apply_execution_event, release_order
+from minitos_core.services.order_execution import apply_execution_event
 
 ROLLING = dict(DISCHARGE_RELEASE_MODE='rolling', DISCHARGE_RELEASE_BATCH_SIZE=10)
 OPEN = (Order.RELEASED, Order.IN_PROGRESS)
@@ -155,56 +155,44 @@ class RollingReleaseTests(RollingReleaseTestBase):
 
 @override_settings(**ROLLING)
 class RollingReleaseVisitStatusTests(RollingReleaseTestBase):
-    def test_closed_visit_stops_top_up_quietly(self):
+    def close_visit(self, status):
+        # Simulate a visit closed while planned work is left (D-113 override /
+        # departure) without the forward-only save guard.
+        CarrierVisit.objects.filter(pk=self.visit.pk).update(status=status)
+        self.visit.refresh_from_db()
+
+    def test_closed_visit_completion_does_not_top_up(self):
         visit_in_operation()
         self.assertEqual(self.open_released(), 10)
-        # Work complete needs all work done (D-113); use Departed from Arrived
-        # on a fresh rolling visit instead: pre-release then close.
-        for order in list(self.orders().filter(status__in=OPEN)):
-            apply_execution_event(order.pk, 'order_cancelled')
-        # Each cancel topped the queue up; close the visit by completing work.
-        while self.open_released():
-            apply_execution_event(self.first_open().pk, 'order_cancelled')
-        self.visit.refresh_from_db()
-        self.visit.status = CarrierVisit.COMPLETE
-        self.visit.save()
-        self.visit.status = CarrierVisit.DEPARTED
-        self.visit.save()
-        self.assertEqual(self.count(Order.PLANNED), 0)
+        order = self.first_open()
+        self.close_visit(CarrierVisit.COMPLETE)
+        apply_execution_event(order.pk, 'order_cancelled')
+        self.assertEqual(self.open_released(), 9)
+        self.assertEqual(self.count(Order.PLANNED), 90)
 
-    def test_pre_release_before_in_operation_releases_at_most_one_batch(self):
-        # Visit is Arrived: planned orders do not exist yet (TCL-010 plans at
-        # InOperation), so nothing is released early.
-        self.assertEqual(self.visit.status, CarrierVisit.ARRIVED)
-        self.assertEqual(self.open_released(), 0)
-
-
-@override_settings(**ROLLING)
-class RollingReleaseClosedVisitTests(RollingReleaseTestBase):
-    def test_top_up_after_departure_is_a_quiet_stop(self):
+    def test_departed_visit_top_up_is_a_quiet_stop(self):
         from minitos_core.services import rolling_release
 
         visit_in_operation()
-        for order in list(self.orders().filter(status__in=OPEN)):
-            order.status = Order.COMPLETE
-            order.save(update_fields=['status'])
-        # Leave planned orders; simulate the visit closing with work left by
-        # marking the remaining open orders done is not needed: Departed is
-        # reachable from Arrived only, so close via the stored status.
-        CarrierVisit.objects.filter(pk=self.visit.pk).update(status=CarrierVisit.DEPARTED)
-        self.visit.refresh_from_db()
+        self.close_visit(CarrierVisit.DEPARTED)
         planned_before = self.count(Order.PLANNED)
-        released = rolling_release.top_up_visit(self.visit)
-        self.assertEqual(released, [])
+        self.assertEqual(rolling_release.top_up_visit(self.visit), [])
+        self.assertEqual(rolling_release.top_up_visit(self.visit.pk), [])
         self.assertEqual(self.count(Order.PLANNED), planned_before)
-        self.assertEqual(self.open_released(), 0)
 
-    def test_release_refusal_on_closed_visit_is_not_raised_by_top_up(self):
+    def test_complete_visit_refusal_is_not_raised_by_top_up(self):
         from minitos_core.services import rolling_release
 
         visit_in_operation()
-        CarrierVisit.objects.filter(pk=self.visit.pk).update(status=CarrierVisit.COMPLETE)
+        self.close_visit(CarrierVisit.COMPLETE)
         try:
-            rolling_release.top_up_visit(self.visit.pk)
+            released = rolling_release.top_up_visit(self.visit.pk)
         except ValidationError as error:  # pragma: no cover - failure path
             self.fail(f'top-up raised on a closed visit: {error}')
+        self.assertEqual(released, [])
+
+    def test_arrived_visit_has_no_planned_orders_to_pre_release(self):
+        # TCL-010 plans discharge at InOperation, so before that rolling mode
+        # has nothing to pre-release.
+        self.assertEqual(self.visit.status, CarrierVisit.ARRIVED)
+        self.assertEqual(self.orders().count(), 0)

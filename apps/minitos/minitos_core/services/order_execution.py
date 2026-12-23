@@ -631,6 +631,7 @@ def apply_execution_event(
 
     occurred_at = _event_time(occurred_at)
     order = Order.objects.select_for_update().get(pk=order_id)
+    previous_status = order.status
     _check_container_identity(order, details)
     # S-1: a replay or late ending event on an already-closed order must not
     # release. The first event already did the right thing, and the slot may
@@ -831,4 +832,8 @@ def apply_execution_event(
         release_reserved_slot(order)
 
     order.refresh_from_db()
+    # D-138 Track 2: in rolling mode, an ended discharge order frees a batch
+    # slot; top up its QC work queue after this transaction commits.
+    from minitos_core.services import rolling_release
+    rolling_release.on_order_ended(order, previous_status)
     return order

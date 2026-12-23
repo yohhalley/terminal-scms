@@ -111,6 +111,19 @@ AUTO_DISPATCH_COALESCE_DELAY_SECONDS = float(
 AUTO_DISPATCH_COALESCE_MAX_DELAY_SECONDS = float(
     os.getenv("AUTO_DISPATCH_COALESCE_MAX_DELAY_SECONDS", "0.25")
 )
+# D-138 Track 2 (SME look-ahead spec): OES dispatch window in simulated
+# seconds. 0 (default) = off, today's sweep. With W > 0 auto-dispatch starts a
+# released order only when its estimated dispatch time is within W simulated
+# seconds (e.g. 900 = 15 min). Explicit operator dispatch is never limited.
+try:
+    OES_DISPATCH_WINDOW_SECONDS = float(os.getenv("OES_DISPATCH_WINDOW_SECONDS", "0"))
+except ValueError:
+    OES_DISPATCH_WINDOW_SECONDS = 0.0
+# QC cycle estimate used only for the look-ahead EDT (until D-139 settles).
+try:
+    OES_QC_CYCLE_ESTIMATE_SECONDS = float(os.getenv("OES_QC_CYCLE_ESTIMATE_SECONDS", "60"))
+except ValueError:
+    OES_QC_CYCLE_ESTIMATE_SECONDS = 60.0
 # OT-1 (b): read-only "No result" operator hint. A dispatched leg with no
 # command result for this many seconds of *simulator* time (Sim/TimeMs) shows
 # the hint. Default 180 s = 3 x the 60 s crane cycle (D-054 / D-102). 0 or

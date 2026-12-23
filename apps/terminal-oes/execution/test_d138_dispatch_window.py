@@ -6,12 +6,14 @@ window W > 0, auto-dispatch starts a released order whose first leg is not yet
 dispatched only when its estimated dispatch time is within W simulated seconds.
 """
 
+import time
 import uuid
 
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from .models import (
+    EquipmentCommand,
     CarrierVisitProjection,
     EnterpriseProjection,
     EquipmentState,
@@ -22,11 +24,13 @@ from .models import (
 )
 from .services import auto_dispatch as auto_dispatch_service
 from .services import dispatch as dispatch_service
+from .services import dispatch_window
 from .services.ingestion import ingest_released_order
 from .test_d132_100box_two_block import import_100_snapshot
-from .test_d138_burst_coalescing import _released_order_payload
+from .test_d138_burst_coalescing import _complete_h1_transfer, _released_order_payload
 from .test_handoffs import QC_TYPE, RTG_TYPE, TT_TYPE
 
+OUTSIDE = auto_dispatch_service.DISPATCH_OUTSIDE_WINDOW
 WINDOW = dict(OES_DISPATCH_WINDOW_SECONDS=900, OES_QC_CYCLE_ESTIMATE_SECONDS=60)
 
 
@@ -34,6 +38,7 @@ class DispatchWindowTestBase(TestCase):
     visit_id = 501
 
     def setUp(self):
+        dispatch_window.reset_anchors()
         snapshot, self.slots, self.lanes = import_100_snapshot()
         self.enterprise = EnterpriseProjection.objects.create(
             source_id=uuid.uuid4(), code="demo", name="Demo",
@@ -74,7 +79,7 @@ class DispatchWindowTestBase(TestCase):
                 device_connected=True, data_valid=True, last_seen_at=now,
             )
 
-    def release(self, count, *, visit_id="default", start=9000):
+    def release(self, count, *, visit_id="default", start=9000, priority_start=10):
         vid = self.visit_id if visit_id == "default" else visit_id
         idx = {"BLOCK01": 0, "BLOCK02": 0}
         for i in range(count):
@@ -85,7 +90,7 @@ class DispatchWindowTestBase(TestCase):
             payload = _released_order_payload(
                 oid, block=block, slot_id=slot_id, slot_code=slot_code,
                 lanes=self.lanes, enterprise=self.enterprise, site=self.site,
-                priority=10 + i, visit_id=vid,
+                priority=priority_start + i, visit_id=vid,
             )
             ingest_released_order(
                 f"scms/v2/demo/site/tos/orders/{oid}/released", payload,
@@ -104,69 +109,108 @@ class DispatchWindowTestBase(TestCase):
     def set_sim_ms(self, ms):
         SimulationSession.objects.filter(pk=self.session.pk).update(last_sim_time_ms=ms)
 
+    def finish_qc_cycle(self, oid, *, at_ms=50_000):
+        """Complete the QC -> TT hand-off of a started order: the QC is free for
+        the next order while this one stays in progress on its TT."""
+        order = self.order(oid)
+        qc_cmd = EquipmentCommand.objects.get(
+            assignment__operation__order=order, assignment__equipment=self.ches["QC01"],
+        )
+        tt_cmd = EquipmentCommand.objects.filter(
+            assignment__operation__order=order,
+        ).exclude(pk=qc_cmd.pk).get()
+        _complete_h1_transfer(qc_cmd, tt_cmd, at_ms=at_ms)
+
+    def sweep(self):
+        return auto_dispatch_service.auto_dispatch_sweep(self.site.pk)
+
+    def outside(self, result):
+        return {pk for pk, code in result.skipped.items() if code == OUTSIDE}
+
 
 class WindowDefaultOffTests(DispatchWindowTestBase):
-    def test_default_window_is_off_and_burst_starts_every_possible_order(self):
+    def test_default_window_is_off_and_idle_fleet_starts_far_orders(self):
+        self.assertEqual(dispatch_window.window_seconds(), 0)
         self.release(100)
-        auto_dispatch_service.auto_dispatch_sweep(self.site.pk)
-        # Today: the first order starts (QC + TT); the rest wait for equipment.
+        self.sweep()
         self.assertEqual(self.started_ids(), [9000])
-        result = auto_dispatch_service.auto_dispatch_sweep(self.site.pk)
-        self.assertNotIn(
-            auto_dispatch_service.DISPATCH_OUTSIDE_WINDOW, set(result.skipped.values()),
-        )
+        self.finish_qc_cycle(9000)
+        result = self.sweep()
+        self.assertEqual(self.outside(result), set())
+        self.assertGreater(len(self.started_ids()), 1)
+        self.assertIsNone(auto_dispatch_service.dispatch_window_plan(self.site.pk))
 
 
 @override_settings(**WINDOW)
 class DispatchWindowTests(DispatchWindowTestBase):
-    def test_hundred_order_burst_starts_only_orders_inside_window(self):
+    def start_head_and_free_qc(self):
+        """Release 100, start 9000 and finish its QC cycle: the QC is free while
+        9000 stays in progress, so only the window can hold later orders."""
         self.release(100)
-        result = auto_dispatch_service.auto_dispatch_sweep(self.site.pk)
+        self.sweep()
         self.assertEqual(self.started_ids(), [9000])
-        # 900 s / 60 s = 15 positions: orders with >= 16 orders ahead are held.
-        held = {
-            self.order(9000 + i).pk for i in range(16, 100)
-        }
-        outside = {
-            pk for pk, code in result.skipped.items()
-            if code == auto_dispatch_service.DISPATCH_OUTSIDE_WINDOW
-        }
-        self.assertEqual(outside, held)
+        self.finish_qc_cycle(9000)
 
-    def test_window_holds_orders_even_when_equipment_is_free(self):
-        self.release(100)
-        auto_dispatch_service.auto_dispatch_sweep(self.site.pk)
-        # Make every CHE idle again without finishing any order.
-        EquipmentState.objects.filter(site=self.site).update(
-            is_available=True, working=False, is_dispatched=False,
-        )
-        ExecutionOperation.objects.filter(order__site=self.site).exclude(
-            status=ExecutionOperation.PLANNED,
-        ).update(status=ExecutionOperation.PLANNED)
-        self.order(9000).__class__.objects.filter(site=self.site, tos_order_id=9000).update(
-            status=ExecutionOrder.RELEASED,
-        )
-        result = auto_dispatch_service.auto_dispatch_sweep(self.site.pk)
+    def test_hundred_order_burst_holds_orders_beyond_the_window(self):
+        self.start_head_and_free_qc()
+        result = self.sweep()
         started = self.started_ids()
-        self.assertTrue(all(oid < 9016 for oid in started), started)
-        self.assertIn(
-            auto_dispatch_service.DISPATCH_OUTSIDE_WINDOW, set(result.skipped.values()),
-        )
+        # Busy anchor = 0 + 60 s; EDT = 60 + position * 60 <= 900 -> position <= 14.
+        self.assertTrue(all(oid <= 9014 for oid in started), started)
+        held = {self.order(9000 + i).pk for i in range(15, 100)}
+        self.assertEqual(self.outside(result), held)
+
+    def test_time_passing_moves_orders_into_the_window(self):
+        self.start_head_and_free_qc()
+        self.sweep()
+        before = set(self.started_ids())
+        self.assertTrue(all(oid <= 9014 for oid in before), before)
+        held_before = len(auto_dispatch_service.dispatch_window_plan(self.site.pk).outside_order_ids)
+        self.assertGreater(held_before, 0)
+        # 5 simulated minutes later the current cycle is still running.
+        self.set_sim_ms(5 * 60 * 1000)
+        plan_later = auto_dispatch_service.dispatch_window_plan(self.site.pk)
+        self.assertLess(len(plan_later.outside_order_ids), held_before)
+        # The QC finishes 9001's cycle; the retry sweep then starts the order
+        # that moved into the window.
+        self.sweep()
+        self.finish_qc_cycle(9001, at_ms=310_000)
+        self.sweep()
+        after = set(self.started_ids())
+        self.assertGreater(len(after), len(before))
+        self.assertTrue(all(oid <= 9019 for oid in after), after)
+
+    def test_retry_delay_is_reported_while_orders_are_held(self):
+        self.start_head_and_free_qc()
+        self.sweep()
+        delay = auto_dispatch_service.next_window_retry_delay(self.site.pk)
+        self.assertIsNotNone(delay)
+        self.assertGreater(delay, 0)
+        self.assertIn(self.site.pk, auto_dispatch_service.window_retry_delays())
 
     def test_in_progress_orders_continue_regardless_of_window(self):
         self.release(100)
-        auto_dispatch_service.auto_dispatch_sweep(self.site.pk)
+        self.sweep()
         far = self.order(9090)
         ExecutionOrder.objects.filter(pk=far.pk).update(status=ExecutionOrder.IN_PROGRESS)
-        result = auto_dispatch_service.auto_dispatch_sweep(self.site.pk)
-        self.assertNotEqual(
-            result.skipped.get(far.pk), auto_dispatch_service.DISPATCH_OUTSIDE_WINDOW,
-        )
+        result = self.sweep()
+        self.assertNotEqual(result.skipped.get(far.pk), OUTSIDE)
 
     def test_visit_gate_is_checked_before_window(self):
         CarrierVisitProjection.objects.filter(pk=self.visit.pk).update(status="Arrived")
         self.release(100)
-        result = auto_dispatch_service.auto_dispatch_sweep(self.site.pk)
+        result = self.sweep()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(
+            set(result.skipped.values()), {dispatch_service.DISPATCH_VISIT_NOT_IN_OPERATION},
+        )
+
+    def test_closed_visit_is_refused_by_the_visit_gate_not_the_window(self):
+        CarrierVisitProjection.objects.filter(pk=self.visit.pk).update(
+            status=CarrierVisitProjection.COMPLETE,
+        )
+        self.release(100)
+        result = self.sweep()
         self.assertEqual(self.started_ids(), [])
         self.assertEqual(
             set(result.skipped.values()), {dispatch_service.DISPATCH_VISIT_NOT_IN_OPERATION},
@@ -179,30 +223,32 @@ class DispatchWindowTests(DispatchWindowTestBase):
         far.refresh_from_db()
         self.assertEqual(far.status, ExecutionOrder.IN_PROGRESS)
 
-    def test_time_passing_moves_orders_into_the_window(self):
-        self.release(100)
-        auto_dispatch_service.auto_dispatch_sweep(self.site.pk)
-        window = auto_dispatch_service.dispatch_window_plan(self.site.pk)
-        self.assertIsNotNone(window)
-        before = window.outside_order_ids
-        self.assertTrue(before)
-        self.set_sim_ms(20 * 60 * 1000)
-        later = auto_dispatch_service.dispatch_window_plan(self.site.pk)
-        self.assertLess(len(later.outside_order_ids), len(before))
-
-    def test_next_retry_delay_is_none_when_nothing_is_held(self):
-        self.release(3)
-        auto_dispatch_service.auto_dispatch_sweep(self.site.pk)
-        self.assertIsNone(auto_dispatch_service.next_window_retry_delay(self.site.pk))
-
     def test_starvation_guard_never_holds_the_head_of_an_idle_queue(self):
         self.release(100)
-        result = auto_dispatch_service.auto_dispatch_sweep(self.site.pk)
-        self.assertNotEqual(
-            result.skipped.get(self.order(9000).pk),
-            auto_dispatch_service.DISPATCH_OUTSIDE_WINDOW,
-        )
+        with override_settings(OES_DISPATCH_WINDOW_SECONDS=1):
+            result = self.sweep()
+        self.assertNotEqual(result.skipped.get(self.order(9000).pk), OUTSIDE)
         self.assertEqual(self.order(9000).status, ExecutionOrder.IN_PROGRESS)
+
+    def test_idle_qc_holds_later_orders_outside_a_tiny_window(self):
+        self.release(100)
+        with override_settings(OES_DISPATCH_WINDOW_SECONDS=1):
+            result = self.sweep()
+        self.assertIn(self.order(9001).pk, self.outside(result))
+
+    def test_window_is_per_vessel_visit(self):
+        # A second visit's orders are positioned within their own visit.
+        self.release(100)
+        self.sweep()
+        self.finish_qc_cycle(9000)
+        CarrierVisitProjection.objects.create(
+            site=self.site, source_visit_id=777, status=CarrierVisitProjection.IN_OPERATION,
+        )
+        self.release(2, visit_id=777, start=9500, priority_start=500)
+        result = self.sweep()
+        # Positioned within visit 777 (position 0), not behind 100 orders of visit 501.
+        self.assertNotIn(self.order(9500).pk, self.outside(result))
+        self.assertNotIn(self.order(9501).pk, self.outside(result))
 
 
 class WindowRetryWorkerTests(TestCase):
@@ -217,9 +263,29 @@ class WindowRetryWorkerTests(TestCase):
         worker.set_window_retry_source(lambda: {7: 0.05})
         worker.start()
         try:
-            deadline = __import__("time").monotonic() + 3
-            while not calls and __import__("time").monotonic() < deadline:
-                __import__("time").sleep(0.02)
+            deadline = time.monotonic() + 3
+            while not calls and time.monotonic() < deadline:
+                time.sleep(0.02)
         finally:
             worker.stop()
         self.assertIn(7, calls)
+
+    def test_scheduled_retry_runs_after_its_delay(self):
+        calls = []
+        worker = auto_dispatch_service.CoalescingAutoDispatchWorker(
+            sweep_fn=lambda sid: calls.append((sid, time.monotonic())),
+            debounce_seconds=0.01,
+            max_delay_seconds=0.05,
+        )
+        worker.start()
+        started = time.monotonic()
+        try:
+            worker.schedule_window_retry(9, 0.2)
+            deadline = time.monotonic() + 3
+            while not calls and time.monotonic() < deadline:
+                time.sleep(0.02)
+        finally:
+            worker.stop()
+        self.assertTrue(calls)
+        self.assertEqual(calls[0][0], 9)
+        self.assertGreaterEqual(calls[0][1] - started, 0.15)
