@@ -608,6 +608,7 @@ class Expect:
     from_che: str | None = None
     to_che: str | None = None
     extra: Callable[[UnsMessage], str | None] | None = None  # returns an error or None
+    unordered_group: str = ""
 
     def label(self) -> str:
         parts = []
@@ -975,9 +976,72 @@ def run_expectations(
     step: StepResult, stream: EventStream, expectations: Iterable[Expect],
     start: float, on_message: Callable[[UnsMessage], str | None] | None = None,
 ) -> StepResult:
-    """Consume events in order until every expectation is met or time is up."""
+    """Consume events in order until every expectation is met or time is up.
+
+    A contiguous run of ``Expect`` entries sharing a non-empty
+    ``unordered_group`` may arrive in any order (used for D-135 parallel
+    TT ``leg_started`` and QC twistlock-lock ``container_picked_up``).
+    """
     deadline = start + step.limit_s
-    for expect in expectations:
+    items = list(expectations)
+    idx = 0
+    while idx < len(items):
+        group_name = items[idx].unordered_group
+        if group_name:
+            group: list[Expect] = []
+            while idx < len(items) and items[idx].unordered_group == group_name:
+                group.append(items[idx])
+                idx += 1
+            pending = list(group)
+            while pending:
+                message = stream.next_message(deadline)
+                if message is None:
+                    labels = ", ".join(e.label() for e in pending)
+                    step.error = (
+                        f"timeout: {labels} not seen within {step.limit_s:g} s "
+                        f"of the step start"
+                    )
+                    late = stream.late
+                    if late is not None and stream.relevant(late):
+                        step.error += (
+                            f" (next event {late.describe(stream.leg_seq)} arrived at "
+                            f"{late.received_at - start:.3f} s)"
+                        )
+                    step.elapsed_s = round(time.monotonic() - start, 3)
+                    return step
+                step.observed.append(message.describe(stream.leg_seq))
+                record_sim_time(step, message)
+                if message.event in FAILURE_EVENTS and all(
+                    message.event != e.event for e in pending
+                ):
+                    step.error = f"failure event on the UNS: {message.describe(stream.leg_seq)} {message.data}"
+                    step.elapsed_s = round(time.monotonic() - start, 3)
+                    return step
+                matched_idx = None
+                for p_i, candidate in enumerate(pending):
+                    if match_error(candidate, message, stream.leg_seq) is None:
+                        matched_idx = p_i
+                        break
+                if matched_idx is None:
+                    expected_labels = " or ".join(e.label() for e in pending)
+                    step.error = (
+                        f"order/content mismatch: expected {expected_labels}, "
+                        f"got {message.describe(stream.leg_seq)}"
+                    )
+                    step.elapsed_s = round(time.monotonic() - start, 3)
+                    return step
+                pending.pop(matched_idx)
+                if on_message is not None:
+                    error = on_message(message)
+                    if error:
+                        step.error = f"order/content mismatch: {error}"
+                        step.elapsed_s = round(time.monotonic() - start, 3)
+                        return step
+                step.elapsed_s = round(message.received_at - start, 3)
+                step.last_received_at = message.received_at
+            continue
+        expect = items[idx]
+        idx += 1
         message = stream.next_message(deadline)
         if message is None:
             step.error = (
@@ -1002,20 +1066,19 @@ def run_expectations(
             step.dispatch_wall_s = round(message.received_at - start, 3)
         if message.event in FAILURE_EVENTS and message.event != expect.event:
             step.error = f"failure event on the UNS: {message.describe(stream.leg_seq)} {message.data}"
-            step.elapsed_s = round(message.received_at - start, 3)
+            step.elapsed_s = round(time.monotonic() - start, 3)
             return step
         error = match_error(expect, message, stream.leg_seq)
         if error is None and on_message is not None:
             error = on_message(message)
         if error:
             step.error = f"order/content mismatch: {error}"
-            step.elapsed_s = round(message.received_at - start, 3)
+            step.elapsed_s = round(time.monotonic() - start, 3)
             return step
         step.elapsed_s = round(message.received_at - start, 3)
         step.last_received_at = message.received_at
     step.passed = True
     return step
-
 
 # --------------------------------------------------------------------------
 # Optional JSON Schema validation of execution events (contracts/)
@@ -1194,12 +1257,12 @@ def s1_plan(include_step4: bool, profile: str = DEFAULT_TIMING_PROFILE):
             Expect("leg_dispatched", leg=1, che="QC01"),
             Expect("leg_dispatched", leg=2, che="TT*"),
         ]),
-        ("3c", "QC01 picks the container from the vessel (Godot)", "simulator", [
+        ("3c", "QC01 starts the discharge leg (Godot)", "simulator", [
             Expect("leg_started", leg=1, che="QC01"),
-            Expect("container_picked_up", leg=1, che="QC01"),
         ]),
-        ("3d", f"QC01 -> TT hand-off (Godot, {profile} timings)", "simulator", [
-            Expect("leg_started", leg=2, che="TT*"),
+        ("3d", f"QC01 pick + TT drive -> hand-off (Godot, {profile} timings)", "simulator", [
+            Expect("leg_started", leg=2, che="TT*", unordered_group="d135_pick_and_tt_start"),
+            Expect("container_picked_up", leg=1, che="QC01", unordered_group="d135_pick_and_tt_start"),
             Expect("container_transferred", from_che="QC01", to_che="TT*"),
             Expect("leg_completed", leg=1, che="QC01"),
         ]),

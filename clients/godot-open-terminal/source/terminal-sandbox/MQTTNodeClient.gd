@@ -10,6 +10,7 @@ signal publish_acknowledged(packet_id: int)
 
 const SPARKPLUG_MANAGER = preload("res://source/sparkplugB/SparkPlugMQTTManager.gd")
 const SIM_IDS = preload("res://source/headless/SimIds.gd")
+const SPREADER_MODEL = preload("res://source/headless/SpreaderModel.gd")
 const CONNECT_TIMEOUT_SECONDS := 8.0
 
 var _manager = null
@@ -275,7 +276,8 @@ func _che_metrics(che: Dictionary) -> Array:
 
 func _equipment_metrics(che: Dictionary) -> Array:
 	var equipment: Dictionary = che.get("equipment_type_details", {})
-	return [
+	var type_code = str(che.get("equipment_type_code", "CHE"))
+	var metrics = [
 		{"name": "Identity/Id", "type": "Int32", "value": int(che.get("pk", che.get("id", 0)))},
 		{"name": "Identity/Name", "type": "String", "value": str(che.get("name", ""))},
 		{"name": "Identity/EquipmentType", "type": "String", "value": str(che.get("equipment_type_code", "CHE"))},
@@ -304,6 +306,18 @@ func _equipment_metrics(che: Dictionary) -> Array:
 		{"name": "Location/CurrentBlockId", "type": "Int32", "value": 0 if che.get("current_block") == null else int(che.get("current_block"))},
 		{"name": "Maintenance/LastMaintenance", "type": "String", "value": str(che.get("last_maintenance", ""))},
 	]
+	if SPREADER_MODEL.is_crane_type(type_code):
+		var parked_h = SPREADER_MODEL.parked_height_m(type_code)
+		metrics.append_array([
+			{"name": "Position/HoistHeightM", "type": "Float", "value": float(che.get("hoist_height_m", parked_h))},
+			{"name": "Position/TrolleyOffsetM", "type": "Float", "value": float(che.get("trolley_offset_m", 0.0))},
+			{"name": "Motion/HoistSpeedMps", "type": "Float", "value": absf(float(che.get("hoist_speed_mps", 0.0)))},
+			{"name": "Motion/TrolleySpeedMps", "type": "Float", "value": absf(float(che.get("trolley_speed_mps", 0.0)))},
+			{"name": "Spreader/Phase", "type": "String", "value": str(che.get("spreader_phase", SPREADER_MODEL.PHASE_IDLE))},
+			{"name": "Energy/PowerKw", "type": "Float", "value": maxf(float(che.get("energy_power_kw", 0.0)), 0.0)},
+			{"name": "Energy/ConsumedKwhSinceStart", "type": "Float", "value": maxf(float(che.get("energy_consumed_kwh", 0.0)), 0.0)},
+		])
+	return metrics
 
 
 func _format_broker_url(host: String, port: int, protocol: String) -> String:

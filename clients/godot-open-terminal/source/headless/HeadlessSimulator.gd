@@ -7,6 +7,7 @@ const SimClock = preload("res://source/headless/SimClock.gd")
 const SimRandom = preload("res://source/headless/SimRandom.gd")
 const QcDischarge = preload("res://source/headless/QcDischarge.gd")
 const RtgStack = preload("res://source/headless/RtgStack.gd")
+const SpreaderModel = preload("res://source/headless/SpreaderModel.gd")
 const SimTiming = preload("res://source/headless/SimTiming.gd")
 const FaultInject = preload("res://source/headless/FaultInject.gd")
 const COMMAND_EXECUTE_ORDER_LEG := "execute_order_leg"
@@ -121,7 +122,12 @@ const RUNTIME_STATE_TMP_PATH = "user://simulation_runtime_state.json.tmp"
 ## "<RTG block>=<move block>", e.g. BLOCK01=BLOCK01) so a passed block check is
 ## observable; pin contracts/sparkplug/tcl-002.6-block-check.json. Everything of
 ## tcl-002.5 is unchanged.
-const CONTRACT_VERSION := "tcl-002.6"
+## tcl-002.7 (D-135, D-134, D-140, minor bump, additive): QC/RTG spreader
+## position/speed/phase and crane energy telemetry, D-140 locked speeds and
+## TT fuel rates (3.5/1.8 L/h), Sim/Timing/Representative, and QC
+## container_picked_up emitted on twistlock lock. Pin:
+## contracts/sparkplug/tcl-002.7-spreader-telemetry.json.
+const CONTRACT_VERSION := "tcl-002.7"
 ## D-128 B: result metric that records a passed RTG block check (tcl-002.6).
 const METRIC_BLOCK_CHECK := "Command/Result/BlockCheck"
 ## D-056 GD-3: NBIRTH Sim/FaultInject (String, empty when unset, test-only) is
@@ -655,6 +661,7 @@ func node_birth_metrics() -> Array:
 		{"name": "Sim/Timing/RtgHoldMaxS", "type": "Int64", "value": int(_rtg_wait_s.hold[1])},
 		{"name": "Sim/Timing/RtgPositioningS", "type": "Int64", "value": _rtg_positioning_s},
 		{"name": "Sim/Timing/Profile", "type": "String", "value": _timing_profile},
+		{"name": "Sim/Timing/Representative", "type": "Boolean", "value": SpreaderModel.is_representative(_timing_profile)},
 		{"name": "Sim/Timing/TtNoShowTimeoutS", "type": "Int64", "value": _tt_no_show_timeout_s},
 		{"name": "Sim/Timing/QcNoShowTimeoutS", "type": "Int64", "value": _qc_no_show_timeout_s},
 		{"name": "Sim/Timing/RtgNoShowTimeoutS", "type": "Int64", "value": _rtg_no_show_timeout_s},
@@ -702,6 +709,13 @@ func _load_equipment(document: Dictionary):
 		che["speed_mps"] = 0.0
 		che["fuel_consumption_rate_lph"] = 0.0
 		che["fuel_consumed_liters"] = float(che.get("fuel_consumed_liters", 0.0))
+		che["energy_power_kw"] = float(che.get("energy_power_kw", 0.0))
+		che["energy_consumed_kwh"] = float(che.get("energy_consumed_kwh", 0.0))
+		if SpreaderModel.is_crane_type(str(che.get("equipment_type_code", ""))):
+			var parked = SpreaderModel.parked_che_fields(str(che.get("equipment_type_code", "")))
+			for key in parked.keys():
+				if not che.has(key):
+					che[key] = parked[key]
 		_ches[che_id] = che
 
 
@@ -841,7 +855,17 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 	if command_type == COMMAND_QC_DISCHARGE:
 		var command_key = _command_seed_key(command)
 		var hold_s = _draw_qc_wait_s(che, command_key, 0, "hold")
-		var events = QcDischarge.start(command, _clock.now_ms, hold_s * 1000, _tt_no_show_timeout_s * 1000)
+		var qc_eq: Dictionary = che.get("equipment_type_details", {})
+		var pick_h = float(metrics.get("Command/PickHeightM", SpreaderModel.QC_DECK_TIER1_TOP_M))
+		var slot_x = float(metrics.get("Command/TrolleyOffsetM", SpreaderModel.QC_DEFAULT_TROLLEY_M))
+		var events = QcDischarge.start(
+			command, _clock.now_ms, hold_s * 1000, _tt_no_show_timeout_s * 1000,
+			_timing_profile, pick_h, slot_x,
+			float(qc_eq.get("lifting_speed_empty_m_per_min", 0.0)),
+			float(qc_eq.get("lifting_speed_full_load_m_per_min", 0.0))
+		)
+		SpreaderModel.apply_state_to_che(che, command.get("spreader", {}))
+		_ches[che_id] = che
 		_active_commands[che_id] = command
 		_mark_checkpoint_dirty()
 		_publish_events(che_id, command, events)
@@ -856,7 +880,15 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 			_active_commands.erase(che_id)
 			_fail(che_id, command_id, str(rtg_slot.reason), str(rtg_slot.detail))
 			return
-		var rtg_events = RtgStack.start(command, rtg_hold_s * 1000, rtg_slot, rtg_no_show_timeout_ms(), _rtg_positioning_s * 1000, _clock.now_ms)
+		var rtg_eq: Dictionary = che.get("equipment_type_details", {})
+		var rtg_events = RtgStack.start(
+			command, rtg_hold_s * 1000, rtg_slot, rtg_no_show_timeout_ms(),
+			_rtg_positioning_s * 1000, _clock.now_ms, _timing_profile,
+			float(rtg_eq.get("lifting_speed_empty_m_per_min", 0.0)),
+			float(rtg_eq.get("lifting_speed_full_load_m_per_min", 0.0))
+		)
+		SpreaderModel.reset_che_to_parked(che)
+		_ches[che_id] = che
 		_active_commands[che_id] = command
 		_mark_checkpoint_dirty()
 		_publish_events(che_id, command, rtg_events)
@@ -1200,17 +1232,29 @@ static func is_container_number_format(container_number: String) -> bool:
 func _step_qc(che_id: int, che: Dictionary, command: Dictionary):
 	var ready_id = _ready_counterpart_for(che_id, command)
 	var events = QcDischarge.step(command, _clock.now_ms, ready_id, false)
+	var finished = QcDischarge.is_finished(command)
+	var spreader_changed = false
+	if finished:
+		spreader_changed = SpreaderModel.reset_che_to_parked(che)
+	else:
+		var sp: Dictionary = command.get("spreader", {})
+		spreader_changed = SpreaderModel.apply_state_to_che(che, sp)
+		_consume_crane_resources(che, str(sp.get("phase", SpreaderModel.PHASE_IDLE)), bool(sp.get("laden", false)), false, _clock.step_seconds())
+	_ches[che_id] = che
 	_active_commands[che_id] = command
 	if events.is_empty():
-		_publish_when_due(che)
+		if spreader_changed:
+			_publish_equipment_state(che, true)
+		else:
+			_publish_when_due(che)
 		return
-	if QcDischarge.is_finished(command):
+	if finished:
 		_mark_che_idle(che)
 		_ches[che_id] = che
 		_active_commands.erase(che_id)
 	_mark_checkpoint_dirty()
 	_publish_events(che_id, command, events)
-	if QcDischarge.is_finished(command):
+	if finished:
 		_complete_tt_handoff(int(command.get("counterpart_che_id_actual", 0)), che_id)
 		print("HEADLESS completed qc_discharge %s for CHE %s" % [command.command_id, che_id])
 	_publish_equipment_state(che, true)
@@ -1273,11 +1317,29 @@ func _complete_tt_handoff(tt_id: int, qc_id: int):
 func _step_rtg(che_id: int, che: Dictionary, command: Dictionary):
 	var ready_id = _ready_tt_for_rtg(che_id, command)
 	var events = RtgStack.step(command, _clock.now_ms, ready_id, false)
+	var finished = RtgStack.is_finished(command)
+	var spreader_changed = false
+	if finished:
+		spreader_changed = SpreaderModel.reset_che_to_parked(che)
+		che["speed_mps"] = 0.0
+	else:
+		var sp: Dictionary = command.get("spreader", {})
+		var is_gantry = (str(command.get("work_state", "")) == RtgStack.GANTRY_TO_BAY and _clock.now_ms < int(command.get("positioned_at_ms", 0)))
+		che["speed_mps"] = SpreaderModel.g_mps(_timing_profile) if is_gantry else 0.0
+		if sp.is_empty():
+			spreader_changed = SpreaderModel.reset_che_to_parked(che)
+			_consume_crane_resources(che, SpreaderModel.PHASE_IDLE, false, is_gantry, _clock.step_seconds())
+		else:
+			spreader_changed = SpreaderModel.apply_state_to_che(che, sp)
+			_consume_crane_resources(che, str(sp.get("phase", SpreaderModel.PHASE_IDLE)), bool(sp.get("laden", false)), is_gantry, _clock.step_seconds())
+	_ches[che_id] = che
 	_active_commands[che_id] = command
 	if events.is_empty():
-		_publish_when_due(che)
+		if spreader_changed:
+			_publish_equipment_state(che, true)
+		else:
+			_publish_when_due(che)
 		return
-	var finished = RtgStack.is_finished(command)
 	if finished:
 		_mark_che_idle(che)
 		_ches[che_id] = che
@@ -1440,8 +1502,9 @@ func _step_command(che_id: int, che: Dictionary, command: Dictionary, delta: flo
 	che["longitude"] = longitude + (target_longitude - longitude) * ratio
 	che["rotation"] = fposmod(rad_to_deg(atan2(east_m, north_m)), 360.0)
 	che["speed_mps"] = speed_mps
-	che["fuel_consumption_rate_lph"] = 18.0
-	_consume_fuel(che, 18.0, delta)
+	var drive_rate = SpreaderModel.fuel_rate_lph(che, true)
+	che["fuel_consumption_rate_lph"] = drive_rate
+	_consume_fuel(che, drive_rate, delta)
 	_ches[che_id] = che
 	_publish_when_due(che)
 
@@ -1465,8 +1528,9 @@ func _drive_towards(che_id: int, che: Dictionary, target_latitude: float, target
 	che["longitude"] = longitude + (target_longitude - longitude) * ratio
 	che["rotation"] = fposmod(rad_to_deg(atan2(east_m, north_m)), 360.0)
 	che["speed_mps"] = speed_mps
-	che["fuel_consumption_rate_lph"] = 18.0
-	_consume_fuel(che, 18.0, delta)
+	var drive_rate = SpreaderModel.fuel_rate_lph(che, true)
+	che["fuel_consumption_rate_lph"] = drive_rate
+	_consume_fuel(che, drive_rate, delta)
 	_ches[che_id] = che
 	_publish_when_due(che)
 	return false
@@ -1690,6 +1754,7 @@ func _try_apply_wait_skip(handoff_id: String, waiter_id: int, switch_off: bool) 
 		_step_qc(waiter_id, _ches[waiter_id], _active_commands[waiter_id])
 		giver_id = waiter_id
 	elif wait == SKIP_WAIT_W2:
+		_active_commands[absent_id]["skip_force_deposit"] = true
 		_active_commands[absent_id]["wait_until_ms"] = _clock.now_ms
 		_step_qc(absent_id, _ches[absent_id], _active_commands[absent_id])
 		giver_id = absent_id
@@ -2177,6 +2242,7 @@ func _try_apply_stall_skip(che_id: int, skipped: Dictionary) -> bool:
 		if counterpart_id > 0 and _work_state_of(counterpart_id) == QcDischarge.WAITING_FOR_TT:
 			_step_qc(counterpart_id, _ches[counterpart_id], _active_commands[counterpart_id])
 	elif step == SKIPPED_STEP_QC_CYCLE:
+		command["skip_force_deposit"] = true
 		command["wait_until_ms"] = _clock.now_ms
 		_step_qc(che_id, che, command)
 	elif step == SKIPPED_STEP_RTG_POSITIONING:
@@ -2187,6 +2253,7 @@ func _try_apply_stall_skip(che_id: int, skipped: Dictionary) -> bool:
 		if counterpart_id > 0 and _work_state_of(counterpart_id) == RtgStack.WAITING_FOR_TT:
 			_step_rtg(counterpart_id, _ches[counterpart_id], _active_commands[counterpart_id])
 	elif step == SKIPPED_STEP_RTG_DROP:
+		command["skip_force_deposit"] = true
 		command["wait_until_ms"] = _clock.now_ms
 		_step_rtg(che_id, che, command)
 	_skips_applied += 1
@@ -2235,7 +2302,10 @@ func _mark_che_idle(che: Dictionary):
 	che["is_dispatched"] = false
 	che["is_available"] = bool(che.get("powered_on", false)) and not bool(che.get("is_in_maintenance", false))
 	che["speed_mps"] = 0.0
-	che["fuel_consumption_rate_lph"] = 4.0 if bool(che.get("powered_on", false)) else 0.0
+	che["fuel_consumption_rate_lph"] = SpreaderModel.fuel_rate_lph(che, false)
+	if SpreaderModel.is_crane_type(str(che.get("equipment_type_code", ""))):
+		SpreaderModel.reset_che_to_parked(che)
+		che["energy_power_kw"] = SpreaderModel.energy_power_kw(che, SpreaderModel.PHASE_IDLE, false)
 
 
 func _complete_command(che_id: int, che: Dictionary, command: Dictionary):
@@ -2720,9 +2790,33 @@ func _che_speed_mps(che: Dictionary) -> float:
 func _consume_idle_energy(che: Dictionary, delta: float):
 	if not bool(che.get("powered_on", false)):
 		che["fuel_consumption_rate_lph"] = 0.0
+		if SpreaderModel.is_crane_type(str(che.get("equipment_type_code", ""))):
+			che["energy_power_kw"] = 0.0
 		return
-	che["fuel_consumption_rate_lph"] = 4.0
-	_consume_fuel(che, 4.0, delta)
+	var rate_lph = SpreaderModel.fuel_rate_lph(che, false)
+	che["fuel_consumption_rate_lph"] = rate_lph
+	if rate_lph > 0.0:
+		_consume_fuel(che, rate_lph, delta)
+	if SpreaderModel.is_crane_type(str(che.get("equipment_type_code", ""))):
+		var power_kw = SpreaderModel.energy_power_kw(che, SpreaderModel.PHASE_IDLE, false)
+		che["energy_power_kw"] = power_kw
+		if power_kw > 0.0:
+			che["energy_consumed_kwh"] = float(che.get("energy_consumed_kwh", 0.0)) + power_kw * delta / 3600.0
+
+
+func _consume_crane_resources(che: Dictionary, phase: String, laden: bool, is_gantry: bool, delta: float):
+	if not bool(che.get("powered_on", false)):
+		che["fuel_consumption_rate_lph"] = 0.0
+		che["energy_power_kw"] = 0.0
+		return
+	var rate_lph = SpreaderModel.fuel_rate_lph(che, is_gantry, phase, laden)
+	che["fuel_consumption_rate_lph"] = rate_lph
+	if rate_lph > 0.0:
+		_consume_fuel(che, rate_lph, delta)
+	var power_kw = SpreaderModel.energy_power_kw(che, phase, laden)
+	che["energy_power_kw"] = power_kw
+	if power_kw > 0.0:
+		che["energy_consumed_kwh"] = float(che.get("energy_consumed_kwh", 0.0)) + power_kw * delta / 3600.0
 
 
 func _consume_fuel(che: Dictionary, rate_lph: float, delta: float):

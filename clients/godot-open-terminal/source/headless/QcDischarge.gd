@@ -2,35 +2,22 @@ extends RefCounted
 
 ## QC discharge state machine (vessel -> QC -> TT), pure and serialisable.
 ##
-## The state lives in the command Dictionary so it survives the runtime-state
-## JSON round trip. The handler never looks at MQTT, the wall clock or other
-## CHE: the caller passes the sim time and the id of a counterpart TT that is
-## ready for this handoff right now (0 = none). That gate is evaluated by the
-## simulator today and can later be driven by an OES "counterpart ready" signal
-## without changing this state machine.
-##
-## idle -> commanded -> holding -> [waiting_for_tt] -> done   (decision D-012)
-## - The deposit is a hand-off: handoff_completed (giver) + completed.
-## - On command receipt the container appears on the QC at once (no pick phase):
-##   container_picked_up is emitted and the seeded hold wait starts.
-## - Deposit on the TT happens at max(hold wait end, TT ready); if the hold wait
-##   ends first, the QC enters waiting_for_tt until the TT is ready.
-## - D-013 / T-007 no-show: after `tt_no_show_timeout_ms` of sim time in
-##   waiting_for_tt the QC publishes handoff_timed_out (in the simulator, again
-##   every period while it keeps waiting, D-059) and keeps the
-##   container. The HandoffId is then no longer valid here (a late TT gets no
-##   transfer). OES cancels both legs and cancel() clears the QC to idle.
-##   With tcl-002.5 the simulator skips the stuck step instead (D-056 GD-1:
-##   W1 TT no-show, W2 the rest of this cycle; GD-2: a stall in holding ends
-##   the cycle, qc_cycle); the report, the stall `failed` and the cancel stay
-##   the §2.5 fallback when the skip does not apply. No code change here.
+## D-135 / D-140:
+## - The spreader follows a deterministic parabolic path (SpreaderModel).
+## - On command receipt: acknowledged + started (no container_picked_up yet).
+## - After approach and twistlock lock dwell, twistlock closes and
+##   container_picked_up (source VESSEL) is emitted.
+## - Deposit on the TT happens after lower + twistlock unlock dwell at
+##   max(hold wait end, TT ready): handoff_completed (giver) + completed.
+## - Cancel or skip resets the spreader to parked with twistlock false.
+
+const SpreaderModel = preload("res://source/headless/SpreaderModel.gd")
 
 const IDLE := "idle"
 const COMMANDED := "commanded"
 const HOLDING := "holding"
 const WAITING_FOR_TT := "waiting_for_tt"
 const DONE := "done"
-## Where the container comes from when it appears on the QC (D-012, T-007 Q24).
 const SOURCE_VESSEL := "VESSEL"
 const DEFAULT_TT_NO_SHOW_TIMEOUT_MS := 300000
 
@@ -39,13 +26,18 @@ static func is_finished(command: Dictionary) -> bool:
 	return str(command.get("work_state", IDLE)) == DONE
 
 
-## Accepts the command: the container appears on the QC immediately and the
-## hold wait starts. Returns the result events to publish, in order.
+## Accepts the command: emits acknowledged + started and starts the empty
+## spreader approach. container_picked_up fires later when twistlock locks.
 static func start(
 	command: Dictionary,
 	now_ms: int,
 	hold_wait_ms: int,
-	tt_no_show_timeout_ms: int = DEFAULT_TT_NO_SHOW_TIMEOUT_MS
+	tt_no_show_timeout_ms: int = DEFAULT_TT_NO_SHOW_TIMEOUT_MS,
+	timing_profile: String = SpreaderModel.PROFILE_REALISTIC,
+	pick_height_m: float = SpreaderModel.QC_DECK_TIER1_TOP_M,
+	slot_offset_m: float = SpreaderModel.QC_DEFAULT_TROLLEY_M,
+	lift_empty_m_per_min: float = 0.0,
+	lift_laden_m_per_min: float = 0.0
 ) -> Array:
 	command["work_state"] = COMMANDED
 	command["hold_wait_ms"] = hold_wait_ms
@@ -53,29 +45,51 @@ static func start(
 	command["waiting_since_ms"] = 0
 	command["handoff_timed_out"] = false
 	command["counterpart_che_id_actual"] = 0
+	command["pickup_emitted"] = false
+	command["load_container_visit_id"] = 0
+	command["skip_force_deposit"] = false
+	command["spreader"] = SpreaderModel.new_qc_state(
+		timing_profile, now_ms, pick_height_m, slot_offset_m,
+		lift_empty_m_per_min, lift_laden_m_per_min
+	)
 	var events: Array = [_event("acknowledged"), _event("started")]
 	for item in events:
 		item["work_state"] = COMMANDED
 	command["work_state"] = HOLDING
-	command["load_container_visit_id"] = int(command.get("container_visit_id", 0))
 	command["wait_until_ms"] = now_ms + hold_wait_ms
-	var appeared = _event("container_picked_up", int(command.get("source_position_id", 0)))
-	appeared["source"] = SOURCE_VESSEL
-	events.append(appeared)
 	return events
 
 
 ## Advances the machine to `now_ms`. `ready_counterpart_id` is the CHE id of a
 ## TT that is ready to receive this container now, or 0.
-## `emit_no_show` (default true for isolated tests): the simulator passes false
-## and publishes no-shows itself, giver first, after every side has had a
-## chance to complete the hand-off in this tick (TCL-011 rev 2, S1).
 static func step(command: Dictionary, now_ms: int, ready_counterpart_id: int, emit_no_show := true) -> Array:
 	var events: Array = []
-	for _guard in range(4):
-		var state = str(command.get("work_state", IDLE))
-		var wait_until = int(command.get("wait_until_ms", 0))
-		if state == HOLDING and now_ms >= wait_until:
+	var state = str(command.get("work_state", IDLE))
+	var wait_until = int(command.get("wait_until_ms", 0))
+	var force_skip = bool(command.get("skip_force_deposit", false))
+	var spreader: Dictionary = command.get("spreader", {})
+
+	if state == HOLDING:
+		var lower_unlock_ms = SpreaderModel.lower_and_unlock_ms(spreader)
+		var allow_lower = force_skip or (ready_counterpart_id > 0 and now_ms >= wait_until - lower_unlock_ms)
+		if not spreader.is_empty():
+			var sp_ev = SpreaderModel.step(spreader, now_ms, allow_lower)
+			command["spreader"] = spreader
+			if bool(sp_ev.get("locked", false)) and not bool(command.get("pickup_emitted", false)):
+				events.append(_emit_pickup(command))
+			if bool(sp_ev.get("unlocked", false)) and ready_counterpart_id > 0:
+				events.append_array(_deposit(command, ready_counterpart_id))
+				return events
+		var sp_phase = str(spreader.get("phase", SpreaderModel.PHASE_IDLE))
+		var active_finish = sp_phase == SpreaderModel.PHASE_LOWER or sp_phase == SpreaderModel.PHASE_UNLOCKING
+		if (force_skip or (now_ms >= wait_until and not active_finish)):
+			if not bool(command.get("pickup_emitted", false)):
+				events.append(_emit_pickup(command))
+				if not spreader.is_empty():
+					spreader["twistlock_closed"] = true
+					spreader["laden"] = true
+					spreader["phase"] = SpreaderModel.PHASE_HOIST_UP_LOADED
+					command["spreader"] = spreader
 			if ready_counterpart_id > 0:
 				events.append_array(_deposit(command, ready_counterpart_id))
 			else:
@@ -83,17 +97,28 @@ static func step(command: Dictionary, now_ms: int, ready_counterpart_id: int, em
 				command["wait_until_ms"] = 0
 				command["waiting_since_ms"] = now_ms
 				events.append(_event("waiting_for_handoff"))
-		elif state == WAITING_FOR_TT and bool(command.get("handoff_timed_out", false)):
-			break
-		elif state == WAITING_FOR_TT and ready_counterpart_id > 0:
+		return events
+
+	if state == WAITING_FOR_TT:
+		if bool(command.get("handoff_timed_out", false)):
+			return events
+		if ready_counterpart_id > 0:
+			if not bool(command.get("pickup_emitted", false)):
+				events.append(_emit_pickup(command))
 			events.append_array(_deposit(command, ready_counterpart_id))
-		elif state == WAITING_FOR_TT and emit_no_show and _no_show_due(command, now_ms):
+		elif emit_no_show and _no_show_due(command, now_ms):
 			command["handoff_timed_out"] = true
 			events.append(_event("handoff_timed_out"))
-			break
-		else:
-			break
 	return events
+
+
+static func _emit_pickup(command: Dictionary) -> Dictionary:
+	command["pickup_emitted"] = true
+	command["load_container_visit_id"] = int(command.get("container_visit_id", 0))
+	var appeared = _event("container_picked_up", int(command.get("source_position_id", 0)))
+	appeared["source"] = SOURCE_VESSEL
+	appeared["work_state"] = HOLDING
+	return appeared
 
 
 ## True when this QC is in waiting_for_tt and its no-show clock has expired.
@@ -105,12 +130,15 @@ static func no_show_due(command: Dictionary, now_ms: int) -> bool:
 	)
 
 
-## OES cancel: stop wherever the machine is, clear the container from the QC
-## and return to idle. Returns the result events to publish.
+## OES cancel: stop wherever the machine is, reset spreader to parked with
+## twistlock false, clear the container and return to idle.
 static func cancel(command: Dictionary) -> Array:
 	command["work_state"] = IDLE
 	command["wait_until_ms"] = 0
 	command["load_container_visit_id"] = 0
+	command["pickup_emitted"] = false
+	command["skip_force_deposit"] = false
+	command["spreader"] = {}
 	var item = _event("cancelled")
 	item["work_state"] = IDLE
 	return [item]
@@ -126,16 +154,15 @@ static func _deposit(command: Dictionary, counterpart_id: int) -> Array:
 	command["work_state"] = DONE
 	command["wait_until_ms"] = 0
 	command["load_container_visit_id"] = 0
+	command["skip_force_deposit"] = false
 	command["counterpart_che_id_actual"] = counterpart_id
-	# A hand-off is not a drop: the giver reports handoff_completed only, never
-	# container_dropped (Q8-R5; OES rejects a giver drop).
+	command["spreader"] = {}
 	return [
 		_handoff_event(position_id, counterpart_id),
 		_event("completed", position_id, counterpart_id),
 	]
 
 
-## Discharge: the QC hands the container to the TT, so the QC is the giver.
 static func _handoff_event(position_id: int, counterpart_id: int) -> Dictionary:
 	var item = _event("handoff_completed", position_id, counterpart_id)
 	item["handoff_role"] = "giver"

@@ -1,0 +1,575 @@
+extends RefCounted
+
+## D-135 / D-140 crane spreader parabolic path, twistlock dwells, and
+## fuel/energy/speed telemetry model.
+##
+## Pure, static, and serialisable: all runtime spreader state lives in a plain
+## Dictionary so it survives JSON checkpoint round trips unchanged (D-016).
+## No RNG draws and no wall-clock reads enter positions or durations.
+##
+## Coordinate conventions (GD-spreader-twistlock-telemetry.md §2.1):
+## - Position/HoistHeightM: 0 = datum, increasing UPWARD.
+##   - RTG datum = yard ground (values always >= 0).
+##   - QC datum = quay apron (negative values below deck in cell guides).
+##   - Parked/travel height h_top is the largest value.
+## - Position/TrolleyOffsetM: 0 = trolley home (quay/truck lane); positive
+##   toward vessel slot (QC) or stack row (RTG).
+## - Motion/HoistSpeedMps & Motion/TrolleySpeedMps: UNSIGNED magnitudes (>= 0).
+##
+## D-140 locked constants (2026-12-23, telemetry takeaways — general high-level
+## constants only):
+## - realistic speeds from SME-D-139-oee-ideal-cycle-formula.md §4.4 (incl.
+##   RTG hoist 1.1 m/s empty/laden, replacing 0.43 m/s laden).
+## - TT diesel fuel rates: 3.5 L/h driving, 1.8 L/h stationary (idle/waiting).
+## - fast profile is explicitly NON-REPRESENTATIVE for KPIs/fuel/energy.
+
+const STEP_MS := 100
+const FAST_MIN_PHASE_MS := 200
+
+const PROFILE_FAST := "fast"
+const PROFILE_REALISTIC := "realistic"
+
+# --- Spreader/Phase values (informational) ---
+const PHASE_IDLE := "idle"
+const PHASE_TROLLEY_TO_SOURCE := "trolley_to_source"
+const PHASE_HOIST_DOWN_SOURCE := "hoist_down_source"
+const PHASE_LOCKING := "locking"
+const PHASE_CLEAR_UP := "clear_up"
+const PHASE_TRAVERSE := "traverse"
+const PHASE_HOIST_UP_LOADED := "hoist_up_loaded"
+const PHASE_LOWER := "lower"
+const PHASE_UNLOCKING := "unlocking"
+const PHASE_HOIST_UP_CLEAR := "hoist_up_clear"
+
+# --- Placeholder geometry constants (SME-D-139 §4.3b) ---
+const CONTAINER_HEIGHT_M := 2.59
+const TT_CHASSIS_TOP_M := 4.1
+
+const QC_CLEARANCE_MARGIN_M := 1.5
+const QC_ARC_RISE_M := 2.0
+const QC_DECK_TIER1_TOP_M := 18.1
+const QC_COAMING_TOP_M := 16.0
+const QC_CLEAR_HEIGHT_M := QC_DECK_TIER1_TOP_M + QC_CLEARANCE_MARGIN_M  # 19.6 m
+const QC_TOP_HEIGHT_M := QC_CLEAR_HEIGHT_M + QC_ARC_RISE_M              # 21.6 m
+const QC_DEFAULT_TROLLEY_M := 45.0
+
+const RTG_CLEARANCE_MARGIN_M := 1.0
+const RTG_ARC_RISE_M := 1.5
+const RTG_ROW_PITCH_M := 2.8
+const RTG_LANE_TO_ROW1_M := 4.0
+const RTG_MAX_BLOCK_TIERS := 3
+const RTG_CLEAR_HEIGHT_M := RTG_MAX_BLOCK_TIERS * CONTAINER_HEIGHT_M + RTG_CLEARANCE_MARGIN_M  # 8.77 m
+const RTG_TOP_HEIGHT_M := RTG_CLEAR_HEIGHT_M + RTG_ARC_RISE_M                                   # 10.27 m
+
+# --- D-140 locked speed & twistlock dwell tables ---
+const SPEEDS := {
+	PROFILE_REALISTIC: {
+		"qc_hoist_empty_up_mps": 2.27,
+		"qc_hoist_empty_down_mps": 1.44,
+		"qc_hoist_laden_up_mps": 2.06,
+		"qc_hoist_laden_down_mps": 1.63,
+		"qc_trolley_mps": 2.05,          # 123 m/min (telemetry cruise)
+		"rtg_hoist_empty_up_mps": 1.1,   # ~66 m/min (D-140 locked)
+		"rtg_hoist_empty_down_mps": 1.1,
+		"rtg_hoist_laden_up_mps": 1.1,   # ~66 m/min (replaces 0.43 m/s draft)
+		"rtg_hoist_laden_down_mps": 1.1,
+		"rtg_trolley_mps": 1.27,        # 76 m/min (telemetry cruise)
+		"rtg_gantry_mps": 2.17,         # 130 m/min (SME placeholder)
+		"lock_dwell_s": 3.0,
+		"unlock_dwell_s": 2.0,
+	},
+	PROFILE_FAST: {
+		"qc_hoist_empty_up_mps": 75.0,
+		"qc_hoist_empty_down_mps": 75.0,
+		"qc_hoist_laden_up_mps": 75.0,
+		"qc_hoist_laden_down_mps": 75.0,
+		"qc_trolley_mps": 100.0,
+		"rtg_hoist_empty_up_mps": 30.0,
+		"rtg_hoist_empty_down_mps": 30.0,
+		"rtg_hoist_laden_up_mps": 30.0,
+		"rtg_hoist_laden_down_mps": 30.0,
+		"rtg_trolley_mps": 50.0,
+		"rtg_gantry_mps": 30.0,
+		"lock_dwell_s": 0.2,
+		"unlock_dwell_s": 0.2,
+	},
+}
+
+# --- D-140 locked TT diesel fuel rates (choice 4A) ---
+const TT_FUEL_DRIVING_LPH := 3.5
+const TT_FUEL_STATIONARY_LPH := 1.8
+
+# --- Deterministic crane placeholder rates (D-134; tunable without contract change) ---
+const RTG_FUEL_IDLE_LPH := 6.0
+const RTG_FUEL_GANTRY_LPH := 14.0
+const RTG_FUEL_MOTION_EMPTY_LPH := 16.0
+const RTG_FUEL_MOTION_LADEN_LPH := 22.0
+
+const QC_ENERGY_IDLE_KW := 18.0
+const QC_ENERGY_MOTION_EMPTY_KW := 90.0
+const QC_ENERGY_MOTION_LADEN_KW := 180.0
+
+
+static func is_representative(profile: String) -> bool:
+	return profile == PROFILE_REALISTIC
+
+
+static func is_crane_type(equipment_type_code: String) -> bool:
+	var code = equipment_type_code.strip_edges().to_upper()
+	return code == "STS" or code == "QC" or code == "RTG"
+
+
+static func is_rtg_type(equipment_type_code: String) -> bool:
+	return equipment_type_code.strip_edges().to_upper() == "RTG"
+
+
+static func is_qc_type(equipment_type_code: String) -> bool:
+	var code = equipment_type_code.strip_edges().to_upper()
+	return code == "STS" or code == "QC"
+
+
+static func parked_height_m(equipment_type_code: String) -> float:
+	return RTG_TOP_HEIGHT_M if is_rtg_type(equipment_type_code) else QC_TOP_HEIGHT_M
+
+
+static func clear_height_m(equipment_type_code: String) -> float:
+	return RTG_CLEAR_HEIGHT_M if is_rtg_type(equipment_type_code) else QC_CLEAR_HEIGHT_M
+
+
+static func speeds_for(profile: String) -> Dictionary:
+	return SPEEDS.get(profile, SPEEDS[PROFILE_REALISTIC])
+
+
+static func g_mps(profile: String) -> float:
+	return float(speeds_for(profile).get("rtg_gantry_mps", 2.17))
+
+
+static func _profile_speed(profile: String, key: String, equipment_override_m_per_min: float = 0.0) -> float:
+	if profile == PROFILE_REALISTIC and equipment_override_m_per_min > 0.0:
+		return equipment_override_m_per_min / 60.0
+	return float(speeds_for(profile).get(key, 1.0))
+
+
+## Converts raw duration in seconds to whole 100 ms steps.
+## In `fast`, enforces the 0.2 s (2-step) per-phase floor so every phase and
+## twistlock edge spans at least two step boundaries.
+static func segment_ms(raw_s: float, profile: String, allow_zero: bool = false) -> int:
+	if allow_zero and raw_s <= 0.0:
+		return 0
+	var steps = int(ceil(maxf(raw_s, 0.0) * 1000.0 / float(STEP_MS)))
+	var ms = steps * STEP_MS
+	if profile == PROFILE_FAST:
+		return maxi(ms, FAST_MIN_PHASE_MS)
+	return maxi(ms, STEP_MS)
+
+
+## Parses row and tier indices from a yard slot code such as
+## "BLOCK01.7.3.01" (dot) or "BLOCK01-03-02-1" (dash). Returns {"row", "tier"}.
+static func parse_slot_row_tier(slot_code: String) -> Dictionary:
+	var cleaned = slot_code.strip_edges()
+	var parts: PackedStringArray
+	if cleaned.contains("."):
+		parts = cleaned.split(".")
+	elif cleaned.contains("-"):
+		parts = cleaned.split("-")
+	else:
+		return {"row": 1, "tier": 1}
+	# Format: <BLOCK>.<BAY>.<ROW>.<TIER>
+	if parts.size() >= 4:
+		var row = maxi(1, int(parts[2])) if parts[2].is_valid_int() else 1
+		var tier = maxi(1, int(parts[3])) if parts[3].is_valid_int() else 1
+		return {"row": row, "tier": tier}
+	return {"row": 1, "tier": 1}
+
+
+static func rtg_row_offset_m(row: int) -> float:
+	return RTG_LANE_TO_ROW1_M + float(maxi(1, row) - 1) * RTG_ROW_PITCH_M
+
+
+static func rtg_tier_top_m(tier: int) -> float:
+	return float(maxi(1, tier)) * CONTAINER_HEIGHT_M
+
+
+## Builds the initial serialisable spreader state for a QC discharge move.
+## `pick_height_m` can be negative for below-deck vessel slots.
+static func new_qc_state(
+	profile: String,
+	now_ms: int,
+	pick_height_m: float = QC_DECK_TIER1_TOP_M,
+	slot_offset_m: float = QC_DEFAULT_TROLLEY_M,
+	lift_empty_m_per_min: float = 0.0,
+	lift_laden_m_per_min: float = 0.0
+) -> Dictionary:
+	var h_clear = maxf(QC_CLEAR_HEIGHT_M, pick_height_m + QC_CLEARANCE_MARGIN_M)
+	var h_top = h_clear + QC_ARC_RISE_M
+	var v_trolley = _profile_speed(profile, "qc_trolley_mps")
+	var v_he_up = _profile_speed(profile, "qc_hoist_empty_up_mps", lift_empty_m_per_min)
+	var v_he_dn = _profile_speed(profile, "qc_hoist_empty_down_mps", lift_empty_m_per_min)
+	var v_hl_up = _profile_speed(profile, "qc_hoist_laden_up_mps", lift_laden_m_per_min)
+	var v_hl_dn = _profile_speed(profile, "qc_hoist_laden_down_mps", lift_laden_m_per_min)
+	var sp = speeds_for(profile)
+
+	# Approach reverse half-parabola: (0, h_top) -> (slot_offset_m, h_clear)
+	var t_approach_ms = segment_ms(maxf(
+		absf(slot_offset_m) / maxf(v_trolley, 0.01),
+		absf(h_top - h_clear) / maxf(v_he_dn, 0.01)
+	), profile)
+	var t_down_src_ms = segment_ms(absf(h_clear - pick_height_m) / maxf(v_he_dn, 0.01), profile)
+	var t_lock_ms = segment_ms(float(sp.lock_dwell_s), profile)
+	var t_clear_up_ms = segment_ms(absf(h_clear - pick_height_m) / maxf(v_hl_up, 0.01), profile)
+	# Parabolic arc: (slot_offset_m, h_clear) -> (0, h_clear), peak at h_top (u=0.5)
+	var arc_hoist_s = absf(h_top - h_clear) / maxf(v_hl_up, 0.01) + absf(h_top - h_clear) / maxf(v_hl_dn, 0.01)
+	var t_traverse_ms = segment_ms(maxf(
+		absf(slot_offset_m) / maxf(v_trolley, 0.01),
+		arc_hoist_s
+	), profile)
+	var t_lower_ms = segment_ms(absf(h_clear - TT_CHASSIS_TOP_M) / maxf(v_hl_dn, 0.01), profile)
+	var t_unlock_ms = segment_ms(float(sp.unlock_dwell_s), profile)
+	var t_hoist_clear_ms = segment_ms(absf(h_top - TT_CHASSIS_TOP_M) / maxf(v_he_up, 0.01), profile)
+
+	return {
+		"kind": "qc",
+		"profile": profile,
+		"phase": PHASE_TROLLEY_TO_SOURCE,
+		"phase_start_ms": now_ms,
+		"phase_end_ms": now_ms + t_approach_ms,
+		"twistlock_closed": false,
+		"laden": false,
+		"hoist_height_m": h_top,
+		"trolley_offset_m": 0.0,
+		"hoist_speed_mps": 0.0,
+		"trolley_speed_mps": 0.0,
+		"h_clear": h_clear,
+		"h_top": h_top,
+		"pick_height_m": pick_height_m,
+		"drop_height_m": TT_CHASSIS_TOP_M,
+		"source_offset_m": slot_offset_m,
+		"target_offset_m": 0.0,
+		"durations_ms": {
+			PHASE_TROLLEY_TO_SOURCE: t_approach_ms,
+			PHASE_HOIST_DOWN_SOURCE: t_down_src_ms,
+			PHASE_LOCKING: t_lock_ms,
+			PHASE_CLEAR_UP: t_clear_up_ms,
+			PHASE_TRAVERSE: t_traverse_ms,
+			PHASE_LOWER: t_lower_ms,
+			PHASE_UNLOCKING: t_unlock_ms,
+			PHASE_HOIST_UP_CLEAR: t_hoist_clear_ms,
+		},
+	}
+
+
+## Builds the initial serialisable spreader state for an RTG move (starts when
+## the RTG picks from the TT after gantry_to_bay positioning completes).
+static func new_rtg_state(
+	profile: String,
+	now_ms: int,
+	slot_code: String = "",
+	lift_empty_m_per_min: float = 0.0,
+	lift_laden_m_per_min: float = 0.0
+) -> Dictionary:
+	var rt = parse_slot_row_tier(slot_code)
+	var target_offset_m = rtg_row_offset_m(int(rt.row))
+	var drop_height_m = rtg_tier_top_m(int(rt.tier))
+	var h_clear = maxf(RTG_CLEAR_HEIGHT_M, drop_height_m + RTG_CLEARANCE_MARGIN_M)
+	var h_top = h_clear + RTG_ARC_RISE_M
+	var v_trolley = _profile_speed(profile, "rtg_trolley_mps")
+	var v_he_up = _profile_speed(profile, "rtg_hoist_empty_up_mps", lift_empty_m_per_min)
+	var v_he_dn = _profile_speed(profile, "rtg_hoist_empty_down_mps", lift_empty_m_per_min)
+	var v_hl_up = _profile_speed(profile, "rtg_hoist_laden_up_mps", lift_laden_m_per_min)
+	var v_hl_dn = _profile_speed(profile, "rtg_hoist_laden_down_mps", lift_laden_m_per_min)
+	var sp = speeds_for(profile)
+
+	var t_down_src_ms = segment_ms(absf(h_top - TT_CHASSIS_TOP_M) / maxf(v_he_dn, 0.01), profile)
+	var t_lock_ms = segment_ms(float(sp.lock_dwell_s), profile)
+	var t_clear_up_ms = segment_ms(absf(h_clear - TT_CHASSIS_TOP_M) / maxf(v_hl_up, 0.01), profile)
+	var arc_hoist_s = absf(h_top - h_clear) / maxf(v_hl_up, 0.01) + absf(h_top - h_clear) / maxf(v_hl_dn, 0.01)
+	var t_traverse_ms = segment_ms(maxf(
+		absf(target_offset_m) / maxf(v_trolley, 0.01),
+		arc_hoist_s
+	), profile)
+	var t_lower_ms = segment_ms(absf(h_clear - drop_height_m) / maxf(v_hl_dn, 0.01), profile)
+	var t_unlock_ms = segment_ms(float(sp.unlock_dwell_s), profile)
+	var t_hoist_clear_ms = segment_ms(absf(h_top - drop_height_m) / maxf(v_he_up, 0.01), profile)
+
+	return {
+		"kind": "rtg",
+		"profile": profile,
+		"phase": PHASE_HOIST_DOWN_SOURCE,
+		"phase_start_ms": now_ms,
+		"phase_end_ms": now_ms + t_down_src_ms,
+		"twistlock_closed": false,
+		"laden": false,
+		"hoist_height_m": h_top,
+		"trolley_offset_m": 0.0,
+		"hoist_speed_mps": 0.0,
+		"trolley_speed_mps": 0.0,
+		"h_clear": h_clear,
+		"h_top": h_top,
+		"pick_height_m": TT_CHASSIS_TOP_M,
+		"drop_height_m": drop_height_m,
+		"source_offset_m": 0.0,
+		"target_offset_m": target_offset_m,
+		"durations_ms": {
+			PHASE_HOIST_DOWN_SOURCE: t_down_src_ms,
+			PHASE_LOCKING: t_lock_ms,
+			PHASE_CLEAR_UP: t_clear_up_ms,
+			PHASE_TRAVERSE: t_traverse_ms,
+			PHASE_LOWER: t_lower_ms,
+			PHASE_UNLOCKING: t_unlock_ms,
+			PHASE_HOIST_UP_CLEAR: t_hoist_clear_ms,
+		},
+	}
+
+
+static func parked_che_fields(equipment_type_code: String) -> Dictionary:
+	return {
+		"twistlock_closed": false,
+		"hoist_height_m": parked_height_m(equipment_type_code),
+		"trolley_offset_m": 0.0,
+		"hoist_speed_mps": 0.0,
+		"trolley_speed_mps": 0.0,
+		"spreader_phase": PHASE_IDLE,
+	}
+
+
+static func apply_state_to_che(che: Dictionary, state: Dictionary) -> bool:
+	var changed = false
+	var new_phase = str(state.get("phase", PHASE_IDLE))
+	var new_lock = bool(state.get("twistlock_closed", false))
+	if str(che.get("spreader_phase", PHASE_IDLE)) != new_phase:
+		changed = true
+	if bool(che.get("twistlock_closed", false)) != new_lock:
+		changed = true
+	che["spreader_phase"] = new_phase
+	che["twistlock_closed"] = new_lock
+	che["hoist_height_m"] = float(state.get("hoist_height_m", parked_height_m(str(che.get("equipment_type_code", "")))))
+	che["trolley_offset_m"] = float(state.get("trolley_offset_m", 0.0))
+	# Unsigned speeds (>= 0) enforced at the boundary.
+	che["hoist_speed_mps"] = absf(float(state.get("hoist_speed_mps", 0.0)))
+	che["trolley_speed_mps"] = absf(float(state.get("trolley_speed_mps", 0.0)))
+	return changed
+
+
+static func reset_che_to_parked(che: Dictionary) -> bool:
+	var fields = parked_che_fields(str(che.get("equipment_type_code", "")))
+	return apply_state_to_che(che, fields)
+
+
+static func lower_and_unlock_ms(state: Dictionary) -> int:
+	var d: Dictionary = state.get("durations_ms", {})
+	return int(d.get(PHASE_LOWER, 0)) + int(d.get(PHASE_UNLOCKING, 0))
+
+
+## Advances spreader state to `now_ms`. Returns a dictionary describing
+## edge transitions crossed during this call:
+## {"locked": bool, "unlocked": bool, "holding_at_clear": bool, "phase_changed": bool}
+static func step(state: Dictionary, now_ms: int, allow_lower: bool = false) -> Dictionary:
+	var result := {"locked": false, "unlocked": false, "holding_at_clear": false, "phase_changed": false}
+	if state.is_empty():
+		return result
+	var start_phase = str(state.get("phase", PHASE_IDLE))
+	var d: Dictionary = state.get("durations_ms", {})
+	var kind = str(state.get("kind", "qc"))
+
+	for _guard in range(12):
+		var phase = str(state.get("phase", PHASE_IDLE))
+		if phase == PHASE_IDLE:
+			break
+		if phase == PHASE_HOIST_UP_LOADED:
+			if allow_lower:
+				_enter_phase(state, PHASE_LOWER, now_ms, int(d.get(PHASE_LOWER, 0)))
+				continue
+			result["holding_at_clear"] = true
+			break
+		var end_ms = int(state.get("phase_end_ms", now_ms))
+		if now_ms < end_ms:
+			break
+		# Phase reached its end boundary — transition cleanly.
+		if phase == PHASE_TROLLEY_TO_SOURCE:
+			_enter_phase(state, PHASE_HOIST_DOWN_SOURCE, end_ms, int(d.get(PHASE_HOIST_DOWN_SOURCE, 0)))
+		elif phase == PHASE_HOIST_DOWN_SOURCE:
+			_enter_phase(state, PHASE_LOCKING, end_ms, int(d.get(PHASE_LOCKING, 0)))
+		elif phase == PHASE_LOCKING:
+			state["twistlock_closed"] = true
+			state["laden"] = true
+			result["locked"] = true
+			_enter_phase(state, PHASE_CLEAR_UP, end_ms, int(d.get(PHASE_CLEAR_UP, 0)))
+		elif phase == PHASE_CLEAR_UP:
+			_enter_phase(state, PHASE_TRAVERSE, end_ms, int(d.get(PHASE_TRAVERSE, 0)))
+		elif phase == PHASE_TRAVERSE:
+			if kind == "qc" and not allow_lower:
+				state["phase"] = PHASE_HOIST_UP_LOADED
+				state["phase_start_ms"] = end_ms
+				state["phase_end_ms"] = end_ms
+				result["holding_at_clear"] = true
+				break
+			_enter_phase(state, PHASE_LOWER, end_ms, int(d.get(PHASE_LOWER, 0)))
+		elif phase == PHASE_LOWER:
+			_enter_phase(state, PHASE_UNLOCKING, end_ms, int(d.get(PHASE_UNLOCKING, 0)))
+		elif phase == PHASE_UNLOCKING:
+			state["twistlock_closed"] = false
+			state["laden"] = false
+			result["unlocked"] = true
+			_enter_phase(state, PHASE_IDLE, end_ms, 0)
+			break
+		elif phase == PHASE_HOIST_UP_CLEAR:
+			_enter_phase(state, PHASE_IDLE, end_ms, 0)
+			break
+		else:
+			break
+
+	_sample_position(state, now_ms)
+	result["phase_changed"] = (str(state.get("phase", PHASE_IDLE)) != start_phase)
+	if str(state.get("phase", PHASE_IDLE)) == PHASE_HOIST_UP_LOADED:
+		result["holding_at_clear"] = true
+	return result
+
+
+static func _enter_phase(state: Dictionary, next_phase: String, start_ms: int, duration_ms: int):
+	state["phase"] = next_phase
+	state["phase_start_ms"] = start_ms
+	state["phase_end_ms"] = start_ms + maxi(duration_ms, 0)
+
+
+## Pure position/speed evaluation for the current phase at `now_ms`.
+## Speeds are strictly unsigned (>= 0).
+static func _sample_position(state: Dictionary, now_ms: int):
+	var phase = str(state.get("phase", PHASE_IDLE))
+	var h_clear = float(state.get("h_clear", QC_CLEAR_HEIGHT_M))
+	var h_top = float(state.get("h_top", QC_TOP_HEIGHT_M))
+	var pick_h = float(state.get("pick_height_m", QC_DECK_TIER1_TOP_M))
+	var drop_h = float(state.get("drop_height_m", TT_CHASSIS_TOP_M))
+	var src_x = float(state.get("source_offset_m", 0.0))
+	var tgt_x = float(state.get("target_offset_m", 0.0))
+	var start_ms = int(state.get("phase_start_ms", now_ms))
+	var end_ms = int(state.get("phase_end_ms", now_ms))
+	var dur_ms = maxi(end_ms - start_ms, 0)
+	var dur_s = float(dur_ms) / 1000.0
+	var u = 1.0 if dur_ms <= 0 else clampf(float(now_ms - start_ms) / float(dur_ms), 0.0, 1.0)
+
+	var x = tgt_x
+	var h = h_top
+	var vx = 0.0
+	var vh = 0.0
+
+	if phase == PHASE_IDLE:
+		x = 0.0
+		h = h_top
+	elif phase == PHASE_TROLLEY_TO_SOURCE:
+		# Reverse half-parabola from (0, h_top) -> (src_x, h_clear)
+		x = lerpf(0.0, src_x, u)
+		h = h_clear + (h_top - h_clear) * (1.0 - u * u)
+		if dur_s > 0.0:
+			vx = absf(src_x) / dur_s
+			vh = absf((h_top - h_clear) * 2.0 * u) / dur_s
+	elif phase == PHASE_HOIST_DOWN_SOURCE:
+		var from_h = h_clear if str(state.get("kind", "qc")) == "qc" else h_top
+		x = src_x
+		h = lerpf(from_h, pick_h, u)
+		if dur_s > 0.0:
+			vh = absf(from_h - pick_h) / dur_s
+	elif phase == PHASE_LOCKING:
+		x = src_x
+		h = pick_h
+	elif phase == PHASE_CLEAR_UP:
+		x = src_x
+		h = lerpf(pick_h, h_clear, u)
+		if dur_s > 0.0:
+			vh = absf(h_clear - pick_h) / dur_s
+	elif phase == PHASE_TRAVERSE:
+		# Parabolic arc: h(u) = h_clear + (h_top - h_clear) * 4u(1 - u), upward
+		x = lerpf(src_x, tgt_x, u)
+		h = h_clear + (h_top - h_clear) * 4.0 * u * (1.0 - u)
+		if dur_s > 0.0:
+			vx = absf(tgt_x - src_x) / dur_s
+			vh = absf((h_top - h_clear) * 4.0 * (1.0 - 2.0 * u)) / dur_s
+	elif phase == PHASE_HOIST_UP_LOADED:
+		x = tgt_x
+		h = h_clear
+	elif phase == PHASE_LOWER:
+		x = tgt_x
+		h = lerpf(h_clear, drop_h, u)
+		if dur_s > 0.0:
+			vh = absf(h_clear - drop_h) / dur_s
+	elif phase == PHASE_UNLOCKING:
+		x = tgt_x
+		h = drop_h
+	elif phase == PHASE_HOIST_UP_CLEAR:
+		x = tgt_x
+		h = lerpf(drop_h, h_top, u)
+		if dur_s > 0.0:
+			vh = absf(h_top - drop_h) / dur_s
+
+	# Enforce RTG non-negative yard datum.
+	if str(state.get("kind", "qc")) == "rtg":
+		h = maxf(h, 0.0)
+
+	state["trolley_offset_m"] = x
+	state["hoist_height_m"] = h
+	state["trolley_speed_mps"] = absf(vx)
+	state["hoist_speed_mps"] = absf(vh)
+
+
+static func is_moving_phase(phase: String) -> bool:
+	return phase in [
+		PHASE_TROLLEY_TO_SOURCE,
+		PHASE_HOIST_DOWN_SOURCE,
+		PHASE_CLEAR_UP,
+		PHASE_TRAVERSE,
+		PHASE_LOWER,
+		PHASE_HOIST_UP_CLEAR,
+	]
+
+
+static func _energy_source(che: Dictionary) -> String:
+	var eq: Dictionary = che.get("equipment_type_details", {})
+	return str(eq.get("energy_source", "")).strip_edges().to_upper()
+
+
+static func uses_electric_energy(che: Dictionary) -> bool:
+	var code = str(che.get("equipment_type_code", "")).strip_edges().to_upper()
+	var src = _energy_source(che)
+	if src == "ELECTRIC" or src == "HYBRID":
+		return true
+	if src == "DIESEL" or src == "GAS":
+		return false
+	# Default when bootstrap omits energy_source: QCs are electric, RTGs/TTs diesel.
+	return is_qc_type(code)
+
+
+static func uses_fuel(che: Dictionary) -> bool:
+	var src = _energy_source(che)
+	if src == "ELECTRIC":
+		return false
+	if src == "DIESEL" or src == "GAS" or src == "HYBRID":
+		return true
+	var code = str(che.get("equipment_type_code", "")).strip_edges().to_upper()
+	return not is_qc_type(code)
+
+
+## Computes deterministic fuel rate (L/h) for a CHE's current state.
+## TT uses locked D-140 rates (3.5 L/h driving / 1.8 L/h stationary).
+static func fuel_rate_lph(che: Dictionary, is_driving: bool, phase: String = "", laden: bool = false) -> float:
+	if not bool(che.get("powered_on", false)) or not uses_fuel(che):
+		return 0.0
+	var code = str(che.get("equipment_type_code", "")).strip_edges().to_upper()
+	if is_rtg_type(code):
+		if is_driving:
+			return RTG_FUEL_GANTRY_LPH
+		if is_moving_phase(phase):
+			return RTG_FUEL_MOTION_LADEN_LPH if laden else RTG_FUEL_MOTION_EMPTY_LPH
+		return RTG_FUEL_IDLE_LPH
+	if is_qc_type(code):
+		# Hybrid QC fallback: zero unless electric-split added later.
+		return 0.0
+	# TT (D-140 locked choice 4A)
+	return TT_FUEL_DRIVING_LPH if is_driving else TT_FUEL_STATIONARY_LPH
+
+
+## Computes deterministic electrical power draw (kW) for electric/hybrid cranes.
+static func energy_power_kw(che: Dictionary, phase: String = "", laden: bool = false) -> float:
+	if not bool(che.get("powered_on", false)) or not uses_electric_energy(che):
+		return 0.0
+	if is_moving_phase(phase):
+		return QC_ENERGY_MOTION_LADEN_KW if laden else QC_ENERGY_MOTION_EMPTY_KW
+	return QC_ENERGY_IDLE_KW
