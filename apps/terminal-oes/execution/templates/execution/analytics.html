@@ -1,0 +1,96 @@
+{% extends "execution/base.html" %}
+{% load analytics_tags %}
+{% block title %}{% if analytics_initial_tab == 'kg' %}Knowledge Graph{% else %}Analytics &amp; Ops KPIs{% endif %} — Terminal OES{% endblock %}
+{% block head %}
+<style>
+  .an-shell { max-width: 1520px; margin: 0 auto; padding: 14px 18px 36px; display: flex; flex-direction: column; gap: 14px; }
+  .an-toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+    padding: 12px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+  }
+  .an-title-group { display: flex; flex-direction: column; gap: 2px; margin-right: auto; }
+  .an-title-group h1 { margin: 0; font-size: 17px; line-height: 1.25; }
+  .an-subtitle { font-size: 12px; color: var(--muted); }
+  .an-tabs { display: inline-flex; gap: 4px; background: var(--surface); padding: 3px; border-radius: 5px; border: 1px solid var(--line); }
+  .an-tab {
+    min-height: 30px; padding: 4px 12px; border: 1px solid transparent; border-radius: 4px;
+    background: transparent; color: var(--ink); font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  .an-tab[aria-selected="true"] { background: var(--green); color: #fff; border-color: var(--green); }
+  .an-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .an-field { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+  .an-field select, .an-field input[type="text"], .an-field input[type="number"] {
+    width: auto; min-width: 140px; min-height: 30px; padding: 4px 8px; font-size: 13px;
+  }
+  .an-banner {
+    padding: 10px 14px; border-radius: 5px; border: 1px solid var(--line); font-size: 13px;
+    display: flex; align-items: flex-start; gap: 10px;
+  }
+  .an-banner.warn { background: #fdf3e4; border-color: #e4b878; color: #6e3d05; }
+  .an-banner.error { background: #fbeaea; border-color: #dfb0b0; color: #7f2020; }
+  .an-banner.info { background: #e8f1f6; border-color: #b7d2e2; color: #1b435c; }
+  .an-banner strong { font-weight: 700; }
+  .an-badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
+    font-size: 11px; font-weight: 650; border: 1px solid var(--line); background: var(--surface); color: var(--ink);
+    white-space: nowrap;
+  }
+  .an-badge.green { background: var(--green-soft); border-color: #a9d9c8; color: #0e5846; }
+  .an-badge.amber { background: #fdf3e4; border-color: #e4b878; color: #7a4508; }
+  .an-badge.red { background: #fbeaea; border-color: #dfb0b0; color: #8c2323; }
+  .an-badge.blue { background: #e8f1f6; border-color: #b7d2e2; color: #1b435c; }
+  .an-badge.muted { background: #eef1f0; border-color: #d4dad8; color: var(--muted); }
+  .an-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .an-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .an-card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 14px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .an-card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .an-card-head h2 { margin: 0; font-size: 15px; }
+  .an-card-head h3 { margin: 0; font-size: 14px; }
+  .an-kpi-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 14px; }
+  .an-kpi-big { font-size: 28px; font-weight: 750; letter-spacing: -0.02em; color: var(--ink); }
+  .an-kpi-sub { font-size: 13px; color: var(--muted); }
+  .an-meta-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; font-size: 12px; margin: 0; }
+  .an-meta-list dt { color: var(--muted); font-weight: 600; }
+  .an-meta-list dd { margin: 0; font-weight: 600; color: var(--ink); }
+  .an-table-wrap { overflow-x: auto; }
+  .an-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .an-table th, .an-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e5e9e7; vertical-align: top; }
+  .an-table th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.03em; color: var(--muted); background: #f6f8f7; white-space: nowrap; }
+  .an-table tr.is-excluded { opacity: 0.65; background: #fafbfb; }
+  .an-table code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+  .an-link-btn {
+    min-height: 24px; padding: 2px 7px; font-size: 11px; border-radius: 3px;
+    border: 1px solid #b7d2e2; background: #eef6fa; color: #1b435c; cursor: pointer;
+  }
+  .an-link-btn:hover { border-color: var(--blue); background: #dfeef6; }
+  .an-svg-wrap { width: 100%; overflow-x: auto; }
+  .an-kg-workspace { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr); gap: 12px; align-items: start; }
+  .an-kg-svg { width: 100%; height: 460px; background: #fafcfb; border: 1px solid var(--line); border-radius: 5px; display: block; }
+  .an-chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .an-chip {
+    min-height: 26px; padding: 2px 9px; font-size: 11px; font-weight: 600; border-radius: 999px;
+    border: 1px solid var(--line); background: #fff; color: var(--ink); cursor: pointer;
+  }
+  .an-chip[aria-pressed="true"] { background: #202927; color: #fff; border-color: #202927; }
+  .an-rel-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; }
+  .an-rel-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; padding: 4px 6px; background: var(--surface); border-radius: 4px; }
+  .an-empty { padding: 28px 16px; text-align: center; color: var(--muted); font-size: 13px; }
+  .an-definition { font-size: 11px; color: var(--muted); border-top: 1px solid #e7ecea; padding-top: 8px; }
+  .an-segments { margin-top: 6px; padding: 8px; background: #f6f8f7; border: 1px solid #e1e6e4; border-radius: 4px; font-size: 11px; }
+  @media (max-width: 1040px) {
+    .an-grid-3, .an-grid-2, .an-kg-workspace { grid-template-columns: 1fr; }
+  }
+</style>
+{% endblock %}
+{% block content %}
+<div id="analytics-console-root" data-analytics-console>
+  <div class="an-empty">Loading Analytics &amp; Knowledge Graph console...</div>
+</div>
+{{ analytics_config|json_script:"analytics-console-config" }}
+{% endblock %}
+{% block scripts %}
+{% analytics_console_bundle_script %}
+{% endblock %}

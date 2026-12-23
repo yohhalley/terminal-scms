@@ -7,6 +7,7 @@ import { gzipSync } from "node:zlib";
 const BUNDLES = [
   "react_console_spike.js",
   "uns_explorer.js",
+  "analytics_console.js",
 ];
 
 let failed = false;

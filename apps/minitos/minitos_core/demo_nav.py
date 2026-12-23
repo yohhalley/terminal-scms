@@ -32,6 +32,7 @@ BERTH_PLAN = 'berth-plan'
 INVENTORY = 'inventory'
 EQUIPMENT_OES = 'equipment-oes'
 UNS_OES = 'uns-oes'
+ANALYTICS_OES = 'analytics-oes'
 
 NO_TERMINAL_TITLE = 'Choose a terminal in the terminal browser first.'
 NO_PERMISSION_TITLE = 'Your account cannot manage this terminal.'
@@ -60,6 +61,16 @@ def uns_explorer_url(request):
         return urljoin(settings.OES_CONSOLE_URL, '/uns/')
     port = str(getattr(settings, 'OES_CONSOLE_PORT', '') or '8010')
     return f'{request.scheme}://{_request_host_name(request)}:{port}/uns/'
+
+
+def analytics_url(request):
+    configured = str(getattr(settings, 'ANALYTICS_URL', '') or '').strip()
+    if configured:
+        return configured
+    if settings.OES_CONSOLE_URL:
+        return urljoin(settings.OES_CONSOLE_URL, '/analytics/')
+    port = str(getattr(settings, 'OES_CONSOLE_PORT', '') or '8010')
+    return f'{request.scheme}://{_request_host_name(request)}:{port}/analytics/'
 
 
 def _item(key, label, url=None, *, active_key=None, title='', external=False):
@@ -102,6 +113,10 @@ def demo_nav(request, location=None, active=None, *, actions=()):
         _item(
             UNS_OES, 'UNS Explorer', uns_explorer_url(request), active_key=active,
             title='Terminal OES UNS Explorer (separate login)', external=True,
+        ),
+        _item(
+            ANALYTICS_OES, 'Analytics', analytics_url(request), active_key=active,
+            title='Terminal OES Analytics & Knowledge Graph (separate login)', external=True,
         ),
     ]
     return {

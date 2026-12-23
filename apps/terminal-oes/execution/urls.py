@@ -19,8 +19,10 @@ from .views import (
 
 from .analytics_views import (
     analytics_kpis,
+    analytics_page,
     analytics_visit_timeline,
     analytics_visits,
+    kg_page,
 )
 from .auto_dispatch_views import equipment_auto_dispatch
 
@@ -58,6 +60,9 @@ urlpatterns = [
         "equipment/auto-dispatch.json", equipment_auto_dispatch,
         name="equipment-auto-dispatch",
     ),
+    # D-134 Slice 4: read-only Analytics Ops KPI & Knowledge Graph UI pages.
+    path("analytics/", analytics_page, name="analytics-console"),
+    path("kg/", kg_page, name="kg-browser"),
     # D-134 Slice 2: read-only Analytics / Ops KPI JSON endpoints.
     path("analytics/api/visits.json", analytics_visits, name="analytics-visits"),
     path("analytics/api/kpis.json", analytics_kpis, name="analytics-kpis"),
