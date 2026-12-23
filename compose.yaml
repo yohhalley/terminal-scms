@@ -194,6 +194,25 @@ services:
         condition: service_healthy
     networks: [scms]
 
+  # Plan 1 UNS Explorer: read-only broker subscriber + periodic retained scan
+  # (never publishes, no will). Writes OES DB tables that /uns/api/* reads.
+  # No published port (D-125).
+  oes-uns-explorer:
+    <<: *oes
+    environment:
+      <<: *oes-environment
+      RUN_MIGRATIONS: "false"
+    command: ["python", "manage.py", "run_uns_explorer_subscriber"]
+    depends_on:
+      oes-db:
+        condition: service_healthy
+      # terminal-oes applies the migrations (this service sets RUN_MIGRATIONS false).
+      terminal-oes:
+        condition: service_healthy
+      hivemq:
+        condition: service_healthy
+    networks: [scms]
+
   oes-outbox:
     <<: *oes
     environment:

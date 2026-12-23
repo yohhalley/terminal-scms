@@ -353,7 +353,7 @@ class SnapshotEndpointTests(LiveState, TestCase):
         self.start()
         enterprise = EnterpriseProjection.objects.create(source_id=uuid.uuid4(), code="ent", name="Ent")
         site = SiteProjection.objects.create(source_id=uuid.uuid4(), enterprise=enterprise, source_location_id=1, code="site", name="Site")
-        EquipmentState.objects.create(site=site, tos_che_id=4, name="TT01", equipment_type_code="TT", sparkplug_device_id="")
+        EquipmentState.objects.create(site=site, tos_che_id=4, name="TT01", equipment_type_code="TT", sparkplug_device_id="", last_seen_at=timezone.now())
         svc.record_live_message(DBIRTH, spb([{"name": "Speed", "type": "Double", "value": 0.0}, {"name": "Fuel", "type": "Double", "value": 80.0}]))
         svc.record_live_message(DDATA, spb([{"name": "Speed", "type": "Double", "value": 4.0}], seq=9))
         self.login()

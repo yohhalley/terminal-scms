@@ -7,6 +7,7 @@ This test runs in both OES CI jobs (SQLite and PostgreSQL) via
 """
 import importlib.util
 import os
+import sys
 import unittest
 from pathlib import Path
 
@@ -43,6 +44,7 @@ SAMPLE_TOPICS = (
 def _load_suite():
     spec = importlib.util.spec_from_file_location("_uns_current_state_drift", SUITE_PATH)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses resolve annotations via sys.modules
     spec.loader.exec_module(module)
     return module
 
