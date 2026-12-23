@@ -166,8 +166,8 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(events, [
             "order.released()",
             "leg_dispatched(leg 1, QC01)", "leg_dispatched(leg 2, TT*)",           # AC3.4 1-2
-            "leg_started(leg 1, QC01)", "container_picked_up(leg 1, QC01)",         # AC3.4 3-4
-            "leg_started(leg 2, TT*)", "container_transferred(QC01->TT*)",          # AC3.4 5-6
+            "leg_started(leg 1, QC01)", "leg_started(leg 2, TT*)",                  # D-135: TT starts on command
+            "container_picked_up(leg 1, QC01)", "container_transferred(QC01->TT*)", # D-135: pickup on twistlock lock
             "leg_completed(leg 1, QC01)",                                           # AC3.4 7
             "leg_dispatched(leg 3, RTG01)", "leg_started(leg 3, RTG01)",            # AC4.3 1-2
             "container_transferred(TT*->RTG01)", "leg_completed(leg 2, TT*)",       # AC4.3 3-4
@@ -181,9 +181,9 @@ class PlanTests(unittest.TestCase):
 
     def test_step_3d_title_uses_the_active_profile(self):
         titles = {step: title for step, title, *_ in s1.s1_plan(False, profile="realistic")}
-        self.assertEqual(titles["3d"], "QC01 -> TT hand-off (Godot, realistic timings)")
+        self.assertEqual(titles["3d"], "QC01 pick + TT drive -> hand-off (Godot, realistic timings)")
         default = {step: title for step, title, *_ in s1.s1_plan(False)}
-        self.assertEqual(default["3d"], "QC01 -> TT hand-off (Godot, fast timings)")
+        self.assertEqual(default["3d"], "QC01 pick + TT drive -> hand-off (Godot, fast timings)")
 
     def test_default_limit_is_d037(self):
         self.assertEqual(s1.parse_args([]).step_limit, 5.0)
@@ -281,20 +281,20 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(r["3b"].clock_from, "dispatch-next request sent")
         # 3c/3d: chained on the exact receipt time of the previous step's last
         # event, not on when the runner happened to read it.
-        self.assertAlmostEqual(r["3c"].elapsed_s, 0.54 - 0.03, delta=0.0011)
-        self.assertAlmostEqual(r["3d"].elapsed_s, 1.06 - 0.54, delta=0.0011)
-        self.assertAlmostEqual(r["3c"].last_received_at, self.dispatched_last.received_at + 0.51, delta=1e-9)
+        self.assertAlmostEqual(r["3c"].elapsed_s, 0.53 - 0.03, delta=0.0011)
+        self.assertAlmostEqual(r["3d"].elapsed_s, 1.06 - 0.53, delta=0.0011)
+        self.assertAlmostEqual(r["3c"].last_received_at, self.dispatched_last.received_at + 0.50, delta=1e-9)
         self.assertIn("leg_dispatched(leg 2, TT02) received (end of step 3b)", r["3c"].clock_from)
 
     def test_reaction_step_over_the_wall_limit_fails(self):
         # 3c is reaction-only (D-050 / D-037): last event 0.32 s after 3c start, limit 0.3 s.
         # 3c starts at the second leg_dispatched (0.03 s after dispatch).
-        run = self.make_run([0.20, 0.35, 1.00, 1.10, 1.20], step_limit=0.3)
+        run = self.make_run([0.35, 0.50, 1.00, 1.10, 1.20], step_limit=0.3)
         run.run_steps()
         r = self.by_id(run)
         self.assertTrue(r["3b"].passed, r["3b"].error)
         self.assertFalse(r["3c"].passed)
-        self.assertIn("timeout: container_picked_up", r["3c"].error)
+        self.assertIn("timeout: leg_started", r["3c"].error)
         self.assertIn("arrived at 0.320 s", r["3c"].error)
         self.assertTrue(r["3d"].error.startswith("skipped"))
 

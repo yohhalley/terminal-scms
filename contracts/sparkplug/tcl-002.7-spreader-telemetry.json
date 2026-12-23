@@ -1,0 +1,92 @@
+{
+  "contract_version": "tcl-002.7",
+  "previous_version": "tcl-002.6",
+  "date": "2026-12-23",
+  "decision": "D-135, D-134, D-140",
+  "design_note": "Dev Team Notes/Design/GD-spreader-twistlock-telemetry.md",
+  "notes": "Minor additive bump adding QC/RTG spreader position/speed/phase and crane energy telemetry, D-140 locked realistic speed and TT fuel constants, twistlock state transitions, and QC container_picked_up timing on twistlock lock. Fast profile is explicitly labelled non-representative.",
+  "nbirth_metrics": [
+    {
+      "name": "Contract/Version",
+      "type": "String",
+      "value": "tcl-002.7"
+    },
+    {
+      "name": "Sim/Timing/Representative",
+      "type": "Boolean",
+      "notes": "true for SIMULATOR_TIMING_PROFILE=realistic; false for fast (CI/test profile, non-representative for fuel/energy/KPI figures)."
+    }
+  ],
+  "device_metrics_qc_rtg": [
+    {
+      "name": "State/TwistlockClosed",
+      "type": "Boolean",
+      "existing": true,
+      "notes": "true from twistlock lock at pick until unlock at deposit; false when parked or cancelled/skipped."
+    },
+    {
+      "name": "Position/HoistHeightM",
+      "type": "Float",
+      "unit": "m",
+      "notes": "Spreader height above datum, increasing upward. RTG datum = yard ground (>= 0). QC datum = quay apron (negative for below-deck cell-guide work). Parked/travel height is the largest value."
+    },
+    {
+      "name": "Position/TrolleyOffsetM",
+      "type": "Float",
+      "unit": "m",
+      "notes": "Trolley offset from home (0.0 = quay/truck lane; positive toward vessel/stack row)."
+    },
+    {
+      "name": "Motion/HoistSpeedMps",
+      "type": "Float",
+      "unit": "m/s",
+      "notes": "Unsigned magnitude (>= 0). Direction comes from change in Position/HoistHeightM or Spreader/Phase."
+    },
+    {
+      "name": "Motion/TrolleySpeedMps",
+      "type": "Float",
+      "unit": "m/s",
+      "notes": "Unsigned magnitude (>= 0). Direction comes from change in Position/TrolleyOffsetM or Spreader/Phase."
+    },
+    {
+      "name": "Spreader/Phase",
+      "type": "String",
+      "notes": "Informational phase: idle, trolley_to_source, hoist_down_source, locking, clear_up, traverse, hoist_up_loaded, lower, unlocking, hoist_up_clear."
+    },
+    {
+      "name": "Energy/PowerKw",
+      "type": "Float",
+      "unit": "kW",
+      "notes": "Instantaneous electrical power draw (>= 0) for Electric/Hybrid cranes (0.0 for Diesel CHE)."
+    },
+    {
+      "name": "Energy/ConsumedKwhSinceStart",
+      "type": "Float",
+      "unit": "kWh",
+      "notes": "Cumulative simulated electrical energy consumed since start (>= 0, persisted across checkpoints)."
+    }
+  ],
+  "d140_realistic_constants": {
+    "qc_hoist_empty_up_mps": 2.27,
+    "qc_hoist_empty_down_mps": 1.44,
+    "qc_hoist_laden_up_mps": 2.06,
+    "qc_hoist_laden_down_mps": 1.63,
+    "qc_trolley_mps": 2.05,
+    "rtg_hoist_empty_and_laden_mps": 1.1,
+    "rtg_trolley_mps": 1.27,
+    "rtg_gantry_mps_placeholder": 2.17,
+    "twistlock_lock_dwell_s": 3,
+    "twistlock_unlock_dwell_s": 2,
+    "tt_fuel_driving_lph": 3.5,
+    "tt_fuel_stationary_lph": 1.8
+  },
+  "fast_profile": {
+    "representative": false,
+    "min_phase_ms": 200,
+    "twistlock_lock_dwell_s": 0.2,
+    "twistlock_unlock_dwell_s": 0.2
+  },
+  "behavioural_change": {
+    "qc_container_picked_up": "Emitted on twistlock lock completion (after approach and lock dwell), not on command receipt. Source remains VESSEL."
+  }
+}

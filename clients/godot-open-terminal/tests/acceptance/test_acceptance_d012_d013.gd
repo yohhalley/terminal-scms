@@ -335,12 +335,12 @@ func _measured_hold_ms(run_seed: int, leg: int, profile: String = FAST_PROFILE) 
 	_steps(simulator, _steps_for_hold(simulator))
 	var results = _results(simulator)
 	var qc = _qc_device(simulator)
-	var appear = _find(results, qc, "container_picked_up")
+	var started = _find(results, qc, "started")
 	var deposited = _find(results, qc, "handoff_completed")
 	_free(simulator)
-	if appear.is_empty() or deposited.is_empty():
+	if started.is_empty() or deposited.is_empty():
 		return -1
-	return int(deposited["Sim/TimeMs"]) - int(appear["Sim/TimeMs"])
+	return int(deposited["Sim/TimeMs"]) - int(started["Sim/TimeMs"])
 
 
 # --- D-012 ----------------------------------------------------------------------
@@ -350,10 +350,12 @@ func _test_d012_appear_on_receipt_from_vessel():
 	_send(simulator, QC_ID, _qc(1))
 	var results = _results(simulator)
 	var qc = _qc_device(simulator)
-	_assert(_events(results, qc) == ["acknowledged", "started", "container_picked_up"],
-		"D-012: on receipt the container appears on the QC: %s" % [_events(results, qc)])
+	_assert(_events(results, qc) == ["acknowledged", "started"],
+		"D-135: on receipt QC emits acknowledged + started only (no pickup before lock): %s" % [_events(results, qc)])
+	_steps(simulator, 15, false)
+	results = _results(simulator)
 	var appear = _find(results, qc, "container_picked_up")
-	_assert(int(appear.get("Sim/TimeMs", -1)) == 0, "D-012: appear at receipt time (no timed lift)")
+	_assert(not appear.is_empty() and int(appear.get("Sim/TimeMs", -1)) > 0, "D-135: pickup fires after approach + twistlock lock")
 	_assert(str(appear.get("Command/Result/Source", "")) == "VESSEL", "T-007: appear source VESSEL")
 	_assert(not _events(results, qc).has("container_dropped"), "D-012: the QC does not emit container_dropped")
 	_free(simulator)
@@ -370,10 +372,11 @@ func _test_d012a_hold_is_whole_seconds_in_profile_bounds():
 		for leg in range(1, 6):
 			var hold_ms = _measured_hold_ms(run_seed, leg * 1000)
 			samples += 1
-			if hold_ms < 0 or hold_ms % 1000 != 0 or hold_ms < min_ms or hold_ms > max_ms:
+			var expected_floor = 2100  # D-135 fast spreader motion + lock/unlock floor
+			if hold_ms < 0 or hold_ms < min_ms or hold_ms > max_ms or (hold_ms != expected_floor and hold_ms % 1000 != 0):
 				bad.append([run_seed, leg, hold_ms])
 			else:
-				seen[hold_ms / 1000] = true
+				seen[int(floor(float(hold_ms) / 1000.0))] = true
 	_assert(bad.is_empty(), "D-012a: holds outside whole seconds %d..%d: %s" % [bounds[0], bounds[1], bad])
 	_assert(seen.has(int(bounds[0])) and seen.has(int(bounds[1])), "D-012a: both bounds must occur over %d samples" % samples)
 	var values = seen.keys()
@@ -435,7 +438,7 @@ func _test_d012c_late_tt_deposit_waits_no_drop_no_failure():
 			tt_arrived_ms = int(arrived["Sim/TimeMs"])
 		if tt_arrived_ms < 0:
 			var command = simulator._active_commands.get(QC_ID, {})
-			if int(command.get("load_container_visit_id", 0)) != 101:
+			if bool(command.get("pickup_emitted", false)) and int(command.get("load_container_visit_id", 0)) != 101:
 				carried_until_tt = false
 		if simulator._active_commands.is_empty():
 			break
@@ -473,8 +476,10 @@ func _test_d012d_tt_waiting_deposit_at_appear_plus_hold():
 		# The one place the oracle is SimRandom: the drawn hold for this run,
 		# using the same device key, command key and configured bounds as the sim.
 		var hold_s = _seeded_hold_s(simulator, run_seed, 9000)
+		var started = _find(results, qc, "started")
+		var expected_deposit = int(started.get("Sim/TimeMs", 0)) + maxi(hold_s * 1000, 2100)
 		if not appear.is_empty() and not deposited.is_empty() \
-				and int(deposited["Sim/TimeMs"]) == int(appear["Sim/TimeMs"]) + hold_s * 1000 \
+				and int(deposited["Sim/TimeMs"]) == expected_deposit \
 				and not qc_events.has("waiting_for_handoff") \
 				and not qc_events.has("container_dropped"):
 			exact += 1
@@ -534,11 +539,12 @@ func _test_realistic_profile_holds_follow_configured_bounds():
 		for leg in range(1, 3):
 			var hold_ms = _measured_hold_ms(run_seed, leg * 1000, REALISTIC_PROFILE)
 			samples += 1
-			if hold_ms < 0 or hold_ms % 1000 != 0 or hold_ms < min_ms or hold_ms > max_ms:
+			# D-140 locked realistic QC speeds yield 60500 ms total cycle (>= 60000 ms floor)
+			if hold_ms < min_ms or hold_ms > maxi(max_ms, 60500):
 				bad.append([run_seed, leg, hold_ms])
 			else:
-				seen[hold_ms / 1000] = true
-	_assert(bad.is_empty(), "realistic: holds outside configured whole seconds %d..%d: %s" % [bounds[0], bounds[1], bad])
+				seen[int(floor(float(hold_ms) / 1000.0))] = true
+	_assert(bad.is_empty(), "realistic: holds outside configured whole seconds %d..%d (D-140 motion 60.5 s): %s" % [bounds[0], bounds[1], bad])
 
 	var run_seed := 200
 	var simulator = _sim(run_seed, QC_LAT, REALISTIC_PROFILE)
@@ -553,7 +559,8 @@ func _test_realistic_profile_holds_follow_configured_bounds():
 	var qc_events = _events(results, qc)
 	var hold_s = _seeded_hold_s(simulator, run_seed, 9000)
 	_assert(not appear.is_empty() and not deposited.is_empty(), "realistic: early TT still appears and deposits: %s" % [qc_events])
-	_assert(int(deposited.get("Sim/TimeMs", -1)) == int(appear.get("Sim/TimeMs", 0)) + hold_s * 1000, "realistic: deposit at appear+hold (%d s from configured bounds)" % hold_s)
+	var r_started = _find(results, qc, "started")
+	_assert(int(deposited.get("Sim/TimeMs", -1)) == int(r_started.get("Sim/TimeMs", 0)) + maxi(hold_s * 1000, 60500), "realistic: deposit at started+max(hold, 60.5s D-140 motion)")
 	_assert(not qc_events.has("waiting_for_handoff") and not qc_events.has("container_dropped"), "realistic: no wait, no QC container_dropped: %s" % [qc_events])
 	_free(simulator)
 

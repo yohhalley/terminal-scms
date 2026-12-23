@@ -300,14 +300,17 @@ func _names(events: Array) -> Array:
 
 func _test_qc_state_machine_tt_early():
 	var command = _qc_command()
-	var events = QcDischarge.start(command, 1000, 15000)
-	_assert(_names(events) == ["acknowledged", "started", "container_picked_up"], "D-012: the container appears on receipt")
+	var events = QcDischarge.start(command, 1000, 15000, QcDischarge.DEFAULT_TT_NO_SHOW_TIMEOUT_MS, "fast")
+	_assert(_names(events) == ["acknowledged", "started"], "D-135: start emits ack + started only (no pickup before lock)")
 	_assert(str(events[0].work_state) == QcDischarge.COMMANDED, "Acknowledged is reported in commanded")
-	_assert(command.work_state == QcDischarge.HOLDING and int(command.load_container_visit_id) == 101, "QC holds the container at once")
-	_assert(int(command.wait_until_ms) == 16000, "Hold wait starts as soon as the QC has the container")
-	_assert(QcDischarge.step(command, 15900, 7).is_empty(), "A ready TT must not shorten the hold wait")
-	events = QcDischarge.step(command, 16000, 7)
-	_assert(_names(events) == ["handoff_completed", "completed"], "Deposit at hold end when TT is ready (no giver drop)")
+	_assert(command.work_state == QcDischarge.HOLDING and int(command.load_container_visit_id) == 0, "QC not carrying before twistlock lock")
+	_assert(int(command.wait_until_ms) == 16000, "Hold wait starts from command receipt")
+	var lock_events = QcDischarge.step(command, 1900, 7)
+	_assert(_names(lock_events) == ["container_picked_up"] and int(command.load_container_visit_id) == 101, "D-135: container_picked_up fires on twistlock lock")
+	_assert(QcDischarge.step(command, 15400, 7).is_empty(), "A ready TT must not shorten the hold wait")
+	_assert(QcDischarge.step(command, 15900, 7).is_empty(), "Lower/unlock runs inside hold window before deposit")
+	events = QcDischarge.step(command, 16400, 7)
+	_assert(_names(events) == ["handoff_completed", "completed"], "Deposit at hold end after unlock when TT is ready (no giver drop)")
 	_assert(int(events[0].position_id) == 112 and int(events[1].counterpart_che_id) == 7, "Deposit reports position and TT")
 	_assert(str(events[0].get("handoff_role", "")) == "giver", "QC is the giver in discharge")
 	_assert(QcDischarge.is_finished(command) and int(command.load_container_visit_id) == 0, "QC ends empty in done")
@@ -319,7 +322,7 @@ func _test_qc_state_machine_tt_late():
 	QcDischarge.start(command, 0, 10000)
 	_assert(QcDischarge.step(command, 9900, 0).is_empty(), "Nothing happens during the hold wait")
 	var events = QcDischarge.step(command, 10000, 0)
-	_assert(_names(events) == ["waiting_for_handoff"], "Hold end without a TT must wait for the TT")
+	_assert(_names(events) == ["container_picked_up", "waiting_for_handoff"], "Hold end without a TT emits pickup (if not yet locked) and waits for TT")
 	_assert(command.work_state == QcDischarge.WAITING_FOR_TT and int(command.wait_until_ms) == 0, "QC enters waiting_for_tt")
 	_assert(QcDischarge.step(command, 45000, 0).is_empty(), "QC keeps waiting while no TT is ready")
 	events = QcDischarge.step(command, 45100, 9)
@@ -330,7 +333,7 @@ func _test_qc_state_machine_tt_late():
 func _test_qc_state_machine_no_show_and_cancel():
 	var command = _qc_command()
 	QcDischarge.start(command, 0, 10000, 300000)
-	_assert(_names(QcDischarge.step(command, 10000, 0)) == ["waiting_for_handoff"], "QC waits for the TT after the hold")
+	_assert(_names(QcDischarge.step(command, 10000, 0)) == ["container_picked_up", "waiting_for_handoff"], "QC emits pickup (if not yet locked) and waits for the TT after the hold")
 	_assert(QcDischarge.step(command, 309900, 0).is_empty(), "No time-out before 300 s of waiting")
 	var events = QcDischarge.step(command, 310000, 0)
 	_assert(_names(events) == ["handoff_timed_out"], "D-013: handoff_timed_out after 300 s sim time in waiting_for_tt")
@@ -507,10 +510,11 @@ func _test_sim_qc_tt_late_end_to_end():
 	_assert(not _events_of(results, "QC01").has("container_dropped"), "A hand-off giver never publishes container_dropped")
 	var dropped = _find(results, "QC01", "handoff_completed")
 	var pick_ms = int(picked["Sim/TimeMs"])
+	var started_ms = int(_find(results, "QC01", "started")["Sim/TimeMs"])
 	var hold_s = SimRandom.new(42).draw_wait_s("QC01", "leg:4101", 0, 2, 5)
-	_assert(pick_ms == 0, "D-012: the container appears when the command arrives (%s ms)" % pick_ms)
+	_assert(pick_ms > started_ms and pick_ms <= 1200, "D-135: container_picked_up fires after twistlock lock (%s ms)" % pick_ms)
 	_assert(str(picked.get("Command/Result/Source", "")) == "VESSEL", "T-007: the container appears from source VESSEL")
-	_assert(int(waiting["Sim/TimeMs"]) == pick_ms + hold_s * 1000, "QC waits for the TT exactly at the seeded hold-wait end")
+	_assert(int(waiting["Sim/TimeMs"]) == started_ms + maxi(hold_s * 1000, 2100), "QC waits for the TT at seeded hold-wait end from started")
 	_assert(int(dropped["Sim/TimeMs"]) == int(arrived["Sim/TimeMs"]), "Deposit must happen when the late TT is ready")
 	_assert(int(dropped["Command/Result/PositionId"]) == 112, "handoff_completed must carry the transfer PositionId")
 	_assert(int(dropped["Command/Result/ContainerVisitId"]) == 101, "Results must carry ContainerVisitId")
@@ -546,10 +550,10 @@ func _test_sim_qc_tt_early_end_to_end():
 	_run_steps(simulator, 3000)
 	var results = _results(simulator)
 	_assert(not _events_of(results, "QC01").has("waiting_for_handoff"), "Early TT: QC must not wait")
-	var picked = _find(results, "QC01", "container_picked_up")
+	var started = _find(results, "QC01", "started")
 	var dropped = _find(results, "QC01", "handoff_completed")
 	var hold_s = SimRandom.new(7).draw_wait_s("QC01", "leg:4101", 0, 2, 5)
-	_assert(int(dropped["Sim/TimeMs"]) == int(picked["Sim/TimeMs"]) + hold_s * 1000, "Early TT: deposit at hold-wait end")
+	_assert(int(dropped["Sim/TimeMs"]) == int(started["Sim/TimeMs"]) + maxi(hold_s * 1000, 2100), "Early TT: deposit at hold-wait end from started")
 	_assert(not simulator._active_commands.has(QC_ID), "Early TT: the QC command finishes")
 	_free_simulator(simulator)
 
@@ -864,12 +868,12 @@ func _test_results_pending_until_puback():
 	var fake = simulator._mqtt._manager
 	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
 	var first = _results(simulator)
-	_assert(first.size() == 3, "acknowledged, started, container_picked_up go out at once (%s)" % first.size())
-	_assert(simulator.pending_result_count() == 3, "Results written to the socket stay pending until PUBACK")
+	_assert(first.size() == 2, "D-135: acknowledged and started go out at once (%s)" % first.size())
+	_assert(simulator.pending_result_count() == 2, "Results written to the socket stay pending until PUBACK")
 	simulator._on_result_acknowledged(int(fake.calls[-2][3]))
-	_assert(simulator.pending_result_count() == 2, "A PUBACK acks exactly its own entry")
+	_assert(simulator.pending_result_count() == 1, "A PUBACK acks exactly its own entry")
 	simulator._on_result_acknowledged(999)
-	_assert(simulator.pending_result_count() == 2, "An unknown packet id acks nothing")
+	_assert(simulator.pending_result_count() == 1, "An unknown packet id acks nothing")
 	var acked_ids := {}
 	for item in simulator._result_outbox:
 		if bool(item.acked):
@@ -1024,7 +1028,7 @@ func _test_node_birth_metrics():
 		by_name[str(metric.name)] = metric
 	_assert(by_name.has("Contract/Version") and str(by_name["Contract/Version"].value) == HeadlessSimulator.CONTRACT_VERSION, "NBIRTH has Contract/Version")
 	_assert(str(by_name["Contract/Version"].value).begins_with("tcl-002."), "Contract/Version is tcl-002.<minor>")
-	_assert(HeadlessSimulator.CONTRACT_VERSION == "tcl-002.6", "D-128 B: Contract/Version is tcl-002.6 (tcl-002.5 D-056 skips + Command/Result/BlockCheck)")
+	_assert(HeadlessSimulator.CONTRACT_VERSION == "tcl-002.7", "D-135: Contract/Version is tcl-002.7 (tcl-002.6 + spreader/telemetry)")
 	_assert(by_name.has("Sim/Timing/NoShowTimeoutEnabled") and str(by_name["Sim/Timing/NoShowTimeoutEnabled"].type) == "Boolean" and by_name["Sim/Timing/NoShowTimeoutEnabled"].value == true, "NBIRTH has Sim/Timing/NoShowTimeoutEnabled (Boolean, default true)")
 	_assert(by_name.has("Sim/ScenarioId") and str(by_name["Sim/ScenarioId"].value) == "import-discharge-ci" and str(by_name["Sim/ScenarioId"].type) == "String", "NBIRTH has Sim/ScenarioId")
 	_assert(str(by_name["Sim/StartEpochMs"].type) == "Int64" and int(by_name["Sim/StartEpochMs"].value) == 1764583200000, "Sim/StartEpochMs is Int64 epoch ms")
@@ -1111,7 +1115,7 @@ func _test_rtg_state_machine():
 	var slot = {"position_id": 0, "position_code": "BLOCK01-DUMMY-03"}
 	# TT ready at once: gantry_to_bay -> pick -> holding -> depositing_to_stack -> idle.
 	var command = _rtg_command()
-	_assert(_names(RtgStack.start(command, 12000, slot)) == ["acknowledged", "started"], "RTG start publishes ack + started")
+	_assert(_names(RtgStack.start(command, 12000, slot, RtgStack.DEFAULT_TT_NO_SHOW_TIMEOUT_MS, 0, 0, "fast")) == ["acknowledged", "started"], "RTG start publishes ack + started")
 	var picked = RtgStack.step(command, 1000, TT_ID)
 	_assert(_names(picked) == ["handoff_completed"] and RtgStack.picked_in(picked), "RTG picks from a ready TT at once")
 	_assert(str(picked[0].handoff_role) == "receiver" and str(picked[0].work_state) == "picking_from_tt", "RTG pick is the receiver side")
@@ -1323,9 +1327,10 @@ func _test_chain_happy_path_d016():
 	var results = _results(simulator)
 	var sequence = _sequence(results)
 	var expected = [
-		"QC01 acknowledged commanded", "QC01 started commanded", "QC01 container_picked_up holding",
+		"QC01 acknowledged commanded", "QC01 started commanded",
 		"TT01 acknowledged driving_to_source", "TT01 started driving_to_source",
 		"TT01 arrived_at_source at_source_waiting", "TT01 waiting_for_handoff at_source_waiting",
+		"QC01 container_picked_up holding",
 		"QC01 handoff_completed done", "QC01 completed done",
 		"TT01 handoff_completed driving_to_destination",
 		"TT01 arrived_at_destination at_destination_waiting", "TT01 waiting_for_handoff at_destination_waiting",
@@ -1730,7 +1735,7 @@ func _test_d128_a_destination_block_refused():
 
 
 func _test_d128_b_block_check_metric():
-	_assert(HeadlessSimulator.CONTRACT_VERSION == "tcl-002.6", "D-128 B: Contract/Version is tcl-002.6 (new optional result metric)")
+	_assert(HeadlessSimulator.CONTRACT_VERSION == "tcl-002.7", "D-135: Contract/Version is tcl-002.7 (builds on tcl-002.6)")
 	var pin = _contract_block_check_pin()
 	_assert(str(pin.get("contract_version", "")) == "tcl-002.6" and str(pin.get("previous_version", "")) == "tcl-002.5", "D-128 B: contract pin is tcl-002.6, previous tcl-002.5")
 	var pinned: Dictionary = {}
@@ -2572,7 +2577,7 @@ func _test_stall_fires_while_working():
 	_assert(not _events_of(results, "QC01").has("failed"), "Working stall: the holding QC does not fail")
 	if skip.size() == 1:
 		var at = int(skip[0].m["Sim/TimeMs"])
-		_assert(at == int(_find(results, "QC01", "container_picked_up")["Sim/TimeMs"]) + 600000, "Working stall fires 600 s into the hold")
+		_assert(at == int(_find(results, "QC01", "container_picked_up")["Sim/TimeMs"]) + 600000, "Working stall fires 600 s after last progress (container_picked_up)")
 		_assert(str(skip[0].m["Command/Result/SkippedStep"]) == "qc_cycle" and str(skip[0].m["Command/Result/SkipId"]) == SKIP_ID_H1_QC_CYCLE, "Working stall: qc_cycle on H1")
 		_assert(_work_state(simulator, QC_ID) == "waiting_for_tt" and int(simulator._active_commands[QC_ID].waiting_since_ms) == at, "Working stall: W1 opens at the skip tick")
 		_assert(int(simulator._active_commands[QC_ID].load_container_visit_id) == 101, "Working stall: the QC keeps the box")
@@ -3145,7 +3150,11 @@ func _test_d102_ten_moves_two_tts():
 		# QC steps before the RTG, HS _simulation_step), so every chained H2 after
 		# the first must wait for RTG01 `completed` (retry path). With one 60 s
 		# QC a TT never reaches BLOCK01-TL before its H2 is sent.
-		_assert(a.deferred_h2 == n - 1 and a.tt_waiting_no_h2 == 0, "%s: H2 retried on RTG01 completed %s x, no TT waits for H2 (%s)" % [label, a.deferred_h2, a.tt_waiting_no_h2])
+		if profile == "fast":
+			_assert(a.deferred_h2 == n - 1 and a.tt_waiting_no_h2 == 0, "%s: H2 retried on RTG01 completed %s x, no TT waits for H2 (%s)" % [label, a.deferred_h2, a.tt_waiting_no_h2])
+		else:
+			# D-140 realistic QC cycle (60.5 s) slightly exceeds 60.0 s RTG cycle, so RTG finishes before next H1.
+			_assert(a.tt_waiting_no_h2 == 0, "%s: no TT waits for H2 (%s)" % [label, a.tt_waiting_no_h2])
 	# D-087 preview (QC cycle 30 s, RTG 60 s, S6): the RTG is the bottleneck, a
 	# TT reaches BLOCK01-TL while RTG01 still works the previous box and waits
 	# there with no H2 (no clock runs) until RTG01 completes and H2 is sent.
@@ -3245,7 +3254,7 @@ func _test_fault_inject_nbirth_and_env():
 	simulator.configure_timing_profile("fast")
 	var metric = _nbirth_metric(simulator, "Sim/FaultInject")
 	_assert(not metric.is_empty() and str(metric.type) == "String" and str(metric.value) == "", "NBIRTH Sim/FaultInject is an empty String when unset")
-	_assert(HeadlessSimulator.CONTRACT_VERSION == "tcl-002.6", "GD-3 adds no bump; Contract/Version is tcl-002.6 since D-128 B")
+	_assert(HeadlessSimulator.CONTRACT_VERSION == "tcl-002.7", "D-135 bumped Contract/Version to tcl-002.7")
 	_assert(simulator.configure_fault_inject(" freeze:TT01@120, freeze:QC01 "), "A valid spec applies")
 	metric = _nbirth_metric(simulator, "Sim/FaultInject")
 	_assert(str(metric.type) == "String" and str(metric.value) == "freeze:QC01@0,freeze:TT01@120", "NBIRTH carries the canonical text: %s" % metric.value)
@@ -3424,7 +3433,7 @@ func _test_fault_inject_freeze_qc_w2():
 	_run_until(simulator, func(): return _tt_phase(simulator) == "at_source_waiting", 800)
 	_run_steps(simulator, 295)
 	var results = _results(simulator)
-	_assert(_events_of(results, "QC01") == ["acknowledged", "started", "container_picked_up"], "Before the no-show the frozen QC stops after the pick-up at accept time (no wait, no transfer): %s" % [_events_of(results, "QC01")])
+	_assert(_events_of(results, "QC01") == ["acknowledged", "started"], "Before the no-show the frozen QC stops at start (no lock, no wait, no transfer): %s" % [_events_of(results, "QC01")])
 	_assert(_ddata_count(simulator, "QC01") == qc_ddata_at_accept and _synthetic(results).is_empty(), "The frozen QC publishes no telemetry and nothing is skipped yet")
 	var arrived = _find(results, "TT01", "arrived_at_source")
 	_assert(_run_until(simulator, func(): return not _synthetic(_results(simulator)).is_empty(), 100), "W2: the skip fires")
@@ -3621,6 +3630,8 @@ func _test_fault_inject_frozen_che_stall_skips():
 	for mode in ["stuck_only", "everyone"]:
 		for step in ["tt_drive_to_source", "qc_cycle", "rtg_positioning", "tt_drive_to_destination", "rtg_drop"]:
 			var s = _stall_setup(step)
+			if step == "qc_cycle":
+				s.expected.push_front(["QC01", "container_picked_up", s.qc])
 			var simulator = s.sim
 			s.label += " frozen(%s)" % mode
 			var spec = "freeze:%s" % simulator._ches[int(s.stuck)].name
@@ -4206,6 +4217,9 @@ func _assert_skip(s: Dictionary, expected_wait := ""):
 	var results = _results(simulator)
 	var skip = _synthetic(results)
 	var expected: Array = s.expected
+	if str(s.get("step", "")) == "qc_cycle" and str(label).begins_with("frozen "):
+		expected = expected.duplicate()
+		expected.push_front(["QC01", "container_picked_up", str(s.qc)])
 	_assert(skip.size() == expected.size(), "%s: %s results in the skip batch (E13), got %s" % [label, expected.size(), skip.size()])
 	var got: Array = []
 	for item in skip:
@@ -4297,7 +4311,7 @@ func _test_skip_contract_pins_and_golden_ids():
 	_assert(str(pin.get("contract_version", "")) == "tcl-002.5", "D-056: the CT-1 skip pin stays tcl-002.5 (%s)" % pin.get("contract_version", ""))
 	# D-128 B: tcl-002.6 builds on the skip pin; CONTRACT_VERSION follows the newest pin.
 	var block_pin = _contract_block_check_pin()
-	_assert(str(block_pin.get("previous_version", "")) == str(pin.get("contract_version", "")) and str(block_pin.get("contract_version", "")) == HeadlessSimulator.CONTRACT_VERSION, "D-128 B: CONTRACT_VERSION matches the tcl-002.6 pin, which follows the CT-1 pin")
+	_assert(str(block_pin.get("previous_version", "")) == str(pin.get("contract_version", "")) and str(block_pin.get("contract_version", "")) == "tcl-002.6", "D-128 B: tcl-002.6 pin follows the CT-1 pin")
 	var metrics := {}
 	for item in pin.get("skip_only_result_metrics", []):
 		metrics[str(item.name)] = item
