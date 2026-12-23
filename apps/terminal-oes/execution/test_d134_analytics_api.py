@@ -15,6 +15,7 @@ import psycopg
 
 from execution.services.analytics_kpis import (
     HistorianUnavailableError,
+    open_historian_connection,
     compute_visit_kpis,
     query_visit_timeline_payload,
     query_visits_list,
@@ -256,6 +257,21 @@ class AnalyticsApiAuthAndValidationTests(TestCase):
                 r2 = self.client.get("/analytics/api/visits.json", HTTP_IF_NONE_MATCH='"abc123"')
                 self.assertEqual(r2.status_code, 304)
                 self.assertEqual(r2["ETag"], '"abc123"')
+
+    def test_open_historian_connection_sets_readonly_and_statement_timeout(self):
+        with override_settings(
+            HISTORIAN_DATABASE_URL="postgresql://reader:pw@127.0.0.1:5432/hist",
+            HISTORIAN_CONNECT_TIMEOUT_SECONDS=4,
+            HISTORIAN_STATEMENT_TIMEOUT_MS=7500,
+        ):
+            with patch("execution.services.analytics_kpis.psycopg.connect") as mock_connect:
+                open_historian_connection()
+                mock_connect.assert_called_once()
+                kwargs = mock_connect.call_args.kwargs
+                self.assertTrue(kwargs["autocommit"])
+                self.assertEqual(kwargs["connect_timeout"], 4)
+                self.assertIn("default_transaction_read_only=on", kwargs["options"])
+                self.assertIn("statement_timeout=7500", kwargs["options"])
 
     def test_url_names_resolve_to_exact_spec_paths(self):
         self.assertEqual(reverse("analytics-visits"), "/analytics/api/visits.json")
@@ -607,7 +623,9 @@ class AnalyticsHistorianPostgresIntegrationTests(TestCase):
         self.assertEqual(comp["tt_fuel_rates_realistic"]["driving_lph"], 3.5)
         self.assertEqual(comp["tt_fuel_rates_realistic"]["stationary_lph"], 1.8)
         self.assertEqual(comp["scripted_truck_turn_time_label"], "scripted truck")
-        self.assertAlmostEqual(comp["dwell_so_far_s"], 40.0, places=1)
+        # Scoped to Visit 1 max sim_time_ms (190000 ms), not the order_id=None sentinel at 200000 ms.
+        self.assertEqual(payload["meta"]["period"]["end_sim_ms"], 190000)
+        self.assertAlmostEqual(comp["dwell_so_far_s"], 30.0, places=1)
 
     def test_fast_profile_is_labelled_and_not_scored(self):
         with connection.cursor() as cur:
@@ -664,3 +682,281 @@ class AnalyticsHistorianPostgresIntegrationTests(TestCase):
                 self.assertEqual(resp.status_code, 200)
                 self.assertEqual(resp.json()["carrier_visit_id"], 1)
                 self.assertEqual(resp["ETag"], etag)
+
+    def test_m1_multi_visit_shared_tt_and_cancelled_tt_no_leak_or_double_count(self):
+        """M-1: Visit 10 must not include Visit 20 spans/tail idle or double-count cancelled Order 101."""
+        with connection.cursor() as cur:
+            _insert_raw(cur, epoch=EPOCH, sec=1)
+            # Visit 10 & Visit 20
+            for vid, code in ((10, "V010"), (20, "V020")):
+                _insert_event(
+                    cur, schema="scms.visit.status_changed.v1",
+                    entity_type="carrier_visit", entity_id=vid, revision=1,
+                    event_name="In Operation", sim_time_ms=0,
+                    payload={"data": {"entity_code": code}}, sec=2,
+                )
+            # Box 1001 in Visit 10 enters yard at 120s
+            _insert_event(
+                cur, schema="scms.visit.status_changed.v1",
+                entity_type="container_visit", entity_id=1001, container_visit_id=1001,
+                revision=1, event_name="InYard", sim_time_ms=120000,
+                payload={"data": {"container_visit": {"ib_carrier": {"id": 10, "name": "V010"}}}},
+                sec=3,
+            )
+            # Visit 10 Order 100 (active): B4=10s, B5=10s, B6=20s (t=100..140s), no idle before
+            _insert_event(
+                cur, schema="scms.order.released.v1",
+                order_id=100, container_visit_id=1001, carrier_visit_ids=[10],
+                event_name="released", sim_time_ms=100000,
+                payload={"data": {"order": {"id": 100, "carrier_visit_ids": [10]}, "legs": []}},
+                sec=4,
+            )
+            _insert_event(
+                cur, schema="scms.execution.event.v1",
+                order_id=100, leg_id=1001, che_id=50, container_visit_id=1001,
+                event_name="leg_started", sim_time_ms=100000,
+                payload={"data": {"che_name": "TT-1", "event": "leg_started"}}, sec=5,
+            )
+            _insert_event(
+                cur, schema="scms.execution.event.v1",
+                order_id=100, leg_id=1001, che_id=50, container_visit_id=1001,
+                event_name="container_transferred", sim_time_ms=140000,
+                payload={"data": {"che_name": "TT-1", "event": "container_transferred"}}, sec=6,
+            )
+            # Visit 10 Order 101 (cancelled): 30s driving_to_source (t=140..170s) -> B0 ONLY
+            _insert_event(
+                cur, schema="scms.order.released.v1",
+                order_id=101, container_visit_id=1002, carrier_visit_ids=[10],
+                event_name="released", sim_time_ms=140000,
+                payload={"data": {"order": {"id": 101, "carrier_visit_ids": [10]}, "legs": []}},
+                sec=7,
+            )
+            _insert_event(
+                cur, schema="scms.execution.event.v1",
+                order_id=101, leg_id=1011, che_id=50, container_visit_id=1002,
+                event_name="leg_started", sim_time_ms=140000,
+                payload={"data": {"che_name": "TT-1", "event": "leg_started"}}, sec=8,
+            )
+            _insert_event(
+                cur, schema="scms.execution.event.v1",
+                order_id=101, leg_id=None, che_id=None, container_visit_id=1002,
+                event_name="order_cancelled", sim_time_ms=170000,
+                payload={"data": {"event": "order_cancelled"}}, sec=9,
+            )
+            # Visit 20 Order 200 sharing TT-1: driving_to_source 100s (t=500..600s) + tail idle 50s (t=600..650s)
+            _insert_event(
+                cur, schema="scms.order.released.v1",
+                order_id=200, container_visit_id=2001, carrier_visit_ids=[20],
+                event_name="released", sim_time_ms=500000,
+                payload={"data": {"order": {"id": 200, "carrier_visit_ids": [20]}, "legs": []}},
+                sec=10,
+            )
+            _insert_event(
+                cur, schema="scms.execution.event.v1",
+                order_id=200, leg_id=2001, che_id=50, container_visit_id=2001,
+                event_name="leg_started", sim_time_ms=500000,
+                payload={"data": {"che_name": "TT-1", "event": "leg_started"}}, sec=11,
+            )
+            # TT-1 spans across both visits
+            _insert_che_state(cur, che_id=50, che_name="TT-1", work_state="driving_to_source",
+                              sim_time_ms=100000, seq=1, order_id=100, leg_id=1001)
+            _insert_che_state(cur, che_id=50, che_name="TT-1", work_state="at_source_waiting",
+                              sim_time_ms=110000, seq=2, order_id=100, leg_id=1001)
+            _insert_che_state(cur, che_id=50, che_name="TT-1", work_state="driving_to_destination",
+                              sim_time_ms=120000, seq=3, order_id=100, leg_id=1001)
+            _insert_che_state(cur, che_id=50, che_name="TT-1", work_state="driving_to_source",
+                              sim_time_ms=140000, seq=4, order_id=101, leg_id=1011)
+            _insert_che_state(cur, che_id=50, che_name="TT-1", work_state="idle",
+                              sim_time_ms=170000, seq=5, order_id=None)
+            _insert_che_state(cur, che_id=50, che_name="TT-1", work_state="driving_to_source",
+                              sim_time_ms=500000, seq=6, order_id=200, leg_id=2001)
+            _insert_che_state(cur, che_id=50, che_name="TT-1", work_state="idle",
+                              sim_time_ms=600000, seq=7, order_id=None)
+            _insert_che_state(cur, che_id=50, che_name="TT-1", work_state="driving_to_source",
+                              sim_time_ms=650000, seq=8, order_id=None)
+
+        payload, _ = compute_visit_kpis(connection, 10)
+        bmap = {b["code"]: b["seconds"] for b in payload["tt_buckets"]}
+        self.assertAlmostEqual(bmap["B0"], 30.0, places=1)
+        self.assertAlmostEqual(bmap["B3"], 0.0, places=1)
+        self.assertAlmostEqual(bmap["B4"], 10.0, places=1)
+        self.assertAlmostEqual(bmap["B5"], 10.0, places=1)
+        self.assertAlmostEqual(bmap["B6"], 20.0, places=1)
+        self.assertAlmostEqual(bmap["B7"], 0.0, places=1)
+        self.assertAlmostEqual(payload["tail_idle_s"], 0.0, places=1)
+        self.assertAlmostEqual(payload["tt_oee"]["u"], 1.0, places=4)
+        self.assertEqual(payload["tt_oee"]["excluded_count"], 1)
+        # Period and dwell must stay bounded to Visit 10 (170000 ms), NOT Visit 20 (650000 ms).
+        self.assertEqual(payload["meta"]["period"]["end_sim_ms"], 170000)
+        self.assertAlmostEqual(payload["companions"]["dwell_so_far_s"], 50.0, places=1)
+
+    def test_m1_order_level_cancelled_and_failed_plus_hatch_cover_exclusions(self):
+        """QA m-1, M08, M09: order-level order_cancelled/order_failed (leg_id=None) and hatch_cover exclude legs."""
+        with connection.cursor() as cur:
+            _insert_raw(cur, epoch=EPOCH, sec=1)
+            _insert_event(
+                cur, schema="scms.visit.status_changed.v1",
+                entity_type="carrier_visit", entity_id=30, revision=1,
+                event_name="In Operation", sim_time_ms=0,
+                payload={"data": {"entity_code": "V030"}}, sec=2,
+            )
+            # Order 301: order_cancelled at order level (leg_id=None)
+            _insert_event(
+                cur, schema="scms.order.released.v1",
+                order_id=301, container_visit_id=3001, carrier_visit_ids=[30],
+                event_name="released", sim_time_ms=10000,
+                payload={"data": {"order": {"id": 301, "carrier_visit_ids": [30]},
+                                  "legs": [{"id": 3011, "leg_kind": "QC_DISCHARGE"}]}},
+                sec=3,
+            )
+            _insert_event(
+                cur, schema="scms.execution.event.v1",
+                order_id=301, leg_id=3011, che_id=17, container_visit_id=3001,
+                event_name="leg_started", sim_time_ms=10000,
+                payload={"data": {"che_name": "QC01", "event": "leg_started"}}, sec=4,
+            )
+            _insert_event(
+                cur, schema="scms.execution.event.v1",
+                order_id=301, leg_id=3011, che_id=17, container_visit_id=3001,
+                event_name="leg_completed", sim_time_ms=80000,
+                payload={"data": {"che_name": "QC01", "event": "leg_completed"}}, sec=5,
+            )
+            _insert_event(
+                cur, schema="scms.execution.event.v1",
+                order_id=301, leg_id=None, che_id=None, container_visit_id=3001,
+                event_name="order_cancelled", sim_time_ms=85000,
+                payload={"data": {"event": "order_cancelled"}}, sec=6,
+            )
+            # Order 302: order_failed at order level (leg_id=None) with BOTH QC and TT legs
+            _insert_event(
+                cur, schema="scms.order.released.v1",
+                order_id=302, container_visit_id=3002, carrier_visit_ids=[30],
+                event_name="released", sim_time_ms=90000,
+                payload={"data": {"order": {"id": 302, "carrier_visit_ids": [30]},
+                                  "legs": [{"id": 3021, "leg_kind": "QC_DISCHARGE"}]}},
+                sec=7,
+            )
+            _insert_event(
+                cur, schema="scms.execution.event.v1",
+                order_id=302, leg_id=3021, che_id=17, container_visit_id=3002,
+                event_name="leg_started", sim_time_ms=90000,
+                payload={"data": {"che_name": "QC01", "event": "leg_started"}}, sec=8,
+            )
+            _insert_event(
+                cur, schema="scms.execution.event.v1",
+                order_id=302, leg_id=3021, che_id=17, container_visit_id=3002,
+                event_name="leg_completed", sim_time_ms=150000,
+                payload={"data": {"che_name": "QC01", "event": "leg_completed"}}, sec=9,
+            )
+            _insert_event(
+                cur, schema="scms.execution.event.v1",
+                order_id=302, leg_id=3022, che_id=31, container_visit_id=3002,
+                event_name="leg_started", sim_time_ms=95000,
+                payload={"data": {"che_name": "TT03", "event": "leg_started"}}, sec=10,
+            )
+            _insert_event(
+                cur, schema="scms.execution.event.v1",
+                order_id=302, leg_id=3022, che_id=31, container_visit_id=3002,
+                event_name="container_transferred", sim_time_ms=160000,
+                payload={"data": {"che_name": "TT03", "event": "container_transferred"}}, sec=11,
+            )
+            _insert_event(
+                cur, schema="scms.execution.event.v1",
+                order_id=302, leg_id=None, che_id=None, container_visit_id=3002,
+                event_name="order_failed", sim_time_ms=165000,
+                payload={"data": {"event": "order_failed"}}, sec=12,
+            )
+            # Order 303: hatch_cover QC move
+            _insert_event(
+                cur, schema="scms.order.released.v1",
+                order_id=303, container_visit_id=3003, carrier_visit_ids=[30],
+                event_name="released", sim_time_ms=170000,
+                payload={"data": {"order": {"id": 303, "carrier_visit_ids": [30]},
+                                  "legs": [{"id": 3031, "leg_kind": "QC_DISCHARGE"}]}},
+                sec=13,
+            )
+            _insert_event(
+                cur, schema="scms.execution.event.v1",
+                order_id=303, leg_id=3031, che_id=17, container_visit_id=3003,
+                event_name="leg_started", sim_time_ms=170000,
+                payload={"data": {"che_name": "QC01", "event": "leg_started", "move_type": "hatch_cover"}},
+                sec=14,
+            )
+            _insert_event(
+                cur, schema="scms.execution.event.v1",
+                order_id=303, leg_id=3031, che_id=17, container_visit_id=3003,
+                event_name="leg_completed", sim_time_ms=220000,
+                payload={"data": {"che_name": "QC01", "event": "leg_completed", "move_type": "hatch_cover"}},
+                sec=15,
+            )
+
+        payload, _ = compute_visit_kpis(connection, 30)
+        qc_by_order = {m["order_id"]: m for m in payload["qc_moves"]}
+        self.assertTrue(qc_by_order[301]["excluded"])
+        self.assertEqual(qc_by_order[301]["excluded_reason"], "order_cancelled")
+        self.assertTrue(qc_by_order[302]["excluded"])
+        self.assertEqual(qc_by_order[302]["excluded_reason"], "simulator_failure")
+        self.assertTrue(qc_by_order[303]["excluded"])
+        self.assertEqual(qc_by_order[303]["excluded_reason"], "hatch_cover")
+        self.assertEqual(payload["qc_oee"]["moves"], 0)
+        self.assertEqual(payload["qc_oee"]["excluded_count"], 3)
+        self.assertEqual(payload["tt_jobs"][0]["excluded"], True)
+        self.assertEqual(payload["tt_jobs"][0]["excluded_reason"], "simulator_failure")
+        self.assertEqual(payload["tt_oee"]["excluded_count"], 1)
+
+    def test_cross_epoch_isolation_returns_none_and_404(self):
+        """QA M13: visit 77 exists only in EPOCH_OLD and must not resolve under EPOCH."""
+        with connection.cursor() as cur:
+            self._seed_full_visit(cur)
+        self.assertIsNone(compute_visit_kpis(connection, 77, reset_epoch=EPOCH))
+        self.assertIsNone(query_visit_timeline_payload(connection, 77, reset_epoch=EPOCH))
+        # Confirm it IS visible under EPOCH_OLD
+        p_old, _ = compute_visit_kpis(connection, 77, reset_epoch=EPOCH_OLD)
+        self.assertEqual(p_old["meta"]["carrier_visit_id"], 77)
+
+    def test_wait_cause_che_is_none_when_kind_is_unknown(self):
+        """SME minor 1: do not name a TT without overlapping wait evidence."""
+        with connection.cursor() as cur:
+            _insert_raw(cur, epoch=EPOCH, sec=1)
+            _insert_event(
+                cur, schema="scms.visit.status_changed.v1",
+                entity_type="carrier_visit", entity_id=40, revision=1,
+                event_name="In Operation", sim_time_ms=0,
+                payload={"data": {"entity_code": "V040"}}, sec=2,
+            )
+            _insert_event(
+                cur, schema="scms.order.released.v1",
+                order_id=401, container_visit_id=4001, carrier_visit_ids=[40],
+                event_name="released", sim_time_ms=0,
+                payload={"data": {"order": {"id": 401, "carrier_visit_ids": [40]},
+                                  "legs": [{"id": 4011, "leg_kind": "QC_DISCHARGE"}]}},
+                sec=3,
+            )
+            _insert_event(
+                cur, schema="scms.execution.event.v1",
+                order_id=401, leg_id=4011, che_id=17, container_visit_id=4001,
+                event_name="leg_started", sim_time_ms=10000,
+                payload={"data": {"che_name": "QC01", "event": "leg_started"}}, sec=4,
+            )
+            _insert_event(
+                cur, schema="scms.execution.event.v1",
+                order_id=401, leg_id=4011, che_id=17, container_visit_id=4001,
+                event_name="leg_completed", sim_time_ms=90000,
+                payload={"data": {"che_name": "QC01", "event": "leg_completed"}}, sec=5,
+            )
+            # QC waits from 20..35s; TT09's only span is far later (500..520s), no overlap!
+            _insert_che_state(cur, che_id=17, che_name="QC01", work_state="waiting_for_tt",
+                              prev_work_state="commanded", sim_time_ms=20000, seq=1, order_id=401, leg_id=4011)
+            _insert_che_state(cur, che_id=17, che_name="QC01", work_state="idle",
+                              prev_work_state="waiting_for_tt", sim_time_ms=35000, seq=2, order_id=401, leg_id=4011)
+            _insert_che_state(cur, che_id=99, che_name="TT09", work_state="driving_to_source",
+                              sim_time_ms=500000, seq=1, order_id=401, leg_id=4012)
+            _insert_che_state(cur, che_id=99, che_name="TT09", work_state="idle",
+                              sim_time_ms=520000, seq=2, order_id=401, leg_id=4012)
+
+        payload, _ = compute_visit_kpis(connection, 40)
+        move = payload["qc_moves"][0]
+        self.assertAlmostEqual(move["wait_s"], 15.0, places=1)
+        self.assertEqual(move["wait_cause_kind"], "unknown")
+        self.assertIsNone(move["wait_cause_che"])
+        self.assertIsNone(payload["qc_oee"]["wait_by_cause"][0]["wait_cause_che"])

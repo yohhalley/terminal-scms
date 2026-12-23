@@ -255,12 +255,16 @@ def _compute_qc_ideal(ctx: MoveGeometryContext, cfg: OeeIdealCycleConfig) -> Ide
         assumptions.append("trolley_distance_assumed")
 
     obstacle_height = ctx.obstacle_height_m
+    min_obstacle_height = (
+        max(cfg.qc_hatch_coaming_top_m, pick_height, set_down_height)
+        if below_deck
+        else max(pick_height, set_down_height)
+    )
     if obstacle_height is None:
-        if below_deck:
-            obstacle_height = max(cfg.qc_hatch_coaming_top_m, pick_height, set_down_height)
-        else:
-            obstacle_height = max(pick_height, set_down_height)
+        obstacle_height = min_obstacle_height
         assumptions.append("obstacle_estimated")
+    else:
+        obstacle_height = max(obstacle_height, min_obstacle_height)
 
     approach_distance = ctx.approach_distance_m
     if approach_distance is None:
@@ -372,12 +376,18 @@ def _compute_rtg_ideal(ctx: MoveGeometryContext, cfg: OeeIdealCycleConfig) -> Id
             return _fallback_result()
 
     obstacle_height = ctx.obstacle_height_m
+    min_obstacle_height = max(pick_height, set_down_height)
     if obstacle_height is None:
         if ctx.max_block_tier is not None:
-            obstacle_height = max(1, ctx.max_block_tier) * cfg.container_height_m
+            obstacle_height = max(
+                max(1, ctx.max_block_tier) * cfg.container_height_m,
+                min_obstacle_height,
+            )
         else:
-            obstacle_height = max(pick_height, set_down_height)
+            obstacle_height = min_obstacle_height
         assumptions.append("obstacle_estimated")
+    else:
+        obstacle_height = max(obstacle_height, min_obstacle_height)
 
     approach_distance = ctx.approach_distance_m
     if approach_distance is None:

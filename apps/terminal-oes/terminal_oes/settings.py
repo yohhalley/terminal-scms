@@ -108,6 +108,7 @@ EQUIPMENT_STALE_SECONDS = int(os.getenv("EQUIPMENT_STALE_SECONDS", "60"))
 # Empty when the Historian profile is disabled; /analytics/api/* returns 503.
 HISTORIAN_DATABASE_URL = os.getenv("HISTORIAN_DATABASE_URL", "").strip()
 HISTORIAN_CONNECT_TIMEOUT_SECONDS = int(os.getenv("HISTORIAN_CONNECT_TIMEOUT_SECONDS", "3"))
+HISTORIAN_STATEMENT_TIMEOUT_MS = int(os.getenv("HISTORIAN_STATEMENT_TIMEOUT_MS", "5000"))
 # D-138: Coalesce burst order releases / CHE events on the MQTT consumer into
 # a single background auto-dispatch sweep so paho's network loop never stalls.
 AUTO_DISPATCH_COALESCE_DELAY_SECONDS = float(

@@ -18,6 +18,7 @@ from execution.services.oee_ideal_cycle import (
     WAIT_CAUSE_KINDS,
     WAIT_PHASES,
     MoveGeometryContext,
+    _ceil_step,
     compute_ideal_cycle,
     compute_move_performance,
     compute_rollup_performance,
@@ -281,8 +282,9 @@ class RtgWorkedExamplesTests(SimpleTestCase):
         )
         res = compute_ideal_cycle(ctx)
         self.assertEqual(res.ideal_source, "computed")
-        self.assertAlmostEqual(res.h_top_m, 5.1, places=1)
-        self.assertAlmostEqual(res.t_ideal_s, 16.5, delta=0.6)
+        # Per SME-D-139 v0.2 section 4.2, obstacle height includes pick top (4.1 m chassis).
+        self.assertAlmostEqual(res.h_top_m, 6.6, places=1)
+        self.assertAlmostEqual(res.t_ideal_s, 22.2, delta=0.6)
         self.assertEqual(self._seg_map(res)["gantry"], 0.0)
 
     def test_r2_lane_to_row4_tier3_over_3high(self):
@@ -442,3 +444,85 @@ class FallbackAndPerformanceTests(SimpleTestCase):
         # Blank CHE name becomes None
         che3, kind3, phase3 = normalize_wait_attribution("   ", "landing_blocked", "before_set_down")
         self.assertEqual((che3, kind3, phase3), (None, "landing_blocked", "before_set_down"))
+
+
+class ObstacleClampingAndRoundingRegressionTests(SimpleTestCase):
+    """Regression tests for TL m1 (obstacle clamping) and QA M19 (100 ms ceil rounding)."""
+
+    def test_ceil_step_rounds_up_to_100ms(self):
+        self.assertEqual(_ceil_step(0.0, 0.1), 0.0)
+        self.assertEqual(_ceil_step(-0.5, 0.1), 0.0)
+        self.assertEqual(_ceil_step(1.0, 0.1), 1.0)
+        self.assertEqual(_ceil_step(1.01, 0.1), 1.1)
+        self.assertEqual(_ceil_step(1.09, 0.1), 1.1)
+        # Q1 exact segments confirm ceiling, not floor:
+        # clear_up = (21.6 - 18.1) / 2.06 = 1.6990 -> 1.7 (floor would give 1.6)
+        # traverse = 45.0 / (123/60) = 21.9512 -> 22.0 (floor would give 21.9)
+        res = compute_ideal_cycle(
+            MoveGeometryContext(
+                crane_type="QC",
+                move_type="discharge",
+                pick_height_m=18.1,
+                set_down_height_m=4.1,
+                trolley_distance_m=45.0,
+                obstacle_height_m=18.1,
+                approach_distance_m=45.0,
+                below_deck=False,
+            )
+        )
+        segs = {s["name"]: s["seconds"] for s in res.segments}
+        self.assertEqual(segs["clear_up"], 1.7)
+        self.assertEqual(segs["traverse"], 22.0)
+
+    def test_explicit_low_obstacle_height_clamped_qc_above_deck(self):
+        res = compute_ideal_cycle(
+            MoveGeometryContext(
+                crane_type="QC",
+                move_type="discharge",
+                pick_height_m=18.1,
+                set_down_height_m=4.1,
+                trolley_distance_m=45.0,
+                obstacle_height_m=0.0,
+                approach_distance_m=45.0,
+                below_deck=False,
+            )
+        )
+        self.assertAlmostEqual(res.h_top_m, 21.6, places=1)
+        segs = {s["name"]: s["seconds"] for s in res.segments}
+        self.assertGreater(segs["clear_up"], 0.0)
+        self.assertGreater(segs["lower"], 0.0)
+
+    def test_explicit_low_obstacle_height_clamped_qc_below_deck_to_coaming(self):
+        res = compute_ideal_cycle(
+            MoveGeometryContext(
+                crane_type="QC",
+                move_type="discharge",
+                pick_height_m=8.0,
+                set_down_height_m=4.1,
+                trolley_distance_m=45.0,
+                obstacle_height_m=0.0,
+                approach_distance_m=45.0,
+                below_deck=True,
+            )
+        )
+        # Coaming 16.0 + clearance 1.5 + arc 2.0 = 19.5 m
+        self.assertAlmostEqual(res.h_top_m, 19.5, places=1)
+
+    def test_explicit_low_obstacle_height_clamped_rtg(self):
+        d = 4.0 + 3 * 2.8
+        res = compute_ideal_cycle(
+            MoveGeometryContext(
+                crane_type="RTG",
+                move_type="discharge",
+                pick_height_m=4.1,
+                set_down_height_m=3 * 2.59,
+                trolley_distance_m=d,
+                obstacle_height_m=0.0,
+                approach_distance_m=d,
+            )
+        )
+        # Clamps to set_down_height 7.77 + 1.0 + 1.5 = 10.27 -> 10.3 m
+        self.assertAlmostEqual(res.h_top_m, 10.3, places=1)
+        segs = {s["name"]: s["seconds"] for s in res.segments}
+        self.assertGreater(segs["clear_up"], 0.0)
+        self.assertGreater(segs["lower"], 0.0)

@@ -226,12 +226,13 @@ def open_historian_connection():
     if not url:
         raise HistorianUnavailableError("HISTORIAN_DATABASE_URL is not configured.")
     timeout = int(getattr(settings, "HISTORIAN_CONNECT_TIMEOUT_SECONDS", 3))
+    statement_timeout_ms = max(0, int(getattr(settings, "HISTORIAN_STATEMENT_TIMEOUT_MS", 5000)))
     try:
         return psycopg.connect(
             url,
             autocommit=True,
             connect_timeout=timeout,
-            options="-c default_transaction_read_only=on",
+            options=f"-c default_transaction_read_only=on -c statement_timeout={statement_timeout_ms}",
         )
     except psycopg.Error as exc:
         raise HistorianUnavailableError("Unable to connect to Historian database.") from exc
@@ -598,8 +599,8 @@ def _compute_qc_wait_for_move(
                 cause_kind = "tt_not_ready"
                 break
 
-    if cause_che is None and order_tt_spans:
-        cause_che = order_tt_spans[0]["che_name"]
+    if cause_kind == "unknown":
+        cause_che = None
 
     cause_che, cause_kind, phase = normalize_wait_attribution(cause_che, cause_kind, phase)
     return round(total_ms / 1000.0, 2), cause_che, cause_kind, phase, True
@@ -773,10 +774,17 @@ def compute_visit_kpis(
     representative = False if is_fast else (True if timing_profile == "realistic" else None)
     profile_label = "fast profile, not representative" if is_fast else None
 
+    visit_state_spans = [
+        s for s in state_spans
+        if (s["order_id"] is not None and s["order_id"] in order_ids)
+        or (s["container_visit_id"] is not None and s["container_visit_id"] in box_ids)
+    ]
     all_sim_ms = [
         e["sim_time_ms"] for e in exec_events if e["sim_time_ms"] is not None
     ] + [
-        s["sim_time_ms"] for s in state_spans if s["sim_time_ms"] is not None
+        s["sim_time_ms"] for s in visit_state_spans if s["sim_time_ms"] is not None
+    ] + [
+        s["end_sim_time_ms"] for s in visit_state_spans if s["end_sim_time_ms"] is not None
     ] + [
         r[2] for r in cvisit_rows if r[2] is not None
     ]
@@ -787,8 +795,8 @@ def compute_visit_kpis(
     order_excluded_reason: dict[int, str] = {}
     for ev in exec_events:
         events_by_leg[(ev["order_id"], ev["leg_id"])].append(ev)
-        if ev["event_name"] == "order_cancelled" and ev["order_id"] is not None:
-            order_excluded_reason[ev["order_id"]] = "order_cancelled"
+        if ev["event_name"] in ("order_cancelled", "order_failed") and ev["order_id"] is not None:
+            order_excluded_reason[ev["order_id"]] = EXCLUDED_REASON_BY_EVENT[ev["event_name"]]
 
     qc_spans = [s for s in state_spans if _is_qc_leg(s["che_name"], None)]
     tt_spans_by_che: dict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -1041,6 +1049,7 @@ def compute_visit_kpis(
     idle_before_by_job: dict[tuple[int, int | None], float] = {}
     for che_id, spans in tt_spans_by_che.items():
         pending_idle_s = 0.0
+        last_order_id: int | None = None
         for s in spans:
             if s["sim_time_ms"] is None or s["end_sim_time_ms"] is None or s["end_sim_time_ms"] < s["sim_time_ms"]:
                 continue
@@ -1049,14 +1058,18 @@ def compute_visit_kpis(
             if ws == "idle":
                 pending_idle_s += dur_s
                 continue
-            if pending_idle_s > 0.0 and s["order_id"] is not None:
-                key = (che_id, s["order_id"])
-                idle_before_by_job[key] = round(idle_before_by_job.get(key, 0.0) + pending_idle_s, 2)
+            if s["order_id"] is not None:
+                if pending_idle_s > 0.0 and s["order_id"] in order_ids:
+                    key = (che_id, s["order_id"])
+                    idle_before_by_job[key] = round(idle_before_by_job.get(key, 0.0) + pending_idle_s, 2)
                 pending_idle_s = 0.0
-            code = TT_BUCKET_STATE_MAP.get(ws)
-            if code:
-                bucket_totals[code] = round(bucket_totals[code] + dur_s, 2)
-        if pending_idle_s > 0.0:
+                last_order_id = s["order_id"]
+            else:
+                if pending_idle_s > 0.0 and last_order_id in order_ids:
+                    tail_idle_total = round(tail_idle_total + pending_idle_s, 2)
+                pending_idle_s = 0.0
+                last_order_id = None
+        if pending_idle_s > 0.0 and last_order_id in order_ids:
             tail_idle_total = round(tail_idle_total + pending_idle_s, 2)
 
     for (oid, lid), leg_events in sorted(
@@ -1105,8 +1118,12 @@ def compute_visit_kpis(
             tt_excluded_count += 1
             if started_ms is not None and h2_ms is not None and h2_ms >= started_ms:
                 bucket_totals["B0"] = round(bucket_totals["B0"] + (h2_ms - started_ms) / 1000.0, 2)
+            elif job_has_spans:
+                bucket_totals["B0"] = round(bucket_totals["B0"] + sum(b_map.values()), 2)
         else:
             bucket_totals["B3"] = round(bucket_totals["B3"] + idle_before_s, 2)
+            for code, secs in b_map.items():
+                bucket_totals[code] = round(bucket_totals[code] + secs, 2)
 
         if started_ms is not None and h2_ms is not None and h2_ms >= started_ms:
             net_cycle_s: float | None = round((h2_ms - started_ms) / 1000.0, 2)
