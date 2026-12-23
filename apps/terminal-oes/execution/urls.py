@@ -17,6 +17,11 @@ from .views import (
     simulation_console,
 )
 
+from .analytics_views import (
+    analytics_kpis,
+    analytics_visit_timeline,
+    analytics_visits,
+)
 from .auto_dispatch_views import equipment_auto_dispatch
 
 router = DefaultRouter()
@@ -52,5 +57,13 @@ urlpatterns = [
     path(
         "equipment/auto-dispatch.json", equipment_auto_dispatch,
         name="equipment-auto-dispatch",
+    ),
+    # D-134 Slice 2: read-only Analytics / Ops KPI JSON endpoints.
+    path("analytics/api/visits.json", analytics_visits, name="analytics-visits"),
+    path("analytics/api/kpis.json", analytics_kpis, name="analytics-kpis"),
+    path(
+        "analytics/api/visits/<int:carrier_visit_id>/timeline.json",
+        analytics_visit_timeline,
+        name="analytics-visit-timeline",
     ),
 ]

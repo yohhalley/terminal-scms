@@ -114,6 +114,12 @@ MINITOS_URL = os.getenv("MINITOS_URL", "http://localhost:8000")
 MINITOS_OES_TOKEN = os.getenv("MINITOS_OES_TOKEN", OES_API_TOKEN)
 MINITOS_HTTP_TIMEOUT_SECONDS = float(os.getenv("MINITOS_HTTP_TIMEOUT_SECONDS", "10"))
 EQUIPMENT_STALE_SECONDS = int(os.getenv("EQUIPMENT_STALE_SECONDS", "60"))
+
+# D-134 Slice 2: read-only PostgreSQL/TimescaleDB URL for the Historian database.
+# Empty when the Historian profile is disabled; /analytics/api/* returns 503.
+HISTORIAN_DATABASE_URL = os.getenv("HISTORIAN_DATABASE_URL", "").strip()
+HISTORIAN_CONNECT_TIMEOUT_SECONDS = int(os.getenv("HISTORIAN_CONNECT_TIMEOUT_SECONDS", "3"))
+HISTORIAN_STATEMENT_TIMEOUT_MS = int(os.getenv("HISTORIAN_STATEMENT_TIMEOUT_MS", "5000"))
 # D-138: Coalesce burst order releases / CHE events on the MQTT consumer into
 # a single background auto-dispatch sweep so paho's network loop never stalls.
 AUTO_DISPATCH_COALESCE_DELAY_SECONDS = float(
