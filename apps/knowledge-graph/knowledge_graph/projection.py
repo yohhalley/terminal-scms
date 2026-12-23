@@ -326,6 +326,7 @@ def project_epoch_snapshot(
                 "revision": -1,
                 "current_che_id": None,
                 "current_che_name": "",
+                "yard_position_id": None,
                 "last_event": "",
                 "last_sim_time_ms": None,
                 "synthetic": False,
@@ -352,6 +353,10 @@ def project_epoch_snapshot(
         role = _infer_che_role(che_name, step_kind)
         if role in {"qc", "tt", "rtg"}:
             order_role_to_che[(order_id, role)] = (che_id, _clean_str(che_name, 64))
+
+    container_custody_events: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    _YARD_GROUNDED_STATUSES = frozenset({"InYard", "Completed", "Departed"})
+    _CUSTODY_KIND_ORDER = {"pickup": 0, "transfer": 1, "drop": 2, "yard_status": 3}
 
     # Pass 1: collect order/visit/container/leg/CHE mappings from UNS events.
     for row in epoch_events:
@@ -423,6 +428,14 @@ def project_epoch_snapshot(
                         node["revision"] = rev
                     if _clean_str(data.get("milestone"), 40) == "Discharged":
                         node["discharged"] = True
+                    if to_status in _YARD_GROUNDED_STATUSES:
+                        container_custody_events[entity_id].append({
+                            "kind": "yard_status",
+                            "status": to_status,
+                            "sim_time_ms": sim_ms,
+                            "occurred_at": _iso_str(row.get("occurred_at") or data.get("occurred_at")),
+                            "event_id": _clean_str(row.get("event_id") or payload.get("event_id"), 64),
+                        })
                     if _safe_bool(data.get("synthetic")):
                         node["synthetic"] = True
                     if sim_ms is not None and (
@@ -550,6 +563,42 @@ def project_epoch_snapshot(
             if to_key:
                 edges.add((m_key, "TO_CHE", to_key))
                 edges.add((m_key, "PERFORMED_BY", to_key))
+            if c_visit_id is not None:
+                container_custody_events[c_visit_id].append({
+                    "kind": "transfer",
+                    "che_id": to_che_id,
+                    "che_name": to_che_name,
+                    "sim_time_ms": sim_ms,
+                    "occurred_at": occurred_at,
+                    "event_id": event_id,
+                })
+
+        elif event_name == "container_picked_up":
+            if che_id is not None:
+                ensure_che(che_id, che_name)
+            if c_visit_id is not None:
+                container_custody_events[c_visit_id].append({
+                    "kind": "pickup",
+                    "che_id": che_id,
+                    "che_name": che_name,
+                    "sim_time_ms": sim_ms,
+                    "occurred_at": occurred_at,
+                    "event_id": event_id,
+                })
+
+        elif event_name == "container_dropped":
+            if che_id is not None:
+                ensure_che(che_id, che_name)
+            if c_visit_id is not None:
+                container_custody_events[c_visit_id].append({
+                    "kind": "drop",
+                    "position_id": _safe_int(data.get("position_id")),
+                    "che_id": che_id,
+                    "che_name": che_name,
+                    "sim_time_ms": sim_ms,
+                    "occurred_at": occurred_at,
+                    "event_id": event_id,
+                })
 
         elif event_name == "step_skipped" or event_name in SIM_FAILURE_EVENTS:
             is_skip = event_name == "step_skipped"
@@ -604,7 +653,7 @@ def project_epoch_snapshot(
             if cause_key:
                 edges.add((d_key, "CAUSED_BY", cause_key))
 
-    # Pass 3: link ordered custody chain (NEXT_MOVE) & set Container AT_CHE.
+    # Pass 3: link ordered custody chain (NEXT_MOVE) & resolve current Container AT_CHE / yard grounding.
     for c_visit_id, m_list in container_moves.items():
         m_list.sort(
             key=lambda m: (
@@ -616,16 +665,59 @@ def project_epoch_snapshot(
         )
         for idx in range(len(m_list) - 1):
             edges.add((m_list[idx]["key"], "NEXT_MOVE", m_list[idx + 1]["key"]))
-        latest = m_list[-1]
+
+    for c_visit_id, ev_list in container_custody_events.items():
         c_key = _node_key(epoch, "container", c_visit_id)
-        if c_key in containers:
-            containers[c_key]["current_che_id"] = latest["to_che_id"]
-            containers[c_key]["current_che_name"] = latest["to_che_name"]
-            containers[c_key]["last_event"] = latest["event_name"]
-            if latest["sim_time_ms"] is not None:
-                containers[c_key]["last_sim_time_ms"] = latest["sim_time_ms"]
-            if latest["to_che_id"] is not None:
-                edges.add((c_key, "AT_CHE", _node_key(epoch, "che", latest["to_che_id"])))
+        if c_key not in containers or not ev_list:
+            continue
+        ev_list.sort(
+            key=lambda ev: (
+                ev["sim_time_ms"] if ev["sim_time_ms"] is not None else -1,
+                ev["occurred_at"],
+                _CUSTODY_KIND_ORDER.get(ev["kind"], 9),
+                ev["event_id"],
+            )
+        )
+        # Apply chronologically so current AT_CHE reflects the true latest custody state:
+        # pickup/transfer attaches AT_CHE; drop (or InYard/Completed/Departed) clears it.
+        c_node = containers[c_key]
+        active_che_id: int | None = None
+        active_che_name = ""
+        last_drop_seen = False
+        for ev in ev_list:
+            kind = ev["kind"]
+            if ev["sim_time_ms"] is not None and (
+                c_node["last_sim_time_ms"] is None or ev["sim_time_ms"] >= c_node["last_sim_time_ms"]
+            ):
+                c_node["last_sim_time_ms"] = ev["sim_time_ms"]
+            if kind == "pickup":
+                active_che_id = ev["che_id"]
+                active_che_name = ev["che_name"]
+                last_drop_seen = False
+                c_node["last_event"] = "container_picked_up"
+            elif kind == "transfer":
+                active_che_id = ev["che_id"]
+                active_che_name = ev["che_name"]
+                last_drop_seen = False
+                c_node["last_event"] = "container_transferred"
+            elif kind == "drop":
+                active_che_id = None
+                active_che_name = ""
+                last_drop_seen = True
+                c_node["last_event"] = "container_dropped"
+                if ev.get("position_id") is not None:
+                    c_node["yard_position_id"] = ev["position_id"]
+            elif kind == "yard_status":
+                active_che_id = None
+                active_che_name = ""
+                if last_drop_seen:
+                    c_node["last_event"] = "container_dropped"
+                else:
+                    c_node["last_event"] = ev["status"]
+        c_node["current_che_id"] = active_che_id
+        c_node["current_che_name"] = active_che_name
+        if active_che_id is not None:
+            edges.add((c_key, "AT_CHE", _node_key(epoch, "che", active_che_id)))
 
     # Pass 4: derive non-zero operational wait Delay nodes from che_state_transition (D-140 1B).
     by_che: dict[int, list[dict[str, Any]]] = defaultdict(list)

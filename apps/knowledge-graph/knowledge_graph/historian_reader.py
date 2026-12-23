@@ -3,7 +3,11 @@ from __future__ import annotations
 
 from typing import Any
 
+import os
+
 import psycopg
+
+DEFAULT_STATEMENT_TIMEOUT_MS = 5000
 
 CURRENT_EPOCH_SQL = """
 SELECT reset_epoch
@@ -67,9 +71,17 @@ def fetch_epoch_inputs(
     database_url: str,
     *,
     reset_epoch: str | None = None,
+    statement_timeout_ms: int | None = None,
 ) -> tuple[str | None, list[dict[str, Any]], list[dict[str, Any]]]:
-    """Fetch (reset_epoch, uns_events, che_transitions) from Historian."""
-    with psycopg.connect(database_url, autocommit=True, connect_timeout=5) as conn:
+    """Fetch (reset_epoch, uns_events, che_transitions) from Historian (read-only)."""
+    raw_timeout = (
+        statement_timeout_ms
+        if statement_timeout_ms is not None
+        else int(os.getenv("KG_HISTORIAN_STATEMENT_TIMEOUT_MS", str(DEFAULT_STATEMENT_TIMEOUT_MS)))
+    )
+    timeout_ms = max(100, int(raw_timeout))
+    options = f"-c default_transaction_read_only=on -c statement_timeout={timeout_ms}"
+    with psycopg.connect(database_url, autocommit=True, connect_timeout=5, options=options) as conn:
         epoch = reset_epoch or fetch_current_reset_epoch(conn)
         if not epoch:
             return None, [], []

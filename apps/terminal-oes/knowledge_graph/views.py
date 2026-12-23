@@ -39,7 +39,7 @@ def _validate_reset_epoch(raw: str) -> str | None:
 
 def _validate_pos_int(raw: str, *, maximum: int | None = None) -> int | None:
     value = raw.strip()
-    if not value.isdigit():
+    if not (value.isascii() and value.isdigit()):
         return None
     parsed = int(value)
     if parsed <= 0:
@@ -59,7 +59,10 @@ def _validate_bool(raw: str) -> str | None:
 
 
 def _proxy_get(request, upstream_path: str, params: dict[str, str]):
-    base_url = getattr(settings, "KG_SERVICE_URL", "http://knowledge-graph:8000").rstrip("/")
+    base_url = (getattr(settings, "KG_SERVICE_URL", "http://knowledge-graph:8000") or "").strip().rstrip("/")
+    parsed_base = urllib.parse.urlparse(base_url)
+    if not base_url or parsed_base.scheme not in {"http", "https"} or not parsed_base.netloc:
+        return _kg_unavailable()
     timeout = float(getattr(settings, "KG_HTTP_TIMEOUT_SECONDS", 5))
     query = urllib.parse.urlencode(params)
     url = f"{base_url}{upstream_path}" + (f"?{query}" if query else "")
@@ -90,6 +93,8 @@ def _proxy_get(request, upstream_path: str, params: dict[str, str]):
             try:
                 payload = json.loads(raw.decode("utf-8"))
             except (TypeError, ValueError, UnicodeDecodeError):
+                payload = {"error": exc.reason or "Upstream error.", "reason": "upstream_error"}
+            if not isinstance(payload, dict):
                 payload = {"error": exc.reason or "Upstream error.", "reason": "upstream_error"}
             return JsonResponse(payload, status=exc.code)
         return _kg_unavailable()

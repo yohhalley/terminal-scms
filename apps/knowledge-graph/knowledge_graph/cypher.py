@@ -26,7 +26,7 @@ def validate_positive_int(raw: str | int | None, *, name: str = "id") -> int:
     if raw is None or isinstance(raw, bool):
         raise ValueError(f"{name} must be a positive integer")
     text = str(raw).strip()
-    if not text or not text.isdigit():
+    if not text or not (text.isascii() and text.isdigit()):
         raise ValueError(f"{name} must be a positive integer")
     value = int(text)
     if value <= 0:
@@ -150,6 +150,11 @@ MATCH (n {reset_epoch: $reset_epoch})
 UNWIND labels(n) AS label
 RETURN label, count(n) AS cnt
 ORDER BY label
+"""
+
+SUMMARY_EDGES_CYPHER = """
+MATCH (a {reset_epoch: $reset_epoch})-[r]->(b {reset_epoch: $reset_epoch})
+RETURN count(r) AS cnt
 """
 
 SUMMARY_DELAYS_CYPHER = """

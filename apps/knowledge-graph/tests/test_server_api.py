@@ -155,5 +155,26 @@ class KnowledgeGraphServerTests(unittest.TestCase):
             t.join(timeout=2)
 
 
+    def test_returns_503_when_no_epoch_synced_and_neo4j_down(self):
+        failing_server = create_server(
+            ("127.0.0.1", 0),
+            store=_FailingStore(),
+            default_epoch_fn=lambda: None,
+        )
+        port = failing_server.server_address[1]
+        t = threading.Thread(target=failing_server.serve_forever, daemon=True)
+        t.start()
+        try:
+            for path in ("/api/graph/summary.json", "/api/graph/subgraph.json", "/api/graph/containers/101/delays.json"):
+                req = urllib.request.Request(f"http://127.0.0.1:{port}{path}")
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(ctx.exception.code, 503, path)
+        finally:
+            failing_server.shutdown()
+            failing_server.server_close()
+            t.join(timeout=2)
+
+
 if __name__ == "__main__":
     unittest.main()

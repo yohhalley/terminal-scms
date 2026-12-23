@@ -511,5 +511,191 @@ class ProjectionModelTests(unittest.TestCase):
         self.assertTrue(issubclass(GraphUnavailableError, RuntimeError))
 
 
+    def test_pickup_before_h1_sets_at_che(self):
+        pickup_topic, pickup_payload = _load_golden("scms.execution.event.v1/03_container_picked_up.json")
+        pickup_payload["data"]["che_id"] = 1
+        pickup_payload["data"]["che_name"] = "QC01"
+        events = [
+            _make_uns_row(
+                reset_epoch=EPOCH_A,
+                event_id=pickup_payload["event_id"],
+                schema="scms.execution.event.v1",
+                topic=pickup_topic,
+                occurred_at=pickup_payload["data"]["occurred_at"],
+                payload=pickup_payload,
+                order_id=41,
+                leg_id=4101,
+                che_id=1,
+                container_visit_id=101,
+                event_name="container_picked_up",
+                sim_time_ms=5000,
+            ),
+        ]
+        snap = project_epoch_snapshot(EPOCH_A, events, [])
+        store = InMemoryGraphStore()
+        store.replace_epoch(snap)
+        q2 = store.query_container_custody(EPOCH_A, 101)
+        self.assertIsNotNone(q2)
+        self.assertEqual(q2["container"]["current_che_id"], 1)
+        self.assertEqual(q2["container"]["current_che_name"], "QC01")
+        self.assertEqual(q2["container"]["last_event"], "container_picked_up")
+        self.assertIsNotNone(q2["current_che"])
+        self.assertEqual(q2["current_che"]["che_id"], 1)
+        self.assertIsNone(q2["container"]["yard_position_id"])
+
+    def test_yard_drop_clears_at_che_and_records_yard_position(self):
+        events, transitions = _sample_epoch_inputs(EPOCH_A)
+        pickup_topic, pickup_payload = _load_golden("scms.execution.event.v1/03_container_picked_up.json")
+        pickup_payload["data"]["che_id"] = 1
+        pickup_payload["data"]["che_name"] = "QC01"
+        drop_topic, drop_payload = _load_golden("scms.execution.event.v1/04_container_dropped.json")
+        drop_payload["data"]["che_id"] = 21
+        drop_payload["data"]["che_name"] = "RTG01"
+        drop_payload["data"]["leg_id"] = 4103
+        drop_payload["data"]["position_id"] = 112
+        inyard_payload = {
+            "schema": "scms.visit.status_changed.v1",
+            "event_id": "30000000-0000-4000-8000-000000000099",
+            "reset_epoch": EPOCH_A,
+            "occurred_at": "2026-09-21T14:15:30+00:00",
+            "aggregate": {"type": "container_visit", "id": 101, "revision": 4},
+            "data": {
+                "entity_type": "container_visit",
+                "entity_id": 101,
+                "entity_code": "QZXU1234568",
+                "from_status": "OnEquipment",
+                "to_status": "InYard",
+                "sim_time_ms": 130000,
+                "milestone": "Discharged",
+            },
+        }
+        events = list(events) + [
+            _make_uns_row(
+                reset_epoch=EPOCH_A,
+                event_id=pickup_payload["event_id"],
+                schema="scms.execution.event.v1",
+                topic=pickup_topic,
+                occurred_at=pickup_payload["data"]["occurred_at"],
+                payload=pickup_payload,
+                order_id=41,
+                leg_id=4101,
+                che_id=1,
+                container_visit_id=101,
+                event_name="container_picked_up",
+                sim_time_ms=5000,
+            ),
+            _make_uns_row(
+                reset_epoch=EPOCH_A,
+                event_id=drop_payload["event_id"],
+                schema="scms.execution.event.v1",
+                topic=drop_topic,
+                occurred_at="2026-09-21T14:15:25+00:00",
+                payload=drop_payload,
+                order_id=41,
+                leg_id=4103,
+                che_id=21,
+                container_visit_id=None,  # resolved via order_to_container like real golden 04
+                event_name="container_dropped",
+                sim_time_ms=125000,
+            ),
+            _make_uns_row(
+                reset_epoch=EPOCH_A,
+                event_id=inyard_payload["event_id"],
+                schema="scms.visit.status_changed.v1",
+                topic="scms/v2/ent/site/tos/container-visits/101/status-changed",
+                occurred_at=inyard_payload["occurred_at"],
+                payload=inyard_payload,
+                container_visit_id=101,
+                entity_type="container_visit",
+                entity_id=101,
+                revision=4,
+                event_name="InYard",
+                sim_time_ms=130000,
+            ),
+        ]
+        snap = project_epoch_snapshot(EPOCH_A, events, transitions)
+        at_che_edges = [e for e in snap.edges if e["type"] == "AT_CHE"]
+        self.assertEqual(at_che_edges, [], "Grounded container must not retain AT_CHE")
+        next_move_edges = [e for e in snap.edges if e["type"] == "NEXT_MOVE"]
+        self.assertEqual(len(next_move_edges), 1, "NEXT_MOVE custody history must stay intact")
+
+        store = InMemoryGraphStore()
+        store.replace_epoch(snap)
+        q2 = store.query_container_custody(EPOCH_A, 101)
+        self.assertIsNotNone(q2)
+        self.assertIsNone(q2["current_che"])
+        self.assertIsNone(q2["container"]["current_che_id"])
+        self.assertEqual(q2["container"]["current_che_name"], "")
+        self.assertEqual(q2["container"]["yard_position_id"], 112)
+        self.assertEqual(q2["container"]["last_event"], "container_dropped")
+        self.assertEqual([m["che_id"] for m in q2["moves"]], [12, 21])
+        self.assertEqual(q2["moves"][0]["from_che_name"], "QC01")
+        self.assertEqual(q2["moves"][1]["to_che_name"], "RTG01")
+
+        # Also assert container_dropped clears AT_CHE even without a trailing InYard event.
+        events_no_inyard = [e for e in events if e.get("event_name") != "InYard"]
+        snap_drop_only = project_epoch_snapshot(EPOCH_A, events_no_inyard, transitions)
+        self.assertEqual([e for e in snap_drop_only.edges if e["type"] == "AT_CHE"], [])
+
+    def test_rtg_wait_tt_attributed_to_tt(self):
+        events, transitions = _sample_epoch_inputs(EPOCH_A)
+        transitions = list(transitions) + [
+            _make_che_row(
+                reset_epoch=EPOCH_A,
+                event_id="20000000-0000-4000-8000-000000000010",
+                che_id=21,
+                che_name="RTG01",
+                prev_work_state="gantry_to_bay",
+                work_state="waiting_for_tt",
+                sim_time_ms=70000,
+                sim_event_seq=1,
+                occurred_at="2026-12-23T10:01:10+00:00",
+                leg_id=4103,
+            ),
+            _make_che_row(
+                reset_epoch=EPOCH_A,
+                event_id="20000000-0000-4000-8000-000000000011",
+                che_id=21,
+                che_name="RTG01",
+                prev_work_state="waiting_for_tt",
+                work_state="picking_from_tt",
+                sim_time_ms=77000,
+                sim_event_seq=2,
+                occurred_at="2026-12-23T10:01:17+00:00",
+                leg_id=4103,
+            ),
+        ]
+        snap = project_epoch_snapshot(EPOCH_A, events, transitions)
+        rtg_waits = [
+            n for n in snap.nodes
+            if n["label"] == "Delay" and n.get("bucket_code") == "RTG_WAIT_TT"
+        ]
+        self.assertEqual(len(rtg_waits), 1)
+        w = rtg_waits[0]
+        self.assertEqual(w["owner_che_id"], 21)
+        self.assertEqual(w["duration_ms"], 7000)
+        self.assertEqual(w["wait_cause_che_id"], 12)
+        self.assertEqual(w["wait_cause_che_name"], "TT02")
+        self.assertFalse(w["excluded"])
+        node_by_key = {n["key"]: n for n in snap.nodes}
+        caused = [
+            node_by_key[e["target"]]["che_id"]
+            for e in snap.edges
+            if e["type"] == "CAUSED_BY" and e["source"] == w["key"]
+        ]
+        self.assertEqual(caused, [12])
+
+    def test_summary_top_causes_excludes_simulator_failures_and_skips(self):
+        events, _ = _sample_epoch_inputs(EPOCH_A)
+        # No CHE wait transitions -> only excluded skip/failure delays exist.
+        snap = project_epoch_snapshot(EPOCH_A, events, [])
+        store = InMemoryGraphStore()
+        store.replace_epoch(snap)
+        summary = store.query_summary(EPOCH_A)
+        self.assertEqual(summary["real_delay_count"], 0)
+        self.assertEqual(summary["excluded_delay_count"], 2)
+        self.assertEqual(summary["top_causes"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

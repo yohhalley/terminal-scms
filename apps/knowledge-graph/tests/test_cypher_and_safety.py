@@ -49,7 +49,7 @@ class CypherSafetyTests(unittest.TestCase):
 
     def test_validate_positive_int(self):
         self.assertEqual(cypher.validate_positive_int("42"), 42)
-        for bad in ("", "0", "-1", "42; MATCH (n)", "not-an-int"):
+        for bad in ("", "0", "-1", "42; MATCH (n)", "not-an-int", "\u00b2", "\u0662"):
             with self.assertRaises(ValueError, msg=f"Should reject id {bad!r}"):
                 cypher.validate_positive_int(bad)
 

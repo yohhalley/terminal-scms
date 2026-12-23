@@ -65,7 +65,7 @@ class InMemoryGraphStore:
         excluded_delays = [n for n in nodes if n["label"] == "Delay" and n.get("excluded")]
 
         by_cause: dict[tuple[str, str, int | None, str], list[int]] = defaultdict(list)
-        for d in real_delays + excluded_delays:
+        for d in real_delays:
             k = (
                 d.get("category", ""),
                 d.get("cause", ""),
@@ -267,44 +267,75 @@ class InMemoryGraphStore:
 class Neo4jGraphStore:
     """Production Neo4j Community store backed by the official neo4j Bolt driver."""
 
-    def __init__(self, uri: str, user: str, password: str, *, database: str = "neo4j") -> None:
+    def __init__(
+        self,
+        uri: str,
+        user: str,
+        password: str,
+        *,
+        database: str = "neo4j",
+        connection_timeout: float = 5.0,
+        read_timeout: float = 5.0,
+        write_timeout: float = 10.0,
+    ) -> None:
         self._uri = uri
         self._user = user
         self._password = password
         self._database = database
+        self._connection_timeout = connection_timeout
+        self._read_timeout = read_timeout
+        self._write_timeout = write_timeout
         self._driver = None
         self._lock = threading.Lock()
+
+    def _neo4j_module(self):
+        try:
+            import neo4j
+        except ImportError as exc:
+            raise GraphUnavailableError("neo4j python driver is not installed") from exc
+        return neo4j
 
     def _get_driver(self):
         with self._lock:
             if self._driver is not None:
                 return self._driver
+            neo4j = self._neo4j_module()
             try:
-                from neo4j import GraphDatabase
-            except ImportError as exc:
-                raise GraphUnavailableError("neo4j python driver is not installed") from exc
-            try:
-                self._driver = GraphDatabase.driver(self._uri, auth=(self._user, self._password))
+                self._driver = neo4j.GraphDatabase.driver(
+                    self._uri,
+                    auth=(self._user, self._password),
+                    connection_timeout=self._connection_timeout,
+                    max_transaction_retry_time=self._read_timeout,
+                )
             except Exception as exc:
                 raise GraphUnavailableError(f"failed to initialize Neo4j driver: {exc}") from exc
             return self._driver
 
     def _run_read(self, query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        neo4j = self._neo4j_module()
         driver = self._get_driver()
+        q = neo4j.Query(query, timeout=self._read_timeout)
         try:
-            with driver.session(database=self._database) as session:
-                result = session.run(query, params)
-                return [record.data() for record in result]
+            with driver.session(
+                database=self._database,
+                default_access_mode=neo4j.READ_ACCESS,
+            ) as session:
+                return session.execute_read(lambda tx: [record.data() for record in tx.run(q, params)])
         except GraphUnavailableError:
             raise
         except Exception as exc:
             raise GraphUnavailableError(f"Neo4j read failed: {exc}") from exc
 
     def _run_write(self, query: str, params: dict[str, Any]) -> None:
+        neo4j = self._neo4j_module()
         driver = self._get_driver()
+        q = neo4j.Query(query, timeout=self._write_timeout)
         try:
-            with driver.session(database=self._database) as session:
-                session.run(query, params).consume()
+            with driver.session(
+                database=self._database,
+                default_access_mode=neo4j.WRITE_ACCESS,
+            ) as session:
+                session.execute_write(lambda tx: tx.run(q, params).consume())
         except GraphUnavailableError:
             raise
         except Exception as exc:
@@ -361,8 +392,12 @@ class Neo4jGraphStore:
                 if stmt and rows:
                     tx.run(stmt, {"reset_epoch": epoch, "rows": rows}).consume()
 
+        neo4j = self._neo4j_module()
         try:
-            with driver.session(database=self._database) as session:
+            with driver.session(
+                database=self._database,
+                default_access_mode=neo4j.WRITE_ACCESS,
+            ) as session:
                 session.execute_write(_tx)
         except GraphUnavailableError:
             raise
@@ -372,11 +407,14 @@ class Neo4jGraphStore:
     def query_summary(self, reset_epoch: str) -> dict[str, Any]:
         epoch = cypher.validate_reset_epoch(reset_epoch)
         node_rows = self._run_read(cypher.SUMMARY_NODES_CYPHER, {"reset_epoch": epoch})
+        edge_rows = self._run_read(cypher.SUMMARY_EDGES_CYPHER, {"reset_epoch": epoch})
         delay_rows = self._run_read(cypher.SUMMARY_DELAYS_CYPHER, {"reset_epoch": epoch})
         counts = {r["label"]: int(r["cnt"]) for r in node_rows if r.get("label")}
-        real_count = sum(int(r["cnt"]) for r in delay_rows if r.get("category") == "real_delay")
+        edge_count = int(edge_rows[0]["cnt"]) if edge_rows and edge_rows[0].get("cnt") is not None else 0
+        real_rows = [r for r in delay_rows if r.get("category") == "real_delay"]
+        real_count = sum(int(r["cnt"]) for r in real_rows)
         excl_count = sum(int(r["cnt"]) for r in delay_rows if r.get("category") != "real_delay")
-        total_real_ms = sum(int(r["total_duration_ms"] or 0) for r in delay_rows if r.get("category") == "real_delay")
+        total_real_ms = sum(int(r["total_duration_ms"] or 0) for r in real_rows)
         top_causes = [
             {
                 "category": r.get("category") or "",
@@ -386,12 +424,12 @@ class Neo4jGraphStore:
                 "count": int(r.get("cnt") or 0),
                 "total_duration_ms": int(r.get("total_duration_ms") or 0),
             }
-            for r in delay_rows[:20]
+            for r in real_rows[:20]
         ]
         return {
             "reset_epoch": epoch,
             "node_count": sum(counts.values()),
-            "edge_count": 0,
+            "edge_count": edge_count,
             "counts": counts,
             "real_delay_count": real_count,
             "excluded_delay_count": excl_count,

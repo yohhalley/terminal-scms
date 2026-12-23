@@ -88,6 +88,8 @@ class KnowledgeGraphProxyTests(TestCase):
         )
         self.assertEqual(resp.status_code, 304)
         self.assertEqual(resp["ETag"], '"kg-1"')
+        sent_req = mock_open.call_args.args[0]
+        self.assertEqual(sent_req.get_header("If-none-match"), '"kg-1"')
 
     @patch("knowledge_graph.views.urllib.request.urlopen")
     def test_returns_503_when_kg_service_unreachable(self, mock_open):
@@ -110,3 +112,39 @@ class KnowledgeGraphProxyTests(TestCase):
         resp = self.client.get("/analytics/api/graph/containers/999/custody.json?reset_epoch=ep1")
         self.assertEqual(resp.status_code, 404)
         self.assertEqual(resp.json()["reason"], "container_not_found")
+
+    def test_rejects_zero_container_id_and_unicode_digits(self):
+        self.client.force_login(self.user)
+        for path in (
+            "/analytics/api/graph/containers/0/delays.json",
+            "/analytics/api/graph/containers/0/custody.json",
+            "/analytics/api/graph/subgraph.json?max_nodes=%C2%B2",
+            "/analytics/api/graph/subgraph.json?max_edges=%D9%A2",
+            "/analytics/api/graph/subgraph.json?carrier_visit=%C2%B2",
+        ):
+            resp = self.client.get(path)
+            self.assertEqual(resp.status_code, 400, path)
+
+    def test_returns_503_when_kg_service_url_empty_or_invalid(self):
+        self.client.force_login(self.user)
+        for bad_url in ("", "   ", "ftp://knowledge-graph:8000", "/relative/path"):
+            with self.settings(KG_SERVICE_URL=bad_url):
+                resp = self.client.get("/analytics/api/graph/summary.json?reset_epoch=ep1")
+                self.assertEqual(resp.status_code, 503, bad_url)
+                self.assertEqual(resp.json()["reason"], "kg_unavailable")
+
+    @patch("knowledge_graph.views.urllib.request.urlopen")
+    def test_handles_non_dict_upstream_json_error_body(self, mock_open):
+        self.client.force_login(self.user)
+        for raw_body in (b'["bad"]', b'"oops"', b"123", b"null"):
+            mock_open.side_effect = urllib.error.HTTPError(
+                url="http://knowledge-graph:8000/api/graph/summary.json",
+                code=400,
+                msg="Bad Request",
+                hdrs={},
+                fp=BytesIO(raw_body),
+            )
+            resp = self.client.get("/analytics/api/graph/summary.json?reset_epoch=ep1")
+            self.assertEqual(resp.status_code, 400, raw_body)
+            self.assertIsInstance(resp.json(), dict)
+            self.assertEqual(resp.json()["reason"], "upstream_error")

@@ -84,6 +84,8 @@ def create_server(
             fallback = default_epoch_fn()
             if fallback:
                 return cypher.validate_reset_epoch(fallback)
+            if not store.ping():
+                raise GraphUnavailableError("Neo4j is not available.")
             raise ValueError("reset_epoch is required when no active epoch is synced")
 
         def _handle_read(self) -> None:
