@@ -6,6 +6,8 @@ import re
 import psycopg
 from django.contrib.auth.decorators import login_required
 from django.http import HttpResponseNotModified, JsonResponse
+from django.shortcuts import render
+from django.urls import reverse
 from django.views.decorators.http import require_safe
 
 from .services.analytics_kpis import (
@@ -127,3 +129,35 @@ def analytics_visit_timeline(request, carrier_visit_id: int):
         )
     payload, etag = result
     return _json_with_etag(request, payload, etag)
+
+
+def _analytics_page_context(initial_tab: str) -> dict:
+    return {
+        "analytics_initial_tab": initial_tab,
+        "analytics_config": {
+            "initialTab": initial_tab,
+            "urls": {
+                "visits": reverse("analytics-visits"),
+                "kpis": reverse("analytics-kpis"),
+                "timelineBase": "/analytics/api/visits/",
+                "kgSummary": reverse("kg-summary"),
+                "kgSubgraph": reverse("kg-subgraph"),
+                "kgContainersBase": "/analytics/api/graph/containers/",
+            },
+            "pollMs": 5000,
+        },
+    }
+
+
+@login_required
+@require_safe
+def analytics_page(request):
+    """GET /analytics/ — read-only D-134 Analytics Ops KPI & KG console."""
+    return render(request, "execution/analytics.html", _analytics_page_context("kpis"))
+
+
+@login_required
+@require_safe
+def kg_page(request):
+    """GET /kg/ — read-only D-134 Knowledge Graph browser deep-link."""
+    return render(request, "execution/analytics.html", _analytics_page_context("kg"))

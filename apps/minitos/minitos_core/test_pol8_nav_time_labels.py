@@ -161,7 +161,7 @@ class DemoNavTests(TestCase):
         self.assertEqual(
             list(items),
             [demo_nav.TERMINAL_BROWSER, demo_nav.VESSEL_VISITS, demo_nav.BERTH_PLAN,
-             demo_nav.INVENTORY, demo_nav.EQUIPMENT_OES, demo_nav.UNS_OES],
+             demo_nav.INVENTORY, demo_nav.EQUIPMENT_OES, demo_nav.UNS_OES, demo_nav.ANALYTICS_OES],
         )
         active_keys = [key for key, item in items.items() if 'active' in item['classes']]
         self.assertEqual(active_keys, [active])
@@ -311,6 +311,18 @@ class DemoNavTests(TestCase):
         with override_settings(UNS_EXPLORER_URL='https://uns.example.invalid/uns/'):
             items = nav_items(self.get('berth_plan', self.location.pk))
         self.assertIn('href="https://uns.example.invalid/uns/"', items[demo_nav.UNS_OES]['attrs'])
+
+    def test_analytics_link_defaults_to_oes_port_or_oes_console_url_or_explicit_url(self):
+        with override_settings(ANALYTICS_URL='', OES_CONSOLE_URL='', OES_CONSOLE_PORT='8010'):
+            items = nav_items(self.get('vessel_visit_panel', self.location.pk))
+        self.assertEqual(items[demo_nav.ANALYTICS_OES]['label'], 'Analytics')
+        self.assertIn('href="http://testserver:8010/analytics/"', items[demo_nav.ANALYTICS_OES]['attrs'])
+        with override_settings(ANALYTICS_URL='', OES_CONSOLE_URL='https://oes.example.invalid/equipment/'):
+            items = nav_items(self.get('berth_plan', self.location.pk))
+        self.assertIn('href="https://oes.example.invalid/analytics/"', items[demo_nav.ANALYTICS_OES]['attrs'])
+        with override_settings(ANALYTICS_URL='https://analytics.example.invalid/analytics/'):
+            items = nav_items(self.get('berth_plan', self.location.pk))
+        self.assertIn('href="https://analytics.example.invalid/analytics/"', items[demo_nav.ANALYTICS_OES]['attrs'])
 
     def test_no_nav_link_is_broken(self):
         for html in (

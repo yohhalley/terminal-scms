@@ -88,7 +88,7 @@
   <header>
     <strong>Terminal OES</strong>
     {% if request.user.is_authenticated %}
-      <nav><a href="{% url 'equipment-console-list' %}"{% if request.path == '/equipment/' %} aria-current="page"{% endif %}>Equipment</a><a href="{% url 'simulation-console' %}"{% if request.path == '/simulations/' %} aria-current="page"{% endif %}>Simulations</a><a href="{% url 'uns-explorer' %}"{% if request.path == '/uns/' %} aria-current="page"{% endif %}>UNS Explorer</a><a href="/admin/">Admin</a></nav>
+      <nav><a href="{% url 'equipment-console-list' %}"{% if request.path == '/equipment/' %} aria-current="page"{% endif %}>Equipment</a><a href="{% url 'simulation-console' %}"{% if request.path == '/simulations/' %} aria-current="page"{% endif %}>Simulations</a><a href="{% url 'uns-explorer' %}"{% if request.path == '/uns/' %} aria-current="page"{% endif %}>UNS Explorer</a><a href="{% url 'analytics-console' %}"{% if request.path == '/analytics/' %} aria-current="page"{% endif %}>Analytics</a><a href="{% url 'kg-browser' %}"{% if request.path == '/kg/' %} aria-current="page"{% endif %}>Knowledge Graph</a><a href="/admin/">Admin</a></nav>
       <form method="post" action="{% url 'logout' %}">{% csrf_token %}<button type="submit">Sign out</button></form>
     {% endif %}
   </header>
