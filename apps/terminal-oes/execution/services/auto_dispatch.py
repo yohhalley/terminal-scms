@@ -41,10 +41,13 @@ from execution.models import (
     SiteProjection,
 )
 from execution.services import dispatch as dispatch_service
+from execution.services import dispatch_window
 
 logger = logging.getLogger(__name__)
 
 AUTO_DISPATCH_DISABLED = "auto_dispatch_disabled"
+# D-138 Track 2: auto-dispatch held a released order outside the dispatch window.
+DISPATCH_OUTSIDE_WINDOW = dispatch_window.DISPATCH_OUTSIDE_WINDOW
 DISPATCHABLE_ORDER_STATES = (ExecutionOrder.RELEASED, ExecutionOrder.IN_PROGRESS)
 # Same order as ``scenario_step dispatch-next`` (``next_dispatchable_order``).
 SWEEP_ORDERING = ("priority", "tos_order_id", "pk")
@@ -54,6 +57,7 @@ SWEEP_ORDERING = ("priority", "tos_order_id", "pk")
 # commit (preserving deterministic synchronous behavior for unit tests and views).
 _dispatcher_lock = threading.Lock()
 _active_dispatcher = None
+_active_worker = None
 
 
 @dataclass
@@ -213,16 +217,17 @@ def auto_dispatch_sweep(site_or_session):
     if not enabled:
         result.reason = AUTO_DISPATCH_DISABLED
         return result
-    session_id = (
+    session = (
         SimulationSession.objects.filter(
             site_id=site_id,
             desired_state=SimulationSession.RUNNING_DESIRED,
             actual_state=SimulationSession.RUNNING,
             node_connected=True,
         )
-        .values_list("pk", flat=True)
+        .only("pk", "last_sim_time_ms", "time_scale")
         .first()
     )
+    session_id = session.pk if session is not None else None
     if session_id is None:
         result.reason = dispatch_service.DISPATCH_NO_SIMULATION
         return result
@@ -295,11 +300,22 @@ def auto_dispatch_sweep(site_or_session):
             available_by_type[type_id].add(che_pk)
 
     sweep_context = dispatch_service.SweepContext(session_id=session_id, site_id=site_id)
+    # D-138 Track 2: optional dispatch window (off by default, no extra query).
+    window_plan = dispatch_window.build_plan(
+        site_id, session=session, orders=orders, ops_by_order=ops_by_order,
+    )
 
     for order in orders:
         visit_refusal = _visit_refusal_code(order, visit_statuses)
         if visit_refusal is not None:
             result.skipped[order.pk] = visit_refusal
+            continue
+        if (
+            window_plan is not None
+            and order.status == ExecutionOrder.RELEASED
+            and order.pk in window_plan.outside_order_ids
+        ):
+            result.skipped[order.pk] = DISPATCH_OUTSIDE_WINDOW
             continue
         first_op, receiver_op, chained, plan_refusal = _plan_step_in_memory(
             ops_by_order.get(order.pk, ()), incoming_statuses, outgoing_ops,
@@ -325,12 +341,52 @@ def auto_dispatch_sweep(site_or_session):
             for pool in available_by_type.values():
                 pool.discard(che_pk)
 
+    if window_plan is not None:
+        _schedule_window_retry(site_id, window_plan.next_retry_wall_seconds())
+
     if result.dispatched_order_ids:
         logger.info(
             "Auto-dispatch site %s: dispatched orders %s; skipped %s.",
             site_id, result.dispatched_order_ids, result.skipped,
         )
     return result
+
+
+def dispatch_window_plan(site_id):
+    # D-138 Track 2: current window plan of a site (None when the window is off).
+    return dispatch_window.build_plan(_site_id(site_or_session=site_id))
+
+
+def next_window_retry_delay(site_id):
+    # D-138 Track 2: wall seconds until a held order enters the window, or None.
+    return dispatch_window.next_retry_delay(_site_id(site_or_session=site_id))
+
+
+def window_retry_delays():
+    # Sites whose dispatch window holds orders, with the wall delay to retry.
+    if not dispatch_window.enabled():
+        return {}
+    delays = {}
+    for site_id in SiteProjection.objects.filter(auto_dispatch_enabled=True).values_list(
+        "pk", flat=True,
+    ):
+        try:
+            delay = dispatch_window.next_retry_delay(site_id)
+        except Exception:  # noqa: BLE001 - a retry check must never kill the worker.
+            logger.exception("Dispatch-window retry check for site %s failed.", site_id)
+            continue
+        if delay is not None:
+            delays[site_id] = delay
+    return delays
+
+
+def _schedule_window_retry(site_id, delay):
+    # Ask the consumer's coalescing worker (if any) to sweep again later.
+
+    with _dispatcher_lock:
+        worker = _active_worker
+    if worker is not None:
+        worker.schedule_window_retry(site_id, delay)
 
 
 def run_scheduled_sweep(site_id):
@@ -377,6 +433,39 @@ class CoalescingAutoDispatchWorker:
         self._thread = None
         self.enqueue_count = 0
         self.sweep_count = 0
+        # D-138 Track 2: site_id -> monotonic time of a due window retry sweep.
+        self._window_retries = {}
+        self._window_retry_source = None
+        self.window_retry_count = 0
+
+    def set_window_retry_source(self, source):
+        # Test hook: callable returning {site_id: delay_seconds} to retry.
+        self._window_retry_source = source
+
+    def schedule_window_retry(self, site_id, delay):
+        # Run a sweep for site_id after delay wall seconds (None cancels).
+        sid = int(site_id)
+        with self._cond:
+            if delay is None or self._stopping:
+                self._window_retries.pop(sid, None)
+                return
+            due = time.monotonic() + max(0.0, float(delay))
+            current = self._window_retries.get(sid)
+            if current is None or due < current:
+                self._window_retries[sid] = due
+            self._cond.notify_all()
+
+    def _refresh_window_retries_locked(self):
+        if self._window_retry_source is None:
+            return
+        try:
+            delays = self._window_retry_source() or {}
+        except Exception:  # noqa: BLE001
+            logger.exception("Dispatch-window retry source failed.")
+            return
+        now = time.monotonic()
+        for sid, delay in delays.items():
+            self._window_retries.setdefault(int(sid), now + max(0.0, float(delay)))
 
     def start(self):
         with self._cond:
@@ -434,9 +523,24 @@ class CoalescingAutoDispatchWorker:
         while True:
             with self._cond:
                 while not self._pending and not self._stopping:
-                    self._cond.wait()
+                    due = [sid for sid, at in self._window_retries.items() if at <= time.monotonic()]
+                    if due:
+                        break
+                    waits = [at - time.monotonic() for at in self._window_retries.values()]
+                    self._cond.wait(timeout=min(waits) if waits else (1.0 if self._window_retry_source is not None else None))
+                    if not self._pending and self._window_retry_source is not None:
+                        self._refresh_window_retries_locked()
                 if self._stopping:
                     return
+                due = [sid for sid, at in self._window_retries.items() if at <= time.monotonic()]
+                if due and not self._pending:
+                    for sid in due:
+                        self._window_retries.pop(sid, None)
+                        self._pending.add(sid)
+                        self.window_retry_count += 1
+                    now = time.monotonic()
+                    self._first_enqueued_at = now
+                    self._last_enqueued_at = now - self.debounce_seconds
                 while self._pending and not self._stopping and self.debounce_seconds > 0:
                     now = time.monotonic()
                     quiet_left = (self._last_enqueued_at + self.debounce_seconds) - now
@@ -473,15 +577,18 @@ class CoalescingAutoDispatchWorker:
 @contextmanager
 def use_coalescing_dispatcher(worker):
     """Route ``schedule_auto_dispatch`` commits to ``worker.enqueue``."""
-    global _active_dispatcher
+    global _active_dispatcher, _active_worker
     with _dispatcher_lock:
         previous = _active_dispatcher
+        previous_worker = _active_worker
         _active_dispatcher = worker.enqueue
+        _active_worker = worker
     try:
         yield worker
     finally:
         with _dispatcher_lock:
             _active_dispatcher = previous
+            _active_worker = previous_worker
 
 
 def schedule_auto_dispatch(site_id):

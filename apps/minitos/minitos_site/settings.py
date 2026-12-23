@@ -220,6 +220,17 @@ LOGGING = {
 }
 
 
+# D-138 Track 2 (SME look-ahead spec): rolling discharge release per QC work
+# queue. 'manual' (default) keeps today's behaviour: nothing is released until
+# Release next / Release all. 'rolling' keeps at most
+# DISCHARGE_RELEASE_BATCH_SIZE (1..100, default 10) open released orders per
+# queue and tops it up as orders end.
+DISCHARGE_RELEASE_MODE = os.environ.get('DISCHARGE_RELEASE_MODE', 'manual').strip().lower()
+try:
+    DISCHARGE_RELEASE_BATCH_SIZE = int(os.environ.get('DISCHARGE_RELEASE_BATCH_SIZE', '10'))
+except ValueError:
+    DISCHARGE_RELEASE_BATCH_SIZE = 10
+
 # Load local settings if they exist (for development)
 try:
     from .settings_local import *

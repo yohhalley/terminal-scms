@@ -9,6 +9,7 @@ from execution.services.auto_dispatch import (
     CoalescingAutoDispatchWorker,
     use_coalescing_dispatcher,
 )
+from execution.services import auto_dispatch as auto_dispatch_service
 from execution.services.messages import process_message
 from execution.uns import subscriptions
 
@@ -57,6 +58,8 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS("OES MQTT consumer connected."))
 
         worker = CoalescingAutoDispatchWorker()
+        # D-138 Track 2: periodic safety net for orders held by the dispatch window.
+        worker.set_window_retry_source(auto_dispatch_service.window_retry_delays)
         worker.start()
         try:
             with use_coalescing_dispatcher(worker):
