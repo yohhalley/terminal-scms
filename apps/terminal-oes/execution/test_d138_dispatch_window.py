@@ -230,6 +230,20 @@ class DispatchWindowTests(DispatchWindowTestBase):
         self.assertNotEqual(result.skipped.get(self.order(9000).pk), OUTSIDE)
         self.assertEqual(self.order(9000).status, ExecutionOrder.IN_PROGRESS)
 
+    def test_starvation_guard_applies_when_head_is_not_at_position_zero(self):
+        # 9000 is still "released" in OES but its first leg already left planned
+        # (result not yet ingested): no order is in progress, so the QC counts
+        # as idle and 9001 (position 1, EDT 60 s > 1 s window) must not be held.
+        from .models import ExecutionOperation
+        self.release(5)
+        ExecutionOperation.objects.filter(
+            order=self.order(9000), sequence=1,
+        ).update(status=ExecutionOperation.DISPATCHED)
+        with override_settings(OES_DISPATCH_WINDOW_SECONDS=1):
+            plan = auto_dispatch_service.dispatch_window_plan(self.site.pk)
+        self.assertNotIn(self.order(9001).pk, plan.outside_order_ids)
+        self.assertIn(self.order(9002).pk, plan.outside_order_ids)
+
     def test_idle_qc_holds_later_orders_outside_a_tiny_window(self):
         self.release(100)
         with override_settings(OES_DISPATCH_WINDOW_SECONDS=1):

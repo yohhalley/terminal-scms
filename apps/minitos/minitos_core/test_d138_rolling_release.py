@@ -116,6 +116,16 @@ class RollingReleaseTests(RollingReleaseTestBase):
         self.assertEqual(self.open_released(), 10)
         self.assertEqual(self.count(Order.PLANNED), 90)
 
+    def test_in_progress_orders_occupy_batch_slots_on_top_up(self):
+        visit_in_operation()
+        started, ended = list(self.orders().filter(status__in=OPEN)[:2])
+        apply_execution_event(started.pk, 'order_started')
+        apply_execution_event(ended.pk, 'order_cancelled')
+        # 8 released + 1 in_progress = 9 open, so exactly one slot is topped up.
+        self.assertEqual(self.count(Order.IN_PROGRESS), 1)
+        self.assertEqual(self.open_released(), 10)
+        self.assertEqual(self.count(Order.PLANNED), 89)
+
     def test_rolling_drains_the_whole_visit_in_batches(self):
         visit_in_operation()
         finished = 0
