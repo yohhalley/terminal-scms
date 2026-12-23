@@ -160,6 +160,32 @@ def _job_view(job, location):
     }
 
 
+
+def _pagination_view(pagination):
+    """Pager view model for one queue, or None when unpaged."""
+    if not pagination:
+        return None
+    total_jobs = int(pagination.get('total_jobs', 0))
+    total_pages = max(1, int(pagination.get('total_pages', 1)))
+    page = max(1, min(int(pagination.get('page', 1)), total_pages))
+    start = int(pagination.get('start', 0))
+    end = int(pagination.get('end', 0))
+    summary = f'Showing {start}\u2013{end} of {total_jobs} moves \u00b7 Page {page} of {total_pages}' if total_jobs else '0 moves'
+    return {
+        'page': page,
+        'page_size': int(pagination.get('page_size', 20)),
+        'total_jobs': total_jobs,
+        'total_pages': total_pages,
+        'start': start,
+        'end': end,
+        'has_prev': page > 1,
+        'prev_page': max(1, page - 1),
+        'has_next': page < total_pages,
+        'next_page': min(total_pages, page + 1),
+        'page_options': list(range(1, total_pages + 1)),
+        'summary': summary,
+    }
+
 def build_view(plan, location):
     """What the section template prints: counts and the crane > queue > job tree with display text."""
     cranes = []
@@ -176,6 +202,7 @@ def build_view(plan, location):
                 'is_active': bool(queue.get('is_active')),
                 'counts': count_items(queue['job_counts']),
                 'jobs': [_job_view(job, location) for job in queue['jobs']],
+                'pagination': _pagination_view(queue.get('pagination')),
             } for queue in item['queues']],
         })
     return {'counts': count_items(plan['job_counts']), 'cranes': cranes}

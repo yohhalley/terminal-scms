@@ -416,7 +416,11 @@ def vessel_visit_discharge_list_view(request, location_id, visit_id):
         'missing': demo_display.MISSING_VALUE,
         'weight_header': demo_display.WEIGHT_HEADER,
         'weight_note': demo_display.WEIGHT_NOTE,
-        'crane_plan': crane_plan.get_vessel_visit_crane_plan(visit),
+        'crane_plan': crane_plan.get_vessel_visit_crane_plan(
+            visit,
+            page_size=crane_plan.DEFAULT_PAGE_SIZE,
+            queue_pages=crane_plan.parse_queue_pages(request.GET.get('qp')),
+        ),
         **_discharge_list_page_context(request, visit),
     })
 
@@ -455,6 +459,12 @@ def vessel_visit_crane_plan_json(request, location_id, visit_id):
     visit = get_object_or_404(
         CarrierVisit, pk=visit_id, location=location, visit_type__in=VESSEL_VISIT_PANEL_TYPES,
     )
+    if 'page_size' in request.GET or 'qp' in request.GET:
+        page_size = crane_plan.parse_page_size(request.GET.get('page_size')) or crane_plan.DEFAULT_PAGE_SIZE
+        queue_pages = crane_plan.parse_queue_pages(request.GET.get('qp'))
+        return JsonResponse(crane_plan.get_vessel_visit_crane_plan(
+            visit, page_size=page_size, queue_pages=queue_pages,
+        ))
     return JsonResponse(crane_plan.get_vessel_visit_crane_plan(visit))
 
 # POL-4: live rows for the vessel visit panel and the discharge list. Each page

@@ -9,7 +9,8 @@
  *   - paused while the tab is hidden, restarted on visibilitychange and on pageshow
  *     (back/forward cache);
  *   - redraws only when the data changed, and keeps the scroll position, which queues
- *     are open or closed, the horizontal scroll of each job table and the focused queue;
+ *     are open or closed, each queue's current page, the horizontal scroll of each job
+ *     table and the focused queue control;
  *   - "Updated HH:MM:SS <zone>" is a non-live text (aria-live="off"), so a screen reader
  *     is not read the time every 5 s; a failed poll (network, HTTP error, redirect to the
  *     login page, bad JSON) fills the red "Connection lost" alert once and it clears
@@ -38,6 +39,7 @@
 
     const DEFAULT_INTERVAL_MS = 5000;
     const REQUEST_TIMEOUT_MS = 8000;
+    const DEFAULT_PAGE_SIZE = 20;
     const LOST_TEXT = "Connection lost. Showing the last update; retrying every 5 seconds.";
 
     function esc(value) {
@@ -48,6 +50,13 @@
 
     function num(value) {
         return Number.isFinite(value) ? value : 0;
+    }
+
+    function parsePositiveInt(value) {
+        const text = String(value === null || value === undefined ? "" : value).trim();
+        if (!/^[0-9]+$/.test(text)) return null;
+        const parsed = parseInt(text, 10);
+        return parsed >= 1 ? parsed : null;
     }
 
     // ---- words and numbers -------------------------------------------------------------------
@@ -135,6 +144,57 @@
         return "Updated " + stamp.time + " " + stamp.zone;
     }
 
+    // ---- pagination helpers -------------------------------------------------------------------
+
+    function formatQueuePages(queuePages) {
+        if (!queuePages || typeof queuePages !== "object") return "";
+        return Object.keys(queuePages)
+            .map((key) => ({ id: parsePositiveInt(key), page: parsePositiveInt(queuePages[key]) }))
+            .filter((entry) => entry.id && entry.page && entry.page > 1)
+            .sort((a, b) => a.id - b.id)
+            .map((entry) => entry.id + ":" + entry.page)
+            .join(",");
+    }
+
+    function buildPollUrl(baseUrl, pageSize, queuePages) {
+        if (!baseUrl) return baseUrl;
+        const size = parsePositiveInt(pageSize);
+        if (!size) return baseUrl;
+        const sep = baseUrl.includes("?") ? "&" : "?";
+        let query = "page_size=" + size;
+        const qp = formatQueuePages(queuePages);
+        if (qp) query += "&qp=" + qp;
+        return baseUrl + sep + query;
+    }
+
+    function extractQueuePages(plan) {
+        const pages = {};
+        if (!plan || !Array.isArray(plan.cranes)) return pages;
+        plan.cranes.forEach((item) => {
+            (item.queues || []).forEach((queue) => {
+                if (queue && queue.pagination) {
+                    const page = parsePositiveInt(queue.pagination.page);
+                    if (page && page > 1) pages[String(queue.id)] = page;
+                }
+            });
+        });
+        return pages;
+    }
+
+    function detectPageSize(section, initialPlan) {
+        const attr = section && section.getAttribute ? parsePositiveInt(section.getAttribute("data-cp-page-size")) : null;
+        if (attr) return attr;
+        if (initialPlan && Array.isArray(initialPlan.cranes)) {
+            for (const item of initialPlan.cranes) {
+                for (const queue of (item.queues || [])) {
+                    const size = queue && queue.pagination ? parsePositiveInt(queue.pagination.page_size) : null;
+                    if (size) return size;
+                }
+            }
+        }
+        return null;
+    }
+
     // ---- markup (same as templates/_crane_plan_body.html) -------------------------------------
 
     function countsHtml(items) {
@@ -168,6 +228,39 @@
             + "</tr>";
     }
 
+    function pagerHtml(queue) {
+        const p = queue.pagination;
+        if (!p) return "";
+        const totalJobs = Math.max(0, num(p.total_jobs));
+        const totalPages = Math.max(1, num(p.total_pages) || 1);
+        const page = Math.max(1, Math.min(num(p.page) || 1, totalPages));
+        const start = Math.max(0, num(p.start));
+        const end = Math.max(0, num(p.end));
+        const hasPrev = page > 1;
+        const prevPage = Math.max(1, page - 1);
+        const hasNext = page < totalPages;
+        const nextPage = Math.min(totalPages, page + 1);
+        const summary = totalJobs
+            ? "Showing " + start + "\u2013" + end + " of " + totalJobs + " moves \u00b7 Page " + page + " of " + totalPages
+            : "0 moves";
+        let options = "";
+        for (let n = 1; n <= totalPages; n += 1) {
+            options += '<option value="' + n + '"' + (n === page ? " selected" : "") + ">" + n + "</option>";
+        }
+        return '<nav class="cp-pager" aria-label="Pages of ' + esc(queue.name)
+            + '" data-cp-pager data-queue-id="' + esc(queue.id)
+            + '" data-cp-page="' + page + '" data-cp-pages="' + totalPages + '">'
+            + '<span class="cp-pager-summary" data-cp-pager-summary>' + esc(summary) + "</span>"
+            + '<span class="cp-pager-controls">'
+            + '<button type="button" class="cp-page-btn" data-cp-page-btn="prev" data-queue-id="' + esc(queue.id)
+            + '" data-target-page="' + prevPage + '"' + (hasPrev ? "" : " disabled") + ">&larr; Previous</button>"
+            + '<label class="cp-page-select">Page <select data-cp-page-select data-queue-id="' + esc(queue.id)
+            + '" aria-label="Go to page for ' + esc(queue.name) + '">' + options + "</select> of " + totalPages + "</label>"
+            + '<button type="button" class="cp-page-btn" data-cp-page-btn="next" data-queue-id="' + esc(queue.id)
+            + '" data-target-page="' + nextPage + '"' + (hasNext ? "" : " disabled") + ">Next &rarr;</button>"
+            + "</span></nav>";
+    }
+
     function queueHtml(queue, config) {
         const active = Boolean(queue.is_active);
         const jobs = queue.jobs || [];
@@ -181,7 +274,7 @@
             ? '<div class="cp-scroll"><table class="cp-jobs" aria-label="Jobs of ' + esc(queue.name) + '">'
               + "<thead><tr><th>#</th><th>Container</th><th>Size-type</th><th>Move</th><th>Vessel slot</th><th>From</th><th>To</th>"
               + "<th>Current CHE</th><th>Status</th><th>Released</th><th>Done at</th></tr></thead><tbody>"
-              + jobs.map((job) => jobHtml(job, config)).join("") + "</tbody></table></div>"
+              + jobs.map((job) => jobHtml(job, config)).join("") + "</tbody></table></div>" + pagerHtml(queue)
             : '<p class="cp-empty" data-cp="no-jobs">No jobs in this queue yet.</p>';
         return '<details class="cp-queue" data-cp="queue" data-queue-id="' + esc(queue.id) + '" open>' + head + body + "</details>";
     }
@@ -228,7 +321,7 @@
 
     function createController(section, doc, win, config, initialPlan, options) {
         const settings = Object.assign({ intervalMs: DEFAULT_INTERVAL_MS, timeoutMs: REQUEST_TIMEOUT_MS }, options || {});
-        const url = section.getAttribute("data-cp-url");
+        const baseUrl = section.getAttribute("data-cp-url");
         const body = section.querySelector("[data-cp-body]");
         const statusElement = section.querySelector("[data-cp-status]");
         const lostElement = section.querySelector("[data-cp-lost]");
@@ -236,7 +329,13 @@
             timer: null, inFlight: false, requestId: 0, appliedId: 0, abort: null,
             lastKey: initialPlan ? JSON.stringify(initialPlan) : null, lost: false,
             lastStamp: statusElement ? statusElement.textContent : "", renders: 0, polls: 0,
+            pageSize: detectPageSize(section, initialPlan),
+            queuePages: extractQueuePages(initialPlan),
         };
+
+        function currentUrl() {
+            return buildPollUrl(baseUrl, state.pageSize, state.queuePages);
+        }
 
         function showUpdated(stamp) {
             state.lastStamp = stampText(stamp);
@@ -266,7 +365,15 @@
             const active = doc.activeElement;
             if (active && body.contains(active) && active.closest) {
                 const details = active.closest("details[data-queue-id]");
-                if (details && active.tagName === "SUMMARY") focus = details.getAttribute("data-queue-id");
+                if (details) {
+                    const qid = details.getAttribute("data-queue-id");
+                    if (active.tagName === "SUMMARY") focus = { queueId: qid, kind: "summary" };
+                    else if (active.getAttribute && active.getAttribute("data-cp-page-btn")) {
+                        focus = { queueId: qid, kind: "btn", dir: active.getAttribute("data-cp-page-btn") };
+                    } else if (active.hasAttribute && active.hasAttribute("data-cp-page-select")) {
+                        focus = { queueId: qid, kind: "select" };
+                    }
+                }
             }
             return { open, scrollLeft, focus, scrollX: win.scrollX, scrollY: win.scrollY };
         }
@@ -277,17 +384,39 @@
                 if (Object.prototype.hasOwnProperty.call(saved.open, id)) details.open = saved.open[id];
                 const scroller = details.querySelector(".cp-scroll");
                 if (scroller && saved.scrollLeft[id]) scroller.scrollLeft = saved.scrollLeft[id];
-                if (saved.focus === id) {
-                    const summary = details.querySelector("summary");
-                    if (summary && summary.focus) summary.focus({ preventScroll: true });
+                if (saved.focus && saved.focus.queueId === id) {
+                    let target = null;
+                    if (saved.focus.kind === "summary") target = details.querySelector("summary");
+                    else if (saved.focus.kind === "select") target = details.querySelector("[data-cp-page-select]");
+                    else if (saved.focus.kind === "btn") {
+                        const btn = details.querySelector('[data-cp-page-btn="' + saved.focus.dir + '"]');
+                        target = (btn && !btn.disabled) ? btn : details.querySelector("[data-cp-page-select]");
+                    }
+                    if (target && target.focus) target.focus({ preventScroll: true });
                 }
             });
             if (win.scrollX !== saved.scrollX || win.scrollY !== saved.scrollY) win.scrollTo(saved.scrollX, saved.scrollY);
         }
 
+        function syncQueuePagesFromPlan(plan) {
+            let hasPagination = false;
+            const nextPages = {};
+            (plan.cranes || []).forEach((item) => {
+                (item.queues || []).forEach((queue) => {
+                    if (queue && queue.pagination) {
+                        hasPagination = true;
+                        const page = parsePositiveInt(queue.pagination.page);
+                        if (page && page > 1) nextPages[String(queue.id)] = page;
+                    }
+                });
+            });
+            if (hasPagination) state.queuePages = nextPages;
+        }
+
         // Draws ``plan`` if it differs from what is on the page. Returns true when it redrew.
         function apply(plan, force) {
             if (!isPlan(plan)) throw new Error("not a crane plan");
+            syncQueuePagesFromPlan(plan);
             const key = JSON.stringify(plan);
             if (!force && key === state.lastKey) return false;
             const saved = captureUi();
@@ -315,7 +444,7 @@
             state.abort = abort;
             const timeout = abort ? win.setTimeout(() => abort.abort(), settings.timeoutMs) : null;
             try {
-                const response = await win.fetch(url, {
+                const response = await win.fetch(currentUrl(), {
                     credentials: "same-origin",
                     cache: "no-store",
                     redirect: "manual",
@@ -356,6 +485,37 @@
             schedule(0);
         }
 
+        function setQueuePage(queueId, targetPage) {
+            const qid = parsePositiveInt(queueId);
+            const page = parsePositiveInt(targetPage) || 1;
+            if (!qid) return;
+            if (!state.pageSize) state.pageSize = DEFAULT_PAGE_SIZE;
+            if (page > 1) state.queuePages[String(qid)] = page;
+            else delete state.queuePages[String(qid)];
+            if (state.abort) {
+                try { state.abort.abort(); } catch (error) { /* already settled */ }
+            }
+            win.clearTimeout(state.timer);
+            state.timer = null;
+            state.requestId += 1;
+            state.inFlight = false;
+            state.abort = null;
+            poll();
+        }
+
+        if (body && typeof body.addEventListener === "function") {
+            body.addEventListener("click", (event) => {
+                const btn = event.target && event.target.closest ? event.target.closest("[data-cp-page-btn]") : null;
+                if (!btn || btn.disabled) return;
+                setQueuePage(btn.getAttribute("data-queue-id"), btn.getAttribute("data-target-page"));
+            });
+            body.addEventListener("change", (event) => {
+                const select = event.target && event.target.closest ? event.target.closest("[data-cp-page-select]") : null;
+                if (!select) return;
+                setQueuePage(select.getAttribute("data-queue-id"), select.value);
+            });
+        }
+
         doc.addEventListener("visibilitychange", () => {
             if (doc.hidden) {
                 win.clearTimeout(state.timer);
@@ -369,7 +529,7 @@
         });
 
         schedule();
-        return { poll, apply, restart, state, schedule };
+        return { poll, apply, restart, setQueuePage, currentUrl, state, schedule };
     }
 
     function startAll(doc, win, options) {
@@ -382,7 +542,8 @@
     }
 
     return {
-        DEFAULT_INTERVAL_MS, LOST_TEXT, esc, countItems, orderTypeLabel, statusLabel, localTime, stampFrom,
-        stampText, renderBody, isPlan, createController, startAll,
+        DEFAULT_INTERVAL_MS, DEFAULT_PAGE_SIZE, LOST_TEXT, esc, countItems, orderTypeLabel, statusLabel,
+        localTime, stampFrom, stampText, formatQueuePages, buildPollUrl, pagerHtml, renderBody, isPlan,
+        createController, startAll,
     };
 });
