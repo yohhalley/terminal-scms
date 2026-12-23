@@ -1,11 +1,13 @@
-"""Plan 1 UNS Explorer read-only JSON endpoints (design v0.2 §3.5).
+"""Plan 1 UNS Explorer read-only shell page & JSON endpoints (design v0.2 §3.5).
 
 Login required (anonymous -> 302 /login/), GET/HEAD only (405 otherwise), and
-no MQTT settings anywhere in a response.
+no MQTT settings anywhere in a response or template context.
 """
 from django.conf import settings
 from django.contrib.auth.decorators import login_required
 from django.http import HttpResponseNotModified, JsonResponse
+from django.shortcuts import render
+from django.urls import reverse
 from django.views.decorators.http import require_safe
 
 from execution.services.live_equipment import if_none_match
@@ -13,10 +15,26 @@ from execution.services.live_equipment import if_none_match
 from .services import FilterError, build_snapshot, topic_messages
 
 CACHE_CONTROL = "private, no-cache"
+POLL_INTERVAL_MS = 2000
 
 
 def _json(payload, status=200):
     response = JsonResponse(payload, status=status)
+    response["Cache-Control"] = CACHE_CONTROL
+    return response
+
+
+@login_required
+@require_safe
+def explorer_page(request):
+    config = {
+        "snapshot_url": reverse("uns_explorer:snapshot"),
+        "messages_url": reverse("uns_explorer:topic-messages"),
+        "interval_ms": POLL_INTERVAL_MS,
+    }
+    response = render(request, "uns_explorer/explorer.html", {
+        "uns_explorer_config": config,
+    })
     response["Cache-Control"] = CACHE_CONTROL
     return response
 

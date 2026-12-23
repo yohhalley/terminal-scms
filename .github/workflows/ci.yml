@@ -95,7 +95,7 @@ jobs:
       - name: React spike - committed bundle matches the build
         working-directory: apps/terminal-oes/frontend
         run: |
-          git diff --exit-code -- ../execution/static/execution/react_console_spike.js
+          git diff --exit-code -- ../execution/static/execution/react_console_spike.js ../execution/static/execution/uns_explorer.js
           test -z "$(git status --porcelain -- ../execution/static/execution)"
           npm run check:bundle
       - name: React spike - vitest

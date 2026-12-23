@@ -37,6 +37,7 @@ OES_API_TOKEN = os.environ.get('OES_API_TOKEN', '')
 # OES_CONSOLE_PORT (compose publishes OES on OES_HTTP_PORT, default 8010).
 OES_CONSOLE_URL = os.environ.get('OES_CONSOLE_URL', '').strip()
 OES_CONSOLE_PORT = os.environ.get('OES_CONSOLE_PORT', '').strip() or os.environ.get('OES_HTTP_PORT', '8010')
+UNS_EXPLORER_URL = os.environ.get('UNS_EXPLORER_URL', '').strip()
 MQTT_HOST = os.environ.get('MQTT_HOST', 'localhost')
 MQTT_PORT = int(os.environ.get('MQTT_PORT', '1883'))
 MQTT_USERNAME = os.environ.get('MQTT_USERNAME', '')
