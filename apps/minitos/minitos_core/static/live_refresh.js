@@ -221,8 +221,11 @@
             state.inFlight = true;
             const abort = typeof AbortController === "function" ? new AbortController() : null;
             const timeout = abort ? win.setTimeout(() => abort.abort(), REQUEST_TIMEOUT_MS) : null;
+            // Plan 1: the discharge list filters change data-live-url; a poll started for the
+            // previous filters must not paint their rows over the new ones.
+            const requestedUrl = statusElement.getAttribute("data-live-url");
             try {
-                const response = await win.fetch(url, {
+                const response = await win.fetch(requestedUrl, {
                     credentials: "same-origin",
                     cache: "no-store",
                     redirect: "manual",
@@ -234,6 +237,7 @@
                 }
                 const html = await response.text();
                 if (state.stopped) return;
+                if (statusElement.getAttribute("data-live-url") !== requestedUrl) return;
                 const stamp = apply(html);
                 showUpdated(stamp || state.lastStamp || "Updated");
             } catch (error) {

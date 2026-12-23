@@ -14,6 +14,6 @@
                     <td data-field="current-che">{{ row.current_che }}</td>
                 </tr>
             {% empty %}
-                <tr data-live-key="empty"><td colspan="10" class="empty">No inbound containers on this visit's discharge list.</td></tr>
+                <tr data-live-key="empty"><td colspan="10" class="empty">{% if dl and dl.total_moves %}{{ dl.empty_text }}{% else %}No inbound containers on this visit's discharge list.{% endif %}</td></tr>
             {% endfor %}
 </tbody>

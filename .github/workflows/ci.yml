@@ -58,7 +58,7 @@ jobs:
           node --test minitos_core/static/discharge_demo_controls.test.js
           node --test ../terminal-oes/execution/static/execution/equipment_console_demo_controls.test.js
       - run: python manage.py test
-      - run: node --test minitos_core/static/terminal_editor_map_tools.test.js minitos_core/static/terminal_editor_render.test.js minitos_core/static/live_refresh.test.js minitos_core/static/manual_etd.test.js  minitos_core/static/berth_plan_helpers.test.js minitos_core/static/live_refresh.test.js
+      - run: node --test minitos_core/static/terminal_editor_map_tools.test.js minitos_core/static/terminal_editor_render.test.js minitos_core/static/live_refresh.test.js minitos_core/static/manual_etd.test.js  minitos_core/static/berth_plan_helpers.test.js minitos_core/static/live_refresh.test.js minitos_core/static/discharge_list_filters.test.js
 
   terminal-oes:
     runs-on: ubuntu-latest

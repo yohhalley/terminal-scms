@@ -1,0 +1,15 @@
+<div class="dl-filters" data-dl-filters role="search" aria-label="Filter discharge list moves">
+    <label class="dl-search">Container ID
+        <input type="search" name="q" value="{{ dl.search }}" placeholder="e.g. 123456" maxlength="32" autocomplete="off" spellcheck="false" data-dl-search aria-label="Search container ID">
+    </label>
+    <fieldset class="dl-statuses" data-dl-statuses>
+        <legend>Order status</legend>
+        <span class="dl-status-list">
+        {% for option in dl.status_options %}{% if not option.extra or option.show %}<label class="dl-status"><input type="checkbox" value="{{ option.value }}" data-dl-status{% if option.checked %} checked{% endif %}> {{ option.label }}</label>{% endif %}{% endfor %}
+        </span>
+        <button type="button" class="dl-link" data-dl-all>All</button>
+        <button type="button" class="dl-link" data-dl-open>Hide Done</button>
+    </fieldset>
+    <button type="button" class="dl-button" data-dl-clear{% if not dl.filtered %} hidden{% endif %}>Clear filters</button>
+    <noscript><span class="dl-note">Search and status filters need JavaScript. Without it the list shows every move, 20 per page.</span></noscript>
+</div>

@@ -4,7 +4,8 @@
     <span data-field="visit-status">{{ visit.get_status_display }}</span>
     <span data-field="discharge-list-received">{{ visit.discharge_list_received_at|demo_time:location }}{{ visit.discharge_list_received_at|demo_zone:location }}</span>
     <span data-field="ata">{{ visit.ata|demo_time:location }}{{ visit.ata|demo_zone:location }}</span>
-    <span data-field="container-count">{{ rows|length }}</span>
+    <span data-field="container-count">{{ container_count }}</span>
 </div>
 {# The <table> lets the browser parse the <tbody> next to the fields <div> (a bare <tbody> after a <div> is dropped). #}
 <table>{% include "_discharge_list_rows.html" %}</table>
+{% include "_discharge_list_pager.html" %}
