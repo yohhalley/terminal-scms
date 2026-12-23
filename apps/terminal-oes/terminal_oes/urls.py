@@ -8,4 +8,5 @@ urlpatterns = [
     path("uns/", uns_explorer_views.explorer_page, name="uns-explorer"),
     path("uns/api/", include("uns_explorer.urls")),
     path("", include("execution.urls")),
+    path("analytics/api/graph/", include("knowledge_graph.urls")),
 ]
