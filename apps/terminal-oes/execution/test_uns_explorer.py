@@ -412,8 +412,10 @@ class FakeMessage:
 
 
 class FakeClient:
-    def __init__(self, suffix, kwargs, deliveries=()):
+    def __init__(self, suffix, kwargs, deliveries=(), suback=True):
         self.suffix, self.kwargs, self.deliveries = suffix, kwargs, list(deliveries)
+        self.suback = suback
+        self.on_subscribe = None
         self.publish = mock.Mock(side_effect=AssertionError("the UNS Explorer must never publish"))
         self.will_set = mock.Mock(side_effect=AssertionError("the UNS Explorer must set no will"))
         self.subscriptions = []
@@ -421,6 +423,8 @@ class FakeClient:
 
     def subscribe(self, topics, *args, **kwargs):
         self.subscriptions.append(topics)
+        if self.suback and self.on_subscribe:
+            self.on_subscribe(self, None, 1, [mock.Mock(is_failure=False)], None)
         for message in self.deliveries:
             self.on_message(self, None, message)
 
@@ -442,17 +446,102 @@ class FakeClient:
 
 
 class SubscriberTests(TestCase):
-    def make(self, deliveries=()):
+    def make(self, deliveries=(), *, suback=True, connect_fn=None, sleep=None):
         from uns_explorer.subscriber import UnsExplorerSubscriber
 
         self.clients = []
 
         def factory(suffix, **kwargs):
-            client = FakeClient(suffix, kwargs, deliveries if "scan" in suffix else ())
+            client = FakeClient(suffix, kwargs, deliveries if "scan" in suffix else (), suback=suback)
             self.clients.append(client)
             return client
 
-        return UnsExplorerSubscriber(client_factory=factory, connect_fn=lambda client, **kw: client.connect(), sleep=lambda s: None)
+        return UnsExplorerSubscriber(
+            client_factory=factory,
+            connect_fn=connect_fn or (lambda client, **kw: client.connect()),
+            sleep=sleep or (lambda s: None),
+            suback_timeout_seconds=0.01,
+        )
+
+    def seed_retained(self):
+        svc = services()
+        svc.apply_retained_scan({HOST_STATE: (b"ONLINE", 1), ORDER_STATE: (envelope(status="released"), 1)})
+        return svc.explorer_state().last_retained_scan_at
+
+    def assert_retained_kept(self, scan_at):
+        from uns_explorer.subscriber import ScanFailed  # noqa: F401
+
+        svc = services()
+        for topic in (HOST_STATE, ORDER_STATE):
+            self.assertTrue(svc.UnsTopic.objects.get(topic=topic).retained, topic)
+        self.assertEqual(svc.explorer_state().last_retained_scan_at, scan_at)
+
+    def test_failed_scan_connect_refused_keeps_retained_set(self):
+        from uns_explorer.subscriber import ScanFailed
+
+        scan_at = self.seed_retained()
+
+        def refuse(client, **kwargs):
+            raise ConnectionRefusedError("refused")
+
+        sub = self.make(connect_fn=refuse)
+        with self.assertRaises(ScanFailed):
+            sub.scan_once()
+        self.assert_retained_kept(scan_at)
+
+    def test_failed_scan_connack_refused_keeps_retained_set(self):
+        from uns_explorer.subscriber import ScanFailed
+
+        scan_at = self.seed_retained()
+
+        def refused_connack(client, **kwargs):
+            client.on_connect(client, None, {}, mock.Mock(is_failure=True), None)
+
+        with self.assertRaises(ScanFailed):
+            self.make(connect_fn=refused_connack).scan_once()
+        self.assert_retained_kept(scan_at)
+
+    def test_failed_scan_without_suback_keeps_retained_set(self):
+        from uns_explorer.subscriber import ScanFailed
+
+        scan_at = self.seed_retained()
+        sub = self.make(deliveries=[FakeMessage(HOST_STATE, b"ONLINE", retain=True)], suback=False)
+        with self.assertRaises(ScanFailed):
+            sub.scan_once()
+        self.assert_retained_kept(scan_at)
+
+    def test_failed_scan_disconnect_mid_settle_keeps_retained_set(self):
+        from uns_explorer.subscriber import ScanFailed
+
+        scan_at = self.seed_retained()
+
+        def drop(seconds):
+            scan = self.clients[-1]
+            scan.on_disconnect(scan, None, {}, mock.Mock(is_failure=True), None)
+
+        sub = self.make(deliveries=[FakeMessage(HOST_STATE, b"ONLINE", retain=True)], sleep=drop)
+        with self.assertRaises(ScanFailed):
+            sub.scan_once()
+        self.assert_retained_kept(scan_at)
+
+    def test_run_loop_survives_a_failed_scan(self):
+        scan_at = self.seed_retained()
+
+        def refuse(client, **kwargs):
+            if "scan" in client.suffix:
+                raise ConnectionRefusedError("refused")
+            client.connect()
+
+        sub = self.make(connect_fn=refuse)
+        calls = []
+
+        def sleep(seconds):
+            calls.append(seconds)
+            sub.stop_event.set()
+
+        sub.sleep = sleep
+        sub.run_forever()
+        self.assert_retained_kept(scan_at)
 
     def test_live_client_is_read_only_clean_session_non_host(self):
         sub = self.make()
@@ -504,6 +593,145 @@ class SubscriberTests(TestCase):
         self.assertGreaterEqual(settings.UNS_EXPLORER_SCAN_INTERVAL_SECONDS, 5)
         self.assertLessEqual(settings.UNS_EXPLORER_SCAN_INTERVAL_SECONDS, 10)
         self.assertEqual(settings.UNS_EXPLORER_SCAN_SETTLE_SECONDS, 1.5)
+
+
+class PoisonMessageTests(LiveState, TestCase):
+    """QA M-2 on #185: inputs PostgreSQL would refuse (also run on PG 17 in CI)."""
+
+    def test_nul_in_json_and_text_is_stored(self):
+        svc = services()
+        self.start()
+        svc.record_live_message(ORDER_EVENT, json.dumps({"schema": "x", "note": "a\u0000b", "k\u0000": 1}).encode())
+        svc.record_live_message(HOST_STATE, b"ON\x00LINE")
+        row = svc.UnsTopic.objects.get(topic=ORDER_EVENT)
+        self.assertEqual(row.last_payload["note"], "a\ufffdb")
+        self.assertIn("k\ufffd", row.last_payload)
+        self.assertEqual(svc.UnsTopic.objects.get(topic=HOST_STATE).last_payload, {"text": "ON\ufffdLINE"})
+        svc.record_live_message(ORDER_EVENT, envelope(n=2))
+        self.assertEqual(svc.UnsTopic.objects.get(topic=ORDER_EVENT).message_count, 2)
+
+    def test_nul_in_topic_and_overlong_topic_are_stored_flagged(self):
+        svc = services()
+        self.start()
+        long_topic = "scms/v2/ent/site/" + "x" * 2000
+        svc.record_live_message(long_topic, envelope())
+        svc.record_live_message(long_topic + "y", envelope())
+        svc.record_live_message("scms/v2/ent/\x00/x", envelope())
+        rows = list(svc.UnsTopic.objects.filter(topic_truncated=True))
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(len(r.topic) <= 1024 and "\x00" not in r.topic for r in rows))
+        self.client.force_login(get_user_model().objects.create_user(username="op", password="pw-not-secret"))
+        body = self.client.get(SNAPSHOT_URL).json()
+        flagged = [r for r in body["topics"] if "topic_truncated" in r["flags"]]
+        self.assertEqual(len(flagged), 3)
+        messages = self.client.get(MESSAGES_URL, {"topic": long_topic})
+        self.assertEqual(messages.status_code, 200)
+
+    def test_overlong_reset_epoch_and_sparkplug_ids(self):
+        svc = services()
+        self.start()
+        svc.record_live_message(ORDER_EVENT, envelope(reset_epoch="e" * 200))
+        row = svc.UnsTopic.objects.get(topic=ORDER_EVENT)
+        self.assertEqual(len(row.last_reset_epoch), 64)
+        long_id = "D" * 300
+        topic = f"spBv1.0/{long_id}/DDATA/{long_id}/{long_id}"
+        svc.record_live_message(topic, spb([{"name": "Speed", "type": "Double", "value": 1.0}]))
+        self.assertTrue(svc.UnsTopic.objects.filter(topic=topic).exists())
+        self.assertFalse(svc.UnsSparkplugEntity.objects.exists())
+        svc.record_live_message(DDATA, spb([{"name": "Speed", "type": "Double", "value": 2.0}]))
+        self.assertTrue(svc.UnsSparkplugEntity.objects.filter(device_id="TT01").exists())
+
+    def test_poison_retained_topics_do_not_freeze_the_scan(self):
+        svc = services()
+        self.start()
+        svc.apply_retained_scan({HOST_STATE: (b"ONLINE", 1), ORDER_STATE: (envelope(), 1)})
+        svc.apply_retained_scan({
+            HOST_STATE: (b"ONLINE", 1),
+            "scms/v2/ent/site/" + "z" * 1500: (envelope(), 1),
+            "scms/v2/ent/site/tos/orders/7/state": (json.dumps({"s": "\u0000", "reset_epoch": "r" * 99}).encode(), 1),
+        })
+        self.assertFalse(svc.UnsTopic.objects.get(topic=ORDER_STATE).retained)
+        self.assertTrue(svc.UnsTopic.objects.get(topic="scms/v2/ent/site/tos/orders/7/state").retained)
+        self.assertEqual(svc.UnsTopic.objects.filter(retained=True).count(), 3)
+
+    def test_db_error_on_live_message_stores_raw_undecodable(self):
+        from django.db import DataError
+        from uns_explorer import services as module
+
+        svc = services()
+        self.start()
+        real = module._store_live
+        calls = []
+
+        def flaky(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise DataError("simulated")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(module, "_store_live", side_effect=flaky):
+            svc.record_live_message(ORDER_EVENT, envelope())
+        row = svc.UnsTopic.objects.get(topic=ORDER_EVENT)
+        self.assertEqual(row.last_decode_status, "undecodable")
+        self.assertEqual(row.last_payload["encoding"], "base64")
+
+    def test_db_error_on_one_retained_topic_keeps_its_previous_state(self):
+        from django.db import DataError
+        from uns_explorer import services as module
+
+        svc = services()
+        self.start()
+        svc.apply_retained_scan({HOST_STATE: (b"ONLINE", 1), ORDER_STATE: (envelope(), 1)})
+        real = module._store_retained
+
+        def flaky(key, *args, **kwargs):
+            if key == ORDER_STATE:
+                raise DataError("simulated")
+            return real(key, *args, **kwargs)
+
+        with mock.patch.object(module, "_store_retained", side_effect=flaky):
+            svc.apply_retained_scan({HOST_STATE: (b"ONLINE", 1), ORDER_STATE: (envelope(), 1)})
+        self.assertTrue(svc.UnsTopic.objects.get(topic=ORDER_STATE).retained)
+        self.assertTrue(svc.UnsTopic.objects.get(topic=HOST_STATE).retained)
+
+
+class QaMutationSurvivorTests(LiveState, TestCase):
+    """QA m-2 on #185: S5, S9, V3."""
+
+    @override_settings(UNS_EXPLORER_MAX_TOPICS=2)
+    def test_s5_retained_topics_are_never_evicted(self):
+        svc = services()
+        self.start()
+        svc.apply_retained_scan({HOST_STATE: (b"ONLINE", 1), ORDER_STATE: (envelope(), 1)}, scanned_at=timezone.now() - timedelta(hours=1))
+        svc.record_live_message(ORDER_EVENT, envelope())
+        self.assertTrue(svc.UnsTopic.objects.filter(topic=HOST_STATE, retained=True).exists())
+        self.assertTrue(svc.UnsTopic.objects.filter(topic=ORDER_STATE, retained=True).exists())
+        self.assertFalse(svc.UnsTopic.objects.filter(topic=ORDER_EVENT).exists())
+        self.assertEqual(svc.explorer_state().truncated_counts.get("topics_rejected"), 1)
+
+    def test_s9_ddeath_takes_the_device_offline(self):
+        svc = services()
+        self.start()
+        svc.record_live_message(DBIRTH, spb([{"name": "Speed", "type": "Double", "value": 0.0}]))
+        device = svc.UnsSparkplugEntity.objects.get(device_id="TT01")
+        self.assertTrue(device.online)
+        svc.record_live_message("spBv1.0/MINI-TERMINAL/DDEATH/GODOT-SANDBOX/TT01", spb([]))
+        device.refresh_from_db()
+        self.assertFalse(device.online)
+        self.assertIsNotNone(device.last_death_at)
+
+    def test_v3_messages_limit_is_capped_at_ring_size(self):
+        svc = services()
+        self.start()
+        with override_settings(UNS_EXPLORER_MESSAGES_PER_TOPIC=10):
+            for n in range(8):
+                svc.record_live_message(ORDER_EVENT, envelope(n=n))
+        self.client.force_login(get_user_model().objects.create_user(username="op", password="pw-not-secret"))
+        with override_settings(UNS_EXPLORER_MESSAGES_PER_TOPIC=3):
+            body = self.client.get(MESSAGES_URL, {"topic": ORDER_EVENT, "limit": "500"}).json()
+        self.assertEqual(body["limit"], 3)
+        self.assertEqual(len(body["messages"]), 3)
+        self.assertEqual(body["ring_size"], 3)
 
 
 class ScenarioResetKeepsCacheTests(LiveState, TestCase):

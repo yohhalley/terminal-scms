@@ -10,6 +10,8 @@ from django.db import models
 
 class UnsTopic(models.Model):
     topic = models.CharField(max_length=1024, unique=True)
+    # QA M-2 on #185: NUL replaced or >1024 chars shortened (+hash); flagged.
+    topic_truncated = models.BooleanField(default=False)
     kind = models.CharField(max_length=32)
     first_seen_at = models.DateTimeField(blank=True, null=True)
     last_seen_at = models.DateTimeField(blank=True, null=True, db_index=True)

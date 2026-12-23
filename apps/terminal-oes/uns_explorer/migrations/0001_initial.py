@@ -28,6 +28,7 @@ class Migration(migrations.Migration):
             fields=[
                 ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
                 ('topic', models.CharField(max_length=1024, unique=True)),
+                ('topic_truncated', models.BooleanField(default=False)),
                 ('kind', models.CharField(max_length=32)),
                 ('first_seen_at', models.DateTimeField(blank=True, null=True)),
                 ('last_seen_at', models.DateTimeField(blank=True, db_index=True, null=True)),

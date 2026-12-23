@@ -9,6 +9,7 @@ Undecodable payloads are kept as base64, never dropped.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 from dataclasses import dataclass
@@ -29,6 +30,36 @@ STATUS_UNDECODABLE = "undecodable"
 STATUS_RESET_CLEAR = "reset_clear"
 
 MAX_SAFE_INT = 2**53
+# Column limits (models.py). QA M-2 on #185: oversize values must never raise
+# a DataError on PostgreSQL, so they are shortened (and flagged) first.
+MAX_TOPIC_CHARS = 1024
+MAX_EPOCH_CHARS = 64
+MAX_SPARKPLUG_ID_CHARS = 160
+NUL_REPLACEMENT = "\ufffd"
+
+
+def clean_text(value: str) -> str:
+    """PostgreSQL text/jsonb cannot hold U+0000; replace it."""
+    return value.replace("\x00", NUL_REPLACEMENT)
+
+
+def topic_key(topic: str) -> tuple[str, bool]:
+    """Return (stored topic, shortened?) within the 1024-char column.
+
+    NUL is replaced; a longer topic keeps its first 1000 chars plus a hash of
+    the full topic so distinct long topics stay distinct.
+    """
+    cleaned = clean_text(topic)
+    if len(cleaned) <= MAX_TOPIC_CHARS:
+        return cleaned, cleaned != topic
+    digest = hashlib.sha256(topic.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    return f"{cleaned[:1000]}...#{digest}", True
+
+
+def clean_epoch(value):
+    if not value:
+        return ""
+    return clean_text(str(value))[:MAX_EPOCH_CHARS]
 
 
 def topic_kind(topic: str) -> str:
@@ -48,7 +79,9 @@ def raw_document(payload: bytes) -> dict[str, Any]:
 def json_safe(value: Any) -> Any:
     if isinstance(value, (bytes, bytearray, memoryview)):
         return raw_document(bytes(value))
-    if isinstance(value, bool) or value is None or isinstance(value, str):
+    if isinstance(value, str):
+        return clean_text(value)
+    if isinstance(value, bool) or value is None:
         return value
     if isinstance(value, int):
         return str(value) if abs(value) > MAX_SAFE_INT else value
@@ -59,7 +92,7 @@ def json_safe(value: Any) -> Any:
             return "Infinity" if value > 0 else "-Infinity"
         return value
     if isinstance(value, dict):
-        return {str(key): json_safe(item) for key, item in value.items()}
+        return {clean_text(str(key)): json_safe(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [json_safe(item) for item in value]
     return str(value)
@@ -83,7 +116,7 @@ def sparkplug_document(payload: bytes) -> dict[str, Any]:
         "metrics": [_safe_metric(metric) for metric in decoded.get("metrics", [])],
     }
     if "uuid" in decoded:
-        document["uuid"] = decoded["uuid"]
+        document["uuid"] = clean_text(decoded["uuid"])
     if "body" in decoded:
         document["body"] = raw_document(decoded["body"])
     return document
@@ -104,7 +137,7 @@ def _decode(topic: str, kind: str, payload: bytes) -> tuple[str, Any]:
         return STATUS_RESET_CLEAR, None
     if kind == KIND_HOST_STATE:
         try:
-            return STATUS_OK, {"text": payload.decode("utf-8")}
+            return STATUS_OK, {"text": clean_text(payload.decode("utf-8"))}
         except UnicodeDecodeError:
             return STATUS_UNDECODABLE, raw_document(payload)
     if kind == KIND_SPARKPLUG:

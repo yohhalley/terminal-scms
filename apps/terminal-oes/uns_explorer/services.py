@@ -13,7 +13,9 @@ from dataclasses import dataclass
 from datetime import timedelta, timezone as dt_timezone
 
 from django.conf import settings
-from django.db import transaction
+import logging
+
+from django.db import DatabaseError, transaction
 from django.db.models import Count, Max
 from django.utils import timezone
 
@@ -21,13 +23,20 @@ from execution import sparkplug
 from execution.models import EquipmentState, ScenarioResetEpoch
 
 from .decoding import (
+    MAX_SPARKPLUG_ID_CHARS,
     KIND_SPARKPLUG,
+    Decoded,
+    clean_epoch,
+    raw_document,
+    topic_key,
     STATUS_RESET_CLEAR,
     STATUS_UNDECODABLE,
     decode_message,
 )
 from .models import UnsExplorerState, UnsMessage, UnsSparkplugEntity, UnsTopic
 from .policy import POLICY_NOT_RETAINED, POLICY_UNKNOWN, policy_for
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "UnsExplorerState", "UnsMessage", "UnsSparkplugEntity", "UnsTopic",
@@ -44,6 +53,7 @@ FLAG_EPOCH_MISMATCH = "epoch_mismatch"
 FLAG_PRE_RESET_UNMARKED = "pre_reset_unmarked"
 FLAG_PAYLOAD_TRUNCATED = "payload_truncated"
 FLAG_NOT_OBSERVED = "not_observed"
+FLAG_TOPIC_TRUNCATED = "topic_truncated"
 
 # Counters that set `truncated: true`. Ring-buffer drops are by design and are
 # reported in `truncated_counts` as `ring_messages_dropped` only.
@@ -102,6 +112,8 @@ def _stored_flags(row: UnsTopic) -> list[str]:
         flags.append(FLAG_LIVE_RETAIN_VIOLATION)
     if row.retained and policy == POLICY_UNKNOWN and row.topic.startswith(("scms/", "spBv1.0/")):
         flags.append(FLAG_RETAINED_UNCLASSIFIED)
+    if getattr(row, "topic_truncated", False):
+        flags.append(FLAG_TOPIC_TRUNCATED)
     if STATUS_UNDECODABLE in (row.last_decode_status, row.retained_decode_status if row.retained else ""):
         flags.append(FLAG_UNDECODABLE)
     return flags
@@ -133,6 +145,10 @@ def _record_sparkplug(topic: str, decoded, received_at):
     except Exception:  # noqa: BLE001
         return
     if decoded.decode_status != "ok" or decoded.payload_truncated:
+        return
+    ids = (parts["group_id"], parts["node_id"], parts["device_id"])
+    if any(len(value) > MAX_SPARKPLUG_ID_CHARS or "\x00" in value for value in ids):
+        logger.warning("UNS Explorer: Sparkplug ids too long or with NUL; birth/data state not tracked.")
         return
     entity, _ = UnsSparkplugEntity.objects.get_or_create(
         group_id=parts["group_id"], node_id=parts["node_id"], device_id=parts["device_id"],
@@ -167,80 +183,130 @@ def _record_sparkplug(topic: str, decoded, received_at):
     entity.save()
 
 
+def _raw_fallback(decoded, payload: bytes):
+    """Store a payload the DB refused as undecodable base64 (never dropped)."""
+    document = raw_document(bytes(payload or b"")[: int(settings.UNS_EXPLORER_MAX_PAYLOAD_BYTES)])
+    return Decoded(decoded.kind, STATUS_UNDECODABLE, document, decoded.payload_size,
+                   decoded.payload_size > int(settings.UNS_EXPLORER_MAX_PAYLOAD_BYTES), None)
+
+
+def _store_live(topic, key, topic_truncated, decoded, *, qos, retain, received_at):
+    row = UnsTopic.objects.select_for_update().filter(topic=key).first()
+    if row is None:
+        if not _make_room():
+            _bump("topics_rejected")
+            return None
+        row = UnsTopic(topic=key, kind=decoded.kind, first_seen_at=received_at)
+    row.kind = decoded.kind
+    row.topic_truncated = topic_truncated
+    if row.first_seen_at is None:
+        row.first_seen_at = received_at
+    row.last_seen_at = received_at
+    row.message_count += 1
+    row.last_payload = decoded.document
+    row.last_payload_size = decoded.payload_size
+    row.last_payload_truncated = decoded.payload_truncated
+    row.last_decode_status = decoded.decode_status
+    row.last_reset_epoch = clean_epoch(decoded.reset_epoch)
+    row.last_qos = qos
+    row.last_retain_flag = bool(retain)
+    row.anomaly = bool(_stored_flags(row))
+    row.save()
+    UnsMessage.objects.create(
+        topic=row, received_at=received_at, qos=qos, retain=bool(retain),
+        payload=decoded.document, payload_size=decoded.payload_size,
+        payload_truncated=decoded.payload_truncated, decode_status=decoded.decode_status,
+        reset_epoch=clean_epoch(decoded.reset_epoch),
+    )
+    ring = int(settings.UNS_EXPLORER_MESSAGES_PER_TOPIC)
+    stale_ids = list(row.messages.order_by("-id").values_list("id", flat=True)[ring:])
+    if stale_ids:
+        UnsMessage.objects.filter(id__in=stale_ids).delete()
+        _bump("ring_messages_dropped", len(stale_ids))
+    if decoded.payload_truncated:
+        _bump("payloads_truncated")
+    if decoded.kind == KIND_SPARKPLUG and not topic_truncated:
+        _record_sparkplug(topic, decoded, received_at)
+    return row
+
+
 def record_live_message(topic: str, payload: bytes, *, qos: int = 0, retain: bool = False, received_at=None):
-    """Store one live delivery (ring buffer, last payload, Sparkplug state)."""
+    """Store one live delivery (ring buffer, last payload, Sparkplug state).
+
+    QA M-2 on #185: each message is written in its own savepoint. If the DB
+    still refuses it, it is stored again as undecodable base64 instead of
+    being dropped, and later messages are unaffected.
+    """
     received_at = received_at or timezone.now()
+    key, topic_truncated = topic_key(topic)
     decoded = decode_message(topic, payload)
+    try:
+        with transaction.atomic():
+            return _store_live(topic, key, topic_truncated, decoded, qos=qos, retain=retain, received_at=received_at)
+    except DatabaseError:
+        logger.warning("UNS Explorer: storing %r as undecodable after a DB error.", key[:200], exc_info=True)
     with transaction.atomic():
-        row = UnsTopic.objects.select_for_update().filter(topic=topic).first()
-        if row is None:
-            if not _make_room():
-                _bump("topics_rejected")
-                return None
-            row = UnsTopic(topic=topic, kind=decoded.kind, first_seen_at=received_at)
-        row.kind = decoded.kind
-        if row.first_seen_at is None:
-            row.first_seen_at = received_at
-        row.last_seen_at = received_at
-        row.message_count += 1
-        row.last_payload = decoded.document
-        row.last_payload_size = decoded.payload_size
-        row.last_payload_truncated = decoded.payload_truncated
-        row.last_decode_status = decoded.decode_status
-        row.last_reset_epoch = decoded.reset_epoch or ""
-        row.last_qos = qos
-        row.last_retain_flag = bool(retain)
-        row.anomaly = bool(_stored_flags(row))
-        row.save()
-        UnsMessage.objects.create(
-            topic=row, received_at=received_at, qos=qos, retain=bool(retain),
-            payload=decoded.document, payload_size=decoded.payload_size,
-            payload_truncated=decoded.payload_truncated, decode_status=decoded.decode_status,
-            reset_epoch=decoded.reset_epoch or "",
-        )
-        ring = int(settings.UNS_EXPLORER_MESSAGES_PER_TOPIC)
-        stale_ids = list(row.messages.order_by("-id").values_list("id", flat=True)[ring:])
-        if stale_ids:
-            UnsMessage.objects.filter(id__in=stale_ids).delete()
-            _bump("ring_messages_dropped", len(stale_ids))
-        if decoded.payload_truncated:
-            _bump("payloads_truncated")
-        if decoded.kind == KIND_SPARKPLUG:
-            _record_sparkplug(topic, decoded, received_at)
+        return _store_live(topic, key, topic_truncated, _raw_fallback(decoded, payload),
+                           qos=qos, retain=retain, received_at=received_at)
+
+
+def _store_retained(key, topic_truncated, decoded, scanned_at):
+    row = UnsTopic.objects.select_for_update().filter(topic=key).first()
+    if row is None:
+        _make_room()  # retained topics are never rejected
+        row = UnsTopic(topic=key, kind=decoded.kind)
+    if not row.retained or row.retained_payload != decoded.document:
+        row.retained_since = scanned_at
+    row.topic_truncated = topic_truncated
+    row.retained = True
+    row.retained_payload = decoded.document
+    row.retained_payload_size = decoded.payload_size
+    row.retained_payload_truncated = decoded.payload_truncated
+    row.retained_decode_status = decoded.decode_status
+    row.retained_reset_epoch = clean_epoch(decoded.reset_epoch)
+    row.retained_checked_at = scanned_at
+    row.anomaly = bool(_stored_flags(row))
+    row.save()
     return row
 
 
 def apply_retained_scan(messages: dict, *, scanned_at=None):
-    """Replace the retained set with one cold scan's result (§3.2).
+    """Replace the retained set with one *successful* cold scan's result (§3.2).
 
     `messages` maps topic -> (payload bytes, qos) for deliveries that arrived
     with retain=1 on the scan's fresh subscription. Zero-byte payloads are
     clears. Every topic missing from the scan becomes `retained: false`.
+    Callers must not pass the result of a failed scan (QA M-1 on #185;
+    `UnsExplorerSubscriber.collect_retained` raises `ScanFailed` instead).
+    Each topic is written in its own savepoint (QA M-2): a topic the DB
+    refuses is stored as undecodable base64, and if even that fails it keeps
+    its previous retained state instead of rolling back the whole scan.
     """
     scanned_at = scanned_at or timezone.now()
     seen_ids = set()
+    kept_keys = set()
     with transaction.atomic():
         for topic, (payload, _qos) in messages.items():
             if not payload:
                 continue
+            key, topic_truncated = topic_key(topic)
             decoded = decode_message(topic, payload)
-            row = UnsTopic.objects.select_for_update().filter(topic=topic).first()
+            row = None
+            for attempt in (decoded, None):
+                try:
+                    with transaction.atomic():
+                        row = _store_retained(key, topic_truncated, attempt or _raw_fallback(decoded, payload), scanned_at)
+                    break
+                except DatabaseError:
+                    logger.warning("UNS Explorer: retained topic %r refused by the DB.", key[:200], exc_info=True)
             if row is None:
-                _make_room()  # retained topics are never rejected
-                row = UnsTopic(topic=topic, kind=decoded.kind)
-            if not row.retained or row.retained_payload != decoded.document:
-                row.retained_since = scanned_at
-            row.retained = True
-            row.retained_payload = decoded.document
-            row.retained_payload_size = decoded.payload_size
-            row.retained_payload_truncated = decoded.payload_truncated
-            row.retained_decode_status = decoded.decode_status
-            row.retained_reset_epoch = decoded.reset_epoch or ""
-            row.retained_checked_at = scanned_at
-            row.anomaly = bool(_stored_flags(row))
-            row.save()
+                kept_keys.add(key)
+                continue
             seen_ids.add(row.pk)
-        for row in UnsTopic.objects.select_for_update().filter(retained=True).exclude(pk__in=seen_ids):
+        stale = UnsTopic.objects.select_for_update().filter(retained=True).exclude(pk__in=seen_ids)
+        if kept_keys:
+            stale = stale.exclude(topic__in=kept_keys)
+        for row in stale:
             row.retained = False
             row.retained_payload = None
             row.retained_payload_size = None
@@ -481,7 +547,7 @@ def build_snapshot(params, *, now=None) -> Snapshot:
 
 
 def topic_messages(topic: str, limit: int):
-    row = UnsTopic.objects.filter(topic=topic).first()
+    row = UnsTopic.objects.filter(topic=topic_key(topic)[0]).first()
     if row is None:
         return None
     started = UnsExplorerState.objects.filter(pk=1).values_list("subscriber_started_at", flat=True).first()

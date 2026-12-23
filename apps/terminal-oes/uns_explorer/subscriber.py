@@ -27,19 +27,25 @@ LIVE_CLIENT_SUFFIX = "uns-explorer"
 SCAN_CLIENT_PREFIX = "uns-explorer-scan"
 
 
+class ScanFailed(RuntimeError):
+    """The cold scan did not complete; keep the previous retained set."""
+
+
 def _failed(reason_code):
     return bool(getattr(reason_code, "is_failure", False))
 
 
 class UnsExplorerSubscriber:
     def __init__(self, *, client_factory=create_client, connect_fn=connect, sleep=time.sleep,
-                 settle_seconds=None, scan_interval_seconds=None, heartbeat_interval_seconds=None):
+                 settle_seconds=None, scan_interval_seconds=None, heartbeat_interval_seconds=None,
+                 suback_timeout_seconds=None):
         self.client_factory = client_factory
         self.connect_fn = connect_fn
         self.sleep = sleep
         self.settle_seconds = float(settle_seconds if settle_seconds is not None else settings.UNS_EXPLORER_SCAN_SETTLE_SECONDS)
         self.scan_interval = float(scan_interval_seconds if scan_interval_seconds is not None else settings.UNS_EXPLORER_SCAN_INTERVAL_SECONDS)
         self.heartbeat_interval = float(heartbeat_interval_seconds if heartbeat_interval_seconds is not None else settings.UNS_EXPLORER_HEARTBEAT_INTERVAL_SECONDS)
+        self.suback_timeout = float(suback_timeout_seconds if suback_timeout_seconds is not None else settings.UNS_EXPLORER_SCAN_SUBACK_TIMEOUT_SECONDS)
         self.scan_requested = threading.Event()
         self.connected = threading.Event()
         self.stop_event = threading.Event()
@@ -85,12 +91,29 @@ class UnsExplorerSubscriber:
 
     # ---- cold retained scan -----------------------------------------------
     def collect_retained(self):
+        """One cold scan. Raises `ScanFailed` unless CONNACK, SUBACK and the
+        full settle window all succeed (QA M-1 on #185): a failed scan must
+        never be applied, or every retained topic would look tombstoned."""
         collected = {}
+        subscribed = threading.Event()
+        problems = []
         client = self._client(f"{SCAN_CLIENT_PREFIX}-{int(time.time() * 1000)}")
 
         def on_connect(c, userdata, flags, reason_code, properties=None):
-            if not _failed(reason_code):
-                c.subscribe(SUBSCRIPTIONS)
+            if _failed(reason_code):
+                problems.append(f"connect refused ({reason_code})")
+                subscribed.set()
+                return
+            c.subscribe(SUBSCRIPTIONS)
+
+        def on_subscribe(c, userdata, mid, reason_codes, properties=None):
+            if any(_failed(code) for code in (reason_codes or [])):
+                problems.append("subscribe refused")
+            subscribed.set()
+
+        def on_disconnect(c, userdata, flags, reason_code, properties=None):
+            problems.append(f"disconnected during scan ({reason_code})")
+            subscribed.set()
 
         def on_message(c, userdata, message):
             # A fresh subscription gets stored retained messages with retain=1;
@@ -99,12 +122,24 @@ class UnsExplorerSubscriber:
                 collected[message.topic] = (bytes(message.payload or b""), int(message.qos))
 
         client.on_connect = on_connect
+        client.on_subscribe = on_subscribe
         client.on_message = on_message
-        self.connect_fn(client, retry=False)
+        client.on_disconnect = on_disconnect
+        try:
+            self.connect_fn(client, retry=False)
+        except Exception as exc:  # noqa: BLE001
+            raise ScanFailed(f"connect failed: {exc}") from exc
         client.loop_start()
         try:
+            if not subscribed.wait(self.suback_timeout):
+                raise ScanFailed("no SUBACK in time")
+            if problems:
+                raise ScanFailed(problems[0])
             self.sleep(self.settle_seconds)
+            if problems:
+                raise ScanFailed(problems[0])
         finally:
+            client.on_disconnect = None
             client.loop_stop()
             client.disconnect()
         return collected
@@ -126,8 +161,10 @@ class UnsExplorerSubscriber:
                 try:
                     count = self.scan_once()
                     logger.debug("UNS Explorer: retained scan saw %d topics.", len(count))
-                except Exception:  # noqa: BLE001 - broker down; retry next interval
-                    logger.warning("UNS Explorer: retained scan failed.", exc_info=True)
+                except ScanFailed as exc:  # broker down; keep the previous set, retry next interval
+                    logger.warning("UNS Explorer: retained scan failed (%s); previous retained set kept.", exc)
+                except Exception:  # noqa: BLE001 - DB trouble; reset the connection
+                    logger.warning("UNS Explorer: applying the retained scan failed.", exc_info=True)
                     close_old_connections()
                 next_scan = time.monotonic() + self.scan_interval
             if now >= next_heartbeat:
