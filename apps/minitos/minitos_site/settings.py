@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/4.0/ref/settings/
 """
 
 import os
+import sys
 from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -140,6 +141,14 @@ AUTH_PASSWORD_VALIDATORS = [
         'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator',
     },
 ]
+
+# CI headroom: PBKDF2 (600k iterations, ~0.1 s per hash) costs over a minute
+# across the suite's create_user calls. Use the fast MD5 hasher only under
+# ``manage.py test``; runserver, gunicorn and every other command keep
+# Django's default PBKDF2 hashers.
+RUNNING_TESTS = len(sys.argv) > 1 and sys.argv[1] == 'test'
+if RUNNING_TESTS:
+    PASSWORD_HASHERS = ['django.contrib.auth.hashers.MD5PasswordHasher']
 
 
 # Internationalization
