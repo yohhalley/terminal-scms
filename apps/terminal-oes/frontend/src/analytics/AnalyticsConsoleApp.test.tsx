@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AnalyticsConsoleApp } from "./AnalyticsConsoleApp";
 import { EtagJsonClient } from "./api";
-import { formatWaitCauseChe, formatWaitCauseKind } from "./format";
+import { formatBackendEnum, formatWaitCauseChe, formatWaitCauseKind } from "./format";
 import type {
   AnalyticsConfig,
   KgContainerCustodyResponse,
@@ -36,6 +36,7 @@ const VISITS_PAYLOAD: VisitsResponse = {
   epochs: ["epoch-2026-12-23", "epoch-2026-12-22"],
   visits: [
     { carrier_visit_id: 42, label: "MV HORIZON V042", site_code: "SITE-A", last_status: "Working" },
+    { carrier_visit_id: 43, label: "MV POLARIS V043", site_code: "SITE-A", last_status: "Arrived" },
   ],
 };
 
@@ -71,7 +72,7 @@ function makeKpisPayload(overrides: Partial<KpisResponse> = {}): KpisResponse {
         { wait_cause_che: null, wait_cause_kind: "unknown", wait_s: 5.0, moves: 1 },
       ],
       wait_attribution_source: "events",
-      speed_basis: "telemetry_reference_speeds",
+      speed_basis: "telemetry_reference",
       formula_version: "d139-v1",
       fallback_ideal_s: 60,
       fallback_policy: "warn_on_fallback",
@@ -184,7 +185,13 @@ function makeKpisPayload(overrides: Partial<KpisResponse> = {}): KpisResponse {
       scripted_truck_turn_time_s: null,
       scripted_truck_turn_time_label: "scripted truck",
       telemetry: null,
-      tt_fuel_rates_realistic: { driving: 3.5, stationary: 1.8 },
+      // Exact real Slice 2 backend shape (oee_ideal_cycle.py TT_FUEL_RATES_REALISTIC)
+      tt_fuel_rates_realistic: {
+        driving_lph: 3.5,
+        stationary_lph: 1.8,
+        speed_basis: "telemetry_reference",
+        fast_profile_label: "fast profile, not representative",
+      },
     },
     ...overrides,
   };
@@ -216,12 +223,12 @@ const KG_SUMMARY_PAYLOAD: KgSummaryResponse = {
   edge_count: 4,
   counts: { Vessel: 1, Visit: 1, Container: 1, CHE: 1, Delay: 1 },
   real_delay_count: 1,
-  excluded_delay_count: 0,
+  excluded_delay_count: 1,
   total_real_delay_ms: 20000,
   top_causes: [
     {
-      category: "handoff",
-      cause: "tt_not_arrived",
+      category: "operational_wait",
+      cause: "QC_WAIT_TT",
       wait_cause_che_id: 2,
       wait_cause_che_name: "TT01",
       count: 1,
@@ -237,7 +244,7 @@ const KG_SUBGRAPH_PAYLOAD: KgSubgraphResponse = {
     { key: "ep:Visit:42", label: "Visit", carrier_visit_id: 42, visit_code: "V042" },
     { key: "ep:Container:501", label: "Container", container_visit_id: 501, container_number: "TEST0000501" },
     { key: "ep:CHE:2", label: "CHE", che_id: 2, che_name: "TT01" },
-    { key: "ep:Delay:99", label: "Delay", cause: "tt_not_arrived", duration_ms: 20000, excluded: false },
+    { key: "ep:Delay:99", label: "Delay", cause: "QC_WAIT_TT", duration_ms: 20000, excluded: false },
   ],
   edges: [
     { source: "ep:Visit:42", target: "ep:Vessel:1", type: "OF_VESSEL" },
@@ -252,7 +259,15 @@ const KG_SUBGRAPH_PAYLOAD: KgSubgraphResponse = {
 
 const KG_CUSTODY_PAYLOAD: KgContainerCustodyResponse = {
   reset_epoch: "epoch-2026-12-23",
-  container: { key: "ep:Container:501", label: "Container", container_visit_id: 501, container_number: "TEST0000501" },
+  container: {
+    key: "ep:Container:501",
+    label: "Container",
+    container_visit_id: 501,
+    container_number: "TEST0000501",
+    status: "OnCHE",
+    last_event: "container_transferred",
+    yard_position_id: null,
+  },
   visit: { key: "ep:Visit:42", label: "Visit", visit_code: "V042" },
   vessel: { key: "ep:Vessel:1", label: "Vessel", vessel_name: "MV HORIZON" },
   current_che: { key: "ep:CHE:2", label: "CHE", che_name: "TT01" },
@@ -270,6 +285,23 @@ const KG_CUSTODY_PAYLOAD: KgContainerCustodyResponse = {
   ],
 };
 
+const KG_GROUNDED_CUSTODY_PAYLOAD: KgContainerCustodyResponse = {
+  reset_epoch: "epoch-2026-12-23",
+  container: {
+    key: "ep:Container:501",
+    label: "Container",
+    container_visit_id: 501,
+    container_number: "TEST0000501",
+    status: "InYard",
+    last_event: "container_dropped",
+    yard_position_id: "B05-01-01-1",
+  },
+  visit: { key: "ep:Visit:42", label: "Visit", visit_code: "V042" },
+  vessel: { key: "ep:Vessel:1", label: "Vessel", vessel_name: "MV HORIZON" },
+  current_che: null,
+  moves: KG_CUSTODY_PAYLOAD.moves,
+};
+
 const KG_DELAYS_PAYLOAD: KgContainerDelaysResponse = {
   reset_epoch: "epoch-2026-12-23",
   container: { key: "ep:Container:501", label: "Container", container_visit_id: 501, container_number: "TEST0000501" },
@@ -277,9 +309,10 @@ const KG_DELAYS_PAYLOAD: KgContainerDelaysResponse = {
     {
       key: "ep:Delay:99",
       label: "Delay",
-      category: "handoff",
-      cause: "tt_not_arrived",
-      wait_cause_kind: "tt_not_arrived",
+      category: "operational_wait",
+      cause: "QC_WAIT_TT",
+      wait_cause_kind: "QC_WAIT_TT",
+      owner_che_name: "QC01",
       wait_cause_che_name: "TT01",
       process_step: "QC_TO_TT",
       duration_ms: 20000,
@@ -287,8 +320,27 @@ const KG_DELAYS_PAYLOAD: KgContainerDelaysResponse = {
     },
   ],
   real_delay_count: 1,
-  excluded_count: 0,
+  excluded_count: 1,
   total_delay_ms: 20000,
+};
+
+const KG_DELAYS_WITH_EXCLUDED_PAYLOAD: KgContainerDelaysResponse = {
+  ...KG_DELAYS_PAYLOAD,
+  delays: [
+    ...KG_DELAYS_PAYLOAD.delays,
+    {
+      key: "ep:Delay:100",
+      label: "Delay",
+      category: "synthetic_skip",
+      cause: "synthetic_skip",
+      wait_cause_kind: "synthetic_skip",
+      owner_che_name: "RTG01",
+      wait_cause_che_name: "",
+      process_step: "TT_TO_YARD",
+      duration_ms: 5000,
+      excluded: true,
+    },
+  ],
 };
 
 function jsonResponse(body: unknown, status = 200, etag?: string): Response {
@@ -297,11 +349,13 @@ function jsonResponse(body: unknown, status = 200, etag?: string): Response {
   return new Response(JSON.stringify(body), { status, headers });
 }
 
-function makeMockFetch(overrides: Record<string, () => Response | Promise<Response>> = {}) {
-  return vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+function makeMockFetch(
+  overrides: Record<string, (url: string, init?: RequestInit) => Response | Promise<Response>> = {},
+) {
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input.toString();
     for (const [pattern, handler] of Object.entries(overrides)) {
-      if (url.includes(pattern)) return handler();
+      if (url.includes(pattern)) return handler(url, init);
     }
     if (url.includes("/analytics/api/visits.json")) return jsonResponse(VISITS_PAYLOAD, 200, '"v1"');
     if (url.includes("/analytics/api/kpis.json")) return jsonResponse(makeKpisPayload(), 200, '"k1"');
@@ -309,12 +363,18 @@ function makeMockFetch(overrides: Record<string, () => Response | Promise<Respon
     if (url.includes("/analytics/api/graph/summary.json")) return jsonResponse(KG_SUMMARY_PAYLOAD, 200, '"s1"');
     if (url.includes("/analytics/api/graph/subgraph.json")) return jsonResponse(KG_SUBGRAPH_PAYLOAD, 200, '"g1"');
     if (url.includes("/custody.json")) return jsonResponse(KG_CUSTODY_PAYLOAD, 200, '"c1"');
-    if (url.includes("/delays.json")) return jsonResponse(KG_DELAYS_PAYLOAD, 200, '"d1"');
+    if (url.includes("/delays.json")) {
+      return jsonResponse(
+        url.includes("include_excluded=true") ? KG_DELAYS_WITH_EXCLUDED_PAYLOAD : KG_DELAYS_PAYLOAD,
+        200,
+        url.includes("include_excluded=true") ? '"d2"' : '"d1"',
+      );
+    }
     return jsonResponse({ error: "Not found" }, 404);
   });
 }
 
-describe("format helpers (D-140 1B)", () => {
+describe("format helpers (D-140 1B & SME N2/N3)", () => {
   it("formats wait_cause_che as string or Unattributed (never 'unknown')", () => {
     expect(formatWaitCauseChe("TT01")).toBe("TT01");
     expect(formatWaitCauseChe(null)).toBe("Unattributed");
@@ -322,16 +382,26 @@ describe("format helpers (D-140 1B)", () => {
     expect(formatWaitCauseChe("unknown")).toBe("Unattributed");
   });
 
-  it("formats all 4 wait_cause_kind enum values", () => {
+  it("formats all 4 wait_cause_kind enum values and KG delay codes", () => {
     expect(formatWaitCauseKind("tt_not_arrived")).toBe("TT not arrived");
     expect(formatWaitCauseKind("tt_not_ready")).toBe("TT not ready");
     expect(formatWaitCauseKind("landing_blocked")).toBe("Landing blocked");
     expect(formatWaitCauseKind("unknown")).toBe("Unknown");
+    expect(formatWaitCauseKind("B5")).toBe("Wait under QC (B5)");
+    expect(formatWaitCauseKind("B7")).toBe("Wait under RTG (B7)");
+    expect(formatWaitCauseKind("QC_WAIT_TT")).toBe("QC waiting for TT");
+    expect(formatWaitCauseKind("RTG_WAIT_TT")).toBe("RTG waiting for TT");
+  });
+
+  it("humanizes backend enum strings", () => {
+    expect(formatBackendEnum("not_yet_measured")).toBe("Not yet measured");
+    expect(formatBackendEnum("telemetry_reference")).toBe("Telemetry reference speeds");
+    expect(formatBackendEnum("tt_ideal_cycle_not_defined")).toBe("TT ideal cycle not defined");
   });
 });
 
 describe("AnalyticsConsoleApp — Ops KPIs & D-140 compliance", () => {
-  it("renders QC OEE P with wait beside P, all 4 wait_cause_kind values, 3A fallback warning, and K8 definition", async () => {
+  it("renders real backend tt_fuel_rates_realistic (with string metadata), D-140 2A speed_basis, 1B waits, 3A fallback warning, and K8 definition", async () => {
     const fetchMock = makeMockFetch();
     render(<AnalyticsConsoleApp config={DEFAULT_CONFIG} fetchImpl={fetchMock as unknown as typeof fetch} />);
 
@@ -339,12 +409,21 @@ describe("AnalyticsConsoleApp — Ops KPIs & D-140 compliance", () => {
     expect(screen.getByTestId("qc-wait-beside-p").textContent).toContain("42.5 s");
     expect(screen.getByTestId("tt-oee-u").textContent).toContain("72.0%");
 
+    // QA m-3 M3 & SME N3: D-140 2A speed_basis and humanized enums
+    expect(screen.getByTestId("qc-speed-basis").textContent).toBe("Telemetry reference speeds");
+    expect(screen.getAllByText("Not yet measured / Not yet measured").length).toBeGreaterThan(0);
+    expect(screen.getByText("TT ideal cycle not defined")).toBeTruthy();
+
+    // SME B1: real backend fuel rates with string metadata keys render numeric L/h cleanly
+    expect(screen.getByText("TT fuel (Driving)")).toBeTruthy();
+    expect(screen.getByText("TT fuel (Stationary)")).toBeTruthy();
+    expect(screen.getAllByText(/3\.5 L\/h/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/1\.8 L\/h/).length).toBeGreaterThan(0);
+
     // D-140 3A: Headline fallback warning visible when fallback_count > 0
     const fallbackBanner = screen.getByTestId("fallback-warning-banner");
     expect(fallbackBanner.getAttribute("role")).toBe("alert");
     expect(fallbackBanner.textContent).toContain("60 s fallback ideal");
-
-    // Row-level fallback badge + text
     expect(screen.getByText("60 s fallback")).toBeTruthy();
     expect(screen.getByText("Computed ideal not available")).toBeTruthy();
 
@@ -361,9 +440,6 @@ describe("AnalyticsConsoleApp — Ops KPIs & D-140 compliance", () => {
 
     // K8 definition explicitly states waits are included
     expect(screen.getByText(/T_actual includes truck waits/i)).toBeTruthy();
-    // 4A realistic fuel rates
-    expect(screen.getAllByText(/3\.5 L\/h/).length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/1\.8 L\/h/).length).toBeGreaterThan(0);
   });
 
   it("hides D-140 3A fallback warning when fallback_count is 0", async () => {
@@ -411,34 +487,115 @@ describe("AnalyticsConsoleApp — Ops KPIs & D-140 compliance", () => {
     expect(screen.getAllByText(/not representative in fast mode/i).length).toBeGreaterThan(0);
   });
 
-  it("renders degraded banner when Historian returns 503 and recovers cleanly on retry", async () => {
-    let fail = true;
+  it("restores Visit A KPIs on A -> B -> A switch when A returns 304 Not Modified (TL M-1)", async () => {
+    const visitA = makeKpisPayload({
+      meta: { ...makeKpisPayload().meta, carrier_visit_id: 42 },
+      qc_oee: { ...makeKpisPayload().qc_oee, performance: 0.78, value: 0.78 },
+    });
+    const visitB = makeKpisPayload({
+      meta: { ...makeKpisPayload().meta, carrier_visit_id: 43 },
+      qc_oee: { ...makeKpisPayload().qc_oee, performance: 0.55, value: 0.55 },
+    });
+
     const fetchMock = makeMockFetch({
-      "/analytics/api/visits.json": () =>
-        fail
-          ? jsonResponse({ error: "Historian is not available.", reason: "historian_unavailable" }, 503)
-          : jsonResponse(VISITS_PAYLOAD, 200, '"v2"'),
+      "/analytics/api/kpis.json": (url, init) => {
+        const inm = ((init?.headers ?? {}) as Record<string, string>)["If-None-Match"];
+        if (url.includes("carrier_visit=42")) {
+          if (inm === '"etag-42"') {
+            return new Response(null, { status: 304, headers: { ETag: '"etag-42"' } });
+          }
+          return jsonResponse(visitA, 200, '"etag-42"');
+        }
+        if (url.includes("carrier_visit=43")) {
+          return jsonResponse(visitB, 200, '"etag-43"');
+        }
+        return jsonResponse({ error: "unexpected" }, 404);
+      },
+    });
+
+    render(<AnalyticsConsoleApp config={DEFAULT_CONFIG} fetchImpl={fetchMock as unknown as typeof fetch} />);
+    expect((await screen.findByTestId("qc-oee-p")).textContent).toContain("78.0%");
+
+    // Switch A -> B
+    const visitSelect = screen.getByLabelText("Carrier visit");
+    fireEvent.change(visitSelect, { target: { value: "43" } });
+    await waitFor(() => {
+      expect(screen.getByTestId("qc-oee-p").textContent).toContain("55.0%");
+    });
+
+    // Switch B -> A: server answers 304, UI MUST restore A (78.0%), not keep B (55.0%)
+    fireEvent.change(visitSelect, { target: { value: "42" } });
+    await waitFor(() => {
+      expect(screen.getByTestId("qc-oee-p").textContent).toContain("78.0%");
+    });
+  });
+
+  it("aborts in-flight fetch on manual Refresh and ignores stale response resolving later (TL m-1/m-2, QA m-2/m-3 M8)", async () => {
+    let kpiCalls = 0;
+    let resolveSlowFirst!: (resp: Response) => void;
+    const signals: AbortSignal[] = [];
+
+    const stalePayload = makeKpisPayload({
+      qc_oee: { ...makeKpisPayload().qc_oee, performance: 0.11, value: 0.11 },
+    });
+    const freshPayload = makeKpisPayload({
+      qc_oee: { ...makeKpisPayload().qc_oee, performance: 0.91, value: 0.91 },
+    });
+
+    const fetchMock = makeMockFetch({
+      "/analytics/api/kpis.json": (_url, init) => {
+        kpiCalls += 1;
+        if (init?.signal) signals.push(init.signal);
+        if (kpiCalls === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveSlowFirst = resolve;
+          });
+        }
+        return jsonResponse(freshPayload, 200, '"k-fresh"');
+      },
+    });
+
+    render(<AnalyticsConsoleApp config={DEFAULT_CONFIG} fetchImpl={fetchMock as unknown as typeof fetch} />);
+    await waitFor(() => expect(kpiCalls).toBe(1));
+
+    // Manual Refresh aborts first in-flight request
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(signals[0].aborted).toBe(true);
+
+    // Fresh second response renders 91.0%
+    await waitFor(() => {
+      expect(screen.getByTestId("qc-oee-p").textContent).toContain("91.0%");
+    });
+
+    // Even if the slow first promise resolves later with 11.0%, it must NOT overwrite 91.0%
+    resolveSlowFirst(jsonResponse(stalePayload, 200, '"k-stale"'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByTestId("qc-oee-p").textContent).toContain("91.0%");
+  });
+
+  it("clears Historian 503 error on subsequent 304 Not Modified (QA m-3 M6)", async () => {
+    let visitCall = 0;
+    const fetchMock = makeMockFetch({
+      "/analytics/api/visits.json": () => {
+        visitCall += 1;
+        if (visitCall === 1) {
+          return jsonResponse({ error: "Historian is not available.", reason: "historian_unavailable" }, 503);
+        }
+        return new Response(null, { status: 304, headers: { ETag: '"v-304"' } });
+      },
     });
     render(<AnalyticsConsoleApp config={DEFAULT_CONFIG} fetchImpl={fetchMock as unknown as typeof fetch} />);
 
     const banner = await screen.findByTestId("historian-unavailable-banner");
     expect(banner.textContent).toContain("Historian unavailable");
 
-    // Manual refresh passes AbortSignal and recovers once Historian is back
-    fail = false;
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-
-    expect((await screen.findByTestId("qc-oee-p")).textContent).toContain("78.0%");
-    expect(screen.queryByTestId("historian-unavailable-banner")).toBeNull();
-
-    // Verify AbortSignal was passed on fetch calls including manual refresh
-    for (const call of fetchMock.mock.calls) {
-      const init = call[1] as RequestInit | undefined;
-      expect(init?.signal).toBeInstanceOf(AbortSignal);
-    }
+    await waitFor(() => {
+      expect(screen.queryByTestId("historian-unavailable-banner")).toBeNull();
+    });
   });
 
-  it("clears cached ETag on error and clears stale error on 304 Not Modified", async () => {
+  it("EtagJsonClient caches payload on 304, evicts on error, and guards non-JSON 200 responses (QA n-1)", async () => {
     let step = 0;
     const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
       step += 1;
@@ -453,25 +610,29 @@ describe("AnalyticsConsoleApp — Ops KPIs & D-140 compliance", () => {
       if (step === 3) {
         return jsonResponse({ error: "down", reason: "historian_unavailable" }, 503);
       }
-      // After error, If-None-Match must NOT be sent
-      expect(headers["If-None-Match"]).toBeUndefined();
+      if (step === 4) {
+        expect(headers["If-None-Match"]).toBeUndefined();
+        return new Response("<html>Bad Gateway</html>", { status: 200, headers: { "Content-Type": "text/html" } });
+      }
       return jsonResponse({ ok: 2 }, 200, '"etag-2"');
     });
 
     const client = new EtagJsonClient(fetchImpl as unknown as typeof fetch);
-    const r1 = await client.get<{ ok: number }>("/test.json");
-    expect(r1).toEqual({ kind: "ok", data: { ok: 1 } });
-    const r2 = await client.get<{ ok: number }>("/test.json");
-    expect(r2).toEqual({ kind: "not_modified" });
-    const r3 = await client.get<{ ok: number }>("/test.json");
-    expect(r3.kind).toBe("error");
-    const r4 = await client.get<{ ok: number }>("/test.json");
-    expect(r4).toEqual({ kind: "ok", data: { ok: 2 } });
+    expect(await client.get<{ ok: number }>("/test.json")).toEqual({ kind: "ok", data: { ok: 1 } });
+    expect(await client.get<{ ok: number }>("/test.json")).toEqual({ kind: "not_modified", data: { ok: 1 } });
+    expect((await client.get<{ ok: number }>("/test.json")).kind).toBe("error");
+    expect(await client.get<{ ok: number }>("/test.json")).toEqual({
+      kind: "error",
+      status: 200,
+      reason: "invalid_json",
+      message: "Server returned a non-JSON response.",
+    });
+    expect(await client.get<{ ok: number }>("/test.json")).toEqual({ kind: "ok", data: { ok: 2 } });
   });
 });
 
 describe("AnalyticsConsoleApp — Knowledge Graph & Visit Timeline", () => {
-  it("jumps from Analytics QC Move container button straight to KG custody & delays", async () => {
+  it("jumps from Analytics QC Move container button to KG custody & delays with OWNED_BY, humanized delay labels, and include_excluded toggle (SME N1, N2, N4)", async () => {
     const fetchMock = makeMockFetch();
     render(<AnalyticsConsoleApp config={DEFAULT_CONFIG} fetchImpl={fetchMock as unknown as typeof fetch} />);
 
@@ -482,9 +643,38 @@ describe("AnalyticsConsoleApp — Knowledge Graph & Visit Timeline", () => {
     expect(screen.getByTestId("kg-edge-count").textContent).toContain("4");
     const detail = await screen.findByTestId("kg-container-detail");
     expect(within(detail).getByText("Container #501 Custody Chain")).toBeTruthy();
+    expect(within(detail).getByTestId("kg-custody-location-badge").textContent).toBe("AT_CHE: TT01");
     expect(within(detail).getByText(/VesselDischarge · QC_TO_TT/)).toBeTruthy();
     expect(within(detail).getByText("Container #501 Delays")).toBeTruthy();
-    expect(within(detail).getByText("TT not arrived")).toBeTruthy();
+    // SME N1 & N2: OWNED_BY (QC01) + CAUSED_BY (TT01) + humanized QC_WAIT_TT
+    expect(within(detail).getByText("QC waiting for TT")).toBeTruthy();
+    const delaysCard = screen.getByLabelText("Container delays");
+    expect(within(delaysCard).getByText("Owned By (CHE)")).toBeTruthy();
+    expect(within(delaysCard).getByText("QC01")).toBeTruthy();
+    expect(within(delaysCard).getByText("TT01")).toBeTruthy();
+    // SME N4: excluded delay omitted by default
+    expect(within(detail).queryByText("Synthetic skip")).toBeNull();
+
+    // Toggle include_excluded on -> requests include_excluded=true and renders Excluded badge
+    const exclCheckbox = screen.getByLabelText("Include excluded delays");
+    fireEvent.click(exclCheckbox);
+    await waitFor(() => {
+      expect(within(screen.getByTestId("kg-container-detail")).getByText("Synthetic skip")).toBeTruthy();
+    });
+    expect(within(screen.getByTestId("kg-container-detail")).getByText("Excluded")).toBeTruthy();
+  });
+
+  it("displays grounded yard location when custody current_che is null (SME B2)", async () => {
+    const fetchMock = makeMockFetch({
+      "/custody.json": () => jsonResponse(KG_GROUNDED_CUSTODY_PAYLOAD, 200, '"c-yard"'),
+    });
+    render(<AnalyticsConsoleApp config={DEFAULT_CONFIG} fetchImpl={fetchMock as unknown as typeof fetch} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Container #501" }));
+    const badge = await screen.findByTestId("kg-custody-location-badge");
+    expect(badge.textContent).toBe("In yard: B05-01-01-1");
+    expect(screen.getByTestId("kg-custody-current-location").textContent).toBe("Yard position B05-01-01-1");
+    expect(screen.getByText(/InYard · container_dropped/)).toBeTruthy();
   });
 
   it("renders degraded KG banner when Neo4j returns 503", async () => {

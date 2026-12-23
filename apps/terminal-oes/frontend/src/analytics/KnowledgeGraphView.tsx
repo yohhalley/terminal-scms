@@ -328,7 +328,7 @@ export function KnowledgeGraphView({
                       <tr key={idx}>
                         <td>{formatWaitCauseKind(c.cause)}</td>
                         <td>
-                          <span className="an-badge muted">{c.category || "—"}</span>
+                          <span className="an-badge muted">{c.category ? formatWaitCauseKind(c.category) : "—"}</span>
                         </td>
                         <td>{formatWaitCauseChe(c.wait_cause_che_name)}</td>
                         <td>{c.count}</td>
@@ -643,10 +643,22 @@ export function KnowledgeGraphView({
               <section className="an-card" aria-label="Container custody chain">
                 <div className="an-card-head">
                   <h3>{`Container #${selectedContainerId} Custody Chain`}</h3>
-                  {custody?.current_che && (
-                    <span className="an-badge green">
-                      {`AT_CHE: ${nodeDisplayName(custody.current_che)}`}
-                    </span>
+                  {custody && (
+                    custody.current_che ? (
+                      <span className="an-badge green" data-testid="kg-custody-location-badge">
+                        {`AT_CHE: ${nodeDisplayName(custody.current_che)}`}
+                      </span>
+                    ) : (
+                      <span className="an-badge blue" data-testid="kg-custody-location-badge">
+                        {custody.container.yard_position_id !== null &&
+                        custody.container.yard_position_id !== undefined &&
+                        String(custody.container.yard_position_id).trim() !== ""
+                          ? `In yard: ${String(custody.container.yard_position_id)}`
+                          : typeof custody.container.status === "string" && custody.container.status
+                            ? `Grounded (${custody.container.status})`
+                            : "Grounded"}
+                      </span>
+                    )
                   )}
                 </div>
                 {!custody ? (
@@ -659,6 +671,20 @@ export function KnowledgeGraphView({
                       <dt>Visit / Vessel</dt>
                       <dd>
                         {`${custody.visit ? nodeDisplayName(custody.visit) : "—"} / ${custody.vessel ? nodeDisplayName(custody.vessel) : "—"}`}
+                      </dd>
+                      <dt>Current location</dt>
+                      <dd data-testid="kg-custody-current-location">
+                        {custody.current_che
+                          ? `On CHE (${nodeDisplayName(custody.current_che)})`
+                          : custody.container.yard_position_id !== null &&
+                              custody.container.yard_position_id !== undefined &&
+                              String(custody.container.yard_position_id).trim() !== ""
+                            ? `Yard position ${String(custody.container.yard_position_id)}`
+                            : "Grounded (yard position not recorded)"}
+                      </dd>
+                      <dt>Status / Last event</dt>
+                      <dd>
+                        {`${typeof custody.container.status === "string" && custody.container.status ? custody.container.status : "—"} · ${typeof custody.container.last_event === "string" && custody.container.last_event ? custody.container.last_event : "—"}`}
                       </dd>
                     </dl>
                     {custody.moves.length === 0 ? (
@@ -716,6 +742,7 @@ export function KnowledgeGraphView({
                       <thead>
                         <tr>
                           <th>Cause</th>
+                          <th>Owned By (CHE)</th>
                           <th>Causing CHE</th>
                           <th>Step</th>
                           <th>Duration</th>
@@ -726,6 +753,7 @@ export function KnowledgeGraphView({
                         {containerDelays.delays.map((d) => (
                           <tr key={d.key} className={d.excluded ? "is-excluded" : undefined}>
                             <td>{formatWaitCauseKind(d.wait_cause_kind ?? d.cause)}</td>
+                            <td>{d.owner_che_name || "—"}</td>
                             <td>{formatWaitCauseChe(d.wait_cause_che_name)}</td>
                             <td>{d.process_step || "—"}</td>
                             <td>

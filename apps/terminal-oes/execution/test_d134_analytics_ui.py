@@ -34,6 +34,7 @@ class AnalyticsAndKgPageViewTests(TestCase):
         self.client.force_login(self.user)
         resp = self.client.get(reverse("analytics-console"))
         self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp["Cache-Control"], "private, no-cache")
         html = resp.content.decode("utf-8")
 
         self.assertIn('id="analytics-console-root"', html)
@@ -63,6 +64,10 @@ class AnalyticsAndKgPageViewTests(TestCase):
         self.client.force_login(self.user)
         resp = self.client.get(reverse("kg-browser"))
         self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp["Cache-Control"], "private, no-cache")
+        head_resp = self.client.head(reverse("kg-browser"))
+        self.assertEqual(head_resp.status_code, 200)
+        self.assertEqual(head_resp["Cache-Control"], "private, no-cache")
         html = resp.content.decode("utf-8")
         self.assertIn('href="/kg/" aria-current="page"', html)
 

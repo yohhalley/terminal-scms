@@ -148,7 +148,13 @@ export interface KpiCompanions {
   scripted_truck_turn_time_s: number | null;
   scripted_truck_turn_time_label: string;
   telemetry: Record<string, unknown> | null;
-  tt_fuel_rates_realistic: Record<string, number>;
+  tt_fuel_rates_realistic: {
+    driving_lph?: number;
+    stationary_lph?: number;
+    speed_basis?: string;
+    fast_profile_label?: string;
+    [key: string]: number | string | undefined;
+  };
 }
 
 export interface KpisResponse {
@@ -244,6 +250,8 @@ export interface KgDelayNode extends KgNode {
   duration_ms?: number;
   start_sim_time_ms?: number;
   end_sim_time_ms?: number;
+  owner_che_id?: number | null;
+  owner_che_name?: string;
   wait_cause_che_id?: number | null;
   wait_cause_che_name?: string;
   wait_cause_kind?: WaitCauseKind | string;

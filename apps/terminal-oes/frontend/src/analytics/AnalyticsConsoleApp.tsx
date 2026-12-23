@@ -66,6 +66,17 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
 
   const effectiveEpoch = selectedEpoch || visits?.reset_epoch || "";
 
+  const applyVisitsData = useCallback((data: VisitsResponse) => {
+    setVisitsError(null);
+    setVisits(data);
+    setSelectedVisitId((prev) => {
+      if (prev !== null && data.visits.some((v) => v.carrier_visit_id === prev)) {
+        return prev;
+      }
+      return data.visits[0]?.carrier_visit_id ?? null;
+    });
+  }, []);
+
   // Fetch visits list (also discovers reset_epoch & available epochs)
   const loadVisits = useCallback(
     async (signal: AbortSignal) => {
@@ -73,34 +84,32 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
         reset_epoch: selectedEpoch || undefined,
       });
       const res = await client.get<VisitsResponse>(url, signal);
-      if (res.kind === "aborted") return;
+      if (res.kind === "aborted" || signal.aborted) return;
       if (res.kind === "not_modified") {
-        // Lesson from PR #188 QA m-1: clear stale error on 304
         setVisitsError(null);
+        if (res.data !== undefined) {
+          applyVisitsData(res.data);
+        }
         return;
       }
       if (res.kind === "error") {
         setVisitsError({ reason: res.reason, message: res.message });
         return;
       }
-      setVisitsError(null);
-      setVisits(res.data);
-      setSelectedVisitId((prev) => {
-        if (prev !== null && res.data.visits.some((v) => v.carrier_visit_id === prev)) {
-          return prev;
-        }
-        return res.data.visits[0]?.carrier_visit_id ?? null;
-      });
+      applyVisitsData(res.data);
     },
-    [client, config.urls.visits, selectedEpoch],
+    [applyVisitsData, client, config.urls.visits, selectedEpoch],
   );
 
   // Fetch KPIs for active visit
   const loadKpis = useCallback(
     async (signal: AbortSignal) => {
       if (selectedVisitId === null) {
-        setKpis(null);
-        setKpisError(null);
+        if (!signal.aborted) {
+          setKpis(null);
+          setKpisError(null);
+          setKpisLoading(false);
+        }
         return;
       }
       setKpisLoading(true);
@@ -109,10 +118,13 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
         reset_epoch: effectiveEpoch || undefined,
       });
       const res = await client.get<KpisResponse>(url, signal);
+      if (res.kind === "aborted" || signal.aborted) return;
       setKpisLoading(false);
-      if (res.kind === "aborted") return;
       if (res.kind === "not_modified") {
         setKpisError(null);
+        if (res.data !== undefined) {
+          setKpis(res.data);
+        }
         return;
       }
       if (res.kind === "error") {
@@ -129,8 +141,11 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
   const loadTimeline = useCallback(
     async (signal: AbortSignal) => {
       if (selectedVisitId === null) {
-        setTimeline(null);
-        setTimelineError(null);
+        if (!signal.aborted) {
+          setTimeline(null);
+          setTimelineError(null);
+          setTimelineLoading(false);
+        }
         return;
       }
       setTimelineLoading(true);
@@ -138,10 +153,13 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
         reset_epoch: effectiveEpoch || undefined,
       });
       const res = await client.get<TimelineResponse>(url, signal);
+      if (res.kind === "aborted" || signal.aborted) return;
       setTimelineLoading(false);
-      if (res.kind === "aborted") return;
       if (res.kind === "not_modified") {
         setTimelineError(null);
+        if (res.data !== undefined) {
+          setTimeline(res.data);
+        }
         return;
       }
       if (res.kind === "error") {
@@ -172,8 +190,8 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
         client.get<KgSummaryResponse>(summaryUrl, signal),
         client.get<KgSubgraphResponse>(subgraphUrl, signal),
       ]);
+      if (sumRes.kind === "aborted" || subRes.kind === "aborted" || signal.aborted) return;
       setKgLoading(false);
-      if (sumRes.kind === "aborted" || subRes.kind === "aborted") return;
 
       if (sumRes.kind === "error") {
         setKgError({ reason: sumRes.reason, message: sumRes.message });
@@ -185,8 +203,16 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
       }
 
       setKgError(null);
-      if (sumRes.kind === "ok") setKgSummary(sumRes.data);
-      if (subRes.kind === "ok") setKgSubgraph(subRes.data);
+      if (sumRes.kind === "ok") {
+        setKgSummary(sumRes.data);
+      } else if (sumRes.kind === "not_modified" && sumRes.data !== undefined) {
+        setKgSummary(sumRes.data);
+      }
+      if (subRes.kind === "ok") {
+        setKgSubgraph(subRes.data);
+      } else if (subRes.kind === "not_modified" && subRes.data !== undefined) {
+        setKgSubgraph(subRes.data);
+      }
     },
     [
       client,
@@ -204,9 +230,11 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
   const loadKgContainer = useCallback(
     async (signal: AbortSignal) => {
       if (selectedContainerId === null) {
-        setCustody(null);
-        setContainerDelays(null);
-        setContainerError(null);
+        if (!signal.aborted) {
+          setCustody(null);
+          setContainerDelays(null);
+          setContainerError(null);
+        }
         return;
       }
       const custodyUrl = buildQueryUrl(
@@ -224,7 +252,7 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
         client.get<KgContainerCustodyResponse>(custodyUrl, signal),
         client.get<KgContainerDelaysResponse>(delaysUrl, signal),
       ]);
-      if (custRes.kind === "aborted" || delRes.kind === "aborted") return;
+      if (custRes.kind === "aborted" || delRes.kind === "aborted" || signal.aborted) return;
       if (custRes.kind === "error") {
         setContainerError({ reason: custRes.reason, message: custRes.message });
         return;
@@ -234,8 +262,16 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
         return;
       }
       setContainerError(null);
-      if (custRes.kind === "ok") setCustody(custRes.data);
-      if (delRes.kind === "ok") setContainerDelays(delRes.data);
+      if (custRes.kind === "ok") {
+        setCustody(custRes.data);
+      } else if (custRes.kind === "not_modified" && custRes.data !== undefined) {
+        setCustody(custRes.data);
+      }
+      if (delRes.kind === "ok") {
+        setContainerDelays(delRes.data);
+      } else if (delRes.kind === "not_modified" && delRes.data !== undefined) {
+        setContainerDelays(delRes.data);
+      }
     },
     [client, config.urls.kgContainersBase, selectedContainerId, effectiveEpoch, includeExcluded],
   );
@@ -276,7 +312,7 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
   }, [autoRefresh, config.pollMs]);
 
   function handleManualRefresh() {
-    // Pass AbortSignal via the effect cycle by aborting in-flight request and ticking
+    // Ticking refreshTick re-runs the effect; effect cleanup aborts any in-flight request.
     setRefreshTick((t) => t + 1);
   }
 

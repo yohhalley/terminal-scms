@@ -7,12 +7,56 @@ export const WAIT_CAUSE_KIND_LABELS: Record<WaitCauseKind, string> = {
   unknown: "Unknown",
 };
 
+const KG_DELAY_LABELS: Record<string, string> = {
+  ...WAIT_CAUSE_KIND_LABELS,
+  B5: "Wait under QC (B5)",
+  B7: "Wait under RTG (B7)",
+  QC_WAIT_TT: "QC waiting for TT",
+  RTG_WAIT_TT: "RTG waiting for TT",
+  waiting_for_tt: "Waiting for TT",
+  waiting_for_qc: "Waiting for QC",
+  waiting_for_rtg: "Waiting for RTG",
+  operational_wait: "Operational wait",
+  synthetic_skip: "Synthetic skip",
+};
+
+const BACKEND_ENUM_LABELS: Record<string, string> = {
+  not_yet_measured: "Not yet measured",
+  telemetry_reference: "Telemetry reference speeds",
+  telemetry_reference_speeds: "Telemetry reference speeds",
+  tt_ideal_cycle_not_defined: "TT ideal cycle not defined",
+  wait_phases_not_recorded: "Wait phases not recorded",
+  fast_profile_not_representative: "Fast profile (not representative)",
+};
+
+const FUEL_KEY_LABELS: Record<string, string> = {
+  driving_lph: "Driving",
+  stationary_lph: "Stationary",
+  driving: "Driving",
+  stationary: "Stationary",
+};
+
 export function formatWaitCauseKind(kind: WaitCauseKind | string | null | undefined): string {
   if (!kind) return "Unknown";
-  if (kind in WAIT_CAUSE_KIND_LABELS) {
-    return WAIT_CAUSE_KIND_LABELS[kind as WaitCauseKind];
+  if (kind in KG_DELAY_LABELS) {
+    return KG_DELAY_LABELS[kind];
   }
   return kind;
+}
+
+export function formatBackendEnum(value: string | null | undefined, fallback = "—"): string {
+  if (!value) return fallback;
+  if (value in BACKEND_ENUM_LABELS) {
+    return BACKEND_ENUM_LABELS[value];
+  }
+  return value.replace(/_/g, " ");
+}
+
+export function formatFuelRateLabel(key: string): string {
+  if (key in FUEL_KEY_LABELS) {
+    return FUEL_KEY_LABELS[key];
+  }
+  return key.replace(/_lph$/i, "").replace(/_/g, " ");
 }
 
 /**

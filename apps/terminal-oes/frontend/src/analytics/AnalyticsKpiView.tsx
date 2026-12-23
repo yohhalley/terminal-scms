@@ -1,5 +1,7 @@
 import { useState } from "react";
 import {
+  formatBackendEnum,
+  formatFuelRateLabel,
   formatPercent,
   formatRate,
   formatSeconds,
@@ -298,7 +300,9 @@ export function AnalyticsKpiView({
   const { meta, qc_oee: qc, tt_oee: tt, companions } = kpis;
   const isFastProfile = !meta.representative || meta.timing_profile === "fast";
   const showFallbackWarning = qc.fallback_warning || qc.fallback_count > 0;
-  const fuelEntries = Object.entries(companions.tt_fuel_rates_realistic ?? {});
+  const fuelEntries = Object.entries(companions.tt_fuel_rates_realistic ?? {}).filter(
+    (entry): entry is [string, number] => typeof entry[1] === "number" && Number.isFinite(entry[1]),
+  );
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -385,9 +389,9 @@ export function AnalyticsKpiView({
             <dt>Mean ideal cycle</dt>
             <dd>{formatSeconds(qc.effective_mean_ideal_cycle_s)}</dd>
             <dt>Availability / Quality</dt>
-            <dd className="muted">{`${qc.availability} / ${qc.quality}`}</dd>
+            <dd className="muted">{`${formatBackendEnum(qc.availability)} / ${formatBackendEnum(qc.quality)}`}</dd>
             <dt>Speed basis (2A)</dt>
-            <dd>{qc.speed_basis || "telemetry"}</dd>
+            <dd data-testid="qc-speed-basis">{formatBackendEnum(qc.speed_basis, "Telemetry reference speeds")}</dd>
           </dl>
           <div className="an-definition">
             <strong>K8:</strong>{" "}
@@ -421,10 +425,10 @@ export function AnalyticsKpiView({
             <dd>{`${kpis.tt_jobs.length} (${tt.excluded_count} excl.)`}</dd>
             <dt>TT Performance (PC)</dt>
             <dd className="muted">
-              {tt.pc !== null ? formatPercent(tt.pc) : tt.pc_reason ?? "Not defined"}
+              {tt.pc !== null ? formatPercent(tt.pc) : formatBackendEnum(tt.pc_reason, "Not defined")}
             </dd>
             <dt>Availability / Quality</dt>
-            <dd className="muted">{`${tt.availability} / ${tt.quality}`}</dd>
+            <dd className="muted">{`${formatBackendEnum(tt.availability)} / ${formatBackendEnum(tt.quality)}`}</dd>
             <dt>Period (sim time)</dt>
             <dd>
               {`${formatSimTimeMs(meta.period.start_sim_ms)} → ${formatSimTimeMs(meta.period.end_sim_ms)}`}
@@ -453,7 +457,7 @@ export function AnalyticsKpiView({
             </dd>
             {fuelEntries.map(([key, rate]) => (
               <div key={key} style={{ display: "contents" }}>
-                <dt>{`TT fuel (${key})`}</dt>
+                <dt>{`TT fuel (${formatFuelRateLabel(key)})`}</dt>
                 <dd>
                   {`${rate.toFixed(1)} L/h`}
                   {isFastProfile ? " (not representative in fast mode)" : ""}

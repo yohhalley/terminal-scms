@@ -132,6 +132,8 @@ def analytics_visit_timeline(request, carrier_visit_id: int):
 
 
 def _analytics_page_context(initial_tab: str) -> dict:
+    timeline_base = reverse("analytics-visit-timeline", args=[0]).split("0/timeline.json")[0]
+    kg_containers_base = reverse("kg-container-custody", args=[0]).split("0/custody.json")[0]
     return {
         "analytics_initial_tab": initial_tab,
         "analytics_config": {
@@ -139,10 +141,10 @@ def _analytics_page_context(initial_tab: str) -> dict:
             "urls": {
                 "visits": reverse("analytics-visits"),
                 "kpis": reverse("analytics-kpis"),
-                "timelineBase": "/analytics/api/visits/",
+                "timelineBase": timeline_base,
                 "kgSummary": reverse("kg-summary"),
                 "kgSubgraph": reverse("kg-subgraph"),
-                "kgContainersBase": "/analytics/api/graph/containers/",
+                "kgContainersBase": kg_containers_base,
             },
             "pollMs": 5000,
         },
@@ -153,11 +155,15 @@ def _analytics_page_context(initial_tab: str) -> dict:
 @require_safe
 def analytics_page(request):
     """GET /analytics/ — read-only D-134 Analytics Ops KPI & KG console."""
-    return render(request, "execution/analytics.html", _analytics_page_context("kpis"))
+    response = render(request, "execution/analytics.html", _analytics_page_context("kpis"))
+    response["Cache-Control"] = "private, no-cache"
+    return response
 
 
 @login_required
 @require_safe
 def kg_page(request):
     """GET /kg/ — read-only D-134 Knowledge Graph browser deep-link."""
-    return render(request, "execution/analytics.html", _analytics_page_context("kg"))
+    response = render(request, "execution/analytics.html", _analytics_page_context("kg"))
+    response["Cache-Control"] = "private, no-cache"
+    return response
