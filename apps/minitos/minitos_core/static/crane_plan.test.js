@@ -317,3 +317,127 @@ test("startAll reads config and the initial plan from the page and builds a cont
     assert.equal(controllers[0].state.lastKey, JSON.stringify(plan));
     assert.deepEqual(live.startAll({ getElementById: () => null }, win), []);
 });
+
+// ---- per-queue pagination (Plan 1 follow-up) ----------------------------------------------
+
+test("formatQueuePages and buildPollUrl preserve unpaged URLs and encode paged multi-queue qp deterministically", () => {
+    assert.equal(live.formatQueuePages({}), "");
+    assert.equal(live.formatQueuePages({ 21: 1, 22: 3, 5: 2, bad: 4, 9: 0 }), "5:2,22:3");
+    assert.equal(live.buildPollUrl("/plan.json", null, { 21: 2 }), "/plan.json");
+    assert.equal(live.buildPollUrl("/plan.json", 20, {}), "/plan.json?page_size=20");
+    assert.equal(live.buildPollUrl("/plan.json", 20, { 22: 3, 21: 2 }), "/plan.json?page_size=20&qp=21:2,22:3");
+    assert.equal(live.buildPollUrl("/plan.json?foo=1", 20, { 21: 2 }), "/plan.json?foo=1&page_size=20&qp=21:2");
+});
+
+test("renderBody draws per-queue pager with Previous/Next states, select options and 3,000+ move scale", () => {
+    const paged = clone(plan);
+    paged.cranes[0].queues[0].pagination = {
+        page: 1, page_size: 20, total_jobs: 3005, total_pages: 151, start: 1, end: 20,
+    };
+    const html1 = live.renderBody(paged, config);
+    assert.match(html1, /data-cp-pager data-queue-id="21" data-cp-page="1" data-cp-pages="151"/);
+    assert.match(html1, /Showing 1\u201320 of 3005 moves \u00b7 Page 1 of 151/);
+    assert.match(html1, /data-cp-page-btn="prev" data-queue-id="21" data-target-page="1" disabled/);
+    assert.match(html1, /data-cp-page-btn="next" data-queue-id="21" data-target-page="2">&?Next|data-cp-page-btn="next" data-queue-id="21" data-target-page="2">Next &rarr;<\/button>/);
+    assert.match(html1, /<option value="1" selected>1<\/option>/);
+    assert.match(html1, /<option value="151">151<\/option>/);
+    assert.doesNotMatch(html1, /<form/);
+
+    // Last page disables Next and enables Previous.
+    paged.cranes[0].queues[0].pagination = {
+        page: 151, page_size: 20, total_jobs: 3005, total_pages: 151, start: 3001, end: 3005,
+    };
+    const htmlLast = live.renderBody(paged, config);
+    assert.match(htmlLast, /Showing 3001\u20133005 of 3005 moves \u00b7 Page 151 of 151/);
+    assert.match(htmlLast, /data-cp-page-btn="prev" data-queue-id="21" data-target-page="150">&larr; Previous<\/button>/);
+    assert.match(htmlLast, /data-cp-page-btn="next" data-queue-id="21" data-target-page="151" disabled/);
+    assert.match(htmlLast, /<option value="151" selected>151<\/option>/);
+});
+
+test("setQueuePage, click/select events, live refresh preservation, and server clamping", async () => {
+    const paged1 = clone(plan);
+    paged1.cranes[0].queues[0].pagination = { page: 1, page_size: 20, total_jobs: 60, total_pages: 3, start: 1, end: 20 };
+    paged1.cranes[2].queues[0].pagination = { page: 1, page_size: 20, total_jobs: 45, total_pages: 3, start: 1, end: 20 };
+
+    const bodyListeners = {};
+    const queue21 = new Details("21", false);
+    const queue23 = new Details("23", true);
+    const detailsList = [queue21, queue23];
+    const body = {
+        innerHTML: "initial",
+        querySelectorAll: () => detailsList,
+        contains: () => false,
+        addEventListener: (name, fn) => { bodyListeners[name] = fn; },
+    };
+    const status = { textContent: "Updated 09:00:00 UTC+00:00" };
+    const lost = { textContent: "" };
+    const section = {
+        getAttribute: (name) => (name === "data-cp-url" ? "/plan.json" : name === "data-cp-page-size" ? "20" : null),
+        querySelector: (selector) => ({ "[data-cp-body]": body, "[data-cp-status]": status, "[data-cp-lost]": lost })[selector],
+    };
+    const doc = { hidden: false, activeElement: null, addEventListener() {} };
+    const timers = [];
+    const fetches = [];
+    const win = {
+        scrollX: 0, scrollY: 120, scrollTo() {}, addEventListener() {},
+        setTimeout: (fn, ms) => {
+            const timer = { ms, live: true, fn: () => { timer.live = false; return fn(); } };
+            timers.push(timer);
+            return timers.length - 1;
+        },
+        clearTimeout: (id) => { if (id !== null && timers[id]) timers[id].live = false; },
+        AbortController: class { constructor() { this.signal = {}; this.aborted = false; } abort() { this.aborted = true; } },
+        fetch: (url, init) => {
+            const call = { url, init, resolve: null, reject: null };
+            fetches.push(call);
+            return new Promise((resolve, reject) => { call.resolve = resolve; call.reject = reject; });
+        },
+    };
+
+    const controller = live.createController(section, doc, win, config, paged1);
+    assert.equal(controller.currentUrl(), "/plan.json?page_size=20");
+
+    // Click Next on queue 21 -> immediately fetches page 2.
+    const nextBtn = {
+        disabled: false,
+        getAttribute: (n) => (n === "data-queue-id" ? "21" : n === "data-target-page" ? "2" : null),
+        closest: (sel) => (sel === "[data-cp-page-btn]" ? nextBtn : null),
+    };
+    bodyListeners.click({ target: nextBtn });
+    assert.equal(fetches.length, 1);
+    assert.equal(fetches[0].url, "/plan.json?page_size=20&qp=21:2");
+    const paged2 = clone(paged1);
+    paged2.cranes[0].queues[0].pagination = { page: 2, page_size: 20, total_jobs: 60, total_pages: 3, start: 21, end: 40 };
+    fetches[0].resolve(ok(paged2));
+    await flush();
+    assert.equal(queue21.open, false, "closed queue stays closed after paging");
+    assert.match(body.innerHTML, /Page 2 of 3/);
+
+    // Select page 3 on queue 23 -> fetches both queues' pages together.
+    const select23 = {
+        value: "3",
+        getAttribute: (n) => (n === "data-queue-id" ? "23" : null),
+        closest: (sel) => (sel === "[data-cp-page-select]" ? select23 : null),
+    };
+    bodyListeners.change({ target: select23 });
+    assert.equal(fetches.length, 2);
+    assert.equal(fetches[1].url, "/plan.json?page_size=20&qp=21:2,23:3");
+    const pagedBoth = clone(paged2);
+    pagedBoth.cranes[2].queues[0].pagination = { page: 3, page_size: 20, total_jobs: 45, total_pages: 3, start: 41, end: 45 };
+    fetches[1].resolve(ok(pagedBoth));
+    await flush();
+
+    // Subsequent 5 s live refresh preserves both queues' pages.
+    const scheduled = timers.filter((t) => t.live);
+    assert.equal(scheduled.length, 1);
+    scheduled[0].fn();
+    assert.equal(fetches.length, 3);
+    assert.equal(fetches[2].url, "/plan.json?page_size=20&qp=21:2,23:3");
+
+    // Server clamps queue 23 from page 3 -> page 1 when queue shrinks; next poll follows clamped state.
+    const clamped = clone(pagedBoth);
+    clamped.cranes[2].queues[0].pagination = { page: 1, page_size: 20, total_jobs: 10, total_pages: 1, start: 1, end: 10 };
+    fetches[2].resolve(ok(clamped));
+    await flush();
+    assert.equal(controller.currentUrl(), "/plan.json?page_size=20&qp=21:2");
+});

@@ -311,7 +311,7 @@ class DischargeListPageTests(CranePlanTestCase):
         html = self.page()
         data = json.loads(re.search(r'<script id="crane-plan-data" type="application/json">(.*?)</script>', html, re.S).group(1))
         self.assertEqual(data, self.client.get(
-            reverse('vessel_visit_crane_plan_json', args=[self.location.pk, self.visit.pk])).json())
+            reverse('vessel_visit_crane_plan_json', args=[self.location.pk, self.visit.pk]) + '?page_size=20').json())
 
     def test_query_count_stays_flat_with_more_jobs(self):
         queue = self.make_queue('A-QC01', crane=self.qc1, visit=self.visit)

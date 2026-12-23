@@ -10,6 +10,7 @@ from django import template
 from django.urls import reverse
 
 from .. import crane_plan_ui
+from ..services import crane_plan as crane_plan_service
 
 register = template.Library()
 
@@ -26,4 +27,5 @@ def crane_plan_section(plan, location, visit):
         'json_url': reverse('vessel_visit_crane_plan_json', args=[location.pk, visit.pk]),
         'stamp_time': stamp_time,
         'stamp_zone': stamp_zone,
+        'page_size': crane_plan_service.DEFAULT_PAGE_SIZE,
     }

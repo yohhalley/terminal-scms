@@ -45,3 +45,13 @@
 .cp-pill-failed { color: #b42318; background: #fdf1f0; }
 .cp-empty { margin: 0; padding: 18px 14px; color: #66777c; text-align: center; }
 td[data-field="queue"], td[data-field="crane"] { white-space: nowrap; }
+
+.cp-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 8px 12px; border-top: 1px solid #d9e1e3; background: #f5f7f7; font-size: 12px; }
+.cp-pager-summary { color: #66777c; font-variant-numeric: tabular-nums; }
+.cp-pager-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.cp-page-btn { padding: 4px 10px; border: 1px solid #d9e1e3; border-radius: 4px; background: #fff; color: #17333a; font: inherit; font-weight: 600; cursor: pointer; }
+.cp-page-btn:hover:not(:disabled) { border-color: #0f766e; color: #0f766e; }
+.cp-page-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.cp-page-btn:focus-visible, .cp-page-select select:focus-visible { outline: 2px solid #0f766e; outline-offset: 2px; }
+.cp-page-select { display: inline-flex; align-items: center; gap: 5px; color: #66777c; }
+.cp-page-select select { padding: 3px 6px; border: 1px solid #d9e1e3; border-radius: 4px; background: #fff; color: #17333a; font: inherit; font-variant-numeric: tabular-nums; }
