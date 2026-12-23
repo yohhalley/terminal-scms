@@ -23,6 +23,22 @@
         .warning { display: block; margin-top: 3px; color: #b54708; font-family: Inter, "Segoe UI", sans-serif; font-size: 11px; }
         .zone { color: var(--muted); font-size: 11px; }
         .back-link { color: var(--teal); font-weight: 650; text-decoration: none; }
+        .dl-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin: 16px 0 10px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 6px; background: #fff; font-size: 13px; }
+        .dl-search { display: inline-flex; align-items: center; gap: 6px; font-weight: 650; }
+        .dl-search input { min-height: 32px; width: 160px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 5px; font: inherit; }
+        .dl-statuses { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0; padding: 0; border: 0; }
+        .dl-statuses legend { float: left; margin-right: 8px; padding: 0; font-weight: 650; }
+        .dl-status-list { display: inline-flex; flex-wrap: wrap; gap: 4px 6px; }
+        .dl-status { display: inline-flex; align-items: center; gap: 4px; padding: 4px 9px; border: 1px solid var(--line); border-radius: 999px; background: var(--paper); cursor: pointer; }
+        .dl-status:has(input:checked) { border-color: var(--teal); background: #e3f3ee; }
+        .dl-link { padding: 2px 4px; border: 0; color: var(--teal); background: none; font: inherit; font-weight: 650; text-decoration: underline; cursor: pointer; }
+        .dl-button { display: inline-flex; align-items: center; min-height: 32px; padding: 5px 11px; border: 1px solid var(--line); border-radius: 5px; color: var(--ink); background: #fff; font: inherit; font-weight: 650; text-decoration: none; cursor: pointer; }
+        .dl-button.disabled { opacity: .5; cursor: default; }
+        .dl-note { color: var(--muted); font-size: 12px; }
+        .dl-pager-inner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; color: var(--muted); font-size: 13px; }
+        .dl-pager-controls { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .dl-page-select select { min-height: 32px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 5px; font: inherit; }
+        .dl-filters :focus-visible, .dl-pager :focus-visible { outline: 2px solid #2d678c; outline-offset: 2px; }
     </style>
     <link rel="stylesheet" href="{% static 'crane_plan.css' %}?v=20261202-1">
     <script src="{% static 'crane_plan_live.js' %}?v=20261202-1" defer></script>
@@ -34,7 +50,7 @@
             <h1>Discharge list · {{ visit.name }}</h1>
             <p><a class="back-link" data-link="vessel-visits" href="{% url 'vessel_visit_panel' location.id %}">← Vessel visits</a></p>
             {% load minitos_demo_controls_tags %}{% discharge_demo_controls user location visit as dc_page %}<p>{{ location.name }} · times in {{ timezone_name }} (terminal local time){% if not dc_page.can_manage %} · read-only{% endif %}</p>
-            {% load live_refresh_tags %}<p class="live-status" role="status" aria-live="polite" data-live-status data-live-url="{% url 'vessel_visit_discharge_list_live' location.id visit.id %}">{% live_updated_label location %}</p>
+            {% load live_refresh_tags %}<p class="live-status" role="status" aria-live="polite" data-live-status data-live-url="{{ live_url }}">{% live_updated_label location %}</p>
         </div>
         {% include "_demo_controls.html" %}
         <section class="facts" aria-label="Vessel visit" data-live-facts>
@@ -42,16 +58,19 @@
             <div><b>Status</b> <span data-field="visit-status">{{ visit.get_status_display }}</span></div>
             <div><b>Discharge list received</b> <span data-field="discharge-list-received">{{ visit.discharge_list_received_at|demo_time:location }}{{ visit.discharge_list_received_at|demo_zone:location }}</span></div>
             <div><b>Berthed</b> <span data-field="ata">{{ visit.ata|demo_time:location }}{{ visit.ata|demo_zone:location }}</span></div>
-            <div><b>Containers</b> <span data-field="container-count">{{ rows|length }}</span></div>
+            <div><b>Containers</b> <span data-field="container-count">{{ container_count }}</span></div>
         </section>
         {% crane_plan_section crane_plan location visit %}
+        {% include "_discharge_list_filters.html" %}
         <table aria-label="Discharge list">
             <thead>
                 <tr><th>Container number</th><th>Size-type</th><th title="{{ weight_note }}" data-field="weight-header">{{ weight_header }}</th><th>Vessel slot</th><th>Status</th><th>Discharge order</th><th>Planned yard slot</th><th data-field="queue-header">Queue</th><th data-field="crane-header">Quay crane (QC)</th><th>Current CHE</th></tr>
             </thead>
             {% include "_discharge_list_rows.html" %}
         </table>
+        {% include "_discharge_list_pager.html" %}
     </main>
     {% load static %}<script src="{% static 'live_refresh.js' %}?v=pol4-2" defer></script>
+    <script src="{% static 'discharge_list_filters.js' %}?v=20261223-1" defer></script>
 </body>
 </html>

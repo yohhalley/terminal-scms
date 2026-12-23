@@ -1,0 +1,13 @@
+<nav class="dl-pager" aria-label="Discharge list pages" data-live-region="pager" data-dl-pager>
+    <div class="dl-pager-inner" data-live-key="pager" data-dl-page="{{ dl.page }}" data-dl-pages="{{ dl.total_pages }}" data-dl-query="{{ dl.query }}">
+        <span class="dl-summary" data-dl-summary aria-live="polite">{{ dl.summary }}</span>
+        <span class="dl-pager-controls">
+            {% if dl.prev_query is not None %}<a class="dl-button" rel="prev" data-dl-page-link="prev" href="{{ list_path }}{{ dl.prev_query }}">&larr; Previous</a>{% else %}<span class="dl-button disabled" aria-disabled="true">&larr; Previous</span>{% endif %}
+            <label class="dl-page-select">Page
+                <select data-dl-page-select aria-label="Go to page">{% for n in dl.page_options %}<option value="{{ n }}"{% if n == dl.page %} selected{% endif %}>{{ n }}</option>{% endfor %}</select>
+                of {{ dl.total_pages }}
+            </label>
+            {% if dl.next_query is not None %}<a class="dl-button" rel="next" data-dl-page-link="next" href="{{ list_path }}{{ dl.next_query }}">Next &rarr;</a>{% else %}<span class="dl-button disabled" aria-disabled="true">Next &rarr;</span>{% endif %}
+        </span>
+    </div>
+</nav>

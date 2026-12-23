@@ -76,6 +76,7 @@ from .services import (
     sync_road_junctions, terminal_capabilities, validate_layout,
 )
 from . import inventory_page  # POL-7 UI
+from . import discharge_list_page  # Plan 1: discharge list pagination & filters
 
 ##################################################################
 
@@ -368,6 +369,10 @@ def _discharge_list_rows(visit):
             'sort_key': demo_display.stowage_sort_key(stow),
             'container_visit': container_visit,
             'container_number': demo_display.format_container_number(container_visit.container_number_id),
+            # Plan 1: the stored number (container ID search) and the raw order status
+            # (multi-select Order status filter); see discharge_list_page.py.
+            'container_number_raw': container_visit.container_number_id or '',
+            'order_status_key': order.status if order else None,
             'check_digit_warning': demo_display.check_digit_warning(container_visit.container_number_id),
             'weight': demo_display.format_weight(container_visit.weight),
             'iso_type': (unit.iso_type.iso_type if unit and unit.iso_type_id else demo_display.MISSING_VALUE),
@@ -411,9 +416,30 @@ def vessel_visit_discharge_list_view(request, location_id, visit_id):
         'missing': demo_display.MISSING_VALUE,
         'weight_header': demo_display.WEIGHT_HEADER,
         'weight_note': demo_display.WEIGHT_NOTE,
-        'rows': _discharge_list_rows(visit),
         'crane_plan': crane_plan.get_vessel_visit_crane_plan(visit),
+        **_discharge_list_page_context(request, visit),
     })
+
+
+def _discharge_list_page_context(request, visit):
+    """Plan 1: the discharge list rows of the requested page after the container ID
+    search and the Order status filter (``?q=&status=&page=``, discharge_list_page.py).
+
+    ``container_count`` stays the number of inbound containers on the visit (the
+    facts line), whatever the filters.
+    """
+    all_rows = _discharge_list_rows(visit)
+    page = discharge_list_page.from_request(request, all_rows)
+    live_path = reverse('vessel_visit_discharge_list_live', args=[visit.location_id, visit.pk])
+    return {
+        'rows': page['rows'],
+        'container_count': len(all_rows),
+        'dl': page,
+        'list_path': reverse('vessel_visit_discharge_list', args=[visit.location_id, visit.pk]),
+        'live_path': live_path,
+        # The poll carries the same filters and page as the rendered page.
+        'live_url': live_path + page['query'],
+    }
 
 
 # POL-11 (D-098): the Crane plan of one vessel visit, as JSON (the same dict as
@@ -467,7 +493,7 @@ def vessel_visit_discharge_list_live_view(request, location_id, visit_id):
         'visit': visit,
         'timezone_name': demo_display.display_timezone_name(location),
         'missing': demo_display.MISSING_VALUE,
-        'rows': _discharge_list_rows(visit),
+        **_discharge_list_page_context(request, visit),
     })
 
 
