@@ -39,6 +39,7 @@
     header nav { display: flex; align-items: center; gap: 6px; }
     header a { color: #dce7e2; text-decoration: none; padding: 7px 9px; }
     header a:hover { color: #fff; background: #34413e; }
+    header a[aria-current="page"] { color: #fff; background: #2c3a36; border-bottom: 2px solid var(--green-soft); font-weight: 600; }
     header form { margin-left: auto; }
     main { min-height: calc(100vh - 54px); }
     button, .button {
@@ -87,7 +88,7 @@
   <header>
     <strong>Terminal OES</strong>
     {% if request.user.is_authenticated %}
-      <nav><a href="{% url 'equipment-console-list' %}">Equipment</a><a href="{% url 'simulation-console' %}">Simulations</a><a href="/admin/">Admin</a></nav>
+      <nav><a href="{% url 'equipment-console-list' %}"{% if request.path == '/equipment/' %} aria-current="page"{% endif %}>Equipment</a><a href="{% url 'simulation-console' %}"{% if request.path == '/simulations/' %} aria-current="page"{% endif %}>Simulations</a><a href="{% url 'uns-explorer' %}"{% if request.path == '/uns/' %} aria-current="page"{% endif %}>UNS Explorer</a><a href="/admin/">Admin</a></nav>
       <form method="post" action="{% url 'logout' %}">{% csrf_token %}<button type="submit">Sign out</button></form>
     {% endif %}
   </header>

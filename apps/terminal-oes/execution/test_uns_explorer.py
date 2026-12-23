@@ -743,3 +743,58 @@ class ScenarioResetKeepsCacheTests(LiveState, TestCase):
         svc.record_live_message(ORDER_EVENT, envelope())
         reset_execution_tables(reset_epoch="run-3")
         self.assertTrue(svc.UnsTopic.objects.filter(topic=ORDER_EVENT).exists())
+
+
+class UnsExplorerPageTests(TestCase):
+    """Plan 1 UNS Explorer browser shell page at GET /uns/ (design v0.2 §2, §5)."""
+
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(username="uns-ui", password="pw-not-secret")
+
+    def test_anonymous_get_redirects_to_login(self):
+        response = self.client.get("/uns/")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response["Location"], "/login/?next=/uns/")
+
+    def test_non_get_methods_are_rejected_as_read_only(self):
+        self.client.force_login(self.user)
+        for method in ("post", "put", "patch", "delete"):
+            response = getattr(self.client, method)("/uns/")
+            self.assertEqual(response.status_code, 405, msg=method)
+
+    def test_authenticated_page_renders_shell_config_bundle_and_active_nav_without_mqtt_secrets(self):
+        self.client.force_login(self.user)
+        with override_settings(MQTT_HOST="secret-broker.internal", MQTT_PASSWORD="top-secret-mqtt-pass"):
+            response = self.client.get("/uns/")
+        self.assertEqual(response.status_code, 200)
+        html = response.content.decode()
+        self.assertIn('id="uns-explorer-root"', html)
+        self.assertIn('id="uns-explorer-config"', html)
+        self.assertIn("/uns/api/snapshot.json", html)
+        self.assertIn("/uns/api/topics/messages.json", html)
+        self.assertIn("Topic truncated", html)
+        self.assertIn('href="/uns/" aria-current="page">UNS Explorer</a>', html)
+        self.assertNotIn("secret-broker.internal", html)
+        self.assertNotIn("top-secret-mqtt-pass", html)
+
+    def test_equipment_page_header_includes_uns_explorer_nav_link(self):
+        self.client.force_login(self.user)
+        response = self.client.get("/equipment/")
+        self.assertEqual(response.status_code, 200)
+        html = response.content.decode()
+        self.assertIn('href="/uns/">UNS Explorer</a>', html)
+
+    def test_bundle_inline_guard_rejects_unsafe_script_markers(self):
+        import tempfile
+        from pathlib import Path
+        from uns_explorer.templatetags.uns_explorer_tags import _bundle_source
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_script = Path(tmpdir) / "bad1.js"
+            bad_script.write_text('console.log("</script>")', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                _bundle_source(bad_script)
+            bad_comment = Path(tmpdir) / "bad2.js"
+            bad_comment.write_text("<!-- comment -->", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                _bundle_source(bad_comment)

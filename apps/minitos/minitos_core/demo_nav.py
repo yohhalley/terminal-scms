@@ -1,8 +1,9 @@
 """POL-8: one navigation header for every MiniTOS demo page.
 
 Items, in order: Terminal browser · Vessel visits · Berth plan · Inventory ·
-Equipment (OES). ``demo_nav(request, location, active)`` builds the context the
-``_demo_nav.html`` partial renders; each view passes it as ``demo_nav``.
+Equipment (OES) · UNS Explorer. ``demo_nav(request, location, active)`` builds
+the context the ``_demo_nav.html`` partial renders; each view passes it as
+``demo_nav``.
 
 - Vessel visits and Berth plan need a terminal and ``can_manage_berth_plan``;
   without them the item is shown muted, never as a link that 403s/404s.
@@ -12,7 +13,13 @@ Equipment (OES). ``demo_nav(request, location, active)`` builds the context the
 - Equipment (OES) points at the OES equipment console, a separate service and
   login: ``settings.OES_CONSOLE_URL`` if set, else this request's host name on
   ``settings.OES_CONSOLE_PORT`` (``/equipment/``).
+- UNS Explorer points at the OES read-only UNS Explorer (``/uns/``):
+  ``settings.UNS_EXPLORER_URL`` if set, else derived from
+  ``settings.OES_CONSOLE_URL`` if set, else this request's host name on
+  ``settings.OES_CONSOLE_PORT`` (``/uns/``).
 """
+
+from urllib.parse import urljoin
 
 from django.conf import settings
 from django.urls import reverse
@@ -24,6 +31,7 @@ VESSEL_VISITS = 'vessel-visits'
 BERTH_PLAN = 'berth-plan'
 INVENTORY = 'inventory'
 EQUIPMENT_OES = 'equipment-oes'
+UNS_OES = 'uns-oes'
 
 NO_TERMINAL_TITLE = 'Choose a terminal in the terminal browser first.'
 NO_PERMISSION_TITLE = 'Your account cannot manage this terminal.'
@@ -42,6 +50,16 @@ def oes_console_url(request):
         return settings.OES_CONSOLE_URL
     port = str(getattr(settings, 'OES_CONSOLE_PORT', '') or '8010')
     return f'{request.scheme}://{_request_host_name(request)}:{port}/equipment/'
+
+
+def uns_explorer_url(request):
+    configured = str(getattr(settings, 'UNS_EXPLORER_URL', '') or '').strip()
+    if configured:
+        return configured
+    if settings.OES_CONSOLE_URL:
+        return urljoin(settings.OES_CONSOLE_URL, '/uns/')
+    port = str(getattr(settings, 'OES_CONSOLE_PORT', '') or '8010')
+    return f'{request.scheme}://{_request_host_name(request)}:{port}/uns/'
 
 
 def _item(key, label, url=None, *, active_key=None, title='', external=False):
@@ -80,6 +98,10 @@ def demo_nav(request, location=None, active=None, *, actions=()):
         _item(
             EQUIPMENT_OES, 'Equipment (OES)', oes_console_url(request), active_key=active,
             title='Terminal OES equipment console (separate login)', external=True,
+        ),
+        _item(
+            UNS_OES, 'UNS Explorer', uns_explorer_url(request), active_key=active,
+            title='Terminal OES UNS Explorer (separate login)', external=True,
         ),
     ]
     return {
