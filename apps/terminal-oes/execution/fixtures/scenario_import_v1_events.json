@@ -69,12 +69,14 @@
       ],
       "container_number": 1,
       "container_unit_number": "QZXU1234568",
+      "crane_id": 1,
       "from_position": 124,
       "id": 1,
       "priority": 10,
       "released_at": "2026-12-15T08:36:05.921443+00:00",
       "status": "released",
-      "to_position": 25
+      "to_position": 25,
+      "work_queue_id": 1
      }
     },
     "enterprise": {

@@ -61,7 +61,8 @@ class ManualDefaultTests(RollingReleaseTestBase):
     def test_manual_mode_completion_does_not_release_more(self):
         visit_in_operation()
         release_next_planned_discharge(visit=self.visit)
-        apply_execution_event(self.first_open().pk, 'order_cancelled')
+        with self.captureOnCommitCallbacks(execute=True):
+            apply_execution_event(self.first_open().pk, 'order_cancelled')
         self.assertEqual(self.open_released(), 0)
         self.assertEqual(self.count(Order.PLANNED), 99)
 
@@ -96,21 +97,24 @@ class RollingReleaseTests(RollingReleaseTestBase):
 
     def test_completion_tops_up_one_slot(self):
         visit_in_operation()
-        apply_execution_event(self.first_open().pk, 'order_cancelled')
+        with self.captureOnCommitCallbacks(execute=True):
+            apply_execution_event(self.first_open().pk, 'order_cancelled')
         self.assertEqual(self.open_released(), 10)
         self.assertEqual(self.count(Order.CANCELLED), 1)
         self.assertEqual(self.count(Order.PLANNED), 89)
 
     def test_failed_order_frees_a_slot(self):
         visit_in_operation()
-        apply_execution_event(self.first_open().pk, 'order_failed')
+        with self.captureOnCommitCallbacks(execute=True):
+            apply_execution_event(self.first_open().pk, 'order_failed')
         self.assertEqual(self.open_released(), 10)
         self.assertEqual(self.count(Order.FAILED), 1)
 
     def test_in_progress_orders_count_as_open(self):
         visit_in_operation()
         order = self.first_open()
-        apply_execution_event(order.pk, 'order_started')
+        with self.captureOnCommitCallbacks(execute=True):
+            apply_execution_event(order.pk, 'order_started')
         order.refresh_from_db()
         self.assertEqual(order.status, Order.IN_PROGRESS)
         self.assertEqual(self.open_released(), 10)
@@ -119,8 +123,10 @@ class RollingReleaseTests(RollingReleaseTestBase):
     def test_in_progress_orders_occupy_batch_slots_on_top_up(self):
         visit_in_operation()
         started, ended = list(self.orders().filter(status__in=OPEN)[:2])
-        apply_execution_event(started.pk, 'order_started')
-        apply_execution_event(ended.pk, 'order_cancelled')
+        with self.captureOnCommitCallbacks(execute=True):
+            apply_execution_event(started.pk, 'order_started')
+        with self.captureOnCommitCallbacks(execute=True):
+            apply_execution_event(ended.pk, 'order_cancelled')
         # 8 released + 1 in_progress = 9 open, so exactly one slot is topped up.
         self.assertEqual(self.count(Order.IN_PROGRESS), 1)
         self.assertEqual(self.open_released(), 10)
@@ -131,7 +137,8 @@ class RollingReleaseTests(RollingReleaseTestBase):
         finished = 0
         while self.open_released():
             self.assertLessEqual(self.open_released(), 10)
-            apply_execution_event(self.first_open().pk, 'order_cancelled')
+            with self.captureOnCommitCallbacks(execute=True):
+                apply_execution_event(self.first_open().pk, 'order_cancelled')
             finished += 1
             self.assertLess(finished, 200)
         self.assertEqual(finished, 100)
@@ -141,7 +148,8 @@ class RollingReleaseTests(RollingReleaseTestBase):
         visit_in_operation()
         release_next_planned_discharge(visit=self.visit)
         self.assertEqual(self.open_released(), 11)
-        apply_execution_event(self.first_open().pk, 'order_cancelled')
+        with self.captureOnCommitCallbacks(execute=True):
+            apply_execution_event(self.first_open().pk, 'order_cancelled')
         self.assertEqual(self.open_released(), 10)
 
     def test_release_all_override_releases_everything(self):
@@ -149,7 +157,8 @@ class RollingReleaseTests(RollingReleaseTestBase):
         result = release_all_planned_discharge(self.visit)
         self.assertEqual(result.released_count, 90)
         self.assertEqual(self.open_released(), 100)
-        apply_execution_event(self.first_open().pk, 'order_cancelled')
+        with self.captureOnCommitCallbacks(execute=True):
+            apply_execution_event(self.first_open().pk, 'order_cancelled')
         self.assertEqual(self.open_released(), 99)
 
     @override_settings(DISCHARGE_RELEASE_BATCH_SIZE=5)
@@ -176,7 +185,8 @@ class RollingReleaseVisitStatusTests(RollingReleaseTestBase):
         self.assertEqual(self.open_released(), 10)
         order = self.first_open()
         self.close_visit(CarrierVisit.COMPLETE)
-        apply_execution_event(order.pk, 'order_cancelled')
+        with self.captureOnCommitCallbacks(execute=True):
+            apply_execution_event(order.pk, 'order_cancelled')
         self.assertEqual(self.open_released(), 9)
         self.assertEqual(self.count(Order.PLANNED), 90)
 
