@@ -331,4 +331,217 @@ describe("UnsExplorerApp", () => {
     fireEvent.click(screen.getByRole("button", { name: /created/i }));
     expect(screen.getByTestId("topic-inspector").textContent).toContain("Epoch unknown");
   });
+
+  // ---- QA PR #188 follow-ups (m-1 .. m-4) --------------------------------------------------
+
+  it("m-1: clears a transient 500 error banner when the next poll returns 304, and re-fetches fully after a 503", async () => {
+    const topicA = makeTopic({ topic: "scms/v2/demo/site1/tos/orders/77/state" });
+    let call = 0;
+    const seen: (string | null)[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/topics/messages.json")) {
+        return jsonResponse({ topic: "", limit: 20, ring_size: 20, messages: [] });
+      }
+      call += 1;
+      seen.push(((init?.headers || {}) as Record<string, string>)["If-None-Match"] || null);
+      if (call === 1) return jsonResponse(makeSnapshot({ topics: [topicA] }), 200, { ETag: '"e1"' });
+      if (call === 2) return jsonResponse({ error: "boom" }, 500);
+      if (call === 3) {
+        // The server answers 304 Not Modified (the transient 500 came from a proxy).
+        return new Response(null, { status: 304 });
+      }
+      if (call === 4) return jsonResponse({ reason: "broker_unavailable" }, 503);
+      // After the 503 the poller must drop its ETag, so the server sends the full snapshot.
+      return seen[4] ? new Response(null, { status: 304 }) : jsonResponse(makeSnapshot({ topics: [topicA] }), 200, { ETag: '"e1"' });
+    });
+    render(<UnsExplorerApp config={CONFIG} fetchImpl={fetchMock as unknown as typeof fetch} syncUrl={false} initialSearch="" />);
+    expect(await screen.findByRole("button", { name: /orders\/77/i })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText(/Could not refresh UNS snapshot \(HTTP 500\)/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /orders\/77/i })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(call).toBe(3));
+    await waitFor(() => expect(screen.queryByText(/Could not refresh UNS snapshot/)).toBeNull());
+    expect(screen.getByRole("button", { name: /orders\/77/i })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByTestId("broker-offline-banner")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(call).toBe(5));
+    expect(seen[4]).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId("broker-offline-banner")).toBeNull());
+    expect(await screen.findByRole("button", { name: /orders\/77/i })).toBeTruthy();
+  });
+
+  it("m-4 M07: a 304 Not Modified keeps the rendered topic list", async () => {
+    const topics = [
+      makeTopic({ topic: "scms/v2/demo/site1/tos/orders/1/state" }),
+      makeTopic({ topic: "scms/v2/demo/site1/tos/orders/2/state" }),
+    ];
+    let call = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/topics/messages.json")) {
+        return jsonResponse({ topic: "", limit: 20, ring_size: 20, messages: [] });
+      }
+      call += 1;
+      if (call === 1) return jsonResponse(makeSnapshot({ topics }), 200, { ETag: '"keep"' });
+      return new Response(null, { status: 304 });
+    });
+    render(<UnsExplorerApp config={CONFIG} fetchImpl={fetchMock as unknown as typeof fetch} syncUrl={false} initialSearch="" />);
+    const tree = await screen.findByTestId("topic-tree-list");
+    expect(within(tree).getByRole("button", { name: /orders\/1/i })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(call).toBe(2));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(within(screen.getByTestId("topic-tree-list")).getByRole("button", { name: /orders\/1/i })).toBeTruthy();
+    expect(within(screen.getByTestId("topic-tree-list")).getByRole("button", { name: /orders\/2/i })).toBeTruthy();
+  });
+
+  it("m-4 M01: 200 -> 503 clears the previously rendered snapshot (a later 304 cannot bring it back)", async () => {
+    let call = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/topics/messages.json")) {
+        return jsonResponse({ topic: "", limit: 20, ring_size: 20, messages: [] });
+      }
+      call += 1;
+      if (call === 1) {
+        return jsonResponse(makeSnapshot({ topics: [makeTopic({ topic: "scms/v2/demo/site1/tos/orders/5/state" })] }), 200, { ETag: '"s"' });
+      }
+      if (call === 2) return jsonResponse({ reason: "broker_unavailable" }, 503);
+      return new Response(null, { status: 304 });
+    });
+    render(<UnsExplorerApp config={CONFIG} fetchImpl={fetchMock as unknown as typeof fetch} syncUrl={false} initialSearch="" />);
+    expect(await screen.findByRole("button", { name: /orders\/5/i })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByTestId("broker-offline-banner")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /orders\/5/i })).toBeNull();
+    expect(screen.getByTestId("topic-tree-list").textContent).toContain("Broker offline");
+    // Broker answers 304: with the snapshot cleared, the old topic must not reappear.
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(call).toBe(3));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(screen.queryByRole("button", { name: /orders\/5/i })).toBeNull();
+  });
+
+  it("m-4 M13: topic_truncated delivered only via flags shows the Topic truncated badge", async () => {
+    const flagged = makeTopic({ topic: "scms/v2/demo/site1/tos/orders/8/state", flags: ["topic_truncated"] });
+    expect(flagged.topic_truncated).toBeUndefined();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/topics/messages.json")) {
+        return jsonResponse({ topic: "", limit: 20, ring_size: 20, messages: [] });
+      }
+      return jsonResponse(makeSnapshot({ topics: [flagged] }));
+    });
+    render(<UnsExplorerApp config={CONFIG} fetchImpl={fetchMock as unknown as typeof fetch} syncUrl={false} initialSearch="" />);
+    const row = await screen.findByRole("button", { name: /orders\/8/i });
+    expect(within(row).getByText("Topic truncated")).toBeTruthy();
+    fireEvent.click(row);
+    const inspector = await screen.findByTestId("topic-inspector");
+    expect(within(inspector).getByTestId("topic-truncated-badge")).toBeTruthy();
+  });
+
+  it("m-4 M06/M12: not_observed badge in the topic row and the warning banner in the Sparkplug panel", async () => {
+    const unobserved = makeTopic({
+      topic: "spBv1.0/SCMS/DBIRTH/SIM/RTG-9",
+      kind: "sparkplug",
+      flags: [],
+      sparkplug: {
+        message_type: "DBIRTH", group_id: "SCMS", node_id: "SIM", device_id: "RTG-9",
+        seq: null, timestamp: null, observed: false, online: false,
+        last_birth: null, last_data: null, metrics: [],
+      },
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/topics/messages.json")) {
+        return jsonResponse({ topic: "", limit: 20, ring_size: 20, messages: [] });
+      }
+      return jsonResponse(makeSnapshot({ topics: [unobserved] }));
+    });
+    render(<UnsExplorerApp config={CONFIG} fetchImpl={fetchMock as unknown as typeof fetch} syncUrl={false} initialSearch="" />);
+    const row = await screen.findByRole("button", { name: /RTG-9/i });
+    expect(within(row).getByText("Not observed")).toBeTruthy();
+    fireEvent.click(row);
+    const panel = await screen.findByTestId("sparkplug-panel");
+    expect(within(panel).getByText(/no birth or data message has arrived yet/)).toBeTruthy();
+    expect(within(panel).queryByText("Offline")).toBeNull();
+  });
+
+  it("m-2: manual Refresh history passes an AbortSignal and aborts the previous in-flight history fetch", async () => {
+    const topicA = makeTopic({ topic: "scms/v2/demo/site1/tos/orders/3/state" });
+    const historySignals: (AbortSignal | undefined)[] = [];
+    const pending: ((r: Response) => void)[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/topics/messages.json")) {
+        historySignals.push(init?.signal ?? undefined);
+        if (historySignals.length === 1) {
+          return jsonResponse({ topic: topicA.topic, limit: 20, ring_size: 20, messages: [] });
+        }
+        return new Promise<Response>((resolve) => pending.push(resolve));
+      }
+      return jsonResponse(makeSnapshot({ topics: [topicA] }));
+    });
+    render(<UnsExplorerApp config={CONFIG} fetchImpl={fetchMock as unknown as typeof fetch} syncUrl={false} initialSearch="" />);
+    fireEvent.click(await screen.findByRole("button", { name: /orders\/3/i }));
+    const refresh = await screen.findByRole("button", { name: "Refresh history" });
+    await waitFor(() => expect(historySignals.length).toBe(1));
+
+    fireEvent.click(refresh);
+    await waitFor(() => expect(historySignals.length).toBe(2));
+    expect(historySignals[1]).toBeInstanceOf(AbortSignal);
+    expect(historySignals[1]?.aborted).toBe(false);
+
+    fireEvent.click(refresh);
+    await waitFor(() => expect(historySignals.length).toBe(3));
+    expect(historySignals[1]?.aborted).toBe(true);
+    expect(historySignals[2]?.aborted).toBe(false);
+
+    // The stale second request resolves late with an error status; it must be ignored.
+    pending[0](jsonResponse({ error: "late" }, 500));
+    pending[1](jsonResponse({
+      topic: topicA.topic, limit: 20, ring_size: 20,
+      messages: [{ received_at: "2026-12-23T11:00:00Z", qos: 1, retain: false, payload: { fresh: "history" }, payload_size: 9, payload_truncated: false, decode_status: "ok", reset_epoch: null, observed_before_restart: false }],
+    }));
+    const panel = screen.getByTestId("recent-messages-panel");
+    await waitFor(() => expect(panel.textContent).toContain('"fresh": "history"'));
+    expect(panel.textContent).not.toContain("Failed to load messages");
+  });
+
+  it("m-3: Offline / death quick filter shows NDEATH/DDEATH, offline Sparkplug entities and STATE OFFLINE", async () => {
+    const sp = (message_type: string, observed: boolean, online: boolean) => ({
+      message_type, group_id: "SCMS", node_id: "SIM", device_id: "QC-1",
+      seq: 1, timestamp: null, observed, online, last_birth: null, last_data: null, metrics: [],
+    });
+    const topics = [
+      makeTopic({ topic: "spBv1.0/SCMS/NDEATH/SIM", kind: "sparkplug", sparkplug: sp("NDEATH", true, false) }),
+      makeTopic({ topic: "spBv1.0/SCMS/DDEATH/SIM/QC-1", kind: "sparkplug", sparkplug: sp("DDEATH", true, false) }),
+      makeTopic({ topic: "spBv1.0/STATE/TERMINAL-OES", kind: "sparkplug_host_state", retained: true, retained_payload: { text: "OFFLINE" }, last_payload: { text: "OFFLINE" } }),
+      makeTopic({ topic: "spBv1.0/STATE/OTHER-HOST", kind: "sparkplug_host_state", retained: true, retained_payload: { text: "ONLINE" }, last_payload: { text: "ONLINE" } }),
+      makeTopic({ topic: "spBv1.0/SCMS/DDATA/SIM/QC-1", kind: "sparkplug", sparkplug: sp("DDATA", true, true) }),
+      makeTopic({ topic: "scms/v2/demo/site1/tos/orders/4/state" }),
+    ];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/topics/messages.json")) {
+        return jsonResponse({ topic: "", limit: 20, ring_size: 20, messages: [] });
+      }
+      return jsonResponse(makeSnapshot({ topics }));
+    });
+    render(<UnsExplorerApp config={CONFIG} fetchImpl={fetchMock as unknown as typeof fetch} syncUrl={false} initialSearch="" />);
+    const tree = await screen.findByTestId("topic-tree-list");
+    await within(tree).findByRole("button", { name: /orders\/4/i });
+    fireEvent.click(screen.getByRole("button", { name: "Offline / death" }));
+    await waitFor(() => {
+      const list = screen.getByTestId("topic-tree-list");
+      expect(within(list).queryByRole("button", { name: /orders\/4/i })).toBeNull();
+    });
+    const list = screen.getByTestId("topic-tree-list");
+    expect(list.querySelector('[data-topic="spBv1.0/SCMS/NDEATH/SIM"]')).toBeTruthy();
+    expect(list.querySelector('[data-topic="spBv1.0/SCMS/DDEATH/SIM/QC-1"]')).toBeTruthy();
+    expect(list.querySelector('[data-topic="spBv1.0/STATE/TERMINAL-OES"]')).toBeTruthy();
+    expect(list.querySelector('[data-topic="spBv1.0/STATE/OTHER-HOST"]')).toBeNull();
+    expect(list.querySelector('[data-topic="spBv1.0/SCMS/DDATA/SIM/QC-1"]')).toBeNull();
+  });
 });

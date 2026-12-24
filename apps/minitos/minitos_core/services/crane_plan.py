@@ -27,6 +27,16 @@ one page (clamped to ``1..total_pages``) and includes a ``pagination`` dict::
 
     {'page': 1, 'page_size': 20, 'total_jobs': 45, 'total_pages': 3, 'start': 1, 'end': 20}
 
+Active move (SME post-merge note on PR #189): a queue's *active page* is the
+page holding its first not-completed move, i.e. the first job still to do:
+``planned``, ``released`` or ``in_progress`` (the same statuses that make up
+"Remaining" in the UI). ``complete``, ``cancelled``, ``failed`` and ``draft``
+jobs are not the active move. When ``page_size`` is given, each queue's
+``pagination`` also carries ``active_page`` (1-based, or ``null`` when the queue
+has no such move). A queue without an explicit ``qp`` entry opens on its
+``active_page`` (page 1 when it is ``null``); an explicit ``qp`` entry always
+wins, so live polls can pin the page the user is browsing.
+
 ``job_counts`` always has every key of ``JOB_COUNT_KEYS``: ``planned``,
 ``released``, ``in_progress``, ``done`` (Order ``complete``), plus ``draft``,
 ``failed``, ``cancelled`` so no job is dropped, and ``total`` (the sum of all
@@ -53,6 +63,10 @@ MAX_PAGE_SIZE = 200
 
 # Order.status -> job_counts key. Statuses not named here keep their own name.
 STATUS_BUCKET = {Order.COMPLETE: 'done'}
+# Statuses of a move that is still to do; the first such job is the queue's active move.
+ACTIVE_MOVE_STATUSES = frozenset({Order.PLANNED, Order.RELEASED, Order.IN_PROGRESS})
+# Python refuses int() on ASCII digit strings longer than 4,300 digits; no page or id is longer than this.
+MAX_INT_DIGITS = 18
 JOB_COUNT_KEYS = (
     Order.PLANNED, Order.RELEASED, Order.IN_PROGRESS, 'done',
     Order.DRAFT, Order.FAILED, Order.CANCELLED, 'total',
@@ -80,6 +94,9 @@ def parse_page_size(value):
     text = str(value).strip()
     if not text or not text.isascii() or not text.isdigit():
         return DEFAULT_PAGE_SIZE
+    if len(text) > MAX_INT_DIGITS:
+        # e.g. a 5,000-digit value: never hand it to int() (ValueError -> HTTP 500).
+        return MAX_PAGE_SIZE
     size = int(text)
     if size < 1:
         return DEFAULT_PAGE_SIZE
@@ -99,6 +116,8 @@ def parse_queue_pages(value):
             continue
         qid_raw, page_raw = item.split(':', 1)
         qid_raw, page_raw = qid_raw.strip(), page_raw.strip()
+        if len(qid_raw) > MAX_INT_DIGITS or len(page_raw) > MAX_INT_DIGITS:
+            continue  # oversized digits are ignored (and never passed to int())
         if qid_raw.isascii() and qid_raw.isdigit() and page_raw.isascii() and page_raw.isdigit():
             qid = int(qid_raw)
             page = int(page_raw)
@@ -174,6 +193,7 @@ def _get_paginated_crane_plan(visit, page_size, queue_pages):
     queue_ids = [queue.pk for queue in queues]
     counts_by_queue = {qid: empty_job_counts() for qid in queue_ids}
     ids_by_queue = {qid: [] for qid in queue_ids}
+    first_active_index = {qid: None for qid in queue_ids}
     if queue_ids:
         for qid, order_id, status in (
             Order.objects.filter(work_queue_id__in=queue_ids)
@@ -182,6 +202,8 @@ def _get_paginated_crane_plan(visit, page_size, queue_pages):
         ):
             _count(counts_by_queue[qid], status)
             ids_by_queue[qid].append(order_id)
+            if first_active_index[qid] is None and status in ACTIVE_MOVE_STATUSES:
+                first_active_index[qid] = len(ids_by_queue[qid])
 
     slices = {}
     needed_order_ids = []
@@ -189,11 +211,16 @@ def _get_paginated_crane_plan(visit, page_size, queue_pages):
         counts = counts_by_queue[queue.pk]
         total_jobs = counts['total']
         total_pages = max(1, ceil(total_jobs / page_size))
-        raw_page = requested_pages.get(queue.pk, 1)
+        active_index = first_active_index[queue.pk]
+        active_page = None
+        if active_index is not None:
+            active_page = max(1, min(ceil(active_index / page_size), total_pages))
+        default_page = active_page or 1
+        raw_page = requested_pages.get(queue.pk, default_page)
         try:
             page = int(raw_page)
         except (TypeError, ValueError):
-            page = 1
+            page = default_page
         page = max(1, min(page, total_pages))
         offset = (page - 1) * page_size
         slice_ids = ids_by_queue[queue.pk][offset:offset + page_size]
@@ -209,6 +236,7 @@ def _get_paginated_crane_plan(visit, page_size, queue_pages):
                 'total_pages': total_pages,
                 'start': start,
                 'end': end,
+                'active_page': active_page,
             },
         )
         needed_order_ids.extend(slice_ids)

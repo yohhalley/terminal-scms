@@ -42,6 +42,7 @@ const QUICK_FILTERS: { id: UnsQuickFilter; label: string }[] = [
   { id: "policy_violation", label: "Policy violations" },
   { id: "unclassified", label: "Unclassified" },
   { id: "undecodable", label: "Undecodable" },
+  { id: "offline", label: "Offline / death" },
   { id: "not_observed", label: "Not observed" },
 ];
 
@@ -226,6 +227,8 @@ export function UnsExplorerApp({
       },
       onNotModified: () => {
         setLoading(false);
+        // A 304 means the server answered normally again: clear any earlier error banner.
+        setConnError(null);
         setLastCheckedAt(new Date().toISOString());
       },
       onFailure: (reason: FailureReason, status: number | null) => {

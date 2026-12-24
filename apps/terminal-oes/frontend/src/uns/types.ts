@@ -120,6 +120,7 @@ export type UnsQuickFilter =
   | "policy_violation"
   | "unclassified"
   | "undecodable"
+  | "offline"
   | "not_observed";
 
 export interface UnsFilters {

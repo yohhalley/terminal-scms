@@ -595,6 +595,36 @@ describe("AnalyticsConsoleApp — Ops KPIs & D-140 compliance", () => {
     });
   });
 
+  it("clears the KPI error banner when loadKpis gets a 304 Not Modified (QA PR #190 n-1, M6)", async () => {
+    let kpiCall = 0;
+    const fetchMock = makeMockFetch({
+      "/analytics/api/kpis.json": () => {
+        kpiCall += 1;
+        if (kpiCall === 1) return jsonResponse(makeKpisPayload(), 200, '"k-304"');
+        if (kpiCall === 2) {
+          return jsonResponse({ error: "KPI query failed.", reason: "http_error" }, 500);
+        }
+        // A 304 with no cached entry (the error evicted it): not_modified without data.
+        return new Response(null, { status: 304 });
+      },
+    });
+    render(<AnalyticsConsoleApp config={DEFAULT_CONFIG} fetchImpl={fetchMock as unknown as typeof fetch} />);
+    expect((await screen.findByTestId("qc-oee-p")).textContent).toContain("%");
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText("Analytics KPIs unavailable")).toBeTruthy();
+    expect(screen.getByText("KPI query failed.")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(kpiCall).toBe(3));
+    await waitFor(() => {
+      expect(screen.queryByText("Analytics KPIs unavailable")).toBeNull();
+    });
+    expect(screen.queryByText("KPI query failed.")).toBeNull();
+    // The previously loaded KPIs are still shown after the error clears.
+    expect((await screen.findByTestId("qc-oee-p")).textContent).toContain("%");
+  });
+
   it("EtagJsonClient caches payload on 304, evicts on error, and guards non-JSON 200 responses (QA n-1)", async () => {
     let step = 0;
     const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {

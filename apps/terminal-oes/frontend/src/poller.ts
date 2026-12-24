@@ -69,6 +69,10 @@ export function createPoller<T>(options: PollerOptions<T>): Poller {
   }
 
   function fail(reason: FailureReason, status: number | null): PollOutcome {
+    // After a failure the client may no longer hold the representation the ETag
+    // names (e.g. a 503 cleared the rendered snapshot), so drop it: the next poll
+    // asks unconditionally and gets a full 200 instead of a 304 (QA PR #188 m-1).
+    etag = null;
     if (running && options.onFailure) options.onFailure(reason, status);
     return reason;
   }

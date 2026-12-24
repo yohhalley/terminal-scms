@@ -171,6 +171,15 @@ def _pagination_view(pagination):
     start = int(pagination.get('start', 0))
     end = int(pagination.get('end', 0))
     summary = f'Showing {start}\u2013{end} of {total_jobs} moves \u00b7 Page {page} of {total_pages}' if total_jobs else '0 moves'
+    raw_active = pagination.get('active_page')
+    try:
+        active_page = int(raw_active) if raw_active is not None else None
+    except (TypeError, ValueError):
+        active_page = None
+    if active_page is not None and not 1 <= active_page <= total_pages:
+        active_page = None
+    # "Jump to active" shows only on a multi-page queue that has an active move on another page.
+    show_jump = active_page is not None and total_pages > 1 and active_page != page
     return {
         'page': page,
         'page_size': int(pagination.get('page_size', 20)),
@@ -184,6 +193,8 @@ def _pagination_view(pagination):
         'next_page': min(total_pages, page + 1),
         'page_options': list(range(1, total_pages + 1)),
         'summary': summary,
+        'active_page': active_page,
+        'show_jump': show_jump,
     }
 
 def build_view(plan, location):
