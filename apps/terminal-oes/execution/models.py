@@ -691,3 +691,34 @@ class Handoff(models.Model):
 
     def __str__(self):
         return f"Handoff {self.handoff_id} ({self.status})"
+
+
+class EquipmentSpreaderSample(models.Model):
+    """Live QC/RTG spreader side-profile: one retained spreader telemetry sample.
+
+    Written on QC/RTG Sparkplug DBIRTH/DDATA ingest; kept for about 120 s of sim
+    time and at most 300 rows per crane. Wiped by scenario_reset with the other
+    execution tables (and with its EquipmentState by CASCADE).
+    """
+
+    equipment = models.ForeignKey(
+        EquipmentState, related_name="spreader_samples", on_delete=models.CASCADE,
+    )
+    sim_time_ms = models.BigIntegerField()
+    hoist_height_m = models.FloatField(blank=True, null=True)
+    trolley_offset_m = models.FloatField(blank=True, null=True)
+    twistlock_locked = models.BooleanField(default=False)
+    phase = models.CharField(max_length=40, blank=True)
+    edge = models.BooleanField(default=False)
+    received_at = models.DateTimeField()
+
+    class Meta:
+        ordering = ["sim_time_ms", "id"]
+        indexes = [
+            models.Index(
+                fields=["equipment", "sim_time_ms"], name="spreader_sample_equip_sim",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.equipment_id} spreader @ {self.sim_time_ms} ms"

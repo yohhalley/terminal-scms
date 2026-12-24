@@ -11,15 +11,10 @@ from pathlib import Path
 
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
-from django.test import TestCase
-from django.utils import timezone
 
 from .models import (
-    CommandResultReceipt,
     DispatchAssignment,
-    EquipmentCommand,
     EquipmentState,
-    ExecutionOperation,
     Handoff,
     SimulationSession,
 )
@@ -251,7 +246,7 @@ class SpreaderIngestionTests(SpreaderTestBase):
         self.send(self.qc, self.spreader_metrics(1000))
         self.send(self.qc, self.spreader_metrics(121_000))
         times = [row[0] for row in self.samples(self.qc)]
-        self.assertEqual(times, [1000, 121_000])  # 0 is exactly 121000-120000 -> pruned; 1000 kept
+        self.assertEqual(times, [1000, 121_000])  # 0 is exactly 121000-120000: not older than the window, kept
         self.send(self.qc, self.spreader_metrics(121_001))
         times = [row[0] for row in self.samples(self.qc)]
         self.assertEqual(times, [121_000, 121_001])
@@ -325,7 +320,7 @@ class SpreaderReferenceTests(SpreaderTestBase):
         from unittest import mock
         from dataclasses import replace
         changed = replace(CFG, tt_set_down_height_m=4.5)
-        with mock.patch("execution.services.spreader_profile.OEE_IDEAL_CYCLE_CONFIG", changed):
+        with mock.patch("execution.services.oee_ideal_cycle.OEE_IDEAL_CYCLE_CONFIG", changed):
             _, body = self.get_json(self.qc)
         self.assertEqual(body["reference"]["tt_chassis_top_m"], 4.5)
 
@@ -430,6 +425,21 @@ class SpreaderChipsTests(SpreaderTestBase):
         self.assertEqual(chips["waiting_for"], "handoff")
         self.assertEqual(chips["wait_cause_che"], self.tts[0].name)
 
+    def test_waiting_for_tt_cause_is_only_a_tt(self):
+        # Defensive: a hand-off partner that is itself a crane is not reported as the TT cause.
+        qc_leg = self.order.operations.get(sequence=1)
+        rtg_leg = self.order.operations.get(sequence=3)
+        self.assign(self.qc, qc_leg)
+        Handoff.objects.create(
+            handoff_id=uuid.uuid4(), simulation_session=self.session, order=self.order,
+            giver_operation=qc_leg, receiver_operation=rtg_leg,
+            giver_equipment=self.qc, receiver_equipment=self.rtg, status=Handoff.PENDING,
+        )
+        EquipmentState.objects.filter(pk=self.qc.pk).update(work_state='waiting_for_tt')
+        chips = self.chips(self.qc)
+        self.assertEqual(chips['waiting_for'], 'TT')
+        self.assertIsNone(chips['wait_cause_che'])
+
     def test_not_waiting_when_working(self):
         self.handoff_with_tt(self.qc, 1, self.tts[1])
         EquipmentState.objects.filter(pk=self.qc.pk).update(work_state="holding")
@@ -452,13 +462,13 @@ class SpreaderChipsTests(SpreaderTestBase):
         bay = self.chips(self.rtg)["bay"]
         self.assertEqual(bay, "5")
         self.assertIsInstance(bay, str)
-        # mid-gantry between bay 5 and bay 7, closer to 7
+        # mid-gantry between bay 5 and bay 7: the 40 ft even bay 6 sits between them
         lat5, lon5 = self.bay_anchor("5")
         lat7, lon7 = self.bay_anchor("7")
         EquipmentState.objects.filter(pk=self.rtg.pk).update(
             latitude=lat5 + 0.6 * (lat7 - lat5), longitude=lon5 + 0.6 * (lon7 - lon5),
         )
-        self.assertEqual(self.chips(self.rtg)["bay"], "7")
+        self.assertEqual(self.chips(self.rtg)["bay"], "6")
 
     def test_rtg_bay_keeps_zero_padding(self):
         for p in self.snapshot["layout"]["operational_positions"]:
@@ -490,6 +500,18 @@ class SpreaderChipsTests(SpreaderTestBase):
         chips = self.chips(self.qc)
         self.assertIsNone(chips["block"])
         self.assertIsNone(chips["bay"])
+
+
+class SpreaderEtagSinceTests(SpreaderTestBase):
+    def test_etag_differs_by_since_sim_ms_when_body_is_equal(self):
+        self.send(self.qc, self.spreader_metrics(1000), kind='DBIRTH')
+        a = self.client.get(url(self.qc) + '?since_sim_ms=5000')
+        b = self.client.get(url(self.qc) + '?since_sim_ms=6000')
+        self.assertEqual(a.json()['samples'], [])
+        self.assertEqual(b.json()['samples'], [])
+        self.assertNotEqual(a['ETag'], b['ETag'])
+        c = self.client.get(url(self.qc) + '?since_sim_ms=6000', HTTP_IF_NONE_MATCH=a['ETag'])
+        self.assertEqual(c.status_code, 200)
 
 
 class SpreaderCadenceTests(SpreaderTestBase):

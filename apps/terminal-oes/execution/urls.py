@@ -13,6 +13,7 @@ from .views import (
     equipment_console,
     equipment_live,
     equipment_live_detail,
+    equipment_spreader_detail,
     health,
     simulation_console,
 )
@@ -49,6 +50,11 @@ urlpatterns = [
         "equipment/<int:equipment_id>/live.json",
         equipment_live_detail,
         name="equipment-live-detail",
+    ),
+    path(
+        "equipment/<int:equipment_id>/spreader.json",
+        equipment_spreader_detail,
+        name="equipment-spreader-detail",
     ),
     path("equipment/", equipment_console, name="equipment-console-list"),
     path("equipment/dispatch-next.json", dispatch_next_step, name="equipment-dispatch-next"),

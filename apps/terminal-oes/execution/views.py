@@ -48,6 +48,7 @@ from .services.dispatch import (
     live_leg_session_running,
     order_has_live_leg,
 )
+from .services.spreader_profile import build_spreader_payload, spreader_kind
 from .services.live_equipment import (
     action_details_for,
     action_summary_for,
@@ -186,6 +187,53 @@ def _malformed_position_code_response(exc):
         {"error": "; ".join(exc.messages), "code": exc.code},
         status=422,
     )
+
+
+def equipment_spreader_detail(request, equipment_id):
+    """Live QC/RTG spreader side-profile: GET /equipment/<id>/spreader.json."""
+    return _equipment_spreader_detail(request, equipment_id)
+
+
+@login_required
+@require_safe
+def _equipment_spreader_detail(request, equipment_id):
+    raw_since = request.GET.get('since_sim_ms')
+    since_sim_ms = None
+    if raw_since is not None:
+        if not (raw_since.isascii() and raw_since.isdigit()):
+            return JsonResponse(
+                {
+                    'error': 'since_sim_ms must be a non-negative integer.',
+                    'code': 'invalid_since_sim_ms',
+                },
+                status=400,
+            )
+        since_sim_ms = int(raw_since)
+    equipment = (
+        EquipmentState.objects.select_related('site', 'simulation_session')
+        .filter(pk=equipment_id)
+        .first()
+    )
+    if equipment is None:
+        raise Http404('Not found.')
+    if spreader_kind(equipment) is None:
+        return JsonResponse(
+            {
+                'error': 'Equipment has no spreader side-profile.',
+                'code': 'not_spreader_equipment',
+                'equipment_id': equipment.pk,
+                'type': equipment.equipment_type_code or 'CHE',
+            },
+            status=404,
+        )
+    payload, etag = build_spreader_payload(equipment, since_sim_ms=since_sim_ms)
+    if if_none_match(request, etag):
+        response = HttpResponseNotModified()
+    else:
+        response = JsonResponse(payload)
+    response['ETag'] = etag
+    response['Cache-Control'] = 'private, no-cache'
+    return response
 
 
 @login_required
