@@ -531,3 +531,104 @@ class SpreaderCadenceTests(SpreaderTestBase):
         EquipmentState.objects.filter(pk=self.qc.pk).update(simulation_session=None)
         _, body = self.get_json(self.qc)
         self.assertEqual(body["cadence"]["time_scale"], 1.0)
+
+
+class SpreaderSessionScopeTests(SpreaderTestBase):
+    """Review M-1: the sample window belongs to one simulation session / clock run."""
+
+    def new_session(self):
+        SimulationSession.objects.filter(pk=self.session.pk).update(
+            actual_state=SimulationSession.STOPPED, node_connected=False,
+        )
+        session2 = SimulationSession.objects.create(
+            site=self.site, configuration_revision=1, configuration_checksum='a' * 64,
+            sparkplug_group_id=self.session.sparkplug_group_id,
+            sparkplug_node_id=self.session.sparkplug_node_id,
+            actual_state=SimulationSession.RUNNING, node_connected=True,
+        )
+        # NBIRTH rebinds every CHE row of the site to the new session.
+        EquipmentState.objects.filter(site=self.site).update(simulation_session=session2)
+        self.session = session2
+        self.qc.refresh_from_db()
+        self.rtg.refresh_from_db()
+        return session2
+
+    def run1(self):
+        self.send(self.qc, self.spreader_metrics(600_000, hoist=19.6), kind='DBIRTH')
+        self.send(self.qc, self.spreader_metrics(602_000, hoist=17.5))
+        self.assertEqual([r[0] for r in self.samples(self.qc)], [600_000, 602_000])
+
+    def test_new_session_without_scenario_reset_drops_previous_run(self):
+        self.run1()
+        self.new_session()
+        self.send(self.qc, self.spreader_metrics(0, hoist=21.6), kind='DBIRTH')
+        self.send(self.qc, self.spreader_metrics(2_000, hoist=20.0))
+        self.assertEqual([r[0] for r in self.samples(self.qc)], [0, 2_000])
+        _, body = self.get_json(self.qc)
+        self.assertEqual(body['latest']['sim_time_ms'], 2_000)
+        self.assertEqual([x['sim_time_ms'] for x in body['samples']], [0, 2_000])
+        self.send(self.qc, self.spreader_metrics(4_000, hoist=18.0))
+        self.send(self.qc, self.spreader_metrics(200_000, hoist=21.6))
+        _, body = self.get_json(self.qc)
+        self.assertEqual([x['sim_time_ms'] for x in body['samples']], [200_000])
+
+    def test_read_filters_to_current_session(self):
+        self.run1()
+        self.new_session()
+        # No run 2 telemetry yet: run 1 samples must not be served.
+        _, body = self.get_json(self.qc)
+        self.assertEqual(body['samples'], [])
+
+    def test_same_session_dbirth_clock_restart_clears_samples(self):
+        self.run1()
+        self.send(self.qc, self.spreader_metrics(0, hoist=21.6), kind='DBIRTH')
+        self.send(self.qc, self.spreader_metrics(2_000, hoist=20.0))
+        _, body = self.get_json(self.qc)
+        self.assertEqual([x['sim_time_ms'] for x in body['samples']], [0, 2_000])
+
+    def test_same_session_backwards_jump_beyond_window_clears_samples(self):
+        self.run1()
+        self.send(self.qc, self.spreader_metrics(1_000, hoist=21.6))
+        _, body = self.get_json(self.qc)
+        self.assertEqual([x['sim_time_ms'] for x in body['samples']], [1_000])
+
+    def test_small_backwards_ddata_within_window_is_kept(self):
+        self.send(self.qc, self.spreader_metrics(5_000), kind='DBIRTH')
+        self.send(self.qc, self.spreader_metrics(200, hoist=20.0))
+        _, body = self.get_json(self.qc)
+        self.assertEqual([x['sim_time_ms'] for x in body['samples']], [200, 5_000])
+
+    def test_dbirth_same_clock_keeps_samples(self):
+        self.send(self.qc, self.spreader_metrics(5_000), kind='DBIRTH')
+        self.send(self.qc, self.spreader_metrics(7_000, hoist=20.0))
+        self.send(self.qc, self.spreader_metrics(7_000, hoist=20.0), kind='DBIRTH')
+        _, body = self.get_json(self.qc)
+        self.assertEqual([x['sim_time_ms'] for x in body['samples']], [5_000, 7_000, 7_000])
+
+    def test_samples_store_their_session(self):
+        self.send(self.qc, self.spreader_metrics(1_000), kind='DBIRTH')
+        model = EquipmentSpreaderSample_model()
+        self.assertEqual(
+            list(model.objects.filter(equipment=self.qc).values_list('simulation_session_id', flat=True)),
+            [self.session.pk],
+        )
+
+
+class SpreaderSinceLengthTests(SpreaderTestBase):
+    """Review m-1: huge since_sim_ms digit strings are 400, never 500."""
+
+    def test_huge_since_sim_ms_is_400(self):
+        for bad in ('9' * 5000, '9' * 4301, '9223372036854775808', '1' + '0' * 19):
+            with self.subTest(length=len(bad)):
+                response = self.client.get(url(self.qc) + '?since_sim_ms=' + bad)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json()['code'], 'invalid_since_sim_ms')
+
+    def test_int64_max_since_sim_ms_is_accepted(self):
+        self.send(self.qc, self.spreader_metrics(1_000), kind='DBIRTH')
+        for ok in ('9223372036854775807', '0' * 30 + '1000', '9' * 19):
+            with self.subTest(value=ok[:8]):
+                response = self.client.get(url(self.qc) + '?since_sim_ms=' + ok)
+                self.assertEqual(response.status_code, 200)
+        response = self.client.get(url(self.qc) + '?since_sim_ms=' + '0' * 30 + '999')
+        self.assertEqual([x['sim_time_ms'] for x in response.json()['samples']], [1_000])
