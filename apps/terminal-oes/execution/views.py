@@ -48,6 +48,7 @@ from .services.dispatch import (
     live_leg_session_running,
     order_has_live_leg,
 )
+from .services.spreader_profile import build_spreader_payload, spreader_kind
 from .services.live_equipment import (
     action_details_for,
     action_summary_for,
@@ -186,6 +187,66 @@ def _malformed_position_code_response(exc):
         {"error": "; ".join(exc.messages), "code": exc.code},
         status=422,
     )
+
+
+MAX_SINCE_SIM_MS = 2**63 - 1  # signed int64 max, the Sim/TimeMs range
+
+
+def _valid_since_sim_ms(raw):
+    """Non-negative ASCII decimal integer within signed int64 (PR #194 m-1)."""
+    if not (raw.isascii() and raw.isdigit()):
+        return False
+    digits = raw.lstrip('0') or '0'
+    if len(digits) > 19:
+        return False
+    return int(digits) <= MAX_SINCE_SIM_MS
+
+
+def equipment_spreader_detail(request, equipment_id):
+    """Live QC/RTG spreader side-profile: GET /equipment/<id>/spreader.json."""
+    return _equipment_spreader_detail(request, equipment_id)
+
+
+@login_required
+@require_safe
+def _equipment_spreader_detail(request, equipment_id):
+    raw_since = request.GET.get('since_sim_ms')
+    since_sim_ms = None
+    if raw_since is not None:
+        if not _valid_since_sim_ms(raw_since):
+            return JsonResponse(
+                {
+                    'error': 'since_sim_ms must be a non-negative integer.',
+                    'code': 'invalid_since_sim_ms',
+                },
+                status=400,
+            )
+        since_sim_ms = int(raw_since.lstrip('0') or '0')
+    equipment = (
+        EquipmentState.objects.select_related('site', 'simulation_session')
+        .filter(pk=equipment_id)
+        .first()
+    )
+    if equipment is None:
+        raise Http404('Not found.')
+    if spreader_kind(equipment) is None:
+        return JsonResponse(
+            {
+                'error': 'Equipment has no spreader side-profile.',
+                'code': 'not_spreader_equipment',
+                'equipment_id': equipment.pk,
+                'type': equipment.equipment_type_code or 'CHE',
+            },
+            status=404,
+        )
+    payload, etag = build_spreader_payload(equipment, since_sim_ms=since_sim_ms)
+    if if_none_match(request, etag):
+        response = HttpResponseNotModified()
+    else:
+        response = JsonResponse(payload)
+    response['ETag'] = etag
+    response['Cache-Control'] = 'private, no-cache'
+    return response
 
 
 @login_required
