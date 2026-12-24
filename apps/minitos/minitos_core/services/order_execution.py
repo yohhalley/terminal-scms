@@ -257,6 +257,13 @@ def _queue_released_order(order):
                 # D-127 (additive, still v1): the vessel visits the order is tied
                 # to, so OES can stop dispatching it once one leaves In Operation.
                 'carrier_visit_ids': visit_completion.vessel_visit_ids_for_order(order),
+                # D-138 Track 2 follow-up (additive, still v1): the QC work
+                # queue and its crane, so OES can group the dispatch-window
+                # EDT per QC work queue (D-098: one queue per QC per visit).
+                'work_queue_id': order.work_queue_id,
+                'crane_id': (
+                    order.work_queue.crane_id if order.work_queue_id else None
+                ),
             },
             'legs': legs,
         },

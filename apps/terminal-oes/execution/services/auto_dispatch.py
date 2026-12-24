@@ -436,11 +436,17 @@ class CoalescingAutoDispatchWorker:
         # D-138 Track 2: site_id -> monotonic time of a due window retry sweep.
         self._window_retries = {}
         self._window_retry_source = None
+        # Bumped whenever the retry source changes, so a refresh that read the
+        # old source outside the lock can drop its (stale) result.
+        self._window_retry_generation = 0
+        self._refresh_retries_pending = False
         self.window_retry_count = 0
 
     def set_window_retry_source(self, source):
         # Test hook: callable returning {site_id: delay_seconds} to retry.
-        self._window_retry_source = source
+        with self._cond:
+            self._window_retry_source = source
+            self._window_retry_generation += 1
 
     def schedule_window_retry(self, site_id, delay):
         # Run a sweep for site_id after delay wall seconds (None cancels).
@@ -455,17 +461,53 @@ class CoalescingAutoDispatchWorker:
                 self._window_retries[sid] = due
             self._cond.notify_all()
 
-    def _refresh_window_retries_locked(self):
-        if self._window_retry_source is None:
-            return
+    def _poll_window_retry_source(self):
+        """Ask the retry source for delays, never while holding the condition.
+
+        The source (window_retry_delays) runs DB queries; running it under
+        the worker condition could block enqueue() on the MQTT thread
+        (QA PR #184 m2). Returns (generation, delays); delays is None when
+        there is no source or it failed. Background-thread DB access is
+        wrapped in close_old_connections as Django requires. Must be called
+        without holding self._cond.
+        """
+        with self._cond:
+            source = self._window_retry_source
+            generation = self._window_retry_generation
+            if source is None or self._stopping:
+                return generation, None
         try:
-            delays = self._window_retry_source() or {}
-        except Exception:  # noqa: BLE001
+            close_old_connections()
+            return generation, (source() or {})
+        except Exception:  # noqa: BLE001 - a retry check must never kill the worker.
             logger.exception("Dispatch-window retry source failed.")
+            return generation, None
+        finally:
+            close_old_connections()
+
+    def _apply_window_retries_locked(self, generation, delays):
+        """Merge polled delays into self._window_retries (condition held).
+
+        Drops the result if the worker stopped or the source changed while the
+        lock was released, and keeps any earlier retry a sweep scheduled
+        meanwhile (setdefault).
+        """
+        if delays is None or self._stopping:
+            return
+        if generation != self._window_retry_generation:
             return
         now = time.monotonic()
         for sid, delay in delays.items():
-            self._window_retries.setdefault(int(sid), now + max(0.0, float(delay)))
+            try:
+                self._window_retries.setdefault(int(sid), now + max(0.0, float(delay)))
+            except (TypeError, ValueError):
+                logger.warning("Ignoring invalid dispatch-window retry %r: %r.", sid, delay)
+
+    def _refresh_window_retries(self):
+        """Poll the retry source outside the condition, then merge under it."""
+        generation, delays = self._poll_window_retry_source()
+        with self._cond:
+            self._apply_window_retries_locked(generation, delays)
 
     def start(self):
         with self._cond:
@@ -521,6 +563,16 @@ class CoalescingAutoDispatchWorker:
 
     def _run_loop(self):
         while True:
+            # Window-retry refresh: the source's DB queries run with the
+            # condition released; only the in-memory merge takes it again.
+            with self._cond:
+                refresh = (
+                    not self._pending and not self._stopping
+                    and self._refresh_retries_pending
+                )
+                self._refresh_retries_pending = False
+            if refresh:
+                self._refresh_window_retries()
             with self._cond:
                 while not self._pending and not self._stopping:
                     due = [sid for sid, at in self._window_retries.items() if at <= time.monotonic()]
@@ -529,7 +581,10 @@ class CoalescingAutoDispatchWorker:
                     waits = [at - time.monotonic() for at in self._window_retries.values()]
                     self._cond.wait(timeout=min(waits) if waits else (1.0 if self._window_retry_source is not None else None))
                     if not self._pending and self._window_retry_source is not None:
-                        self._refresh_window_retries_locked()
+                        self._refresh_retries_pending = True
+                        break
+                if self._refresh_retries_pending and not self._pending:
+                    continue
                 if self._stopping:
                     return
                 due = [sid for sid, at in self._window_retries.items() if at <= time.monotonic()]

@@ -28,6 +28,8 @@ from .services.ingestion import ingest_released_order
 from .test_d138_burst_coalescing import _released_order_payload
 from .test_d138_dispatch_window import WINDOW, DispatchWindowTestBase
 
+OUTSIDE = auto_dispatch_service.DISPATCH_OUTSIDE_WINDOW
+
 
 @override_settings(**WINDOW)
 class PerWorkQueueEdtTests(DispatchWindowTestBase):
@@ -158,6 +160,21 @@ class WindowMutationGapTests(DispatchWindowTestBase):
         self.assertIn(self.order(9091).pk, plan.outside_order_ids)
         self.assertNotIn(far.pk, plan.outside_order_ids)
         self.assertNotIn(far.pk, plan.enters_in_sim_seconds)
+
+    @override_settings(**WINDOW)
+    def test_w07_sweep_never_holds_an_in_progress_order_listed_as_outside(self):
+        # Even if a window plan listed an in-progress order as outside, the
+        # sweep only applies the window to released (not yet started) orders.
+        self.release(100)
+        self.sweep()
+        far = self.order(9090)
+        ExecutionOrder.objects.filter(pk=far.pk).update(status=ExecutionOrder.IN_PROGRESS)
+        plan = auto_dispatch_service.dispatch_window_plan(self.site.pk)
+        plan.outside_order_ids.add(far.pk)
+        with mock.patch.object(dispatch_window, "build_plan", return_value=plan):
+            result = self.sweep()
+        self.assertNotEqual(result.skipped.get(far.pk), OUTSIDE)
+        self.assertEqual(result.skipped.get(self.order(9091).pk), OUTSIDE)
 
     @override_settings(**WINDOW)
     def test_w10_sweep_that_holds_orders_schedules_a_worker_retry(self):

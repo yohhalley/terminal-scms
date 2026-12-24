@@ -156,6 +156,11 @@ class RollingMutationGapTests(FollowUpTestBase):
         self.go_in_operation()
         for status in (CarrierVisit.COMPLETE, CarrierVisit.DEPARTED):
             self.close_visit(status)
+            # A free slot and planned orders: without the closed-visit check
+            # the top-up would try to release (release_order would refuse).
+            Order.objects.filter(
+                pk=self.orders().filter(status=Order.RELEASED).first().pk,
+            ).update(status=Order.PLANNED)
             with mock.patch.object(
                 rolling_release, 'release_order', wraps=rolling_release.release_order,
             ) as release:

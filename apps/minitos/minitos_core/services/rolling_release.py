@@ -162,18 +162,36 @@ def on_visit_in_operation(visit):
 
 
 def on_order_ended(order, previous_status):
-    """Trigger: a discharge order reached complete / failed / cancelled."""
+    """Trigger: a discharge order reached complete / failed / cancelled.
+
+    The top-up is deferred with ``transaction.on_commit`` so it runs only
+    after the execution-event transaction commits (and never if it rolls
+    back). Running it inside that transaction kept the ending order's
+    ``SELECT FOR UPDATE`` lock while ``_top_up_queue`` locks the whole QC
+    queue in ``priority, pk`` order, so two concurrent endings in one queue
+    could ABBA-deadlock on PostgreSQL (QA PR #184 m1). In autocommit mode
+    (no open transaction) Django runs the callback immediately.
+    """
     if not rolling_enabled():
         return
     if order.order_type != Order.MOVE_IN:
         return
     if order.status not in ENDED_STATUSES or previous_status in ENDED_STATUSES:
         return
-    visit_id = (
-        Order.objects.filter(pk=order.pk)
-        .values_list('container_number__ib_carrier_id', flat=True)
-        .first()
-    )
-    if visit_id is None:
-        return
-    top_up_visit(visit_id)
+    order_id = order.pk
+    transaction.on_commit(lambda: _top_up_after_order_ended(order_id))
+
+
+def _top_up_after_order_ended(order_id):
+    """on_commit body: top up the visit of the ended discharge order."""
+    try:
+        visit_id = (
+            Order.objects.filter(pk=order_id)
+            .values_list('container_number__ib_carrier_id', flat=True)
+            .first()
+        )
+        if visit_id is None:
+            return
+        top_up_visit(visit_id)
+    except Exception:  # noqa: BLE001 - the ending already committed; never raise into it.
+        logger.exception('D-138 rolling release after order %s ended failed.', order_id)

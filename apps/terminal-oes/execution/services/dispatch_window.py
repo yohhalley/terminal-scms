@@ -8,13 +8,15 @@ only when its estimated dispatch time (EDT) is within W simulated seconds:
 
     EDT(order) = anchor + position_ahead(order) * qc_cycle_estimate
 
-* position_ahead: open (released / in progress) orders of the same vessel
-  visit that come before this order in sweep order (priority, tos_order_id,
-  pk). The released event carries no work queue / crane yet (spec 6.2), so the
-  visit stands in for the QC queue while there is one QC per visit.
-* anchor: now when no order of the visit is in progress (QC idle), otherwise
+* position_ahead: open (released / in progress) orders of the same QC work
+  queue that come before this order in sweep order (priority, tos_order_id,
+  pk). The QC work queue comes from the released event's additive
+  data.order.work_queue_id (D-098: one queue per QC per vessel visit), falling
+  back to data.order.crane_id. Orders released before those fields existed
+  carry neither, and are grouped per vessel visit as before.
+* anchor: now when no order of the QC queue is in progress (QC idle), otherwise
   the estimated end of the current QC cycle: the simulated time at which the
-  visit's in-progress work was first seen by a sweep, plus one cycle. That end
+  QC queue's in-progress work was first seen by a sweep, plus one cycle. That end
   is fixed while the work runs, so as simulated time passes later orders move
   into the window (and a retry sweep starts them).
 * qc_cycle_estimate: OES_QC_CYCLE_ESTIMATE_SECONDS (default 60 s, the D-054
@@ -22,8 +24,8 @@ only when its estimated dispatch time (EDT) is within W simulated seconds:
 
 The window is only an extra filter of auto_dispatch_sweep: it is applied after
 the D-127/D-131 visit gate, never touches in_progress orders, and never limits
-an explicit operator dispatch. Starvation guard: when no order of the visit is
-in progress, the first released order of the visit is never held.
+an explicit operator dispatch. Starvation guard: when no order of the QC
+queue is in progress, the first released order of that queue is never held.
 """
 
 from dataclasses import dataclass, field
@@ -77,6 +79,32 @@ def _visit_key(order):
     except (TypeError, ValueError):
         ids = ()
     return ids or ("site", order.site_id)
+
+
+def _optional_id(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _queue_key(order):
+    """EDT group of an order: its QC work queue, else its crane, else its visit.
+
+    Keyed together with the vessel visit so a queue id reused across visits
+    (or orders of different visits without queue identity) never merges.
+    """
+    visit = _visit_key(order)
+    payload = order.source_payload if isinstance(order.source_payload, dict) else {}
+    work_queue_id = _optional_id(payload.get("work_queue_id"))
+    if work_queue_id is not None:
+        return (visit, "wq", work_queue_id)
+    crane_id = _optional_id(payload.get("crane_id"))
+    if crane_id is not None:
+        return (visit, "crane", crane_id)
+    return (visit, "visit")
 
 
 def sim_now_seconds(session):
@@ -149,7 +177,7 @@ def build_plan(site_id, *, session=None, orders=None, ops_by_order=None):
 
     groups = {}
     for order in orders:
-        groups.setdefault(_visit_key(order), []).append(order)
+        groups.setdefault(_queue_key(order), []).append(order)
 
     seen_keys = set()
     for key, group in groups.items():
