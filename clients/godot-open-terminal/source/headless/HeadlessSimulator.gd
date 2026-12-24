@@ -574,6 +574,8 @@ func _simulation_step(step_s: float):
 		if _active_commands.has(che_id):
 			if not _is_crane_command(_active_commands[che_id]):
 				_step_command(int(che_id), che, _active_commands[che_id], step_s)
+		elif che.has("spreader_return"):
+			_step_spreader_return(int(che_id), che, step_s)
 		else:
 			_consume_idle_energy(che, step_s)
 			_publish_when_due(che)
@@ -850,6 +852,7 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 	che["working"] = true
 	che["is_dispatched"] = true
 	che["is_available"] = false
+	che.erase("spreader_return")
 	_ches[che_id] = che
 	_active_commands[che_id] = command
 	if command_type == COMMAND_QC_DISCHARGE:
@@ -939,6 +942,7 @@ func _handle_cancel(che_id: int, cancel_id: String, metrics: Dictionary):
 		command["tt_phase"] = ""
 		events = [{"event": "cancelled", "position_id": 0, "counterpart_che_id": 0, "work_state": "idle"}]
 	var che: Dictionary = _ches[che_id]
+	che.erase("spreader_return")
 	_mark_che_idle(che)
 	_ches[che_id] = che
 	_active_commands.erase(che_id)
@@ -1250,6 +1254,7 @@ func _step_qc(che_id: int, che: Dictionary, command: Dictionary):
 		return
 	if finished:
 		_mark_che_idle(che)
+		_begin_spreader_return(che, command)
 		_ches[che_id] = che
 		_active_commands.erase(che_id)
 	_mark_checkpoint_dirty()
@@ -1342,6 +1347,7 @@ func _step_rtg(che_id: int, che: Dictionary, command: Dictionary):
 		return
 	if finished:
 		_mark_che_idle(che)
+		_begin_spreader_return(che, command)
 		_ches[che_id] = che
 		_active_commands.erase(che_id)
 	_mark_checkpoint_dirty()
@@ -2295,6 +2301,50 @@ func _fail_stalled_leg(che_id: int, command: Dictionary):
 	_publish_command_result(che_id, str(command.command_id), "failed", 0, REASON_SIMULATOR_FAILURE, "", context)
 	_publish_equipment_state(che, true)
 	print("HEADLESS leg %s on CHE %s stalled (%s s)" % [command.command_id, che_id, _leg_stall_timeout_s])
+
+
+## D-139 §5: after a normal QC/RTG release the finished command hands its
+## post-release hoist_up_clear state to the idle crane (stored on the CHE, so it
+## survives checkpoint save/restore). Skips and cancels leave it empty.
+func _begin_spreader_return(che: Dictionary, command: Dictionary):
+	var ret = command.get("post_release_spreader", {})
+	if ret is Dictionary and not ret.is_empty() and bool(che.get("powered_on", false)):
+		che["spreader_return"] = ret
+		SpreaderModel.apply_state_to_che(che, ret)
+
+
+## Advances an idle crane's post-release hoist_up_clear. Phase edges publish
+## immediately; the crane is parked (idle, h_top) when the clear ends.
+func _step_spreader_return(che_id: int, che: Dictionary, step_s: float):
+	var ret = che.get("spreader_return", {})
+	if not ret is Dictionary or ret.is_empty() or not bool(che.get("powered_on", false)):
+		che.erase("spreader_return")
+		if SpreaderModel.is_crane_type(str(che.get("equipment_type_code", ""))):
+			SpreaderModel.reset_che_to_parked(che)
+		_ches[che_id] = che
+		_mark_checkpoint_dirty()
+		_publish_equipment_state(che, true)
+		return
+	SpreaderModel.step(ret, _clock.now_ms, true)
+	var changed = SpreaderModel.apply_state_to_che(che, ret)
+	_consume_crane_resources(
+		che, str(ret.get("phase", SpreaderModel.PHASE_IDLE)), false, false, step_s
+	)
+	if str(ret.get("phase", SpreaderModel.PHASE_IDLE)) == SpreaderModel.PHASE_IDLE:
+		che.erase("spreader_return")
+		# Parked at the finished move's travel height (idle phase).
+		SpreaderModel.apply_state_to_che(che, ret)
+		changed = true
+	if che.has("spreader_return"):
+		che["spreader_return"] = ret
+	_ches[che_id] = che
+	if changed:
+		# Phase edges only, like the in-command spreader updates; positions in
+		# between ride the periodic checkpoint and publish cadence.
+		_mark_checkpoint_dirty()
+		_publish_equipment_state(che, true)
+	else:
+		_publish_when_due(che)
 
 
 func _mark_che_idle(che: Dictionary):

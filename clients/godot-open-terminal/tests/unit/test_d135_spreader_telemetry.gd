@@ -25,6 +25,14 @@ func _initialize():
 	_test_rtg_spreader_and_gantry_realistic()
 	_test_tt_fuel_rates_and_crane_energy_metrics()
 	_test_determinism_and_mid_lock_checkpoint()
+	_test_fu_model_unlock_opens_twistlock_and_hoists_clear()
+	_test_fu_qc_hoist_up_clear_after_release("fast")
+	_test_fu_qc_hoist_up_clear_after_release("realistic")
+	_test_fu_rtg_hoist_up_clear_after_release("fast")
+	_test_fu_rtg_hoist_up_clear_after_release("realistic")
+	_test_fu_checkpoint_restore_during_hoist_up_clear()
+	_test_fu_diesel_qc_fuel_rate()
+	_test_fu_qc_below_deck_clearance()
 	_cleanup_state_file()
 	if not _failed:
 		print("D-135 / D-140 spreader telemetry checks passed")
@@ -306,3 +314,286 @@ func _test_determinism_and_mid_lock_checkpoint():
 		"Checkpoint preserves spreader_phase")
 	_free_simulator(a)
 	_free_simulator(b)
+
+
+# ---------------------------------------------------------------------------
+# D-135 post-#182 follow-ups (Backlog "D-135 post-PR #182 follow-ups"):
+# (a) hoist_up_clear after unlock (D-139 §5), (b) diesel QC fuel rate,
+# (c) M08 unlock-twistlock coverage, plus the SME below-deck QC clearance ruling.
+# ---------------------------------------------------------------------------
+
+func _fu_chain(profile: String, run_seed: int = 42) -> HeadlessSimulator:
+	var s = _d135_sim(run_seed, profile)
+	_command_counter = 200
+	_send(s, QC_ID, _command(QC_ID, _qc_metrics()))
+	_send(s, TT_ID, _command(TT_ID, _tt_metrics()))
+	return s
+
+
+func _fu_send_rtg_when_ready(s, sent: Dictionary):
+	if not bool(sent.get("rtg", false)) and not _find(_results(s), "TT01", "arrived_at_destination").is_empty():
+		sent["rtg"] = true
+		_send(s, TT_ID, _command(TT_ID, _assign_metrics()))
+		_send(s, RTG_ID, _command(RTG_ID, _rtg_metrics()))
+
+
+func _fu_phase(s, che_id: int) -> String:
+	return str(s._ches[che_id].get("spreader_phase", ""))
+
+
+## Runs the full QC -> TT -> RTG chain and records the spreader trace per crane.
+func _fu_record_chain(profile: String) -> Dictionary:
+	var s = _fu_chain(profile)
+	var sent := {}
+	var out := {"qc": [], "rtg": [], "qc_done_ms": -1, "rtg_done_ms": -1, "events": []}
+	for _i in range(6000):
+		s._clock.step()
+		s._simulation_step(s._clock.step_seconds())
+		_fu_send_rtg_when_ready(s, sent)
+		var t = int(s._clock.now_ms)
+		var qc: Dictionary = s._ches[QC_ID]
+		var rtg: Dictionary = s._ches[RTG_ID]
+		out.qc.append([t, str(qc.get("spreader_phase", "")), bool(qc.get("twistlock_closed", false)), float(qc.get("hoist_height_m", 0.0))])
+		out.rtg.append([t, str(rtg.get("spreader_phase", "")), bool(rtg.get("twistlock_closed", false)), float(rtg.get("hoist_height_m", 0.0))])
+		if out.qc_done_ms < 0 and not _find(_results(s), "QC01", "completed").is_empty():
+			out.qc_done_ms = int(_find(_results(s), "QC01", "completed").get("Sim/TimeMs", -1))
+		if out.rtg_done_ms < 0 and not _find(_results(s), "RTG01", "completed").is_empty():
+			out.rtg_done_ms = int(_find(_results(s), "RTG01", "completed").get("Sim/TimeMs", -1))
+	for r in _results(s):
+		out.events.append("%s %s @%s" % [r.device, r.m["Command/Result/Event"], r.m.get("Sim/TimeMs")])
+	_free_simulator(s)
+	return out
+
+
+## First sample at or after time t in a trace.
+func _fu_at(trace: Array, t: int) -> Array:
+	for row in trace:
+		if int(row[0]) >= t:
+			return row
+	return []
+
+
+func _test_fu_model_unlock_opens_twistlock_and_hoists_clear():
+	# M08 (#182 QA n1): unlock must open the twistlock. Model level, QC and RTG.
+	for kind in ["qc", "rtg"]:
+		for profile in ["fast", "realistic"]:
+			var sp: Dictionary = SpreaderModel.new_qc_state(profile, 0) if kind == "qc" else SpreaderModel.new_rtg_state(profile, 0, "BLOCK01.5.3.02")
+			var saw_locked := false
+			var unlock_ms := -1
+			var lock_during_unlock := true
+			var prev_phase := str(sp.phase)
+			for t in range(100, 200000, 100):
+				SpreaderModel.step(sp, t, true)
+				var phase = str(sp.phase)
+				if bool(sp.twistlock_closed):
+					saw_locked = true
+				if phase == SpreaderModel.PHASE_UNLOCKING:
+					lock_during_unlock = lock_during_unlock and bool(sp.twistlock_closed)
+				if prev_phase == SpreaderModel.PHASE_UNLOCKING and phase != SpreaderModel.PHASE_UNLOCKING:
+					unlock_ms = t
+					_assert(bool(sp.twistlock_closed) == false,
+						"M08: %s %s twistlock opens when unlocking ends (t=%s)" % [kind, profile, t])
+					_assert(phase == SpreaderModel.PHASE_HOIST_UP_CLEAR,
+						"D-139 §5: %s %s enters hoist_up_clear after unlock (got %s)" % [kind, profile, phase])
+					_assert(bool(sp.laden) == false, "%s %s spreader empty after unlock" % [kind, profile])
+				if unlock_ms >= 0 and phase == SpreaderModel.PHASE_HOIST_UP_CLEAR:
+					_assert(bool(sp.twistlock_closed) == false,
+						"M08: %s %s twistlock stays open during hoist_up_clear" % [kind, profile])
+				prev_phase = phase
+				if unlock_ms >= 0 and phase == SpreaderModel.PHASE_IDLE:
+					break
+			_assert(saw_locked and lock_during_unlock, "%s %s twistlock closed from lock to unlock" % [kind, profile])
+			_assert(unlock_ms >= 0, "%s %s reached unlock" % [kind, profile])
+			_assert(str(sp.phase) == SpreaderModel.PHASE_IDLE and is_equal_approx(float(sp.hoist_height_m), float(sp.h_top)),
+				"%s %s hoist_up_clear ends parked at h_top (%s vs %s)" % [kind, profile, sp.hoist_height_m, sp.h_top])
+
+
+func _test_fu_qc_hoist_up_clear_after_release(profile: String):
+	var rec = _fu_record_chain(profile)
+	var done = int(rec.qc_done_ms)
+	_assert(done > 0, "%s: QC completed" % profile)
+	var at_done = _fu_at(rec.qc, done)
+	_assert(str(at_done[1]) == SpreaderModel.PHASE_HOIST_UP_CLEAR,
+		"%s: QC enters hoist_up_clear at release (got %s)" % [profile, at_done[1]])
+	_assert(bool(at_done[2]) == false, "M08: %s QC twistlock open at release (unlock opened it)" % profile)
+	var saw_clear := false
+	var rose := false
+	var prev_h = float(at_done[3])
+	var parked_ms := -1
+	var closed_after := false
+	for row in rec.qc:
+		if int(row[0]) < done:
+			continue
+		if str(row[1]) == SpreaderModel.PHASE_HOIST_UP_CLEAR:
+			saw_clear = true
+			if bool(row[2]):
+				closed_after = true
+			if float(row[3]) > prev_h + 0.001:
+				rose = true
+			prev_h = float(row[3])
+		elif saw_clear and str(row[1]) == SpreaderModel.PHASE_IDLE and parked_ms < 0:
+			parked_ms = int(row[0])
+			_assert(is_equal_approx(float(row[3]), SpreaderModel.QC_TOP_HEIGHT_M),
+				"%s: QC parked at h_top after hoist_up_clear (got %s)" % [profile, row[3]])
+	_assert(saw_clear, "%s: QC reports Spreader/Phase hoist_up_clear after release" % profile)
+	_assert(rose, "%s: QC empty spreader rises during hoist_up_clear (no teleport)" % profile)
+	_assert(not closed_after, "M08: %s QC twistlock never closed again after release" % profile)
+	_assert(parked_ms > done, "%s: QC hoist_up_clear takes time after release (parked %s, released %s)" % [profile, parked_ms, done])
+	if profile == "realistic":
+		_assert(is_equal_approx(float(at_done[3]), SpreaderModel.TT_CHASSIS_TOP_M),
+			"realistic: QC released on the TT at 4.1 m (got %s)" % at_done[3])
+		_assert(parked_ms - done >= 7000 and parked_ms - done <= 8200,
+			"realistic: QC hoist_up_clear ~7.8 s (SME), got %s ms" % (parked_ms - done))
+
+
+func _test_fu_rtg_hoist_up_clear_after_release(profile: String):
+	var rec = _fu_record_chain(profile)
+	var done = int(rec.rtg_done_ms)
+	_assert(done > 0, "%s: RTG completed" % profile)
+	var unlocked_ms := -1
+	var prev := ""
+	var opened_at_unlock := false
+	for row in rec.rtg:
+		if prev == SpreaderModel.PHASE_UNLOCKING and str(row[1]) != SpreaderModel.PHASE_UNLOCKING:
+			unlocked_ms = int(row[0])
+			opened_at_unlock = not bool(row[2])
+			_assert(str(row[1]) == SpreaderModel.PHASE_HOIST_UP_CLEAR,
+				"%s: RTG enters hoist_up_clear after unlock (got %s)" % [profile, row[1]])
+		prev = str(row[1])
+	_assert(unlocked_ms >= 0, "%s: RTG unlock observed" % profile)
+	_assert(opened_at_unlock, "M08: %s RTG twistlock opens at unlock" % profile)
+	if profile == "realistic":
+		_assert(done >= unlocked_ms, "realistic: RTG drop not before unlock")
+	var end = rec.rtg[-1]
+	_assert(str(end[1]) == SpreaderModel.PHASE_IDLE and is_equal_approx(float(end[3]), SpreaderModel.RTG_TOP_HEIGHT_M),
+		"%s: RTG ends parked at h_top" % profile)
+	var closed_after := false
+	for row in rec.rtg:
+		if unlocked_ms >= 0 and int(row[0]) >= unlocked_ms and bool(row[2]):
+			closed_after = true
+	_assert(not closed_after, "M08: %s RTG twistlock stays open after unlock" % profile)
+
+
+## Comparable simulation state: active commands, CHE state and sim clock.
+## (The result outbox is excluded: a restore resets packet_id, and float
+## re-serialisation noise is avoided by comparing parsed values.)
+func _fu_state(s) -> String:
+	var parsed = JSON.parse_string(s._runtime_state_json())
+	return _fu_canon({"a": parsed.active_commands, "c": parsed.ches, "t": parsed.sim_time_ms, "o": parsed.command_outcomes})
+
+
+## Canonical text with floats rounded to 1e-6, so a JSON round trip's last-bit
+## float noise does not count as a divergence.
+func _fu_canon(v) -> String:
+	if v is Dictionary:
+		var keys: Array = v.keys()
+		keys.sort()
+		var parts: PackedStringArray = []
+		for k in keys:
+			parts.append(JSON.stringify(str(k)) + ":" + _fu_canon(v[k]))
+		return "{" + ",".join(parts) + "}"
+	if v is Array:
+		var parts: PackedStringArray = []
+		for item in v:
+			parts.append(_fu_canon(item))
+		return "[" + ",".join(parts) + "]"
+	if v is float:
+		return String.num(snappedf(v, 0.000001), 6)
+	return JSON.stringify(v)
+
+
+func _test_fu_checkpoint_restore_during_hoist_up_clear():
+	var a = _fu_chain("realistic", 42)
+	_command_counter = 200
+	var b = _fu_chain("realistic", 42)
+	var restored := false
+	var diverged := false
+	for _i in range(1500):
+		a._clock.step()
+		a._simulation_step(a._clock.step_seconds())
+		if not restored and a._ches[QC_ID].has("spreader_return"):
+			# Save mid-clear, restore into the twin through JSON, continue both.
+			var saved = JSON.parse_string(a._runtime_state_json())
+			_assert(saved is Dictionary and saved.ches.get(str(QC_ID), {}).has("spreader_return"),
+				"Checkpoint holds the QC post-release spreader_return")
+			b._active_commands.clear()
+			b._persisted_runtime_state = saved
+			b._restore_runtime_state()
+			restored = true
+			_assert(_fu_phase(b, QC_ID) == SpreaderModel.PHASE_HOIST_UP_CLEAR, "Restored QC resumes in hoist_up_clear")
+			_assert(_fu_state(a) == _fu_state(b), "Restored state equals the saved state")
+			continue
+		b._clock.step()
+		b._simulation_step(b._clock.step_seconds())
+		if restored and _fu_state(a) != _fu_state(b):
+			diverged = true
+			_assert(false, "Restored run stays identical to the uninterrupted run (t=%s)" % a._clock.now_ms)
+			break
+	_assert(restored, "QC post-release hoist_up_clear observed for checkpoint test")
+	_assert(not diverged, "Checkpoint restore mid hoist_up_clear replays identically")
+	_assert(_fu_phase(a, QC_ID) == SpreaderModel.PHASE_IDLE and not a._ches[QC_ID].has("spreader_return"),
+		"QC parked after restored clear")
+	_free_simulator(a)
+	_free_simulator(b)
+
+
+func _test_fu_diesel_qc_fuel_rate():
+	var client = MQTTNodeClientScript.new()
+	for src in ["Diesel", "Gas"]:
+		var s = _d135_sim(24, "realistic")
+		var qc: Dictionary = s._ches[QC_ID]
+		qc["equipment_type_details"] = {"equipment_type": "STS", "energy_source": src}
+		s._ches[QC_ID] = qc
+		s._consume_idle_energy(qc, 3600.0)
+		qc = s._ches[QC_ID]
+		_assert(is_equal_approx(float(qc.get("fuel_consumption_rate_lph", 0.0)), SpreaderModel.QC_FUEL_IDLE_LPH),
+			"%s QC idle fuel rate %s L/h (got %s)" % [src, SpreaderModel.QC_FUEL_IDLE_LPH, qc.get("fuel_consumption_rate_lph")])
+		_assert(float(qc.get("fuel_consumed_liters", 0.0)) > 0.0, "%s QC consumes fuel while idle" % src)
+		_assert(is_equal_approx(float(qc.get("energy_power_kw", 0.0)), 0.0), "%s QC reports 0 kW" % src)
+		var m = _metric_map(client._equipment_metrics(qc))
+		_assert(float(m.get("Fuel/ConsumptionRateLitersPerHour", 0.0)) > 0.0, "%s QC publishes non-zero Fuel/ConsumptionRateLitersPerHour" % src)
+		# Working: laden motion draws the laden rate.
+		_send(s, QC_ID, _d135_qc_cmd(QC_ID, "h-diesel", TT_ID))
+		var saw_laden := false
+		var consumed_before = float(s._ches[QC_ID].get("fuel_consumed_liters", 0.0))
+		for _i in range(400):
+			s._clock.step()
+			s._simulation_step(s._clock.step_seconds())
+			var c: Dictionary = s._ches[QC_ID]
+			if bool(c.get("twistlock_closed", false)) and str(c.get("spreader_phase", "")) == SpreaderModel.PHASE_TRAVERSE:
+				saw_laden = true
+				_assert(is_equal_approx(float(c.get("fuel_consumption_rate_lph", 0.0)), SpreaderModel.QC_FUEL_MOTION_LADEN_LPH),
+					"%s QC laden motion fuel %s L/h (got %s)" % [src, SpreaderModel.QC_FUEL_MOTION_LADEN_LPH, c.get("fuel_consumption_rate_lph")])
+				break
+			if str(c.get("spreader_phase", "")) == SpreaderModel.PHASE_CLEAR_UP:
+				_assert(float(c.get("fuel_consumption_rate_lph", 0.0)) > 0.0, "%s QC motion fuel > 0" % src)
+		_assert(saw_laden, "%s QC reached laden traverse" % src)
+		_assert(float(s._ches[QC_ID].get("fuel_consumed_liters", 0.0)) > consumed_before, "%s QC consumes fuel while working" % src)
+		_free_simulator(s)
+	# Electric QC (explicit and default) keeps electric power and 0 fuel.
+	for src in ["Electric", ""]:
+		var s = _d135_sim(24, "realistic")
+		var qc: Dictionary = s._ches[QC_ID]
+		if not src.is_empty():
+			qc["equipment_type_details"] = {"equipment_type": "STS", "energy_source": src}
+		s._ches[QC_ID] = qc
+		s._consume_idle_energy(qc, 10.0)
+		qc = s._ches[QC_ID]
+		_assert(is_equal_approx(float(qc.get("fuel_consumption_rate_lph", 0.0)), 0.0), "Electric QC (%s) fuel rate 0" % src)
+		_assert(float(qc.get("energy_power_kw", 0.0)) > 0.0, "Electric QC (%s) reports kW > 0" % src)
+		_free_simulator(s)
+	client.free()
+
+
+func _test_fu_qc_below_deck_clearance():
+	# SME ruling: below-deck h_obstacle = max(coaming 16.0, pick, set-down).
+	for pick in [8.0, -4.0]:
+		var sp = SpreaderModel.new_qc_state("realistic", 0, pick, 45.0)
+		_assert(is_equal_approx(float(sp.h_clear), 17.5), "Below-deck pick %s m: h_clear 17.5 m (got %s)" % [pick, sp.h_clear])
+		_assert(is_equal_approx(float(sp.h_top), 19.5), "Below-deck pick %s m: h_top 19.5 m (got %s)" % [pick, sp.h_top])
+		_assert(is_equal_approx(float(sp.hoist_height_m), 19.5), "Below-deck pick %s m: starts parked at 19.5 m" % pick)
+	var deck = SpreaderModel.new_qc_state("realistic", 0)
+	_assert(is_equal_approx(float(deck.h_clear), 19.6) and is_equal_approx(float(deck.h_top), 21.6),
+		"Default deck tier 1 pick keeps h_clear 19.6 / h_top 21.6 (got %s / %s)" % [deck.h_clear, deck.h_top])
+	var high = SpreaderModel.new_qc_state("realistic", 0, 23.3, 45.0)
+	_assert(is_equal_approx(float(high.h_clear), 24.8), "Above-deck pick above tier 1 clears pick + 1.5 (got %s)" % high.h_clear)

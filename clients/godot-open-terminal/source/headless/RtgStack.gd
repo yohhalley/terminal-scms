@@ -91,9 +91,16 @@ static func step(command: Dictionary, now_ms: int, ready_counterpart_id: int, em
 				else:
 					var sp_ev = SpreaderModel.step(spreader, now_ms, true)
 					command["spreader"] = spreader
-					sp_done = bool(sp_ev.get("unlocked", false)) or str(spreader.get("phase", SpreaderModel.PHASE_IDLE)) == SpreaderModel.PHASE_IDLE
+					var sp_phase_now = str(spreader.get("phase", SpreaderModel.PHASE_IDLE))
+					# Unlock now enters hoist_up_clear (D-139 §5); the drop stays timed
+					# at unlock, so hoist_up_clear counts as released like idle did.
+					sp_done = (
+						bool(sp_ev.get("unlocked", false))
+						or sp_phase_now == SpreaderModel.PHASE_IDLE
+						or sp_phase_now == SpreaderModel.PHASE_HOIST_UP_CLEAR
+					)
 			if force_skip or (sp_done and now_ms >= int(command.get("wait_until_ms", 0))):
-				events.append_array(_drop(command))
+				events.append_array(_drop(command, now_ms))
 			else:
 				break
 		else:
@@ -157,14 +164,24 @@ static func _pick(command: Dictionary, now_ms: int, counterpart_id: int) -> Arra
 	return [handoff]
 
 
-static func _drop(command: Dictionary) -> Array:
+static func _drop(command: Dictionary, now_ms: int = 0) -> Array:
 	var counterpart_id = int(command.get("counterpart_che_id_actual", 0))
 	var position_id = int(command.get("slot_position_id", 0))
 	command["work_state"] = IDLE
 	command["rtg_finished"] = true
 	command["wait_until_ms"] = 0
 	command["load_container_visit_id"] = 0
+	var was_skip = bool(command.get("skip_force_deposit", false))
 	command["skip_force_deposit"] = false
+	# D-139 §5: after a normal release the empty spreader hoists clear to h_top
+	# while the RTG is idle again. A D-056 skip parks immediately (GD note §3).
+	var released: Dictionary = command.get("spreader", {})
+	if not was_skip and not released.is_empty():
+		command["post_release_spreader"] = SpreaderModel.begin_post_release_clear(
+			released, now_ms
+		)
+	else:
+		command["post_release_spreader"] = {}
 	command["spreader"] = {}
 	var dropped = _event("container_dropped", position_id, counterpart_id)
 	dropped["work_state"] = DEPOSITING_TO_STACK
