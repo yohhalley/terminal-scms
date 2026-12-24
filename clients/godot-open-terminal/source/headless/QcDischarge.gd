@@ -78,7 +78,7 @@ static func step(command: Dictionary, now_ms: int, ready_counterpart_id: int, em
 			if bool(sp_ev.get("locked", false)) and not bool(command.get("pickup_emitted", false)):
 				events.append(_emit_pickup(command))
 			if bool(sp_ev.get("unlocked", false)) and ready_counterpart_id > 0:
-				events.append_array(_deposit(command, ready_counterpart_id))
+				events.append_array(_deposit(command, ready_counterpart_id, now_ms))
 				return events
 		var sp_phase = str(spreader.get("phase", SpreaderModel.PHASE_IDLE))
 		var active_finish = sp_phase == SpreaderModel.PHASE_LOWER or sp_phase == SpreaderModel.PHASE_UNLOCKING
@@ -91,7 +91,7 @@ static func step(command: Dictionary, now_ms: int, ready_counterpart_id: int, em
 					spreader["phase"] = SpreaderModel.PHASE_HOIST_UP_LOADED
 					command["spreader"] = spreader
 			if ready_counterpart_id > 0:
-				events.append_array(_deposit(command, ready_counterpart_id))
+				events.append_array(_deposit(command, ready_counterpart_id, now_ms))
 			else:
 				command["work_state"] = WAITING_FOR_TT
 				command["wait_until_ms"] = 0
@@ -105,7 +105,7 @@ static func step(command: Dictionary, now_ms: int, ready_counterpart_id: int, em
 		if ready_counterpart_id > 0:
 			if not bool(command.get("pickup_emitted", false)):
 				events.append(_emit_pickup(command))
-			events.append_array(_deposit(command, ready_counterpart_id))
+			events.append_array(_deposit(command, ready_counterpart_id, now_ms))
 		elif emit_no_show and _no_show_due(command, now_ms):
 			command["handoff_timed_out"] = true
 			events.append(_event("handoff_timed_out"))
@@ -149,13 +149,23 @@ static func _no_show_due(command: Dictionary, now_ms: int) -> bool:
 	return timeout_ms > 0 and now_ms - int(command.get("waiting_since_ms", now_ms)) >= timeout_ms
 
 
-static func _deposit(command: Dictionary, counterpart_id: int) -> Array:
+static func _deposit(command: Dictionary, counterpart_id: int, now_ms: int = 0) -> Array:
 	var position_id = int(command.get("transfer_position_id", 0))
 	command["work_state"] = DONE
 	command["wait_until_ms"] = 0
 	command["load_container_visit_id"] = 0
+	var was_skip = bool(command.get("skip_force_deposit", false))
 	command["skip_force_deposit"] = false
 	command["counterpart_che_id_actual"] = counterpart_id
+	# D-139 §5: after a normal release the empty spreader hoists clear to h_top
+	# while the QC is idle again. A D-056 skip parks immediately (GD note §3).
+	var released: Dictionary = command.get("spreader", {})
+	if not was_skip and not released.is_empty():
+		command["post_release_spreader"] = SpreaderModel.begin_post_release_clear(
+			released, now_ms
+		)
+	else:
+		command["post_release_spreader"] = {}
 	command["spreader"] = {}
 	return [
 		_handoff_event(position_id, counterpart_id),

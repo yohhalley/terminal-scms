@@ -105,6 +105,11 @@ const RTG_FUEL_GANTRY_LPH := 14.0
 const RTG_FUEL_MOTION_EMPTY_LPH := 16.0
 const RTG_FUEL_MOTION_LADEN_LPH := 22.0
 
+# Diesel QC placeholder rates (follow-up to PR #182 SME item 16 / QA m3).
+const QC_FUEL_IDLE_LPH := 12.0
+const QC_FUEL_MOTION_EMPTY_LPH := 35.0
+const QC_FUEL_MOTION_LADEN_LPH := 55.0
+
 const QC_ENERGY_IDLE_KW := 18.0
 const QC_ENERGY_MOTION_EMPTY_KW := 90.0
 const QC_ENERGY_MOTION_LADEN_KW := 180.0
@@ -200,7 +205,15 @@ static func new_qc_state(
 	lift_empty_m_per_min: float = 0.0,
 	lift_laden_m_per_min: float = 0.0
 ) -> Dictionary:
-	var h_clear = maxf(QC_CLEAR_HEIGHT_M, pick_height_m + QC_CLEARANCE_MARGIN_M)
+	# SME ruling (Rabbid, 24 Dec) aligning with oee_ideal_cycle.py / SME-D-139 §4.3b:
+	# below-deck picks (pick < coaming 16.0 m) clear the hatch coaming, not deck
+	# tier 1; above-deck picks keep the deck tier 1 baseline.
+	# h_obstacle = max(coaming, pick, set-down) below deck, max(deck tier 1, pick,
+	# set-down) above deck; h_clear = h_obstacle + 1.5; h_top = h_clear + 2.0.
+	var below_deck = pick_height_m < QC_COAMING_TOP_M
+	var h_obstacle = maxf(pick_height_m, TT_CHASSIS_TOP_M)
+	h_obstacle = maxf(h_obstacle, QC_COAMING_TOP_M if below_deck else QC_DECK_TIER1_TOP_M)
+	var h_clear = h_obstacle + QC_CLEARANCE_MARGIN_M
 	var h_top = h_clear + QC_ARC_RISE_M
 	var v_trolley = _profile_speed(profile, "qc_trolley_mps")
 	var v_he_up = _profile_speed(profile, "qc_hoist_empty_up_mps", lift_empty_m_per_min)
@@ -321,6 +334,48 @@ static func new_rtg_state(
 	}
 
 
+## Post-release empty hoist clear (D-139 §5). Given the spreader state of a
+## command that just deposited its container, returns the serialisable
+## hoist_up_clear state the (now idle) crane runs until it is parked at h_top,
+## or {} when there is nothing to hoist (skip/cancel park immediately, or the
+## spreader is already parked). Deposit events are not affected.
+static func begin_post_release_clear(state: Dictionary, now_ms: int) -> Dictionary:
+	if state.is_empty():
+		return {}
+	var ret: Dictionary = state.duplicate(true)
+	var phase = str(ret.get("phase", PHASE_IDLE))
+	if phase == PHASE_IDLE:
+		return {}
+	ret["twistlock_closed"] = false
+	ret["laden"] = false
+	if phase != PHASE_HOIST_UP_CLEAR:
+		# Released without stepping through unlock (late-TT deposit while the
+		# QC held the container): hoist clear from wherever the spreader is.
+		_sample_position(ret, now_ms)
+		var from_h = float(ret.get("hoist_height_m", 0.0))
+		var h_top = float(ret.get("h_top", QC_TOP_HEIGHT_M))
+		var drop_h = float(ret.get("drop_height_m", TT_CHASSIS_TOP_M))
+		if absf(h_top - from_h) < 0.001:
+			return {}
+		var d: Dictionary = ret.get("durations_ms", {})
+		var full_ms = int(d.get(PHASE_HOIST_UP_CLEAR, 0))
+		var full_dist = absf(h_top - drop_h)
+		var dur_ms = full_ms
+		if full_dist > 0.001:
+			dur_ms = int(round(float(full_ms) * absf(h_top - from_h) / full_dist / float(STEP_MS))) * STEP_MS
+		var profile = str(ret.get("profile", PROFILE_REALISTIC))
+		dur_ms = maxi(dur_ms, FAST_MIN_PHASE_MS if profile == PROFILE_FAST else STEP_MS)
+		ret["clear_from_height_m"] = from_h
+		_enter_phase(ret, PHASE_HOIST_UP_CLEAR, now_ms, dur_ms)
+	step(ret, now_ms, true)
+	if str(ret.get("phase", PHASE_IDLE)) == PHASE_IDLE:
+		return {}
+	# Park at this move's own travel height once the clear ends (below-deck QC
+	# moves can have h_top 19.5 m instead of the 21.6 m default).
+	ret["park_height_m"] = float(ret.get("h_top", QC_TOP_HEIGHT_M))
+	return ret
+
+
 static func parked_che_fields(equipment_type_code: String) -> Dictionary:
 	return {
 		"twistlock_closed": false,
@@ -410,10 +465,13 @@ static func step(state: Dictionary, now_ms: int, allow_lower: bool = false) -> D
 			state["twistlock_closed"] = false
 			state["laden"] = false
 			result["unlocked"] = true
-			_enter_phase(state, PHASE_IDLE, end_ms, 0)
-			break
+			# D-139 §5: the cycle ends at the end of the empty hoist clear after
+			# release, so unlock enters hoist_up_clear (back to h_top) instead of idle.
+			_enter_phase(state, PHASE_HOIST_UP_CLEAR, end_ms, int(d.get(PHASE_HOIST_UP_CLEAR, 0)))
 		elif phase == PHASE_HOIST_UP_CLEAR:
 			_enter_phase(state, PHASE_IDLE, end_ms, 0)
+			if state.has("park_height_m"):
+				state["h_top"] = float(state["park_height_m"])
 			break
 		else:
 			break
@@ -496,9 +554,10 @@ static func _sample_position(state: Dictionary, now_ms: int):
 		h = drop_h
 	elif phase == PHASE_HOIST_UP_CLEAR:
 		x = tgt_x
-		h = lerpf(drop_h, h_top, u)
+		var clear_from_h = float(state.get("clear_from_height_m", drop_h))
+		h = lerpf(clear_from_h, h_top, u)
 		if dur_s > 0.0:
-			vh = absf(h_top - drop_h) / dur_s
+			vh = absf(h_top - clear_from_h) / dur_s
 
 	# Enforce RTG non-negative yard datum.
 	if str(state.get("kind", "qc")) == "rtg":
@@ -560,7 +619,14 @@ static func fuel_rate_lph(che: Dictionary, is_driving: bool, phase: String = "",
 			return RTG_FUEL_MOTION_LADEN_LPH if laden else RTG_FUEL_MOTION_EMPTY_LPH
 		return RTG_FUEL_IDLE_LPH
 	if is_qc_type(code):
-		# Hybrid QC fallback: zero unless electric-split added later.
+		# Diesel/Gas QC: deterministic placeholder fuel rates (same status as the
+		# RTG diesel placeholders; pending SME calibration). A Hybrid QC keeps
+		# reporting its electric share only.
+		var src = _energy_source(che)
+		if src == "DIESEL" or src == "GAS":
+			if is_moving_phase(phase):
+				return QC_FUEL_MOTION_LADEN_LPH if laden else QC_FUEL_MOTION_EMPTY_LPH
+			return QC_FUEL_IDLE_LPH
 		return 0.0
 	# TT (D-140 locked choice 4A)
 	return TT_FUEL_DRIVING_LPH if is_driving else TT_FUEL_STATIONARY_LPH
