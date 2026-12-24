@@ -592,6 +592,30 @@ class SpreaderSessionScopeTests(SpreaderTestBase):
         _, body = self.get_json(self.qc)
         self.assertEqual([x['sim_time_ms'] for x in body['samples']], [1_000])
 
+    def test_new_session_with_short_previous_run_deletes_old_rows(self):
+        # Run 1 ended below 120 s, so the backwards-jump rule alone would keep its rows.
+        self.send(self.qc, self.spreader_metrics(3_000), kind='DBIRTH')
+        self.send(self.qc, self.spreader_metrics(5_000, hoist=20.0))
+        run1 = self.session.pk
+        self.new_session()
+        self.send(self.qc, self.spreader_metrics(0, hoist=21.6))  # DDATA, not DBIRTH
+        model = EquipmentSpreaderSample_model()
+        self.assertEqual(model.objects.filter(equipment=self.qc, simulation_session_id=run1).count(), 0)
+        self.assertEqual([r[0] for r in self.samples(self.qc)], [0])
+
+    def test_dbirth_restart_within_window_clears_samples(self):
+        self.send(self.qc, self.spreader_metrics(3_000), kind='DBIRTH')
+        self.send(self.qc, self.spreader_metrics(5_000, hoist=20.0))
+        self.send(self.qc, self.spreader_metrics(0, hoist=21.6), kind='DBIRTH')
+        self.assertEqual([r[0] for r in self.samples(self.qc)], [0])
+        _, body = self.get_json(self.qc)
+        self.assertEqual([x['sim_time_ms'] for x in body['samples']], [0])
+
+    def test_backwards_jump_just_beyond_window_clears_samples(self):
+        self.send(self.qc, self.spreader_metrics(130_000), kind='DBIRTH')
+        self.send(self.qc, self.spreader_metrics(5_000, hoist=20.0))  # 125 s back, DDATA
+        self.assertEqual([r[0] for r in self.samples(self.qc)], [5_000])
+
     def test_small_backwards_ddata_within_window_is_kept(self):
         self.send(self.qc, self.spreader_metrics(5_000), kind='DBIRTH')
         self.send(self.qc, self.spreader_metrics(200, hoist=20.0))
@@ -626,7 +650,7 @@ class SpreaderSinceLengthTests(SpreaderTestBase):
 
     def test_int64_max_since_sim_ms_is_accepted(self):
         self.send(self.qc, self.spreader_metrics(1_000), kind='DBIRTH')
-        for ok in ('9223372036854775807', '0' * 30 + '1000', '9' * 19):
+        for ok in ('9223372036854775807', '0' * 30 + '1000', '0' * 25 + '9' * 18):
             with self.subTest(value=ok[:8]):
                 response = self.client.get(url(self.qc) + '?since_sim_ms=' + ok)
                 self.assertEqual(response.status_code, 200)

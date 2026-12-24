@@ -189,6 +189,19 @@ def _malformed_position_code_response(exc):
     )
 
 
+MAX_SINCE_SIM_MS = 2**63 - 1  # signed int64 max, the Sim/TimeMs range
+
+
+def _valid_since_sim_ms(raw):
+    """Non-negative ASCII decimal integer within signed int64 (PR #194 m-1)."""
+    if not (raw.isascii() and raw.isdigit()):
+        return False
+    digits = raw.lstrip('0') or '0'
+    if len(digits) > 19:
+        return False
+    return int(digits) <= MAX_SINCE_SIM_MS
+
+
 def equipment_spreader_detail(request, equipment_id):
     """Live QC/RTG spreader side-profile: GET /equipment/<id>/spreader.json."""
     return _equipment_spreader_detail(request, equipment_id)
@@ -200,7 +213,7 @@ def _equipment_spreader_detail(request, equipment_id):
     raw_since = request.GET.get('since_sim_ms')
     since_sim_ms = None
     if raw_since is not None:
-        if not (raw_since.isascii() and raw_since.isdigit()):
+        if not _valid_since_sim_ms(raw_since):
             return JsonResponse(
                 {
                     'error': 'since_sim_ms must be a non-negative integer.',
@@ -208,7 +221,7 @@ def _equipment_spreader_detail(request, equipment_id):
                 },
                 status=400,
             )
-        since_sim_ms = int(raw_since)
+        since_sim_ms = int(raw_since.lstrip('0') or '0')
     equipment = (
         EquipmentState.objects.select_related('site', 'simulation_session')
         .filter(pk=equipment_id)

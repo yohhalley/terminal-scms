@@ -704,6 +704,12 @@ class EquipmentSpreaderSample(models.Model):
     equipment = models.ForeignKey(
         EquipmentState, related_name="spreader_samples", on_delete=models.CASCADE,
     )
+    # PR #194 M-1: CHE rows are reused across a site's sessions, so each sample
+    # keeps the session that ingested it; reads only serve the current session.
+    simulation_session = models.ForeignKey(
+        SimulationSession, related_name="spreader_samples", on_delete=models.CASCADE,
+        blank=True, null=True,
+    )
     sim_time_ms = models.BigIntegerField()
     hoist_height_m = models.FloatField(blank=True, null=True)
     trolley_offset_m = models.FloatField(blank=True, null=True)

@@ -180,7 +180,7 @@ def _apply_device_metrics(equipment, session, metrics, sequence, *, birth=False)
             changed.append("idle_since_event_ms")
     equipment.save(update_fields=list(dict.fromkeys(changed)))
     # Live QC/RTG spreader side-profile: keep the ~120 s sample window.
-    record_spreader_sample(equipment, metrics, received_at=now)
+    record_spreader_sample(equipment, metrics, received_at=now, birth=birth)
     # POL-13 / F2: first valid data, or back from stale / fault / maintenance.
     schedule_if_equipment_became_ready(equipment, was_ready)
     return equipment

@@ -76,9 +76,13 @@ def _int(value):
 # --- ingest -----------------------------------------------------------------
 
 
-def record_spreader_sample(equipment, metrics, *, received_at=None):
+def record_spreader_sample(equipment, metrics, *, received_at=None, birth=False):
     """Store one QC/RTG spreader sample from a DBIRTH/DDATA, then prune the window.
 
+    PR #194 M-1: the window belongs to one session / clock run. The crane's
+    samples are cleared first when they come from another session, when
+    Sim/TimeMs jumped backwards by more than the 120 s window, or on a DBIRTH
+    whose Sim/TimeMs is lower than the newest stored sample (clock restart).
     Returns the new row, or None when nothing was recorded.
     """
     if spreader_kind(equipment) is None:
@@ -91,8 +95,20 @@ def record_spreader_sample(equipment, metrics, *, received_at=None):
     phase = metrics.get("Spreader/Phase")
     phase = str(phase) if phase is not None else ""
     locked = bool(metrics.get("State/TwistlockClosed"))
+    session_id = equipment.simulation_session_id
+    rows = EquipmentSpreaderSample.objects.filter(equipment=equipment)
+    stale = rows.exclude(simulation_session_id=session_id)
+    if session_id is None:
+        stale = rows.filter(simulation_session__isnull=False)
+    if stale.exists():
+        rows.delete()
+    newest = rows.aggregate(newest=Max("sim_time_ms"))["newest"]
+    if newest is not None and (
+        sim_time_ms < newest - WINDOW_MS or (birth and sim_time_ms < newest)
+    ):
+        rows.delete()
     previous = (
-        EquipmentSpreaderSample.objects.filter(equipment=equipment)
+        rows
         .order_by("-sim_time_ms", "-id")
         .only("phase", "twistlock_locked")
         .first()
@@ -104,6 +120,7 @@ def record_spreader_sample(equipment, metrics, *, received_at=None):
     )
     row = EquipmentSpreaderSample.objects.create(
         equipment=equipment,
+        simulation_session_id=session_id,
         sim_time_ms=sim_time_ms,
         hoist_height_m=_finite(metrics.get("Position/HoistHeightM")),
         trolley_offset_m=_finite(metrics.get("Position/TrolleyOffsetM")),
@@ -379,9 +396,10 @@ def build_spreader_payload(equipment, *, since_sim_ms=None, now=None):
     raw = equipment.raw_state if isinstance(equipment.raw_state, dict) else {}
     session = equipment.simulation_session
 
-    rows = list(
-        EquipmentSpreaderSample.objects.filter(equipment=equipment).order_by("sim_time_ms", "id")
+    window = EquipmentSpreaderSample.objects.filter(
+        equipment=equipment, simulation_session_id=equipment.simulation_session_id,
     )
+    rows = list(window.order_by("sim_time_ms", "id"))
     latest_row = rows[-1] if rows else None
     has_telemetry = any(name in raw for name in SPREADER_METRICS)
     latest = None

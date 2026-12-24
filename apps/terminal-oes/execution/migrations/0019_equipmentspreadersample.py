@@ -23,6 +23,7 @@ class Migration(migrations.Migration):
                 ('edge', models.BooleanField(default=False)),
                 ('received_at', models.DateTimeField()),
                 ('equipment', models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, related_name='spreader_samples', to='execution.equipmentstate')),
+                ('simulation_session', models.ForeignKey(blank=True, null=True, on_delete=django.db.models.deletion.CASCADE, related_name='spreader_samples', to='execution.simulationsession')),
             ],
             options={
                 'ordering': ['sim_time_ms', 'id'],
