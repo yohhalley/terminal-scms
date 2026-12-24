@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   decodeStatusLabel,
   epochStatusLabel,
@@ -140,6 +140,10 @@ export function PayloadInspector({
   const [prettyRetained, setPrettyRetained] = useState(true);
   const [prettyLast, setPrettyLast] = useState(true);
   const [messagesState, setMessagesState] = useState<MessagesState>({ status: "idle" });
+  // One controller shared by the topic-change effect and the manual Refresh history
+  // button: a re-click, a topic change or unmount aborts the in-flight history fetch
+  // so a slow older answer can never overwrite the current topic's view (QA PR #188 m-2).
+  const historyController = useRef<AbortController | null>(null);
 
   const loadMessages = useCallback(
     async (topicName: string, signal?: AbortSignal) => {
@@ -178,15 +182,28 @@ export function PayloadInspector({
     [fetchImpl, messagesUrl],
   );
 
+  const startHistoryLoad = useCallback(
+    (topicName: string) => {
+      historyController.current?.abort();
+      const controller = new AbortController();
+      historyController.current = controller;
+      void loadMessages(topicName, controller.signal);
+    },
+    [loadMessages],
+  );
+
   useEffect(() => {
     if (!topic) {
+      historyController.current?.abort();
+      historyController.current = null;
       setMessagesState({ status: "idle" });
       return;
     }
-    const controller = new AbortController();
-    void loadMessages(topic.topic, controller.signal);
-    return () => controller.abort();
-  }, [topic?.topic, loadMessages]);
+    startHistoryLoad(topic.topic);
+    return () => {
+      historyController.current?.abort();
+    };
+  }, [topic?.topic, startHistoryLoad]);
 
   if (!topic) {
     return (
@@ -345,7 +362,7 @@ export function PayloadInspector({
         <section className="uns-card" aria-label="Recent messages" data-testid="recent-messages-panel">
           <div className="uns-card-head">
             <h3>Recent Messages (Ring Buffer)</h3>
-            <button type="button" onClick={() => void loadMessages(topic.topic)}>
+            <button type="button" onClick={() => startHistoryLoad(topic.topic)}>
               Refresh history
             </button>
           </div>

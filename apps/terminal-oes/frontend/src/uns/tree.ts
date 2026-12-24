@@ -16,6 +16,7 @@ const VALID_QUICK: Set<UnsQuickFilter> = new Set([
   "policy_violation",
   "unclassified",
   "undecodable",
+  "offline",
   "not_observed",
 ]);
 
@@ -69,9 +70,36 @@ export function matchesQuickFilter(topic: UnsTopic, quick: UnsQuickFilter): bool
       return topic.policy === "unknown" || topic.flags.includes("retained_unclassified");
     case "undecodable":
       return topic.decode_status === "undecodable" || topic.flags.includes("undecodable");
+    case "offline":
+      return isOfflineOrDeath(topic);
     case "not_observed":
       return (topic.sparkplug !== null && !topic.sparkplug.observed) || topic.flags.includes("not_observed");
   }
+}
+
+function hostStateText(payload: unknown): string | null {
+  if (typeof payload === "string") return payload;
+  if (payload && typeof payload === "object" && typeof (payload as { text?: unknown }).text === "string") {
+    return (payload as { text: string }).text;
+  }
+  return null;
+}
+
+// v0.2 design §1 "Offline / death": NDEATH / DDEATH topics, a Sparkplug node or
+// device that is observed but offline, and spBv1.0/STATE/{host} = OFFLINE.
+export function isOfflineOrDeath(topic: UnsTopic): boolean {
+  const segments = topic.topic.split("/");
+  if (segments.some((seg) => seg === "NDEATH" || seg === "DDEATH")) return true;
+  const sp = topic.sparkplug;
+  if (sp) {
+    if (sp.message_type === "NDEATH" || sp.message_type === "DDEATH") return true;
+    if (sp.observed && !sp.online) return true;
+  }
+  if (topic.kind === "sparkplug_host_state" || (segments[0] === "spBv1.0" && segments[1] === "STATE")) {
+    const text = hostStateText(topic.last_payload) ?? hostStateText(topic.retained_payload);
+    if (text !== null && text.trim().toUpperCase() === "OFFLINE") return true;
+  }
+  return topic.flags.includes("offline") || topic.flags.includes("death");
 }
 
 export function filterTopicsClientSide(topics: UnsTopic[], filters: UnsFilters): UnsTopic[] {

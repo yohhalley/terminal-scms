@@ -87,11 +87,11 @@ class CranePlanPaginationTests(CranePlanTestCase):
         body = self.client.get(plan_url(self.location, self.visit) + f"?page_size=20&qp={q1.pk}:3,{q2.pk}:2").json()
         by_id = {q['id']: q for c in body['cranes'] for q in c['queues']}
         self.assertEqual(by_id[q1.pk]['pagination'], {
-            'page': 3, 'page_size': 20, 'total_jobs': 45, 'total_pages': 3, 'start': 41, 'end': 45,
+            'page': 3, 'page_size': 20, 'total_jobs': 45, 'total_pages': 3, 'start': 41, 'end': 45, 'active_page': 1,
         })
         self.assertEqual([j['sequence'] for j in by_id[q1.pk]['jobs']], [41, 42, 43, 44, 45])
         self.assertEqual(by_id[q2.pk]['pagination'], {
-            'page': 2, 'page_size': 20, 'total_jobs': 25, 'total_pages': 2, 'start': 21, 'end': 25,
+            'page': 2, 'page_size': 20, 'total_jobs': 25, 'total_pages': 2, 'start': 21, 'end': 25, 'active_page': 1,
         })
         self.assertEqual([j['sequence'] for j in by_id[q2.pk]['jobs']], [21, 22, 23, 24, 25])
         # Overall visit and queue counts remain full totals, not sliced page counts.
@@ -125,7 +125,7 @@ class CranePlanPaginationTests(CranePlanTestCase):
         Order.objects.filter(pk__in=drop_ids).delete()
         shrunk = self.client.get(plan_url(self.location, self.visit) + f"?page_size=20&qp={queue.pk}:3").json()
         self.assertEqual(shrunk['cranes'][0]['queues'][0]['pagination'], {
-            'page': 1, 'page_size': 20, 'total_jobs': 15, 'total_pages': 1, 'start': 1, 'end': 15,
+            'page': 1, 'page_size': 20, 'total_jobs': 15, 'total_pages': 1, 'start': 1, 'end': 15, 'active_page': 1,
         })
         self.assertEqual(len(shrunk['cranes'][0]['queues'][0]['jobs']), 15)
 
@@ -139,7 +139,7 @@ class CranePlanPaginationTests(CranePlanTestCase):
             plan_p1 = crane_plan.get_vessel_visit_crane_plan(self.visit, page_size=20)
         q_p1 = plan_p1['cranes'][0]['queues'][0]
         self.assertEqual(q_p1['pagination'], {
-            'page': 1, 'page_size': 20, 'total_jobs': 3005, 'total_pages': 151, 'start': 1, 'end': 20,
+            'page': 1, 'page_size': 20, 'total_jobs': 3005, 'total_pages': 151, 'start': 1, 'end': 20, 'active_page': 1,
         })
         self.assertEqual(len(q_p1['jobs']), 20)
         with self.assertNumQueries(len(one.captured_queries)):
@@ -148,7 +148,7 @@ class CranePlanPaginationTests(CranePlanTestCase):
             )
         q_last = plan_last['cranes'][0]['queues'][0]
         self.assertEqual(q_last['pagination'], {
-            'page': 151, 'page_size': 20, 'total_jobs': 3005, 'total_pages': 151, 'start': 3001, 'end': 3005,
+            'page': 151, 'page_size': 20, 'total_jobs': 3005, 'total_pages': 151, 'start': 3001, 'end': 3005, 'active_page': 1,
         })
         self.assertEqual([j['sequence'] for j in q_last['jobs']], [3001, 3002, 3003, 3004, 3005])
         # JSON endpoint also returns only the sliced page.
@@ -170,6 +170,7 @@ class CranePlanPaginationTests(CranePlanTestCase):
         plan = json.loads((fixtures / 'plan.json').read_text())
         plan['cranes'][0]['queues'][0]['pagination'] = {
             'page': 2, 'page_size': 20, 'total_jobs': 45, 'total_pages': 3, 'start': 21, 'end': 40,
+            'active_page': 3,
         }
         plan['cranes'][2]['queues'][0]['pagination'] = {
             'page': 1, 'page_size': 20, 'total_jobs': 1, 'total_pages': 1, 'start': 1, 'end': 1,
@@ -193,3 +194,144 @@ class CranePlanPaginationTests(CranePlanTestCase):
             text=True, capture_output=True, check=True,
         )
         self.assertEqual(py_html, proc.stdout)
+
+
+class CranePlanActivePageTests(CranePlanTestCase):
+    """SME post-merge follow-up on PR #189: open each queue on its first not-completed move."""
+
+    def setUp(self):
+        super().setUp()
+        self.location.timezone = 'Europe/Madrid'
+        self.location.save()
+
+    def list_url(self, query=""):
+        return reverse('vessel_visit_discharge_list', args=[self.location.pk, self.visit.pk]) + query
+
+    def make_bulk_jobs(self, queue, count, status=Order.PLANNED, start=1):
+        Order.objects.bulk_create([
+            Order(order_type=Order.MOVE_IN, status=status, work_queue=queue, priority=idx * 10)
+            for idx in range(start, start + count)
+        ])
+
+    def queues(self, body):
+        return {q['id']: q for c in body['cranes'] for q in c['queues']}
+
+    def test_initial_load_opens_each_queue_on_its_first_not_completed_move(self):
+        q1 = self.make_queue('A-QC01', crane=self.qc1, visit=self.visit)
+        q2 = self.make_queue('A-QC02', crane=self.qc2, visit=self.visit)
+        # q1: 30 done, then in progress / planned -> first not-completed move is #31 (page 2).
+        self.make_bulk_jobs(q1, 30, Order.COMPLETE)
+        self.make_bulk_jobs(q1, 1, Order.IN_PROGRESS, start=31)
+        self.make_bulk_jobs(q1, 29, Order.PLANNED, start=32)
+        # q2: cancelled / failed / draft first are not the active move; released #46 -> page 3.
+        self.make_bulk_jobs(q2, 20, Order.COMPLETE)
+        self.make_bulk_jobs(q2, 25, Order.CANCELLED, start=21)
+        Order.objects.filter(work_queue=q2, priority=410).update(status=Order.FAILED)
+        Order.objects.filter(work_queue=q2, priority=420).update(status=Order.DRAFT)
+        self.make_bulk_jobs(q2, 15, Order.RELEASED, start=46)
+
+        html = self.client.get(self.list_url()).content.decode()
+        self.assertIn(f'data-cp-pager data-queue-id="{q1.pk}" data-cp-page="2" data-cp-pages="3"', html)
+        self.assertIn('Showing 21–40 of 60 moves · Page 2 of 3', html)
+        self.assertIn(f'data-cp-pager data-queue-id="{q2.pk}" data-cp-page="3" data-cp-pages="3"', html)
+        # Already on the active page: no Jump to active button.
+        self.assertNotIn('Jump to active', html)
+
+        body = self.client.get(plan_url(self.location, self.visit) + "?page_size=20").json()
+        by_id = self.queues(body)
+        self.assertEqual(by_id[q1.pk]['pagination']['page'], 2)
+        self.assertEqual(by_id[q1.pk]['pagination']['active_page'], 2)
+        self.assertEqual(by_id[q2.pk]['pagination']['page'], 3)
+        self.assertEqual(by_id[q2.pk]['pagination']['active_page'], 3)
+
+        # Explicit qp wins, including an explicit page 1 (the live poll pins the browsed page).
+        pinned = self.client.get(plan_url(self.location, self.visit) + f"?page_size=20&qp={q1.pk}:1,{q2.pk}:1").json()
+        by_id = self.queues(pinned)
+        self.assertEqual(by_id[q1.pk]['pagination']['page'], 1)
+        self.assertEqual(by_id[q2.pk]['pagination']['page'], 1)
+        html = self.client.get(self.list_url(f"?qp={q1.pk}:1")).content.decode()
+        self.assertIn(f'data-cp-pager data-queue-id="{q1.pk}" data-cp-page="1" data-cp-pages="3"', html)
+        self.assertIn(
+            f'<button type="button" class="cp-page-btn cp-jump-active" data-cp-page-btn="jump" '
+            f'data-queue-id="{q1.pk}" data-target-page="2" data-cp-active-page="2">Jump to active (p. 2)</button>',
+            html,
+        )
+        self.assertNotIn('<form', html)
+        # qp alone (no page_size) is paginated too, and q2 without qp opens on its active page.
+        only_qp = self.client.get(plan_url(self.location, self.visit) + f"?qp={q1.pk}:1").json()
+        by_id = self.queues(only_qp)
+        self.assertEqual(by_id[q1.pk]['pagination']['page'], 1)
+        self.assertEqual(by_id[q2.pk]['pagination']['page'], 3)
+
+    def test_all_done_queue_has_no_active_page_and_opens_on_page_1(self):
+        queue = self.make_queue('A-QC01', crane=self.qc1, visit=self.visit)
+        self.make_bulk_jobs(queue, 45, Order.COMPLETE)
+        body = self.client.get(plan_url(self.location, self.visit) + "?page_size=20").json()
+        pagination = body['cranes'][0]['queues'][0]['pagination']
+        self.assertEqual(pagination['page'], 1)
+        self.assertIsNone(pagination['active_page'])
+        html = self.client.get(self.list_url("?qp=%d:3" % queue.pk)).content.decode()
+        self.assertIn('Page 3 of 3', html)
+        self.assertNotIn('Jump to active', html)
+
+    def test_unpaged_crane_plan_json_stays_backwards_compatible(self):
+        queue = self.make_queue('A-QC01', crane=self.qc1, visit=self.visit)
+        self.make_bulk_jobs(queue, 30, Order.COMPLETE)
+        self.make_bulk_jobs(queue, 15, Order.PLANNED, start=31)
+        body = self.client.get(plan_url(self.location, self.visit)).json()
+        q_data = body['cranes'][0]['queues'][0]
+        self.assertEqual(len(q_data['jobs']), 45)
+        self.assertNotIn('pagination', q_data)
+        self.assertEqual(body, crane_plan.get_vessel_visit_crane_plan(self.visit))
+
+
+class CranePlanOversizedDigitsTests(CranePlanTestCase):
+    """QA PR #189 m-1 / m-2."""
+
+    def setUp(self):
+        super().setUp()
+        self.location.timezone = 'Europe/Madrid'
+        self.location.save()
+
+    def list_url(self, query=""):
+        return reverse('vessel_visit_discharge_list', args=[self.location.pk, self.visit.pk]) + query
+
+    def test_5000_digit_params_never_raise_http_500(self):
+        queue = self.make_queue('A-QC01', crane=self.qc1, visit=self.visit)
+        Order.objects.bulk_create([
+            Order(order_type=Order.MOVE_IN, status=Order.PLANNED, work_queue=queue, priority=idx * 10)
+            for idx in range(1, 46)
+        ])
+        huge = '9' * 5000
+        base = plan_url(self.location, self.visit)
+        for query in (
+            f"?page_size={huge}",
+            f"?page_size=20&qp={queue.pk}:{huge}",
+            f"?page_size=20&qp={huge}:2",
+            f"?qp={queue.pk}:{huge}",
+        ):
+            response = self.client.get(base + query)
+            self.assertEqual(response.status_code, 200, query[:40])
+        response = self.client.get(self.list_url(f"?qp={queue.pk}:{huge}"))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(crane_plan.parse_page_size(huge), crane_plan.MAX_PAGE_SIZE)
+        self.assertEqual(crane_plan.parse_queue_pages(f"{queue.pk}:{huge}"), {})
+        self.assertEqual(crane_plan.parse_queue_pages(f"{huge}:2"), {})
+        # An oversized qp entry is ignored, so the queue falls back to its default page.
+        body = self.client.get(base + f"?page_size=20&qp={queue.pk}:{huge}").json()
+        self.assertEqual(body['cranes'][0]['queues'][0]['pagination']['page'], 1)
+
+    def test_qp_without_page_size_paginates_crane_plan_json(self):
+        queue = self.make_queue('A-QC01', crane=self.qc1, visit=self.visit)
+        Order.objects.bulk_create([
+            Order(order_type=Order.MOVE_IN, status=Order.PLANNED, work_queue=queue, priority=idx * 10)
+            for idx in range(1, 46)
+        ])
+        body = self.client.get(plan_url(self.location, self.visit) + f"?qp={queue.pk}:2").json()
+        q_data = body['cranes'][0]['queues'][0]
+        self.assertEqual(q_data['pagination']['page'], 2)
+        self.assertEqual(q_data['pagination']['page_size'], crane_plan.DEFAULT_PAGE_SIZE)
+        self.assertEqual([j['sequence'] for j in q_data['jobs']], list(range(21, 41)))
+
+    def test_parse_queue_pages_omits_page_zero_entries(self):
+        self.assertEqual(crane_plan.parse_queue_pages("1:0,2:2"), {2: 2})

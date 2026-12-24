@@ -150,7 +150,7 @@
         if (!queuePages || typeof queuePages !== "object") return "";
         return Object.keys(queuePages)
             .map((key) => ({ id: parsePositiveInt(key), page: parsePositiveInt(queuePages[key]) }))
-            .filter((entry) => entry.id && entry.page && entry.page > 1)
+            .filter((entry) => entry.id && entry.page)
             .sort((a, b) => a.id - b.id)
             .map((entry) => entry.id + ":" + entry.page)
             .join(",");
@@ -174,7 +174,7 @@
             (item.queues || []).forEach((queue) => {
                 if (queue && queue.pagination) {
                     const page = parsePositiveInt(queue.pagination.page);
-                    if (page && page > 1) pages[String(queue.id)] = page;
+                    if (page) pages[String(queue.id)] = page;
                 }
             });
         });
@@ -193,6 +193,30 @@
             }
         }
         return null;
+    }
+
+    // The page each queue's pager shows in the rendered DOM ({queue id: page}).
+    function readRenderedQueuePages(body) {
+        const pages = {};
+        if (!body || typeof body.querySelectorAll !== "function") return pages;
+        let nodes = [];
+        try {
+            nodes = Array.from(body.querySelectorAll("[data-cp-pager]") || []);
+        } catch (error) {
+            return pages;
+        }
+        nodes.forEach((node) => {
+            if (!node || typeof node.getAttribute !== "function") return;
+            const id = parsePositiveInt(node.getAttribute("data-queue-id"));
+            const page = parsePositiveInt(node.getAttribute("data-cp-page"));
+            if (id && page) pages[String(id)] = page;
+        });
+        return pages;
+    }
+
+    function activePageOf(p, totalPages) {
+        const active = p ? parsePositiveInt(p.active_page) : null;
+        return active && active <= totalPages ? active : null;
     }
 
     // ---- markup (same as templates/_crane_plan_body.html) -------------------------------------
@@ -258,7 +282,16 @@
             + '" aria-label="Go to page for ' + esc(queue.name) + '">' + options + "</select> of " + totalPages + "</label>"
             + '<button type="button" class="cp-page-btn" data-cp-page-btn="next" data-queue-id="' + esc(queue.id)
             + '" data-target-page="' + nextPage + '"' + (hasNext ? "" : " disabled") + ">Next &rarr;</button>"
+            + jumpHtml(queue, p, page, totalPages)
             + "</span></nav>";
+    }
+
+    function jumpHtml(queue, p, page, totalPages) {
+        const activePage = activePageOf(p, totalPages);
+        if (activePage === null || totalPages <= 1 || activePage === page) return "";
+        return '<button type="button" class="cp-page-btn cp-jump-active" data-cp-page-btn="jump" data-queue-id="'
+            + esc(queue.id) + '" data-target-page="' + activePage + '" data-cp-active-page="' + activePage
+            + '">Jump to active (p. ' + activePage + ")</button>";
     }
 
     function queueHtml(queue, config) {
@@ -330,7 +363,14 @@
             lastKey: initialPlan ? JSON.stringify(initialPlan) : null, lost: false,
             lastStamp: statusElement ? statusElement.textContent : "", renders: 0, polls: 0,
             pageSize: detectPageSize(section, initialPlan),
-            queuePages: extractQueuePages(initialPlan),
+            // Seed from the page each queue's pager shows right now (the server opened
+            // queues without an explicit qp on their active page), falling back to the
+            // embedded plan. Every later poll then pins each queue's current page with
+            // qp=<id>:<page>, so live refresh never yanks the user to the active page.
+            queuePages: (() => {
+                const rendered = readRenderedQueuePages(body);
+                return Object.keys(rendered).length ? rendered : extractQueuePages(initialPlan);
+            })(),
         };
 
         function currentUrl() {
@@ -406,11 +446,13 @@
                     if (queue && queue.pagination) {
                         hasPagination = true;
                         const page = parsePositiveInt(queue.pagination.page);
-                        if (page && page > 1) nextPages[String(queue.id)] = page;
+                        if (page) nextPages[String(queue.id)] = page;
                     }
                 });
             });
-            if (hasPagination) state.queuePages = nextPages;
+            if (hasPagination) {
+                state.queuePages = nextPages;
+            }
         }
 
         // Draws ``plan`` if it differs from what is on the page. Returns true when it redrew.
@@ -490,8 +532,7 @@
             const page = parsePositiveInt(targetPage) || 1;
             if (!qid) return;
             if (!state.pageSize) state.pageSize = DEFAULT_PAGE_SIZE;
-            if (page > 1) state.queuePages[String(qid)] = page;
-            else delete state.queuePages[String(qid)];
+            state.queuePages[String(qid)] = page;
             if (state.abort) {
                 try { state.abort.abort(); } catch (error) { /* already settled */ }
             }

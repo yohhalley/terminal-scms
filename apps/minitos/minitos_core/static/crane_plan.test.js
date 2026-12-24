@@ -322,7 +322,7 @@ test("startAll reads config and the initial plan from the page and builds a cont
 
 test("formatQueuePages and buildPollUrl preserve unpaged URLs and encode paged multi-queue qp deterministically", () => {
     assert.equal(live.formatQueuePages({}), "");
-    assert.equal(live.formatQueuePages({ 21: 1, 22: 3, 5: 2, bad: 4, 9: 0 }), "5:2,22:3");
+    assert.equal(live.formatQueuePages({ 21: 1, 22: 3, 5: 2, bad: 4, 9: 0 }), "5:2,21:1,22:3");
     assert.equal(live.buildPollUrl("/plan.json", null, { 21: 2 }), "/plan.json");
     assert.equal(live.buildPollUrl("/plan.json", 20, {}), "/plan.json?page_size=20");
     assert.equal(live.buildPollUrl("/plan.json", 20, { 22: 3, 21: 2 }), "/plan.json?page_size=20&qp=21:2,22:3");
@@ -395,7 +395,8 @@ test("setQueuePage, click/select events, live refresh preservation, and server c
     };
 
     const controller = live.createController(section, doc, win, config, paged1);
-    assert.equal(controller.currentUrl(), "/plan.json?page_size=20");
+    // Seeded from the rendered pages (both queues on page 1), pinned explicitly with qp.
+    assert.equal(controller.currentUrl(), "/plan.json?page_size=20&qp=21:1,23:1");
 
     // Click Next on queue 21 -> immediately fetches page 2.
     const nextBtn = {
@@ -405,7 +406,7 @@ test("setQueuePage, click/select events, live refresh preservation, and server c
     };
     bodyListeners.click({ target: nextBtn });
     assert.equal(fetches.length, 1);
-    assert.equal(fetches[0].url, "/plan.json?page_size=20&qp=21:2");
+    assert.equal(fetches[0].url, "/plan.json?page_size=20&qp=21:2,23:1");
     const paged2 = clone(paged1);
     paged2.cranes[0].queues[0].pagination = { page: 2, page_size: 20, total_jobs: 60, total_pages: 3, start: 21, end: 40 };
     fetches[0].resolve(ok(paged2));
@@ -439,5 +440,101 @@ test("setQueuePage, click/select events, live refresh preservation, and server c
     clamped.cranes[2].queues[0].pagination = { page: 1, page_size: 20, total_jobs: 10, total_pages: 1, start: 1, end: 10 };
     fetches[2].resolve(ok(clamped));
     await flush();
-    assert.equal(controller.currentUrl(), "/plan.json?page_size=20&qp=21:2");
+    assert.equal(controller.currentUrl(), "/plan.json?page_size=20&qp=21:2,23:1");
+});
+
+// ---- active-move default page and "Jump to active" (SME post-merge follow-up on PR #189) ----
+
+test("renderBody draws Jump to active only on a multi-page queue whose active page is another page", () => {
+    const paged = clone(plan);
+    const q = paged.cranes[0].queues[0];
+    q.pagination = { page: 1, page_size: 20, total_jobs: 60, total_pages: 3, start: 1, end: 20, active_page: 2 };
+    let html = live.renderBody(paged, config);
+    assert.match(html, /<button type="button" class="cp-page-btn cp-jump-active" data-cp-page-btn="jump" data-queue-id="21" data-target-page="2" data-cp-active-page="2">Jump to active \(p\. 2\)<\/button>/);
+    assert.doesNotMatch(html, /<form/);
+
+    q.pagination = { page: 2, page_size: 20, total_jobs: 60, total_pages: 3, start: 21, end: 40, active_page: 2 };
+    assert.doesNotMatch(live.renderBody(paged, config), /Jump to active/);
+
+    q.pagination = { page: 1, page_size: 20, total_jobs: 60, total_pages: 3, start: 1, end: 20, active_page: null };
+    assert.doesNotMatch(live.renderBody(paged, config), /Jump to active/);
+
+    q.pagination = { page: 1, page_size: 20, total_jobs: 20, total_pages: 1, start: 1, end: 20, active_page: 1 };
+    assert.doesNotMatch(live.renderBody(paged, config), /Jump to active/);
+});
+
+function activeSetup(renderedPages, initialPlan) {
+    const bodyListeners = {};
+    const pagers = Object.entries(renderedPages).map(([id, page]) => ({
+        getAttribute: (n) => (n === "data-queue-id" ? id : n === "data-cp-page" ? String(page) : null),
+    }));
+    const body = {
+        innerHTML: "initial",
+        querySelectorAll: (selector) => (selector === "[data-cp-pager]" ? pagers : []),
+        contains: () => false,
+        addEventListener: (name, fn) => { bodyListeners[name] = fn; },
+    };
+    const section = {
+        getAttribute: (name) => (name === "data-cp-url" ? "/plan.json" : name === "data-cp-page-size" ? "20" : null),
+        querySelector: (selector) => ({ "[data-cp-body]": body, "[data-cp-status]": null, "[data-cp-lost]": null })[selector] ?? null,
+    };
+    const doc = { hidden: false, activeElement: null, addEventListener() {} };
+    const timers = [];
+    const fetches = [];
+    const win = {
+        scrollX: 0, scrollY: 0, scrollTo() {}, addEventListener() {},
+        setTimeout: (fn, ms) => { const t = { ms, live: true, fn: () => { t.live = false; return fn(); } }; timers.push(t); return timers.length - 1; },
+        clearTimeout: (id) => { if (id !== null && timers[id]) timers[id].live = false; },
+        AbortController: class { constructor() { this.signal = {}; } abort() {} },
+        fetch: (url) => { const call = { url, resolve: null }; fetches.push(call); return new Promise((resolve) => { call.resolve = resolve; }); },
+    };
+    const controller = live.createController(section, doc, win, config, initialPlan);
+    return { controller, body, bodyListeners, timers, fetches };
+}
+
+test("live polls pin the rendered active page and never yank a user who paged back to page 1", async () => {
+    const initial = clone(plan);
+    // Server opened queue 21 on its active page 2 and queue 23 on page 1.
+    initial.cranes[0].queues[0].pagination = { page: 2, page_size: 20, total_jobs: 60, total_pages: 3, start: 21, end: 40, active_page: 2 };
+    initial.cranes[2].queues[0].pagination = { page: 1, page_size: 20, total_jobs: 45, total_pages: 3, start: 1, end: 20, active_page: 1 };
+    const env = activeSetup({ 21: 2, 23: 1 }, initial);
+    assert.equal(env.controller.currentUrl(), "/plan.json?page_size=20&qp=21:2,23:1");
+
+    // First scheduled poll keeps the rendered pages.
+    env.timers.filter((t) => t.live)[0].fn();
+    assert.equal(env.fetches[0].url, "/plan.json?page_size=20&qp=21:2,23:1");
+    env.fetches[0].resolve(ok(initial));
+    await flush();
+
+    // User goes back to page 1 of queue 21 with Previous.
+    const prevBtn = {
+        disabled: false,
+        getAttribute: (n) => (n === "data-queue-id" ? "21" : n === "data-target-page" ? "1" : null),
+        closest: (sel) => (sel === "[data-cp-page-btn]" ? prevBtn : null),
+    };
+    env.bodyListeners.click({ target: prevBtn });
+    assert.equal(env.fetches.length, 2);
+    assert.equal(env.fetches[1].url, "/plan.json?page_size=20&qp=21:1,23:1");
+    const onPage1 = clone(initial);
+    onPage1.cranes[0].queues[0].pagination = { page: 1, page_size: 20, total_jobs: 60, total_pages: 3, start: 1, end: 20, active_page: 2 };
+    env.fetches[1].resolve(ok(onPage1));
+    await flush();
+    assert.match(env.body.innerHTML, /Jump to active \(p\. 2\)/);
+
+    // Later 5 s polls keep qp=21:1: the server is never asked without qp, so no jump back to active page 2.
+    env.timers.filter((t) => t.live)[0].fn();
+    assert.equal(env.fetches.length, 3);
+    assert.equal(env.fetches[2].url, "/plan.json?page_size=20&qp=21:1,23:1");
+    env.fetches[2].resolve(ok(onPage1));
+    await flush();
+
+    // "Jump to active" on queue 21 switches it to active page 2 at once.
+    const jumpBtn = {
+        disabled: false,
+        getAttribute: (n) => (n === "data-queue-id" ? "21" : n === "data-target-page" ? "2" : null),
+        closest: (sel) => (sel === "[data-cp-page-btn]" ? jumpBtn : null),
+    };
+    env.bodyListeners.click({ target: jumpBtn });
+    assert.equal(env.fetches.length, 4);
+    assert.equal(env.fetches[3].url, "/plan.json?page_size=20&qp=21:2,23:1");
 });
