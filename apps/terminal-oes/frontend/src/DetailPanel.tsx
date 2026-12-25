@@ -4,6 +4,8 @@
 // ready-made from the backend (the helpers the inspector uses).
 import { useEnv, useLivePoll, useSelectedId } from "./env";
 import { factValues } from "./format";
+import { SpreaderSideProfile } from "./spreader/SpreaderSideProfile";
+import { isSpreaderType } from "./spreader/types";
 import type { DetailPayload } from "./types";
 
 export function isDetailPayload(payload: unknown): payload is DetailPayload {
@@ -13,7 +15,7 @@ export function isDetailPayload(payload: unknown): payload is DetailPayload {
     && !!body.action_summary && Array.isArray(body.action_details);
 }
 
-function Body({ detail }: { detail: DetailPayload }) {
+function Body({ detail, detailUrl }: { detail: DetailPayload; detailUrl: string }) {
   const item = detail.equipment;
   const summary = detail.action_summary;
   const noResult = detail.no_result;
@@ -54,6 +56,9 @@ function Body({ detail }: { detail: DetailPayload }) {
             <div className="fact" key={label}><span>{label}</span><strong>{value}</strong></div>
           ))}
         </div>
+        {isSpreaderType(item.type) ? (
+          <SpreaderSideProfile key={item.id} equipmentId={item.id} detailUrl={detailUrl} />
+        ) : null}
       </div>
     </div>
   );
@@ -73,7 +78,7 @@ export function DetailPanel() {
         {detail && detail.equipment.tos_che_id ? <span className="count">#{detail.equipment.tos_che_id}</span> : null}
       </div>
       {selectedId === null ? <div className="empty-state">No equipment selected.</div> : null}
-      {detail ? <Body detail={detail} /> : null}
+      {detail ? <Body detail={detail} detailUrl={detailUrl(detail.equipment.id)} /> : null}
     </div>
   );
 }
