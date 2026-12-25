@@ -439,6 +439,9 @@ static func step(state: Dictionary, now_ms: int, allow_lower: bool = false) -> D
 		var end_ms = int(state.get("phase_end_ms", now_ms))
 		if now_ms < end_ms:
 			break
+		# #192 m-1 Option A: resume stages chain into the normal approach.
+		if _resume_transition(state, end_ms):
+			continue
 		# Phase reached its end boundary — transition cleanly.
 		if phase == PHASE_TROLLEY_TO_SOURCE:
 			_enter_phase(state, PHASE_HOIST_DOWN_SOURCE, end_ms, int(d.get(PHASE_HOIST_DOWN_SOURCE, 0)))
@@ -504,6 +507,22 @@ static func _sample_position(state: Dictionary, now_ms: int):
 	var dur_ms = maxi(end_ms - start_ms, 0)
 	var dur_s = float(dur_ms) / 1000.0
 	var u = 1.0 if dur_ms <= 0 else clampf(float(now_ms - start_ms) / float(dur_ms), 0.0, 1.0)
+
+	var resume_stage = str(state.get("resume_stage", ""))
+	if resume_stage == RESUME_CLIMB or resume_stage == RESUME_SHIFT or resume_stage == RESUME_SETTLE:
+		var rx0 = float(state.get("resume_x0", 0.0))
+		var rh0 = float(state.get("resume_h0", h_top))
+		var rx1 = float(state.get("resume_x1", 0.0))
+		var rh1 = float(state.get("resume_h1", h_top))
+		var rx = lerpf(rx0, rx1, u)
+		var rh = lerpf(rh0, rh1, u)
+		if str(state.get("kind", "qc")) == "rtg":
+			rh = maxf(rh, 0.0)
+		state["trolley_offset_m"] = rx
+		state["hoist_height_m"] = rh
+		state["trolley_speed_mps"] = absf(rx1 - rx0) / dur_s if dur_s > 0.0 else 0.0
+		state["hoist_speed_mps"] = absf(rh1 - rh0) / dur_s if dur_s > 0.0 else 0.0
+		return
 
 	var x = tgt_x
 	var h = h_top
@@ -639,3 +658,209 @@ static func energy_power_kw(che: Dictionary, phase: String = "", laden: bool = f
 	if is_moving_phase(phase):
 		return QC_ENERGY_MOTION_LADEN_KW if laden else QC_ENERGY_MOTION_EMPTY_KW
 	return QC_ENERGY_IDLE_KW
+
+
+
+# --- #192 m-1, Yael Board 7 Option A (25 Dec 2026): back-to-back command during
+# the post-release hoist_up_clear continues from the spreader's current height
+# and trolley offset instead of teleporting to the next move's h_top. ---
+
+const RESUME_CLIMB := "climb"
+const RESUME_SHIFT := "shift"
+const RESUME_SETTLE := "settle"
+const RESUME_HOLD := "hold"
+
+
+## Current hoist height / trolley offset of a post-release clear state.
+static func post_release_position(ret: Dictionary, now_ms: int) -> Dictionary:
+	if ret.is_empty():
+		return {}
+	var probe: Dictionary = ret.duplicate(true)
+	_sample_position(probe, now_ms)
+	return {
+		"hoist_height_m": float(probe.get("hoist_height_m", 0.0)),
+		"trolley_offset_m": float(probe.get("trolley_offset_m", 0.0)),
+		"active": str(probe.get("phase", PHASE_IDLE)) == PHASE_HOIST_UP_CLEAR,
+	}
+
+
+static func _resume_speeds(state: Dictionary, lift_empty_m_per_min: float) -> Dictionary:
+	var profile = str(state.get("profile", PROFILE_REALISTIC))
+	var kind = str(state.get("kind", "qc"))
+	return {
+		"up": _profile_speed(profile, "%s_hoist_empty_up_mps" % kind, lift_empty_m_per_min),
+		"down": _profile_speed(profile, "%s_hoist_empty_down_mps" % kind, lift_empty_m_per_min),
+		"trolley": _profile_speed(profile, "%s_trolley_mps" % kind),
+	}
+
+
+## Starts the freshly built spreader state of a new QC/RTG command from the
+## position the previous post-release clear had reached (from_h, from_x).
+## Plan (empty spreader, twistlock open):
+## 1. climb: if below this move's h_clear, hoist straight up to h_clear at the
+##    current trolley offset (no trolley motion under the obstacle height);
+## 2. shift: trolley to this move's source offset at or above h_clear, ending
+##    at h_clear (QC, where hoist_down_source starts) or h_top (RTG, where
+##    hoist_down_source starts);
+## 3. settle (RTG only, already over the lane): hoist straight to h_top;
+## 4. RTG: hold there until the TT hand-off starts the pick (resume_hold);
+##    QC: continue straight into the normal approach.
+## Returns the state unchanged when the spreader is already where the normal
+## start would put it.
+static func resume_from_post_release(
+	state: Dictionary,
+	from_h: float,
+	from_x: float,
+	now_ms: int,
+	lift_empty_m_per_min: float = 0.0
+) -> Dictionary:
+	if state.is_empty():
+		return state
+	var kind = str(state.get("kind", "qc"))
+	var h_clear = float(state.get("h_clear", QC_CLEAR_HEIGHT_M))
+	var h_top = float(state.get("h_top", QC_TOP_HEIGHT_M))
+	var src_x = float(state.get("source_offset_m", 0.0))
+	var normal_h = float(state.get("hoist_height_m", h_top))
+	var normal_x = float(state.get("trolley_offset_m", 0.0))
+	if absf(from_h - normal_h) < 0.001 and absf(from_x - normal_x) < 0.001:
+		return state
+	var v = _resume_speeds(state, lift_empty_m_per_min)
+	state["resume_clear"] = true
+	state["resume_v_up"] = float(v.up)
+	state["resume_v_down"] = float(v.down)
+	state["resume_v_trolley"] = float(v.trolley)
+	state["twistlock_closed"] = false
+	state["laden"] = false
+	state["hoist_height_m"] = from_h
+	state["trolley_offset_m"] = from_x
+	state["hoist_speed_mps"] = 0.0
+	state["trolley_speed_mps"] = 0.0
+	if from_h < h_clear - 0.001:
+		_resume_begin(state, RESUME_CLIMB, now_ms, from_x, from_h, from_x, h_clear)
+	else:
+		_resume_after_climb(state, now_ms, from_x, from_h)
+	_sample_position(state, now_ms)
+	return state
+
+
+static func _resume_begin(state: Dictionary, stage: String, now_ms: int, x0: float, h0: float, x1: float, h1: float):
+	var profile = str(state.get("profile", PROFILE_REALISTIC))
+	var v_up = float(state.get("resume_v_up", 1.0))
+	var v_down = float(state.get("resume_v_down", 1.0))
+	var v_tr = float(state.get("resume_v_trolley", 1.0))
+	var v_h = v_up if h1 >= h0 else v_down
+	var raw_s = maxf(absf(x1 - x0) / maxf(v_tr, 0.01), absf(h1 - h0) / maxf(v_h, 0.01))
+	state["resume_stage"] = stage
+	state["resume_x0"] = x0
+	state["resume_h0"] = h0
+	state["resume_x1"] = x1
+	state["resume_h1"] = h1
+	var phase = PHASE_TROLLEY_TO_SOURCE if stage == RESUME_SHIFT else PHASE_HOIST_UP_CLEAR
+	_enter_phase(state, phase, now_ms, segment_ms(raw_s, profile))
+
+
+static func _resume_after_climb(state: Dictionary, now_ms: int, x: float, h: float):
+	var kind = str(state.get("kind", "qc"))
+	var h_clear = float(state.get("h_clear", QC_CLEAR_HEIGHT_M))
+	var h_top = float(state.get("h_top", QC_TOP_HEIGHT_M))
+	var kind_start_x = 0.0
+	var src_x = float(state.get("source_offset_m", 0.0))
+	if kind == "qc":
+		# QC: from the quay lane the empty spreader trolleys out to the vessel
+		# slot at or above h_clear, arriving at h_clear where hoist_down_source
+		# starts (no extra climb to h_top first). From elsewhere it first returns
+		# to the quay lane at h_top and then runs the normal approach.
+		if absf(x - kind_start_x) <= 0.001:
+			if absf(src_x - kind_start_x) > 0.001:
+				_resume_begin(state, RESUME_SHIFT, now_ms, x, h, src_x, h_clear)
+			else:
+				_resume_finish(state, now_ms, h)
+		elif absf(x - src_x) <= 0.001 and absf(h - h_clear) <= 0.001:
+			_resume_finish(state, now_ms, h)
+		else:
+			_resume_begin(state, RESUME_SHIFT, now_ms, x, h, kind_start_x, h_top)
+			state["resume_via_lane"] = true
+		return
+	if absf(x - src_x) > 0.001:
+		_resume_begin(state, RESUME_SHIFT, now_ms, x, h, src_x, h_top)
+	elif absf(h - h_top) > 0.001:
+		_resume_begin(state, RESUME_SETTLE, now_ms, x, h, x, h_top)
+	else:
+		_resume_finish(state, now_ms, h)
+
+
+## Resume path done: QC continues with its normal approach (reverse
+## half-parabola from h_top, or straight down when already at h_clear); RTG
+## holds over the lane until the TT hand-off starts the pick.
+static func _resume_finish(state: Dictionary, now_ms: int, h: float):
+	var kind = str(state.get("kind", "qc"))
+	var d: Dictionary = state.get("durations_ms", {})
+	state.erase("resume_stage")
+	if kind == "rtg":
+		if bool(state.get("resume_picked", false)):
+			_resume_start_rtg_down(state, now_ms)
+			return
+		state["resume_stage"] = RESUME_HOLD
+		state["phase"] = PHASE_IDLE
+		state["phase_start_ms"] = now_ms
+		state["phase_end_ms"] = now_ms
+		return
+	var h_clear = float(state.get("h_clear", QC_CLEAR_HEIGHT_M))
+	if absf(h - h_clear) < 0.001:
+		# Arrived over the vessel slot at h_clear: lower to the pick.
+		_enter_phase(state, PHASE_HOIST_DOWN_SOURCE, now_ms, int(d.get(PHASE_HOIST_DOWN_SOURCE, 0)))
+	else:
+		_enter_phase(state, PHASE_TROLLEY_TO_SOURCE, now_ms, int(d.get(PHASE_TROLLEY_TO_SOURCE, 0)))
+
+
+## Advances a resume stage whose end boundary was reached. Returns true when
+## the caller must not apply the normal phase transition.
+static func _resume_transition(state: Dictionary, end_ms: int) -> bool:
+	if not state.has("resume_stage"):
+		return false
+	var stage = str(state.get("resume_stage", ""))
+	var x1 = float(state.get("resume_x1", 0.0))
+	var h1 = float(state.get("resume_h1", 0.0))
+	if stage == RESUME_CLIMB:
+		_resume_after_climb(state, end_ms, x1, h1)
+		return true
+	if stage == RESUME_SHIFT:
+		if bool(state.get("resume_via_lane", false)):
+			state.erase("resume_via_lane")
+			state.erase("resume_stage")
+			var dq: Dictionary = state.get("durations_ms", {})
+			_enter_phase(state, PHASE_TROLLEY_TO_SOURCE, end_ms, int(dq.get(PHASE_TROLLEY_TO_SOURCE, 0)))
+			return true
+		_resume_finish(state, end_ms, h1)
+		return true
+	if stage == RESUME_SETTLE:
+		_resume_finish(state, end_ms, h1)
+		return true
+	if stage == RESUME_HOLD:
+		return true
+	return false
+
+
+## True while a resumed spreader is still clearing / returning to its source.
+static func resume_in_progress(state: Dictionary) -> bool:
+	var stage = str(state.get("resume_stage", ""))
+	return stage == RESUME_CLIMB or stage == RESUME_SHIFT or stage == RESUME_SETTLE
+
+
+## RTG pick (TT hand-off): if the resumed spreader already holds over the lane,
+## start the normal hoist down now; otherwise it keeps clearing and lowers as
+## soon as it holds. Without a resume the normal fresh state is returned.
+static func rtg_pick_state(command_spreader: Dictionary, fresh: Dictionary, now_ms: int) -> Dictionary:
+	if command_spreader.is_empty() or not bool(command_spreader.get("resume_clear", false)):
+		return fresh
+	var sp: Dictionary = command_spreader.duplicate(true)
+	sp["resume_picked"] = true
+	if str(sp.get("resume_stage", "")) == RESUME_HOLD:
+		_resume_start_rtg_down(sp, now_ms)
+	return sp
+
+
+static func _resume_start_rtg_down(state: Dictionary, now_ms: int):
+	var d: Dictionary = state.get("durations_ms", {})
+	state.erase("resume_stage")
+	_enter_phase(state, PHASE_HOIST_DOWN_SOURCE, now_ms, int(d.get(PHASE_HOIST_DOWN_SOURCE, 0)))

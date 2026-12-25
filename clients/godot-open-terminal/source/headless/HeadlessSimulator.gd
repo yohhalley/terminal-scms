@@ -852,6 +852,12 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 	che["working"] = true
 	che["is_dispatched"] = true
 	che["is_available"] = false
+	# #192 m-1 Option A: a back-to-back crane command accepted while the
+	# post-release hoist_up_clear is still running takes over the spreader at
+	# its current height and trolley offset (no teleport to h_top).
+	var pending_return = che.get("spreader_return", {})
+	if not pending_return is Dictionary:
+		pending_return = {}
 	che.erase("spreader_return")
 	_ches[che_id] = che
 	_active_commands[che_id] = command
@@ -867,6 +873,7 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 			float(qc_eq.get("lifting_speed_empty_m_per_min", 0.0)),
 			float(qc_eq.get("lifting_speed_full_load_m_per_min", 0.0))
 		)
+		_resume_spreader_from_clear(command, pending_return, float(qc_eq.get("lifting_speed_empty_m_per_min", 0.0)))
 		SpreaderModel.apply_state_to_che(che, command.get("spreader", {}))
 		_ches[che_id] = che
 		_active_commands[che_id] = command
@@ -878,6 +885,9 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 		var rtg_slot = _rtg_slot(che, command, rtg_key)
 		if bool(rtg_slot.get("refused", false)):
 			# Unreachable after _rtg_leg_rejection (D-128 C); kept fail closed.
+			# A refused command leaves a pending post-release clear running.
+			if not pending_return.is_empty():
+				che["spreader_return"] = pending_return
 			_mark_che_idle(che)
 			_ches[che_id] = che
 			_active_commands.erase(che_id)
@@ -890,7 +900,10 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 			float(rtg_eq.get("lifting_speed_empty_m_per_min", 0.0)),
 			float(rtg_eq.get("lifting_speed_full_load_m_per_min", 0.0))
 		)
-		SpreaderModel.reset_che_to_parked(che)
+		if _resume_rtg_from_clear(command, pending_return, float(rtg_eq.get("lifting_speed_empty_m_per_min", 0.0))):
+			SpreaderModel.apply_state_to_che(che, command.get("spreader", {}))
+		else:
+			SpreaderModel.reset_che_to_parked(che)
 		_ches[che_id] = che
 		_active_commands[che_id] = command
 		_mark_checkpoint_dirty()
@@ -1321,6 +1334,7 @@ func _complete_tt_handoff(tt_id: int, qc_id: int):
 
 func _step_rtg(che_id: int, che: Dictionary, command: Dictionary):
 	var ready_id = _ready_tt_for_rtg(che_id, command)
+	_step_rtg_resume_before_pick(command, _clock.step_seconds())
 	var events = RtgStack.step(command, _clock.now_ms, ready_id, false)
 	var finished = RtgStack.is_finished(command)
 	var spreader_changed = false
@@ -2301,6 +2315,74 @@ func _fail_stalled_leg(che_id: int, command: Dictionary):
 	_publish_command_result(che_id, str(command.command_id), "failed", 0, REASON_SIMULATOR_FAILURE, "", context)
 	_publish_equipment_state(che, true)
 	print("HEADLESS leg %s on CHE %s stalled (%s s)" % [command.command_id, che_id, _leg_stall_timeout_s])
+
+
+## #192 m-1 Option A (Yael, Board 7, 25 Dec 2026): when a new QC command is
+## accepted while the QC's post-release hoist_up_clear is still running, the new
+## command's spreader starts from the clear's current height and trolley offset.
+func _resume_spreader_from_clear(command: Dictionary, pending_return: Dictionary, lift_empty_m_per_min: float):
+	var pos = _pending_clear_position(pending_return)
+	if pos.is_empty():
+		return
+	var sp: Dictionary = command.get("spreader", {})
+	command["spreader"] = SpreaderModel.resume_from_post_release(
+		sp, float(pos.hoist_height_m), float(pos.trolley_offset_m), _clock.now_ms, lift_empty_m_per_min
+	)
+
+
+## Same for an RTG: the resumed spreader state is carried on the command from
+## acceptance (gantry_to_bay) and keeps clearing / returning to the truck lane
+## until the TT hand-off starts the pick. Returns true when a resume was set up.
+func _resume_rtg_from_clear(command: Dictionary, pending_return: Dictionary, lift_empty_m_per_min: float) -> bool:
+	var pos = _pending_clear_position(pending_return)
+	if pos.is_empty():
+		return false
+	var fresh = SpreaderModel.new_rtg_state(
+		str(command.get("spreader_profile", SpreaderModel.PROFILE_REALISTIC)),
+		_clock.now_ms,
+		str(command.get("slot_position_code", "")),
+		lift_empty_m_per_min,
+		float(command.get("spreader_lift_laden_m_per_min", 0.0))
+	)
+	var resumed = SpreaderModel.resume_from_post_release(
+		fresh, float(pos.hoist_height_m), float(pos.trolley_offset_m), _clock.now_ms, lift_empty_m_per_min
+	)
+	if not bool(resumed.get("resume_clear", false)):
+		return false
+	command["spreader"] = resumed
+	return true
+
+
+func _pending_clear_position(pending_return: Dictionary) -> Dictionary:
+	if pending_return.is_empty():
+		return {}
+	var pos = SpreaderModel.post_release_position(pending_return, _clock.now_ms)
+	if pos.is_empty() or not bool(pos.get("active", false)):
+		return {}
+	return pos
+
+
+## #192 m-1 Option A: before the TT hand-off, a resumed RTG spreader keeps
+## clearing and returning to the truck lane. While it is still below this
+## move's h_clear the gantry positioning clock is held (the RTG does not gantry
+## out of the bay with the spreader under the stack clearance height).
+func _step_rtg_resume_before_pick(command: Dictionary, step_s: float):
+	var sp: Dictionary = command.get("spreader", {})
+	if sp.is_empty() or not bool(sp.get("resume_clear", false)):
+		return
+	var ws = str(command.get("work_state", ""))
+	if ws != RtgStack.GANTRY_TO_BAY and ws != RtgStack.WAITING_FOR_TT:
+		return
+	var step_ms = int(round(step_s * 1000.0))
+	if (
+		ws == RtgStack.GANTRY_TO_BAY
+		and SpreaderModel.resume_in_progress(sp)
+		and float(sp.get("hoist_height_m", 0.0)) < float(sp.get("h_clear", SpreaderModel.RTG_CLEAR_HEIGHT_M)) - 0.001
+	):
+		command["positioned_at_ms"] = int(command.get("positioned_at_ms", 0)) + step_ms
+	if str(sp.get("resume_stage", "")) != SpreaderModel.RESUME_HOLD:
+		SpreaderModel.step(sp, _clock.now_ms, true)
+		command["spreader"] = sp
 
 
 ## D-139 §5: after a normal QC/RTG release the finished command hands its

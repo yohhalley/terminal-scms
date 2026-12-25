@@ -3131,7 +3131,12 @@ func _test_d102_ten_moves_two_tts():
 	var n = D102_BOXES
 	var expected := {
 		"fast": [(n + 1) * drive_ms + 2000, (n + 1) * drive_ms + 5000],
-		"realistic": [n * 60000 + 30000 + 30000, n * 60000 + 30000 + 30000],
+		# #192 m-1 Option A (Yael, Board 7, 25 Dec 2026): each back-to-back QC
+		# command lands right after the previous release and the empty spreader
+		# now climbs from the TT set-down height (4.1 m) to h_clear before
+		# trolleying out, instead of teleporting to h_top. That adds ~6.9 s per
+		# chained box (9 gaps), 665000 -> 727100 ms.
+		"realistic": [727100, 727100],
 		# D-087 preview: first H1 after one 30 s QC cycle, then one 60 s RTG cycle per box.
 		"preview": [30000 + n * 60000, 30000 + n * 60000],
 	}
