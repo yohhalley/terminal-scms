@@ -226,6 +226,119 @@ describe("polling", () => {
     expect(section()!.querySelectorAll("[data-leg]")).toHaveLength(1);
   });
 
+  it("new-session gap (samples [], latest unchanged, latest.edge null) clears the held trail", async () => {
+    addMachine(7, "QC");
+    let n = 0;
+    spreader = () => {
+      n += 1;
+      if (n === 1) return ok(payload());
+      // rebind gap: empty delta, same latest.sim_time_ms as run 1, edge null
+      return ok(payload({ samples: [], latest: { ...payload().latest!, edge: null } }));
+    };
+    await start();
+    await select(7);
+    expect(section()!.querySelectorAll("[data-leg]")).toHaveLength(1);
+    await tick(2000);
+    expect(spreaderCalls()[1]).toContain("since_sim_ms=10000");
+    await tick(0);
+    await tick(0);
+    expect(section()!.querySelectorAll("[data-leg]")).toHaveLength(0);
+    expect(section()!.textContent).toContain("No spreader telemetry yet.");
+    await tick(4000);
+    expect(section()!.querySelectorAll("[data-leg]")).toHaveLength(0);
+  });
+
+  it("new-session gap with latest null clears the held trail", async () => {
+    addMachine(7, "QC");
+    let n = 0;
+    spreader = () => { n += 1; return n === 1 ? ok(payload()) : ok(payload({ samples: [], latest: null })); };
+    await start();
+    await select(7);
+    expect(section()!.querySelectorAll("[data-leg]")).toHaveLength(1);
+    await tick(2000);
+    await tick(0);
+    await tick(0);
+    expect(section()!.querySelectorAll("[data-leg]")).toHaveLength(0);
+    expect(section()!.textContent).toContain("No spreader telemetry yet.");
+  });
+
+  it("empty incremental samples with latest.edge !== null keeps the held trail", async () => {
+    addMachine(7, "QC");
+    let n = 0;
+    spreader = () => {
+      n += 1;
+      if (n === 1) return ok(payload());
+      return ok(payload({ samples: [], latest: { ...payload().latest!, edge: false } }));
+    };
+    await start();
+    await select(7);
+    await tick(2000);
+    await tick(2000);
+    expect(spreaderCalls()[1]).toContain("since_sim_ms=10000");
+    expect(section()!.querySelectorAll("[data-leg]")).toHaveLength(1);
+    expect(section()!.textContent).not.toContain("No spreader telemetry yet.");
+  });
+
+  it("initial non-404 failure shows the section with Connection lost and keeps polling", async () => {
+    addMachine(7, "QC");
+    let n = 0;
+    spreader = () => { n += 1; return n <= 2 ? status(503) : ok(payload()); };
+    await start();
+    await select(7);
+    expect(section()).not.toBeNull();
+    expect(section()!.textContent).toContain("Spreader side-profile");
+    expect(section()!.textContent).toContain("Connection lost");
+    expect(section()!.querySelector("svg")).toBeNull();
+    await tick(2000);
+    expect(section()!.textContent).toContain("Connection lost");
+    await tick(2000);
+    expect(section()!.querySelector("svg")).not.toBeNull();
+    expect(section()!.textContent).not.toContain("Connection lost");
+  });
+
+  it("initial 404 keeps the section hidden", async () => {
+    addMachine(7, "QC");
+    spreader = () => status(404);
+    await start();
+    await select(7);
+    expect(section()).toBeNull();
+  });
+
+  it("M40: a payload for another equipment_id is ignored", async () => {
+    addMachine(7, "QC");
+    let n = 0;
+    spreader = () => {
+      n += 1;
+      if (n === 1) return ok(payload());
+      return ok(payload({ equipment_id: 99, code: "QC-OTHER", samples: [sample(12000, 1, 1), sample(14000, 2, 2), sample(16000, 3, 3)], latest: { ...payload().latest!, sim_time_ms: 16000 } }));
+    };
+    await start();
+    await select(7);
+    await tick(2000);
+    expect(n).toBe(2);
+    expect(section()!.querySelectorAll("[data-leg]")).toHaveLength(1);
+    expect(section()!.querySelector("svg")!.getAttribute("aria-label")).not.toContain("QC-OTHER");
+  });
+
+  it("M43: '<' in payload text is escaped in the SVG markup", async () => {
+    addMachine(7, "QC");
+    const p = payload({
+      code: "QC<b>",
+      samples: [sample(8000, 18, 4), sample(10000, 19, 5, { twistlock_locked: true })],
+      latest: { ...payload().latest!, twistlock_locked: true, hoist_height_m: 19 },
+    });
+    p.chips.container_number = "<img src=x>";
+    spreader = () => ok(p);
+    await start();
+    await select(7);
+    const svg = section()!.querySelector("svg")!;
+    expect(svg.querySelector("img")).toBeNull();
+    expect(svg.querySelector("b")).toBeNull();
+    expect(svg.innerHTML).toContain("&lt;img src=x&gt;");
+    expect(svg.getAttribute("aria-label")).toContain("QC<b>");
+    expect(section()!.querySelector("[data-role='spreader-container'] title")!.textContent).toBe("<img src=x>");
+  });
+
   it("empty window draws guides and says no telemetry yet", async () => {
     addMachine(7, "QC");
     spreader = () => ok(payload({ samples: [], latest: null }));
@@ -290,6 +403,8 @@ describe("rendering", () => {
     await select(5);
     expect(chip("gantry")).toBe("Block B1 · Bay 01 · gantrying");
     expect(section()!.querySelector("[data-guide='row_4']")).not.toBeNull();
+    expect(section()!.textContent).toContain("truck lane");
+    expect(section()!.textContent).not.toContain("lane (land side)");
   });
 
   it("stale keeps the trail and marks the section frozen", async () => {

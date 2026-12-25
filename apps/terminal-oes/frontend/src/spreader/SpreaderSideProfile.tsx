@@ -71,7 +71,8 @@ export function SpreaderSideProfile({ equipmentId, detailUrl }: { equipmentId: n
       onPayload: (payload) => {
         if (payload.equipment_id !== equipmentId) return;
         const incremental = !requestedFull && buffer !== null;
-        if (buffer && isReset(buffer, payload, incremental)) {
+        const sessionEmpty = incremental && !!buffer && (!payload.latest || payload.latest.edge === null);
+        if (buffer && (sessionEmpty || isReset(buffer, payload, incremental))) {
           buffer = null;
           requestedFull = true;
           setState({ id: equipmentId, ...EMPTY });
@@ -133,7 +134,17 @@ export function SpreaderSideProfile({ equipmentId, detailUrl }: { equipmentId: n
   }, [animate, win]);
 
   const ready = !!current && !current.hidden && !!payload && !!buffer;
-  if (!current || !payload || !ready && !current.lost || current.hidden) return null;
+  if (!current || current.hidden || (!payload && !current.lost)) return null;
+  if (!payload) {
+    return (
+      <section className="sp-section" data-role="spreader-side-profile" aria-label="Spreader side-profile">
+        <div className="sp-head">
+          <h3>Spreader side-profile</h3>
+          <span className="connection-lost" role="alert">Connection lost</span>
+        </div>
+      </section>
+    );
+  }
 
   const latest = payload.latest;
   const workingMs = payload.cadence.working_ms;
@@ -185,7 +196,7 @@ export function SpreaderSideProfile({ equipmentId, detailUrl }: { equipmentId: n
       parts.push(tag("g", ["data-guide", g.key], inner));
     }
     if (below) parts.push(txt("sp-axis", plot.x0 + 2, bottom - 2, "below deck (hold)"));
-    parts.push(txt("sp-axis", plot.x0, SVG_H - 2, "lane (land side)"));
+    parts.push(txt("sp-axis", plot.x0, SVG_H - 2, qc ? "lane (land side)" : "truck lane"));
     parts.push(txt("sp-axis", right, SVG_H - 2, `${qc ? "vessel" : "stack rows"} →`, "end"));
     for (const s of trailSegments(points, latestSim, workingMs)) {
       const bx = plot.x(s.b.t);
@@ -221,7 +232,6 @@ export function SpreaderSideProfile({ equipmentId, detailUrl }: { equipmentId: n
         <h3>Spreader side-profile</h3>
         {current.lost ? <span className="connection-lost" role="alert">Connection lost</span> : null}
       </div>
-      {ready ? <>
       <div className="sp-chips">
         {chipsList.map((c) => <span key={c.key} className={`sp-chip${c.tone ? ` ${c.tone}` : ""}`} data-chip={c.key} title={c.title}>{c.text}</span>)}
       </div>
@@ -239,7 +249,6 @@ export function SpreaderSideProfile({ equipmentId, detailUrl }: { equipmentId: n
       <p className="sp-readout" data-role="spreader-readout">
         {`${phaseLabel(latest ? latest.phase : null)} · Twistlock ${lockText} · Hoist ${speed(latest?.hoist_speed_mps, dirs.hoist)} · Trolley ${speed(latest?.trolley_speed_mps, dirs.trolley)}`}
       </p>
-      </> : <p className="sp-msg" role="alert">Connection lost</p>}
     </section>
   );
 }
