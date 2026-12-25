@@ -43,6 +43,18 @@ stop dispatching it once one of them is no longer In Operation (see
 `minitos_core/test_d127_closed_visit_release.py`; consumer check:
 `execution/test_d127_closed_visit_dispatch.py`.
 
+D-138 Track 2 (additive, still v1, PR #193): `scms.order.released.v1` `data.order`
+also carries `work_queue_id`, the MiniTOS QC work queue of the order, and
+`crane_id`, the quay crane of that queue (D-098: one queue per QC per vessel
+visit). Both are integers or null: `work_queue_id` is null when the order has no
+work queue, and `crane_id` is null when the order has no work queue or its queue
+has no crane. Orders released before these fields existed carry neither key. OES
+groups the dispatch-window EDT, busy anchor and starvation guard per QC work
+queue (keyed together with the vessel visit) from `work_queue_id`, falls back to
+`crane_id`, and keeps the earlier per-visit grouping when neither is present.
+Producer check: `minitos_core/test_d138_track2_followups.py`; consumer check:
+`execution/test_d138_track2_followups.py`.
+
 ## `schemas/scms.visit.status_changed.v1.schema.json`
 TCL-003b (S2 slice of D-026, timestamps per D-024): the MiniTOS -> UNS visit
 milestone event. One event per saved status change of a carrier visit (vessel,
