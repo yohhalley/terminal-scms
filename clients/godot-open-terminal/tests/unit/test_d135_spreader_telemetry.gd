@@ -39,6 +39,10 @@ func _initialize():
 	_test_fu_checkpoint_restore_during_hoist_up_clear()
 	_test_fu_diesel_qc_fuel_rate()
 	_test_fu_qc_below_deck_clearance()
+	_test_qa192_diesel_qc_empty_motion_rate()
+	_test_qa192_below_deck_boundary_strict()
+	_test_qa192_late_tt_clear_starts_from_current_height()
+	_test_qa192_skip_does_not_start_post_release_clear()
 	_cleanup_state_file()
 	if not _failed:
 		print("D-135 / D-140 spreader telemetry checks passed")
@@ -1054,3 +1058,202 @@ func _test_fu_qc_below_deck_clearance():
 		"Default deck tier 1 pick keeps h_clear 19.6 / h_top 21.6 (got %s / %s)" % [deck.h_clear, deck.h_top])
 	var high = SpreaderModel.new_qc_state("realistic", 0, 23.3, 45.0)
 	_assert(is_equal_approx(float(high.h_clear), 24.8), "Above-deck pick above tier 1 clears pick + 1.5 (got %s)" % high.h_clear)
+
+
+# ---------------------------------------------------------------------------
+# PR #192 QA follow-up test gaps (QA pre-merge review 3be56cd, n-1 / n-2).
+# Tests only; no simulation behaviour changes. The open m-1 question (a new
+# command arriving during the post-release hoist_up_clear) is deliberately not
+# covered here: it waits on Yael's decision on Board 7.
+# ---------------------------------------------------------------------------
+
+## QA M09 (n-1): pin the Diesel/Gas QC empty-motion rate (35 L/h), distinct from
+## the idle rate (12 L/h) and the laden-motion rate (55 L/h).
+func _test_qa192_diesel_qc_empty_motion_rate():
+	_assert(is_equal_approx(SpreaderModel.QC_FUEL_MOTION_EMPTY_LPH, 35.0),
+		"Diesel QC empty-motion placeholder rate is 35 L/h (got %s)" % SpreaderModel.QC_FUEL_MOTION_EMPTY_LPH)
+	for src in ["Diesel", "Gas"]:
+		for profile in ["fast", "realistic"]:
+			var s = _d135_sim(24, profile)
+			var qc: Dictionary = s._ches[QC_ID]
+			qc["equipment_type_details"] = {"equipment_type": "STS", "energy_source": src}
+			s._ches[QC_ID] = qc
+			_command_counter = 200
+			_send(s, QC_ID, _command(QC_ID, _qc_metrics()))
+			_send(s, TT_ID, _command(TT_ID, _tt_metrics()))
+			var saw_empty_approach := false
+			var saw_empty_clear := false
+			var released := false
+			for _i in range(3000):
+				s._clock.step()
+				s._simulation_step(s._clock.step_seconds())
+				var c: Dictionary = s._ches[QC_ID]
+				var phase = str(c.get("spreader_phase", ""))
+				var rate = float(c.get("fuel_consumption_rate_lph", 0.0))
+				if s._active_commands.has(QC_ID) and not bool(c.get("twistlock_closed", false)) \
+						and phase in [SpreaderModel.PHASE_TROLLEY_TO_SOURCE, SpreaderModel.PHASE_HOIST_DOWN_SOURCE]:
+					saw_empty_approach = true
+					_assert(is_equal_approx(rate, SpreaderModel.QC_FUEL_MOTION_EMPTY_LPH),
+						"M09: %s QC %s empty approach (%s) fuel %s L/h (got %s)" % [src, profile, phase, SpreaderModel.QC_FUEL_MOTION_EMPTY_LPH, rate])
+				if not s._active_commands.has(QC_ID) and c.has("spreader_return"):
+					if released and phase == SpreaderModel.PHASE_HOIST_UP_CLEAR:
+						# Skip the release step itself (one-step idle-rate lag, QA n-3 / TL n-2).
+						saw_empty_clear = true
+						_assert(is_equal_approx(rate, SpreaderModel.QC_FUEL_MOTION_EMPTY_LPH),
+							"M09: %s QC %s post-release hoist_up_clear fuel %s L/h (got %s)" % [src, profile, SpreaderModel.QC_FUEL_MOTION_EMPTY_LPH, rate])
+					released = true
+				if released and not c.has("spreader_return"):
+					break
+			_assert(saw_empty_approach, "M09: %s QC %s empty approach observed" % [src, profile])
+			_assert(saw_empty_clear, "M09: %s QC %s post-release hoist_up_clear observed" % [src, profile])
+			_free_simulator(s)
+
+
+## QA M11 (n-2): the below-deck test is strict, `pick < coaming 16.0 m`.
+## A pick exactly at the coaming is treated as above deck (deck tier 1 baseline).
+func _test_qa192_below_deck_boundary_strict():
+	var below = SpreaderModel.new_qc_state("realistic", 0, 15.9, 45.0)
+	_assert(is_equal_approx(float(below.h_clear), 17.5) and is_equal_approx(float(below.h_top), 19.5),
+		"M11: pick 15.9 m is below deck: h_clear 17.5 / h_top 19.5 (got %s / %s)" % [below.h_clear, below.h_top])
+	for pick in [16.0, 16.5]:
+		var at = SpreaderModel.new_qc_state("realistic", 0, pick, 45.0)
+		_assert(is_equal_approx(float(at.h_clear), 19.6) and is_equal_approx(float(at.h_top), 21.6),
+			"M11: pick %s m is not below deck (strict <): h_clear 19.6 / h_top 21.6 (got %s / %s)" % [pick, at.h_clear, at.h_top])
+		_assert(is_equal_approx(float(at.hoist_height_m), 21.6),
+			"M11: pick %s m starts parked at 21.6 m (got %s)" % [pick, at.hoist_height_m])
+
+
+## QA M12 (n-1): a late-TT deposit (QC released from hoist_up_loaded while it
+## held the container) starts the post-release clear from the spreader's current
+## height (clear_from_height_m, ~19.6 m), not from the TT drop height (4.1 m).
+func _test_qa192_late_tt_clear_starts_from_current_height():
+	for cfg in [["fast", 0.0009], ["realistic", 0.0036]]:
+		var profile = str(cfg[0])
+		var s = _d135_sim(42, profile)
+		s._ches[TT_ID]["latitude"] = QC_LAT - float(cfg[1])
+		_command_counter = 200
+		_send(s, QC_ID, _command(QC_ID, _qc_metrics()))
+		_send(s, TT_ID, _command(TT_ID, _tt_metrics()))
+		var held_high := false
+		var first_clear_h := -1.0
+		var clear_from := -1.0
+		var min_clear_h := 1e9
+		var prev_h := -1.0
+		var monotonic := true
+		var in_clear := false
+		for _i in range(3000):
+			s._clock.step()
+			s._simulation_step(s._clock.step_seconds())
+			var c: Dictionary = s._ches[QC_ID]
+			if s._active_commands.has(QC_ID) and str(c.get("spreader_phase", "")) == SpreaderModel.PHASE_HOIST_UP_LOADED:
+				held_high = true
+			if c.has("spreader_return"):
+				var h = float(c.get("hoist_height_m", 0.0))
+				if not in_clear:
+					in_clear = true
+					first_clear_h = h
+					clear_from = float(c.spreader_return.get("clear_from_height_m", -1.0))
+				elif h < prev_h - 0.001:
+					monotonic = false
+				prev_h = h
+				min_clear_h = minf(min_clear_h, h)
+			elif in_clear:
+				break
+		_assert(held_high, "M12: %s late-TT QC held the container at hoist_up_loaded" % profile)
+		_assert(_events_of(_results(s), "QC01").has("waiting_for_handoff"),
+			"M12: %s late-TT QC reported waiting_for_handoff" % profile)
+		_assert(in_clear, "M12: %s late-TT QC ran the post-release hoist_up_clear" % profile)
+		_assert(is_equal_approx(clear_from, SpreaderModel.QC_CLEAR_HEIGHT_M),
+			"M12: %s late-TT clear_from_height_m is the held height 19.6 m (got %s)" % [profile, clear_from])
+		_assert(first_clear_h >= SpreaderModel.QC_CLEAR_HEIGHT_M - 0.001,
+			"M12: %s late-TT clear starts at the current height ~19.6 m, not the 4.1 m drop height (got %s)" % [profile, first_clear_h])
+		_assert(min_clear_h >= SpreaderModel.QC_CLEAR_HEIGHT_M - 0.001,
+			"M12: %s late-TT clear never drops back to the TT drop height (min %s)" % [profile, min_clear_h])
+		_assert(monotonic, "M12: %s late-TT clear rises monotonically" % profile)
+		_assert(str(s._ches[QC_ID].get("spreader_phase", "")) == SpreaderModel.PHASE_IDLE \
+				and is_equal_approx(float(s._ches[QC_ID].get("hoist_height_m", 0.0)), SpreaderModel.QC_TOP_HEIGHT_M),
+			"M12: %s late-TT clear ends parked at h_top 21.6 m" % profile)
+		_free_simulator(s)
+
+
+## QA M15 (n-1): a D-056 skip parks the spreader immediately and does not start
+## a post-release hoist_up_clear (QcDischarge._deposit / RtgStack._drop).
+func _test_qa192_skip_does_not_start_post_release_clear():
+	for skip in [false, true]:
+		var sp = SpreaderModel.new_qc_state("realistic", 0)
+		sp["phase"] = SpreaderModel.PHASE_TRAVERSE
+		sp["twistlock_closed"] = true
+		sp["laden"] = true
+		sp["hoist_height_m"] = 19.6
+		var cmd := {"spreader": sp, "skip_force_deposit": skip, "transfer_position_id": 1}
+		QcDischarge._deposit(cmd, TT_ID, 1000)
+		var post: Dictionary = cmd.get("post_release_spreader", {})
+		if skip:
+			_assert(post.is_empty(), "M15: QC skip leaves post_release_spreader empty (got %s)" % [post.get("phase", "")])
+		else:
+			_assert(str(post.get("phase", "")) == SpreaderModel.PHASE_HOIST_UP_CLEAR,
+				"M15 control: normal QC release builds the post-release hoist_up_clear")
+		var rp = SpreaderModel.new_rtg_state("realistic", 0, "BLOCK01.5.3.02")
+		rp["phase"] = SpreaderModel.PHASE_HOIST_UP_CLEAR
+		rp["twistlock_closed"] = false
+		rp["hoist_height_m"] = 3.0
+		var rc := {"spreader": rp, "skip_force_deposit": skip, "slot_position_id": 1}
+		RtgStack._drop(rc, 1000)
+		var rpost: Dictionary = rc.get("post_release_spreader", {})
+		if skip:
+			_assert(rpost.is_empty(), "M15: RTG skip leaves post_release_spreader empty (got %s)" % [rpost.get("phase", "")])
+		else:
+			_assert(str(rpost.get("phase", "")) == SpreaderModel.PHASE_HOIST_UP_CLEAR,
+				"M15 control: normal RTG release builds the post-release hoist_up_clear")
+
+	# Simulator level, realistic: QC skip during traverse with the TT at the lane.
+	var s = _fu_chain("realistic")
+	for _i in range(3000):
+		s._clock.step()
+		s._simulation_step(s._clock.step_seconds())
+		if s._active_commands.has(QC_ID) and str(s._active_commands[QC_ID].get("spreader", {}).get("phase", "")) == SpreaderModel.PHASE_TRAVERSE \
+				and _tt_phase(s) == "at_source_waiting":
+			break
+	_assert(s._active_commands.has(QC_ID), "M15: realistic QC still active in traverse before the skip")
+	if s._active_commands.has(QC_ID):
+		s._active_commands[QC_ID]["skip_force_deposit"] = true
+		s._active_commands[QC_ID]["wait_until_ms"] = s._clock.now_ms
+		var saw_return := false
+		for _i in range(150):
+			s._clock.step()
+			s._simulation_step(s._clock.step_seconds())
+			if s._ches[QC_ID].has("spreader_return") or str(s._ches[QC_ID].get("spreader_phase", "")) == SpreaderModel.PHASE_HOIST_UP_CLEAR:
+				saw_return = true
+		_assert(not s._active_commands.has(QC_ID), "M15: QC skip finishes the QC command")
+		_assert(not saw_return, "M15: QC skip does not start a post-release hoist_up_clear")
+		_assert(str(s._ches[QC_ID].get("spreader_phase", "")) == SpreaderModel.PHASE_IDLE \
+				and is_equal_approx(float(s._ches[QC_ID].get("hoist_height_m", 0.0)), SpreaderModel.QC_TOP_HEIGHT_M),
+			"M15: QC skip parks the spreader at h_top 21.6 m (got %s at %s)" % [s._ches[QC_ID].get("spreader_phase"), s._ches[QC_ID].get("hoist_height_m")])
+	_free_simulator(s)
+
+	# Simulator level, realistic: RTG skip while holding the container.
+	s = _fu_chain("realistic")
+	var sent := {}
+	var ready := false
+	for _i in range(6000):
+		s._clock.step()
+		s._simulation_step(s._clock.step_seconds())
+		_fu_send_rtg_when_ready(s, sent)
+		if s._active_commands.has(RTG_ID) and str(s._active_commands[RTG_ID].get("work_state", "")) == "holding" \
+				and bool(s._active_commands[RTG_ID].get("spreader", {}).get("twistlock_closed", false)):
+			ready = true
+			break
+	_assert(ready, "M15: realistic RTG holding the container before the skip")
+	if ready:
+		s._active_commands[RTG_ID]["skip_force_deposit"] = true
+		s._active_commands[RTG_ID]["wait_until_ms"] = s._clock.now_ms
+		var rtg_return := false
+		for _i in range(150):
+			s._clock.step()
+			s._simulation_step(s._clock.step_seconds())
+			if s._ches[RTG_ID].has("spreader_return") or str(s._ches[RTG_ID].get("spreader_phase", "")) == SpreaderModel.PHASE_HOIST_UP_CLEAR:
+				rtg_return = true
+		_assert(not rtg_return, "M15: RTG skip does not start a post-release hoist_up_clear")
+		_assert(str(s._ches[RTG_ID].get("spreader_phase", "")) == SpreaderModel.PHASE_IDLE,
+			"M15: RTG skip parks the spreader idle (got %s)" % s._ches[RTG_ID].get("spreader_phase"))
+	_free_simulator(s)
