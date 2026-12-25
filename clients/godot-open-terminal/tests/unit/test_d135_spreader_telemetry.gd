@@ -25,6 +25,12 @@ func _initialize():
 	_test_rtg_spreader_and_gantry_realistic()
 	_test_tt_fuel_rates_and_crane_energy_metrics()
 	_test_determinism_and_mid_lock_checkpoint()
+	_test_m1_qc_back_to_back_during_clear()
+	_test_m1_rtg_back_to_back_during_clear()
+	_test_m1_rtg_resume_below_clear_through_pick()
+	_test_m1_checkpoint_restore_resume_then_back_to_back()
+	_test_m1_cancel_during_post_release_clear()
+	_test_m1_single_move_chain_unchanged()
 	_test_fu_model_unlock_opens_twistlock_and_hoists_clear()
 	_test_fu_qc_hoist_up_clear_after_release("fast")
 	_test_fu_qc_hoist_up_clear_after_release("realistic")
@@ -314,6 +320,457 @@ func _test_determinism_and_mid_lock_checkpoint():
 		"Checkpoint preserves spreader_phase")
 	_free_simulator(a)
 	_free_simulator(b)
+
+
+# ---------------------------------------------------------------------------
+# #192 m-1, Yael Board 7 Option A (25 Dec 2026): a back-to-back QC/RTG command
+# accepted while the post-release hoist_up_clear is still running continues
+# from the spreader's current height and trolley offset (no teleport to h_top,
+# no trolley motion below h_clear). Inserted here, away from the end of the
+# file, to stay clear of the PR #196 test additions.
+# ---------------------------------------------------------------------------
+
+const M1_PHASES := [
+	"idle", "trolley_to_source", "hoist_down_source", "locking", "clear_up",
+	"traverse", "hoist_up_loaded", "lower", "unlocking", "hoist_up_clear",
+]
+
+
+func _m1_snapshot(s, che_id: int) -> Dictionary:
+	var c: Dictionary = s._ches[che_id]
+	var sp := {}
+	if s._active_commands.has(che_id):
+		sp = s._active_commands[che_id].get("spreader", {})
+	return {
+		"t": int(s._clock.now_ms),
+		"phase": str(c.get("spreader_phase", "")),
+		"lock": bool(c.get("twistlock_closed", false)),
+		"h": float(c.get("hoist_height_m", 0.0)),
+		"x": float(c.get("trolley_offset_m", 0.0)),
+		"h_clear": float(sp.get("h_clear", -1.0)),
+		"ret": c.has("spreader_return"),
+		"active": s._active_commands.has(che_id),
+	}
+
+
+func _m1_step(s):
+	s._clock.step()
+	s._simulation_step(s._clock.step_seconds())
+
+
+func _m1_speed(profile: String, key: String) -> float:
+	return float(SpreaderModel.speeds_for(profile).get(key, 1.0))
+
+
+## Continuity: per 100 ms step the hoist moves at most the fastest empty hoist
+## speed and the trolley at most the trolley speed; below h_clear the trolley
+## does not move; twistlock stays open until the source lock; phases valid;
+## the stale spreader_return is gone while the new command runs (QA M16).
+func _m1_check_trace(trace: Array, profile: String, kind: String, label: String) -> Dictionary:
+	var v_h = maxf(_m1_speed(profile, kind + "_hoist_empty_up_mps"), _m1_speed(profile, kind + "_hoist_empty_down_mps"))
+	var v_x = _m1_speed(profile, kind + "_trolley_mps")
+	var dt = 0.1
+	var out := {"locked_seen": false, "max_dh": 0.0, "below_clear_samples": 0, "phases": []}
+	var locked := false
+	for i in range(trace.size()):
+		var row: Dictionary = trace[i]
+		_assert(str(row.phase) in M1_PHASES, "%s: valid Spreader/Phase %s (t=%s)" % [label, row.phase, row.t])
+		if not str(row.phase) in out.phases:
+			out.phases.append(str(row.phase))
+		if bool(row.active):
+			_assert(not bool(row.ret), "%s: M16 no stale spreader_return while the new command runs (t=%s)" % [label, row.t])
+		if bool(row.lock):
+			locked = true
+		if not locked:
+			_assert(not bool(row.lock), "%s: twistlock open before source lock" % label)
+		if i == 0:
+			continue
+		var prev: Dictionary = trace[i - 1]
+		var dh = absf(float(row.h) - float(prev.h))
+		var dx = absf(float(row.x) - float(prev.x))
+		out.max_dh = maxf(float(out.max_dh), dh)
+		_assert(dh <= v_h * dt + 0.01, "%s: hoist continuous t=%s dh=%.3f (limit %.3f)" % [label, row.t, dh, v_h * dt])
+		_assert(dx <= v_x * dt + 0.01, "%s: trolley continuous t=%s dx=%.3f (limit %.3f)" % [label, row.t, dx, v_x * dt])
+		var hc = float(row.h_clear)
+		if hc > 0.0 and (float(row.h) < hc - 0.001 or float(prev.h) < hc - 0.001):
+			out.below_clear_samples = int(out.below_clear_samples) + 1
+			_assert(dx <= 0.001, "%s: no trolley motion below h_clear %.2f (t=%s h=%.2f dx=%.3f)" % [label, hc, row.t, row.h, dx])
+	out.locked_seen = locked
+	return out
+
+
+## QC: first discharge completes, then delay_steps later a second QC command.
+func _m1_qc_back_to_back(profile: String, delay_steps: int, second_pick_h := -999.0) -> Dictionary:
+	var s = _fu_chain(profile)
+	var label = "QC %s delay %d" % [profile, delay_steps]
+	var done := false
+	for _i in range(3000):
+		_m1_step(s)
+		if not _find(_results(s), "QC01", "completed").is_empty():
+			done = true
+			break
+	_assert(done and s._ches[QC_ID].has("spreader_return"), "%s: QC released and clearing" % label)
+	for _i in range(delay_steps):
+		_m1_step(s)
+	var before = _m1_snapshot(s, QC_ID)
+	_assert(bool(before.ret) and str(before.phase) == SpreaderModel.PHASE_HOIST_UP_CLEAR,
+		"%s: second command arrives during hoist_up_clear (phase %s)" % [label, before.phase])
+	var m = _qc_metrics()
+	m["Command/HandoffId"] = "H-M1-QC2"
+	if second_pick_h > -900.0:
+		m["Command/PickHeightM"] = second_pick_h
+	_send(s, QC_ID, _command(QC_ID, m))
+	var at_accept = _m1_snapshot(s, QC_ID)
+	_assert(bool(at_accept.active), "%s: back-to-back QC command accepted during the clear" % label)
+	_assert(absf(float(at_accept.h) - float(before.h)) < 0.001 and absf(float(at_accept.x) - float(before.x)) < 0.001,
+		"%s: spreader stays at its current position on acceptance (h %.3f->%.3f, x %.3f->%.3f)" % [label, before.h, at_accept.h, before.x, at_accept.x])
+	var trace: Array = [at_accept]
+	for _i in range(3000):
+		_m1_step(s)
+		trace.append(_m1_snapshot(s, QC_ID))
+		var picks := 0
+		for r in _results(s):
+			if r.device == "QC01" and str(r.m["Command/Result/Event"]) == "container_picked_up":
+				picks += 1
+		if picks >= 2:
+			break
+		if not s._active_commands.has(QC_ID):
+			break
+	var res = _m1_check_trace(trace, profile, "qc", label)
+	_assert(bool(res.locked_seen), "%s: second move locks onto its container" % label)
+	_assert("locking" in res.phases, "%s: second move reaches locking" % label)
+	var n_pick := 0
+	for r in _results(s):
+		if r.device == "QC01" and str(r.m["Command/Result/Event"]) == "container_picked_up":
+			n_pick += 1
+	_assert(n_pick >= 2, "%s: second QC move completes its pick (container_picked_up x%d)" % [label, n_pick])
+	return {"s": s, "before": before, "trace": trace, "res": res, "label": label}
+
+
+func _test_m1_qc_back_to_back_during_clear():
+	for profile in ["fast", "realistic"]:
+		# Below h_clear (shortly after release) and above h_clear (late in the clear).
+		var delays: Array = [0, 1] if profile == "fast" else [5, 70]
+		for d in delays:
+			var out = _m1_qc_back_to_back(profile, int(d))
+			var before: Dictionary = out.before
+			var res: Dictionary = out.res
+			if int(d) == int(delays[0]) and profile == "realistic":
+				_assert(float(before.h) < 19.6, "%s: starts below h_clear (h=%.2f)" % [out.label, before.h])
+				_assert(int(res.below_clear_samples) > 0, "%s: climb from below h_clear observed" % out.label)
+				_assert("hoist_up_clear" in res.phases, "%s: continues in hoist_up_clear" % out.label)
+			if int(d) == int(delays[1]):
+				_assert(float(before.h) >= 19.6, "%s: starts at/above h_clear (h=%.2f)" % [out.label, before.h])
+			_free_simulator(out.s)
+	# Below-deck next move (h_clear 17.5): continuation still respects clearance.
+	var bd = _m1_qc_back_to_back("realistic", 5, 8.0)
+	_assert(float(bd.before.h) < 17.5, "%s: below-deck next move starts below 17.5" % bd.label)
+	_free_simulator(bd.s)
+
+
+## RTG: first chain completes, then delay_steps later a second RTG leg for a
+## tier-1 slot. The TT is not sent again, so the RTG waits for it.
+func _m1_rtg_back_to_back(profile: String, delay_steps: int, slot: String) -> Dictionary:
+	var s = _fu_chain(profile)
+	var sent := {}
+	for _i in range(6000):
+		_m1_step(s)
+		_fu_send_rtg_when_ready(s, sent)
+		if not _find(_results(s), "RTG01", "completed").is_empty():
+			break
+	for _i in range(delay_steps):
+		_m1_step(s)
+	var before = _m1_snapshot(s, RTG_ID)
+	var m = _rtg_metrics("H-M1-RTG2")
+	m["Command/DestinationPositionCode"] = slot
+	m["Command/DestinationPositionId"] = 5012
+	_send(s, RTG_ID, _command(RTG_ID, m))
+	var at_accept = _m1_snapshot(s, RTG_ID)
+	var trace: Array = [at_accept]
+	for _i in range(1500):
+		_m1_step(s)
+		trace.append(_m1_snapshot(s, RTG_ID))
+	return {"s": s, "before": before, "accept": at_accept, "trace": trace}
+
+
+func _test_m1_rtg_back_to_back_during_clear():
+	for profile in ["fast", "realistic"]:
+		var out = _m1_rtg_back_to_back(profile, 0, "BLOCK01.05.1.1")
+		var before: Dictionary = out.before
+		var label = "RTG %s" % profile
+		if bool(before.ret):
+			var at_accept: Dictionary = out.accept
+			_assert(bool(at_accept.active), "%s: back-to-back RTG command accepted during the clear" % label)
+			_assert(absf(float(at_accept.h) - float(before.h)) < 0.001 and absf(float(at_accept.x) - float(before.x)) < 0.001,
+				"%s: RTG spreader stays at its current position on acceptance (h %.3f->%.3f, x %.3f->%.3f)" % [label, before.h, at_accept.h, before.x, at_accept.x])
+			_m1_check_trace(out.trace, profile, "rtg", label)
+			var end: Dictionary = out.trace[-1]
+			_assert(str(end.phase) == SpreaderModel.PHASE_IDLE and is_equal_approx(float(end.h), SpreaderModel.RTG_TOP_HEIGHT_M) and absf(float(end.x)) < 0.001,
+				"%s: resumed RTG spreader ends holding over the lane at h_top (phase %s h %.2f x %.2f)" % [label, end.phase, end.h, end.x])
+			_assert(not bool(end.lock), "%s: twistlock open while waiting for the TT" % label)
+		else:
+			print("M1 note: %s: post-release clear already finished at completion; model-level RTG resume covers it" % label)
+		_free_simulator(out.s)
+	# Model level: RTG resumed below h_clear over the previous row climbs
+	# straight up first, then returns to the lane, then holds until the pick.
+	for profile in ["fast", "realistic"]:
+		var fresh = SpreaderModel.new_rtg_state(profile, 0, "BLOCK01.05.3.1")
+		var sp = SpreaderModel.resume_from_post_release(fresh, 4.0, 9.6, 0)
+		_assert(is_equal_approx(float(sp.hoist_height_m), 4.0) and is_equal_approx(float(sp.trolley_offset_m), 9.6),
+			"RTG %s model resume starts at the given position" % profile)
+		var prev_h := 4.0
+		var prev_x := 9.6
+		var v_h = _m1_speed(profile, "rtg_hoist_empty_up_mps")
+		var held := false
+		for t in range(100, 60000, 100):
+			SpreaderModel.step(sp, t, true)
+			var h = float(sp.hoist_height_m)
+			var x = float(sp.trolley_offset_m)
+			_assert(absf(h - prev_h) <= v_h * 0.1 + 0.01, "RTG %s model resume hoist continuous at %s" % [profile, t])
+			if prev_h < float(sp.h_clear) - 0.001:
+				_assert(absf(x - prev_x) <= 0.001, "RTG %s model resume: no trolley below h_clear at %s" % [profile, t])
+			_assert(not bool(sp.twistlock_closed), "RTG %s model resume twistlock open" % profile)
+			prev_h = h
+			prev_x = x
+			if str(sp.get("resume_stage", "")) == SpreaderModel.RESUME_HOLD:
+				held = true
+				break
+		_assert(held, "RTG %s model resume reaches the hold over the lane" % profile)
+		_assert(is_equal_approx(float(sp.hoist_height_m), float(sp.h_top)) and absf(float(sp.trolley_offset_m)) < 0.001,
+			"RTG %s model resume holds at h_top over the lane" % profile)
+		var picked = SpreaderModel.rtg_pick_state(sp, SpreaderModel.new_rtg_state(profile, 60000, "BLOCK01.05.3.1"), 60000)
+		_assert(str(picked.phase) == SpreaderModel.PHASE_HOIST_DOWN_SOURCE and is_equal_approx(float(picked.hoist_height_m), float(picked.h_top)),
+			"RTG %s pick after resume starts the hoist down from h_top" % profile)
+
+
+func _test_m1_checkpoint_restore_resume_then_back_to_back():
+	# Save mid post-release clear, restore, then send the back-to-back command
+	# to both; also save mid-resume after the hand-off. Both must replay identically.
+	var a = _fu_chain("realistic", 42)
+	_command_counter = 200
+	var b = _fu_chain("realistic", 42)
+	var restored := false
+	var sent := false
+	var saved_resume := false
+	var diverged := false
+	var steps_after := 0
+	for _i in range(2000):
+		_m1_step(a)
+		if not restored and a._ches[QC_ID].has("spreader_return"):
+			var saved = JSON.parse_string(a._runtime_state_json())
+			b._active_commands.clear()
+			b._persisted_runtime_state = saved
+			b._restore_runtime_state()
+			restored = true
+			_assert(_fu_state(a) == _fu_state(b), "m-1 checkpoint: restored mid-clear state equals saved state")
+			continue
+		_m1_step(b)
+		if restored:
+			steps_after += 1
+			if not sent and steps_after == 5:
+				for sim in [a, b]:
+					var m = _qc_metrics()
+					m["Command/HandoffId"] = "H-M1-CKPT"
+					var cmd = _command(QC_ID, m)
+					cmd["Command/Id"] = "33333333-3333-4333-8333-000000000999"
+					_send(sim, QC_ID, cmd)
+				sent = true
+				_assert(a._active_commands.has(QC_ID), "m-1 checkpoint: back-to-back command accepted")
+			if sent and not saved_resume and steps_after == 20:
+				var sp: Dictionary = a._active_commands.get(QC_ID, {}).get("spreader", {})
+				_assert(bool(sp.get("resume_clear", false)), "m-1 checkpoint: resumed spreader state on the new command")
+				var saved2 = JSON.parse_string(a._runtime_state_json())
+				b._active_commands.clear()
+				b._persisted_runtime_state = saved2
+				b._restore_runtime_state()
+				saved_resume = true
+			if _fu_state(a) != _fu_state(b):
+				diverged = true
+				_assert(false, "m-1 checkpoint: restored run diverged at t=%s" % a._clock.now_ms)
+				break
+		if saved_resume and steps_after > 600:
+			break
+	_assert(restored and sent and saved_resume, "m-1 checkpoint: scenario reached restore, back-to-back and mid-resume save")
+	_assert(not diverged, "m-1 checkpoint: save/restore across a back-to-back command during hoist_up_clear replays identically")
+	_free_simulator(a)
+	_free_simulator(b)
+
+
+func _test_m1_cancel_during_post_release_clear():
+	# Cancel while the idle crane is in its post-release clear: the finished
+	# command is no longer active, so the cancel is refused (no_active_command)
+	# and the clear keeps running unchanged (same as main).
+	for profile in ["fast", "realistic"]:
+		var s = _fu_chain(profile)
+		for _i in range(3000):
+			_m1_step(s)
+			if s._ches[QC_ID].has("spreader_return"):
+				break
+		_m1_step(s)
+		_assert(s._ches[QC_ID].has("spreader_return"), "%s: QC clearing before cancel" % profile)
+		var first_id := "33333333-3333-4333-8333-%012d" % 201
+		var before = _m1_snapshot(s, QC_ID)
+		_send(s, QC_ID, _cancel(QC_ID, first_id))
+		var after = _m1_snapshot(s, QC_ID)
+		var last: Dictionary = _results(s)[-1].m
+		_assert(str(last.get("Command/Result/Event", "")) == "failed" and str(last.get("Command/Result/Reason", "")) == "no_active_command",
+			"%s: cancel during idle post-release clear is refused with no_active_command (got %s/%s)" % [profile, last.get("Command/Result/Event"), last.get("Command/Result/Reason")])
+		_assert(bool(after.ret) and str(after.phase) == SpreaderModel.PHASE_HOIST_UP_CLEAR, "%s: clear continues after refused cancel" % profile)
+		_assert(absf(float(after.h) - float(before.h)) < 0.001, "%s: refused cancel does not move the spreader" % profile)
+		var prev_h = float(after.h)
+		var v_h = _m1_speed(profile, "qc_hoist_empty_up_mps")
+		for _i in range(300):
+			_m1_step(s)
+			var h = float(s._ches[QC_ID].get("hoist_height_m", 0.0))
+			_assert(h >= prev_h - 0.001 and h - prev_h <= v_h * 0.1 + 0.01, "%s: clear keeps rising smoothly after refused cancel" % profile)
+			prev_h = h
+			if not s._ches[QC_ID].has("spreader_return"):
+				break
+		_assert(str(s._ches[QC_ID].get("spreader_phase", "")) == SpreaderModel.PHASE_IDLE and is_equal_approx(float(s._ches[QC_ID].hoist_height_m), SpreaderModel.QC_TOP_HEIGHT_M),
+			"%s: clear ends parked at h_top" % profile)
+		_free_simulator(s)
+	# Cancel of the back-to-back command while its resumed spreader is still
+	# clearing: normal cancel semantics, spreader parks, no stale return.
+	var s2 = _fu_chain("realistic")
+	for _i in range(3000):
+		_m1_step(s2)
+		if s2._ches[QC_ID].has("spreader_return"):
+			break
+	_m1_step(s2)
+	var m2 = _qc_metrics()
+	m2["Command/HandoffId"] = "H-M1-CANCEL"
+	var cmd2 = _command(QC_ID, m2)
+	_send(s2, QC_ID, cmd2)
+	for _i in range(5):
+		_m1_step(s2)
+	_send(s2, QC_ID, _cancel(QC_ID, str(cmd2["Command/Id"])))
+	var c2: Dictionary = s2._ches[QC_ID]
+	_assert(not s2._active_commands.has(QC_ID), "cancel of resumed back-to-back command ends it")
+	_assert(not c2.has("spreader_return"), "cancel of resumed back-to-back command leaves no spreader_return")
+	_assert(str(c2.get("spreader_phase", "")) == SpreaderModel.PHASE_IDLE and not bool(c2.get("twistlock_closed", true)),
+		"cancel of resumed back-to-back command parks the spreader with twistlock open")
+	_free_simulator(s2)
+
+
+func _test_m1_single_move_chain_unchanged():
+	var expected := {
+		"realistic": ["QC01 acknowledged @0","QC01 started @0","TT01 acknowledged @0","TT01 started @0","QC01 container_picked_up @26100","TT01 arrived_at_source @27900","TT01 waiting_for_handoff @27900","QC01 handoff_completed @60500","QC01 completed @60500","TT01 handoff_completed @60500","TT01 arrived_at_destination @88400","TT01 waiting_for_handoff @88400","RTG01 acknowledged @88400","RTG01 started @88400","TT01 handoff_completed @118400","TT01 completed @118400","RTG01 handoff_completed @118400","RTG01 container_dropped @148400","RTG01 completed @148400"],
+		"fast": ["QC01 acknowledged @0","QC01 started @0","TT01 acknowledged @0","TT01 started @0","QC01 container_picked_up @900","QC01 waiting_for_handoff @3000","TT01 arrived_at_source @27900","TT01 waiting_for_handoff @27900","QC01 handoff_completed @27900","QC01 completed @27900","TT01 handoff_completed @27900","TT01 arrived_at_destination @55800","TT01 waiting_for_handoff @55800","RTG01 acknowledged @55800","RTG01 started @55800","TT01 handoff_completed @55900","TT01 completed @55900","RTG01 handoff_completed @55900","RTG01 container_dropped @60900","RTG01 completed @60900"],
+	}
+	for profile in ["realistic", "fast"]:
+		var rec = _fu_record_chain(profile)
+		_assert(rec.events == expected[profile], "%s: single-move QC -> TT -> RTG chain events/timestamps identical to main (got %s)" % [profile, JSON.stringify(rec.events)])
+
+
+## Forces the RTG's pending post-release clear back to a low height (2.59 m)
+## over its previous row, so the back-to-back case below h_clear is exercised
+## even though the default realistic hold lets the clear pass h_clear first.
+func _m1_force_rtg_clear_low(s) -> bool:
+	if not s._ches[RTG_ID].has("spreader_return"):
+		return false
+	var ret: Dictionary = s._ches[RTG_ID]["spreader_return"]
+	var d: Dictionary = ret.get("durations_ms", {})
+	ret["clear_from_height_m"] = 2.59
+	ret["phase"] = SpreaderModel.PHASE_HOIST_UP_CLEAR
+	ret["phase_start_ms"] = int(s._clock.now_ms)
+	ret["phase_end_ms"] = int(s._clock.now_ms) + int(d.get(SpreaderModel.PHASE_HOIST_UP_CLEAR, 1000))
+	s._ches[RTG_ID]["spreader_return"] = ret
+	return true
+
+
+func _test_m1_rtg_resume_below_clear_through_pick():
+	var profile := "realistic"
+	var s = _fu_chain(profile)
+	var sent := {}
+	for _i in range(6000):
+		_m1_step(s)
+		_fu_send_rtg_when_ready(s, sent)
+		if not _find(_results(s), "RTG01", "completed").is_empty():
+			break
+	_assert(_m1_force_rtg_clear_low(s), "RTG realistic: pending post-release clear available")
+	var m = _rtg_metrics("H-M1-RTG2")
+	m["Command/DestinationPositionCode"] = "BLOCK01.05.3.1"
+	_send(s, RTG_ID, _command(RTG_ID, m))
+	_assert(s._active_commands.has(RTG_ID), "RTG realistic: back-to-back RTG leg accepted during the clear")
+	var cmd: Dictionary = s._active_commands.get(RTG_ID, {})
+	var sp: Dictionary = cmd.get("spreader", {})
+	_assert(bool(sp.get("resume_clear", false)), "RTG realistic: new leg carries the resumed spreader")
+	_assert(absf(float(s._ches[RTG_ID].hoist_height_m) - 2.59) < 0.001, "RTG realistic: resumed from 2.59 m (got %s)" % s._ches[RTG_ID].hoist_height_m)
+	var pos_accept = int(cmd.get("positioned_at_ms", 0))
+	var trace: Array = [_m1_snapshot(s, RTG_ID)]
+	var held_steps := 0
+	var prev_pos = pos_accept
+	var pick_started := false
+	var pick_phase := ""
+	var dropped := false
+	var low_before_pick := false
+	for _i in range(2000):
+		_m1_step(s)
+		var snap = _m1_snapshot(s, RTG_ID)
+		trace.append(snap)
+		cmd = s._active_commands.get(RTG_ID, {})
+		if cmd.is_empty():
+			break
+		var ws = str(cmd.get("work_state", ""))
+		if ws == RtgStack.GANTRY_TO_BAY and float(snap.h) < 8.77 - 0.001:
+			if int(cmd.get("positioned_at_ms", 0)) > prev_pos:
+				held_steps += 1
+		prev_pos = int(cmd.get("positioned_at_ms", prev_pos))
+		if ws == RtgStack.HOLDING and not pick_started:
+			pick_started = true
+			pick_phase = str(snap.phase)
+		if not _find(_results(s), "RTG01", "container_dropped").is_empty():
+			var drops := 0
+			for r in _results(s):
+				if r.device == "RTG01" and str(r.m["Command/Result/Event"]) == "container_dropped":
+					drops += 1
+			if drops >= 2:
+				dropped = true
+				break
+	_m1_check_trace(trace, profile, "rtg", "RTG realistic low resume")
+	_assert(held_steps > 40, "RTG realistic: gantry positioning held while the resumed spreader is below h_clear (held steps %d)" % held_steps)
+	# No TT returns, so the RTG ends waiting with the spreader holding over the lane.
+	var end: Dictionary = trace[-1]
+	_assert(str(end.phase) == SpreaderModel.PHASE_IDLE and absf(float(end.x)) < 0.001 and is_equal_approx(float(end.h), SpreaderModel.RTG_TOP_HEIGHT_M),
+		"RTG realistic: low resume ends holding over the lane at h_top (phase %s h %.2f x %.2f)" % [end.phase, end.h, end.x])
+	_assert(not dropped, "RTG realistic: no drop before the TT hand-off")
+	_free_simulator(s)
+
+	# Pick path (RtgStack): a resumed spreader still clearing is kept, and the
+	# pick does not restart from h_top; while it clears, the hold is not 'released'.
+	var fresh = SpreaderModel.new_rtg_state(profile, 0, "BLOCK01.05.3.1")
+	var resumed = SpreaderModel.resume_from_post_release(fresh, 3.0, 4.0, 0)
+	var command := {"spreader": resumed, "slot_position_code": "BLOCK01.05.3.1", "spreader_profile": profile}
+	var picked = SpreaderModel.rtg_pick_state(command.spreader, SpreaderModel.new_rtg_state(profile, 1000, "BLOCK01.05.3.1"), 1000)
+	_assert(bool(picked.get("resume_clear", false)) and absf(float(picked.hoist_height_m) - 3.0) < 0.2,
+		"RTG pick keeps a resumed spreader at its current height (got %s)" % picked.hoist_height_m)
+	# Through RtgStack's own pick so the hand-off path itself is covered.
+	var pick_cmd := {
+		"spreader": resumed.duplicate(true), "slot_position_code": "BLOCK01.05.3.1",
+		"spreader_profile": profile, "hold_wait_ms": 0,
+	}
+	RtgStack._pick(pick_cmd, 1000, 2)
+	var via_pick: Dictionary = pick_cmd.get("spreader", {})
+	_assert(bool(via_pick.get("resume_clear", false)) and absf(float(via_pick.hoist_height_m) - 3.0) < 0.2,
+		"RtgStack pick keeps a resumed spreader at its current height (got %s)" % via_pick.hoist_height_m)
+	command["work_state"] = RtgStack.HOLDING
+	command["spreader"] = via_pick
+	command["wait_until_ms"] = 0
+	command["hold_wait_ms"] = 0
+	var released_early := false
+	var saw_down := false
+	for t in range(1100, 40000, 100):
+		var ev = RtgStack.step(command, t, 0, false)
+		var cur: Dictionary = command.get("spreader", {})
+		if SpreaderModel.resume_in_progress(cur) and not ev.is_empty():
+			released_early = true
+		if str(cur.get("phase", "")) == SpreaderModel.PHASE_HOIST_DOWN_SOURCE:
+			saw_down = true
+		if bool(command.get("rtg_finished", false)):
+			break
+	_assert(not released_early, "RTG resumed spreader still clearing after the pick is not treated as released")
+	_assert(saw_down, "RTG resumed spreader lowers to the TT once it holds over the lane")
+	_assert(bool(command.get("rtg_finished", false)), "RTG resumed move completes its drop")
 
 
 # ---------------------------------------------------------------------------

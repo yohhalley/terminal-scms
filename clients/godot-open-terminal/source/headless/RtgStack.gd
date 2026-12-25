@@ -99,6 +99,10 @@ static func step(command: Dictionary, now_ms: int, ready_counterpart_id: int, em
 						or sp_phase_now == SpreaderModel.PHASE_IDLE
 						or sp_phase_now == SpreaderModel.PHASE_HOIST_UP_CLEAR
 					)
+					# #192 m-1 Option A: a resumed spreader still clearing before its
+					# pick is not a released spreader.
+					if SpreaderModel.resume_in_progress(spreader):
+						sp_done = false
 			if force_skip or (sp_done and now_ms >= int(command.get("wait_until_ms", 0))):
 				events.append_array(_drop(command, now_ms))
 			else:
@@ -149,12 +153,17 @@ static func _pick(command: Dictionary, now_ms: int, counterpart_id: int) -> Arra
 	command["counterpart_che_id_actual"] = counterpart_id
 	command["load_container_visit_id"] = int(command.get("container_visit_id", 0))
 	command["waiting_since_ms"] = 0
-	command["spreader"] = SpreaderModel.new_rtg_state(
+	var fresh_spreader = SpreaderModel.new_rtg_state(
 		str(command.get("spreader_profile", SpreaderModel.PROFILE_REALISTIC)),
 		now_ms,
 		str(command.get("slot_position_code", "")),
 		float(command.get("spreader_lift_empty_m_per_min", 0.0)),
 		float(command.get("spreader_lift_laden_m_per_min", 0.0))
+	)
+	# #192 m-1 Option A: a spreader resumed from the previous post-release
+	# clear keeps its current position instead of restarting at h_top.
+	command["spreader"] = SpreaderModel.rtg_pick_state(
+		command.get("spreader", {}), fresh_spreader, now_ms
 	)
 	var handoff = _event("handoff_completed", position_id, counterpart_id)
 	handoff["handoff_role"] = "receiver"
