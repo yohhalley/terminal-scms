@@ -25,6 +25,11 @@ x-minitos: &minitos
     MQTT_HOST: hivemq
     MQTT_PORT: "1883"
     MQTT_CLIENT_ID: minitos
+    # D-141: rolling discharge release opt-in. Defaults match
+    # minitos_site/settings.py (manual / 10), so unset or empty keeps
+    # today's manual release. Set in .env to opt in (e.g. rolling / 10).
+    DISCHARGE_RELEASE_MODE: ${DISCHARGE_RELEASE_MODE:-manual}
+    DISCHARGE_RELEASE_BATCH_SIZE: ${DISCHARGE_RELEASE_BATCH_SIZE:-10}
     UNS_ROOT: scms/v1
     SITE_UNS_ROOT: scms/v2
     UNS_DUAL_PUBLISH_LEGACY: "False"
@@ -77,6 +82,9 @@ x-oes: &oes
     SIMULATOR_TIMING_PROFILE: ${SIMULATOR_TIMING_PROFILE:-realistic}
     # TCL-034e / D-053: no-show timeout switch, on unless .env says false; OES forwards it.
     SIMULATOR_NO_SHOW_TIMEOUT_ENABLED: ${SIMULATOR_NO_SHOW_TIMEOUT_ENABLED:-true}
+    # D-141: OES dispatch window opt-in (simulated seconds). Default 0 = off,
+    # matching terminal_oes/settings.py, so unset or empty changes nothing.
+    OES_DISPATCH_WINDOW_SECONDS: ${OES_DISPATCH_WINDOW_SECONDS:-0}
     RUN_MIGRATIONS: "true"
   depends_on:
     oes-db:

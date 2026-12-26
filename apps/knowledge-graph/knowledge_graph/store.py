@@ -314,13 +314,19 @@ class Neo4jGraphStore:
     def _run_read(self, query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         neo4j = self._neo4j_module()
         driver = self._get_driver()
-        q = neo4j.Query(query, timeout=self._read_timeout)
+        # neo4j 5.x: tx.run only accepts a str; a Query object raises
+        # ValueError("Query object is only supported for session.run").
+        # Carry the timeout on the transaction function instead.
+        @neo4j.unit_of_work(timeout=self._read_timeout)
+        def _tx(tx):
+            return [record.data() for record in tx.run(query, params)]
+
         try:
             with driver.session(
                 database=self._database,
                 default_access_mode=neo4j.READ_ACCESS,
             ) as session:
-                return session.execute_read(lambda tx: [record.data() for record in tx.run(q, params)])
+                return session.execute_read(_tx)
         except GraphUnavailableError:
             raise
         except Exception as exc:
@@ -329,13 +335,16 @@ class Neo4jGraphStore:
     def _run_write(self, query: str, params: dict[str, Any]) -> None:
         neo4j = self._neo4j_module()
         driver = self._get_driver()
-        q = neo4j.Query(query, timeout=self._write_timeout)
+        @neo4j.unit_of_work(timeout=self._write_timeout)
+        def _tx(tx):
+            tx.run(query, params).consume()
+
         try:
             with driver.session(
                 database=self._database,
                 default_access_mode=neo4j.WRITE_ACCESS,
             ) as session:
-                session.execute_write(lambda tx: tx.run(q, params).consume())
+                session.execute_write(_tx)
         except GraphUnavailableError:
             raise
         except Exception as exc:

@@ -83,7 +83,8 @@ class HistorianSubscriber:
                     pass
                 self._conn = None
             return
-        client.ack(msg.mid)
+        # paho-mqtt 2.x Client.ack(mid, qos) requires qos (manual ack).
+        client.ack(msg.mid, msg.qos)
 
     def _start_health_server(self) -> None:
         if self.config.health_port <= 0:

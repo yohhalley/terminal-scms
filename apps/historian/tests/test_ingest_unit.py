@@ -236,7 +236,8 @@ class SubscriberAckOrderingTests(unittest.TestCase):
             def subscribe(self, topic: str, qos: int = 0):
                 self.subscribed.append((topic, qos))
 
-            def ack(self, mid: int):
+            def ack(self, mid: int, qos: int):
+                # Same signature as paho-mqtt 2.x Client.ack(mid, qos).
                 events.append(f"ack:{mid}")
                 self.acked.append(mid)
 
@@ -260,7 +261,7 @@ class SubscriberAckOrderingTests(unittest.TestCase):
         )
         client = FakeClient()
         sub = HistorianSubscriber(cfg, ingestor=FakeIngestor(should_fail=False), conn_factory=lambda: object())
-        msg = SimpleNamespace(mid=77, topic="scms/v2/a/b/t", payload=b"{}", retain=False)
+        msg = SimpleNamespace(mid=77, qos=1, topic="scms/v2/a/b/t", payload=b"{}", retain=False)
         sub._handle_message(client, msg)
         self.assertEqual(events, ["ingest:scms/v2/a/b/t", "ack:77"])
 

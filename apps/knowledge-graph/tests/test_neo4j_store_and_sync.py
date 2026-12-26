@@ -49,6 +49,7 @@ class _FakeSession:
         self.database = database
         self.used_execute_read = False
         self.used_execute_write = False
+        self.tx_timeout = None
         self.calls: list[tuple[object, dict]] = []
 
     def __enter__(self):
@@ -63,10 +64,12 @@ class _FakeSession:
 
     def execute_read(self, fn):
         self.used_execute_read = True
+        self.tx_timeout = getattr(fn, "timeout", None)
         return fn(self)
 
     def execute_write(self, fn):
         self.used_execute_write = True
+        self.tx_timeout = getattr(fn, "timeout", None)
         return fn(self)
 
 
@@ -91,6 +94,19 @@ def _install_fake_neo4j(handler):
     fake_mod.READ_ACCESS = "READ"
     fake_mod.WRITE_ACCESS = "WRITE"
     fake_mod.Query = _FakeQuery
+
+    def _unit_of_work(metadata=None, timeout=None):
+        def wrapper(f):
+            def wrapped(*args, **kwargs):
+                return f(*args, **kwargs)
+
+            wrapped.metadata = metadata
+            wrapped.timeout = timeout
+            return wrapped
+
+        return wrapper
+
+    fake_mod.unit_of_work = _unit_of_work
     return fake_mod, sessions, driver_calls
 
 
@@ -149,8 +165,10 @@ class Neo4jGraphStoreTests(unittest.TestCase):
             self.assertEqual(sess.default_access_mode, "READ")
             self.assertTrue(sess.used_execute_read)
             q_obj = sess.calls[0][0]
-            self.assertIsInstance(q_obj, _FakeQuery)
-            self.assertEqual(q_obj.timeout, 4.5)
+            # neo4j 5.x tx.run only accepts a plain Cypher str; the timeout
+            # travels on the unit_of_work transaction function instead.
+            self.assertIsInstance(q_obj, str)
+            self.assertEqual(sess.tx_timeout, 4.5)
 
     def test_replace_epoch_uses_write_access_and_prunes(self):
         ran_queries: list[str] = []
