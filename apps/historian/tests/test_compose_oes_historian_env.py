@@ -91,7 +91,9 @@ class ComposeOesHistorianEnvTests(unittest.TestCase):
         for name in OES_SERVICES:
             block = _block(self.text, "  " + name + ":", "    ")
             self.assertNotIn("historian-db", block, name)
-        self.assertNotIn("historian-db", self.oes_anchor)
+        depends = self.oes_anchor[self.oes_anchor.find("  depends_on:") :]
+        self.assertIn("oes-db", depends)
+        self.assertNotIn("historian", depends)
 
     def test_settings_keep_empty_default_outside_compose(self):
         settings = (REPO_ROOT / "apps/terminal-oes/terminal_oes/settings.py").read_text(encoding="utf-8")
