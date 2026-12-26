@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { applyPayload, isReset, prune, sinceOf } from "./buffer";
 import { caveatFor, headerChips, waitChipText } from "./chips";
-import { computeRanges, deckMode, growRanges, guidesFor, makePlot } from "./geometry";
+import { computeRanges, deckMode, growRanges, guidesFor, makePlot, SVG_H, SVG_W } from "./geometry";
 import { displayTime, isJump, positionAt, steppedPosition, timeScaleOf, toPoints, trailOpacity, trailSegments, unmovedForCadence } from "./motion";
 import { isSpreaderPayload, isSpreaderType, type SpreaderPayload, type SpreaderReference, type SpreaderSample } from "./types";
 
@@ -253,5 +253,60 @@ describe("chips", () => {
     expect(caveatFor(false)!.badge).toBe("Fast mode — not representative");
     expect(caveatFor(null)!.badge).toBe("Timing profile unknown");
     expect(caveatFor(true)).toBeNull();
+  });
+});
+
+describe("QA #197 n-1 mutation gaps (logic)", () => {
+  it("M01: interpolates off the mid-point (quarter and three-quarter points)", () => {
+    // Uneven spans and asymmetric values so an inverted fraction (b.sim - tDisp) / span differs.
+    const pts = toPoints([sample(0, 0, 10), sample(4000, 8, 2), sample(10000, 2, 14)]);
+    const q = positionAt(pts, 1000, 2000)!; // 1/4 of the first span
+    expect(q.h).toBeCloseTo(2, 6);
+    expect(q.t).toBeCloseTo(8, 6);
+    const tq = positionAt(pts, 3000, 2000)!; // 3/4 of the first span
+    expect(tq.h).toBeCloseTo(6, 6);
+    expect(tq.t).toBeCloseTo(4, 6);
+    const q2 = positionAt(pts, 5500, 2000)!; // 1/4 of the second span (6000 ms)
+    expect(q2.h).toBeCloseTo(6.5, 6);
+    expect(q2.t).toBeCloseTo(5, 6);
+    const tq2 = positionAt(pts, 8500, 2000)!; // 3/4 of the second span
+    expect(tq2.h).toBeCloseTo(3.5, 6);
+    expect(tq2.t).toBeCloseTo(11, 6);
+  });
+
+  it("M21: equal-scale plot fits inside the SVG plot area for wide and tall domains", () => {
+    // Plot area from the component margins: left 10, right 92, top 10, bottom 24.
+    const left = 10, right = SVG_W - 92, top = 10, bottom = SVG_H - 24;
+    const cases: Array<[string, ReturnType<typeof computeRanges>]> = [
+      ["QC wide", computeRanges("QC", QC_REF, [sample(0, -3, 20), sample(1, 12, 30)])],
+      ["QC tall", computeRanges("QC", QC_REF, [sample(0, -30, 1), sample(1, 40, 2)])],
+      ["QC empty", computeRanges("QC", QC_REF, [])],
+      ["RTG", computeRanges("RTG", RTG_REF, [])],
+      ["RTG tall", computeRanges("RTG", RTG_REF, [sample(0, 60, 1)])],
+      ["RTG wide", computeRanges("RTG", RTG_REF, [sample(0, 1, 80)])],
+    ];
+    for (const [name, ranges] of cases) {
+      expect(ranges, name).not.toBeNull();
+      const r = ranges!;
+      const plot = makePlot(r);
+      const xs = [plot.x(r.xMin), plot.x(r.xMax)];
+      const ys = [plot.y(r.hMin), plot.y(r.hMax)];
+      for (const x of xs) {
+        expect(x, `${name} x`).toBeGreaterThanOrEqual(left - 1e-6);
+        expect(x, `${name} x`).toBeLessThanOrEqual(right + 1e-6);
+      }
+      for (const y of ys) {
+        expect(y, `${name} y`).toBeGreaterThanOrEqual(top - 1e-6);
+        expect(y, `${name} y`).toBeLessThanOrEqual(bottom + 1e-6);
+      }
+      // The limiting axis fills the plot area exactly (equal scale = the smaller candidate).
+      const fillsW = Math.abs(xs[1] - xs[0] - (right - left)) < 1e-6;
+      const fillsH = Math.abs(ys[0] - ys[1] - (bottom - top)) < 1e-6;
+      expect(fillsW || fillsH, `${name} fills one axis`).toBe(true);
+      // Monotonic: trolley right, height up; equal metres per pixel on both axes.
+      expect(plot.x(r.xMin + 1)).toBeGreaterThan(plot.x(r.xMin));
+      expect(plot.y(r.hMin + 1)).toBeLessThan(plot.y(r.hMin));
+      expect(plot.x(r.xMin + 1) - plot.x(r.xMin)).toBeCloseTo(plot.y(r.hMin) - plot.y(r.hMin + 1), 6);
+    }
   });
 });

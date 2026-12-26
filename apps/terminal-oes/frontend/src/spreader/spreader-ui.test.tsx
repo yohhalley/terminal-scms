@@ -418,3 +418,147 @@ describe("rendering", () => {
     expect(section()!.classList.contains("sp-frozen")).toBe(true);
   });
 });
+
+describe("QA #197 n-1 mutation gaps (UI)", () => {
+  const dotLabel = () => section()!.querySelector("[data-role='spreader-dot'] text")?.textContent ?? null;
+
+  it("M44: stale or disconnected stops the display clock and holds the newest sample", async () => {
+    for (const mode of ["stale", "disconnected"] as const) {
+      document.body.innerHTML = PAGE;
+      addMachine(7, "QC");
+      const p = payload();
+      if (mode === "stale") p.chips.freshness.stale = true;
+      else p.chips.freshness.connected = false;
+      spreader = () => ok(p);
+      await start();
+      await select(7);
+      // Samples 8000 → (8, 4) and 10000 → (10, 5); the live display clock lags one
+      // 2000 ms working cadence, so a running clock would draw near (8, 4).
+      expect(dotLabel(), mode).toBe("10 / 5");
+      await tick(1000);
+      expect(dotLabel(), mode).toBe("10 / 5");
+      act(() => api!.unmount());
+      api = null;
+      fleet = [];
+      details = new Map();
+    }
+  });
+
+  it("M44 control: while live, the display clock lags one working cadence", async () => {
+    addMachine(7, "QC");
+    await start();
+    await select(7);
+    expect(dotLabel()).toBe("8 / 4");
+  });
+
+  it("M45: the visibilitychange listener is removed when the section unmounts", async () => {
+    const live = new Set<unknown>();
+    const add = document.addEventListener.bind(document);
+    const remove = document.removeEventListener.bind(document);
+    const addSpy = vi.spyOn(document, "addEventListener").mockImplementation(((type: string, fn: any, opts: any) => {
+      if (type === "visibilitychange") live.add(fn);
+      return add(type, fn, opts);
+    }) as typeof document.addEventListener);
+    const removeSpy = vi.spyOn(document, "removeEventListener").mockImplementation(((type: string, fn: any, opts: any) => {
+      if (type === "visibilitychange") live.delete(fn);
+      return remove(type, fn, opts);
+    }) as typeof document.removeEventListener);
+    try {
+      addMachine(3, "TT");
+      addMachine(7, "QC");
+      await start();
+      const base = live.size;
+      await select(7);
+      expect(section()).not.toBeNull();
+      // detail poller + spreader section listeners
+      expect(live.size).toBe(base + 2);
+      await select(3);
+      expect(section()).toBeNull();
+      expect(live.size).toBe(base + 1);
+      act(() => api!.unmount());
+      api = null;
+      expect(live.size).toBe(0);
+      const n = spreaderCalls().length;
+      setVisibility("hidden");
+      setVisibility("visible");
+      await tick(6000);
+      expect(spreaderCalls().length).toBe(n);
+    } finally {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+    }
+  });
+
+  it("R04: a first load during the new-session gap does not clear and refetch on every full poll", async () => {
+    addMachine(7, "QC");
+    spreader = () => ok(payload({ samples: [], latest: { ...payload().latest!, edge: null } }));
+    await start();
+    await select(7);
+    expect(section()!.textContent).toContain("No spreader telemetry yet.");
+    await tick(4000);
+    const urls = spreaderCalls();
+    expect(urls.every((u) => u === "/equipment/7/spreader.json")).toBe(true);
+    expect(urls).toHaveLength(3);
+    expect(section()!.textContent).toContain("No spreader telemetry yet.");
+  });
+
+  it("R04 control: a first load during a latest-null gap keeps one request per poll", async () => {
+    addMachine(7, "QC");
+    spreader = () => ok(payload({ samples: [], latest: null }));
+    await start();
+    await select(7);
+    await tick(4000);
+    expect(spreaderCalls()).toHaveLength(3);
+  });
+
+  it("R08: nothing is shown while the first spreader.json response is still pending", async () => {
+    addMachine(7, "QC");
+    let release: ((r: FakeResponse) => void) | null = null;
+    spreader = () => new Promise<FakeResponse>((resolve) => { release = resolve; });
+    await start();
+    await select(7);
+    expect(spreaderCalls()).toHaveLength(1);
+    expect(section()).toBeNull();
+    expect(document.querySelector("#oes-react-detail")!.textContent).not.toContain("Connection lost");
+    await act(async () => { release!(status(503)); });
+    await tick(0);
+    expect(section()).not.toBeNull();
+    expect(section()!.textContent).toContain("Connection lost");
+  });
+
+  it("R13: the QC bottom-left caption reads 'lane (land side)', not 'truck lane'", async () => {
+    addMachine(7, "QC");
+    await start();
+    await select(7);
+    const captions = [...section()!.querySelectorAll("svg text.sp-axis")].map((n) => n.textContent);
+    expect(captions).toContain("lane (land side)");
+    expect(captions).not.toContain("truck lane");
+  });
+
+  it("SME optional: permanent QC guide labels keep vertical separation (above- and below-deck)", async () => {
+    const FONT_PX = 8; // .sp-label font-size in equipment_console.html
+    for (const below of [false, true]) {
+      document.body.innerHTML = PAGE;
+      addMachine(7, "QC");
+      spreader = () => ok(below
+        ? payload({ samples: [sample(8000, 14, 30), sample(10000, -2, 30)], latest: { ...payload().latest!, hoist_height_m: -2 } })
+        : payload({ samples: [sample(8000, 18, 4), sample(10000, 19, 5)], latest: { ...payload().latest!, hoist_height_m: 19 } }));
+      await start();
+      await select(7);
+      const sec = section()!;
+      expect(sec.querySelector("svg")!.getAttribute("data-deck")).toBe(below ? "below" : "above");
+      const labels = [...sec.querySelectorAll("svg text.sp-label[data-label]")]
+        .map((n) => ({ text: n.textContent, x: Number(n.getAttribute("x")), y: Number(n.getAttribute("y")) }));
+      expect(labels).toHaveLength(4);
+      expect(new Set(labels.map((l) => l.x)).size).toBe(1);
+      const ys = labels.map((l) => l.y).sort((a, b) => a - b);
+      for (let i = 1; i < ys.length; i += 1) {
+        expect(ys[i] - ys[i - 1], `${below ? "below" : "above"}: ${labels.map((l) => `${l.text}@${l.y}`).join(", ")}`).toBeGreaterThanOrEqual(FONT_PX);
+      }
+      act(() => api!.unmount());
+      api = null;
+      fleet = [];
+      details = new Map();
+    }
+  });
+});
