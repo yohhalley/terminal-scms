@@ -85,6 +85,13 @@ x-oes: &oes
     # D-141: OES dispatch window opt-in (simulated seconds). Default 0 = off,
     # matching terminal_oes/settings.py, so unset or empty changes nothing.
     OES_DISPATCH_WINDOW_SECONDS: ${OES_DISPATCH_WINDOW_SECONDS:-0}
+    # D-134: read-only Historian DB URL for /analytics/api/visits.json and
+    # kpis.json. Same internal URL as the historian and knowledge-graph
+    # services. Unset defaults to it (the historian profile must be running,
+    # otherwise analytics returns 503 after the connect timeout); an explicit
+    # empty HISTORIAN_DATABASE_URL= keeps it empty, so analytics returns 503
+    # historian_unavailable immediately, as when the Historian is off.
+    HISTORIAN_DATABASE_URL: ${HISTORIAN_DATABASE_URL-postgresql://${HISTORIAN_DB_USER:-historian}:${HISTORIAN_DB_PASSWORD:-historian}@historian-db:5432/${HISTORIAN_DB_NAME:-historian}}
     RUN_MIGRATIONS: "true"
   depends_on:
     oes-db:
