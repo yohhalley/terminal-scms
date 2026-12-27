@@ -2794,6 +2794,198 @@ class VisitStatusTransitionError(ValidationError):
         super().__init__({'status': ValidationError(message, code=code)})
 
 
+# S1b (vessel profile contract, 27 Dec 2026): vessel-level profile and per-site
+# quay profile. See services/vessel_profiles.py.
+
+class _RejectBoolMixin:
+    """Reject ``bool`` before Django's numeric conversion turns True into 1."""
+
+    def to_python(self, value):
+        if isinstance(value, bool):
+            raise ValidationError('A boolean is not a number.', code='invalid')
+        return super().to_python(value)
+
+
+class ProfileFloatField(_RejectBoolMixin, models.FloatField):
+    pass
+
+
+class ProfileIntegerField(_RejectBoolMixin, models.IntegerField):
+    pass
+
+
+VESSEL_PROFILE_FLOAT_FIELDS = (
+    'loa_m', 'beam_m', 'draft_m', 'main_deck_above_keel_m', 'hatch_coaming_height_m',
+    'tank_top_above_keel_m', 'tier_pitch_m', 'row_pitch_m', 'bay_pitch_20ft_m',
+)
+VESSEL_PROFILE_INT_FIELDS = (
+    'deck_rows', 'hold_rows', 'deck_tier_min', 'deck_tier_max',
+    'hold_tier_min', 'hold_tier_max', 'bay_min', 'bay_max',
+)
+# Tier and bay bounds may be zero; every other number must be > 0.
+VESSEL_PROFILE_ZERO_ALLOWED = ('bay_min', 'bay_max', 'hold_tier_min')
+
+
+class VesselProfile(models.Model):
+    """Hull and slot-layout dimensions of one vessel, keyed by vessel name.
+
+    Heights are above the keel. A profile is complete or absent: every numeric
+    field is required and there are no per-field defaults.
+    """
+
+    vessel_name = models.CharField(max_length=50, unique=True)
+    loa_m = ProfileFloatField(help_text='Length overall. Not read by berth validation (D-155).')
+    beam_m = ProfileFloatField()
+    draft_m = ProfileFloatField()
+    main_deck_above_keel_m = ProfileFloatField()
+    hatch_coaming_height_m = ProfileFloatField()
+    tank_top_above_keel_m = ProfileFloatField()
+    tier_pitch_m = ProfileFloatField()
+    row_pitch_m = ProfileFloatField()
+    bay_pitch_20ft_m = ProfileFloatField()
+    deck_rows = ProfileIntegerField()
+    hold_rows = ProfileIntegerField()
+    deck_tier_min = ProfileIntegerField()
+    deck_tier_max = ProfileIntegerField()
+    hold_tier_min = ProfileIntegerField()
+    hold_tier_max = ProfileIntegerField()
+    bay_min = ProfileIntegerField()
+    bay_max = ProfileIntegerField()
+    source_note = models.CharField(max_length=200, blank=True, default='')
+
+    class Meta:
+        ordering = ['vessel_name']
+
+    def __str__(self):
+        return f'Vessel profile {self.vessel_name}'
+
+    @property
+    def outer_row_centre_to_side_m(self):
+        return (self.beam_m - (self.deck_rows - 1) * self.row_pitch_m) / 2
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if not (self.vessel_name or '').strip():
+            errors['vessel_name'] = 'The vessel name is required.'
+        for field in VESSEL_PROFILE_FLOAT_FIELDS:
+            value = getattr(self, field)
+            if value is None:
+                continue
+            if not math.isfinite(value) or value <= 0:
+                errors[field] = 'Must be a finite number greater than zero.'
+        for field in VESSEL_PROFILE_INT_FIELDS:
+            value = getattr(self, field)
+            if value is None:
+                continue
+            if field in VESSEL_PROFILE_ZERO_ALLOWED:
+                if value < 0:
+                    errors[field] = 'Must be zero or greater.'
+            elif value <= 0:
+                errors[field] = 'Must be greater than zero.'
+        if errors:
+            raise ValidationError(errors)
+        missing = [
+            field for field in VESSEL_PROFILE_FLOAT_FIELDS + VESSEL_PROFILE_INT_FIELDS
+            if getattr(self, field) is None
+        ]
+        if missing:
+            # clean_fields already reports the missing values.
+            return
+
+        def bad(field, message):
+            errors.setdefault(field, []).append(message)
+
+        if self.tank_top_above_keel_m >= self.main_deck_above_keel_m:
+            bad('tank_top_above_keel_m', 'The tank top must be below the main deck.')
+        if self.draft_m >= self.main_deck_above_keel_m:
+            bad('draft_m', 'The draft must be less than the depth to the main deck.')
+        if self.hold_rows > self.deck_rows:
+            bad('hold_rows', 'The hold cannot have more rows than the deck.')
+        for field in ('deck_rows', 'hold_rows'):
+            if getattr(self, field) % 2:
+                bad(field, 'Odd row counts (centre row 00) are not supported yet.')
+        for field in ('deck_tier_min', 'deck_tier_max', 'hold_tier_min', 'hold_tier_max'):
+            if getattr(self, field) % 2:
+                bad(field, 'Tier numbers are even.')
+        if self.deck_tier_min < 80:
+            bad('deck_tier_min', 'Deck tiers start at 80 or above.')
+        if self.hold_tier_max >= 80:
+            bad('hold_tier_max', 'Hold tiers are below 80.')
+        if self.deck_tier_min > self.deck_tier_max:
+            bad('deck_tier_min', 'The deck tier minimum must not exceed the maximum.')
+        if self.hold_tier_min > self.hold_tier_max:
+            bad('hold_tier_min', 'The hold tier minimum must not exceed the maximum.')
+        if self.bay_min > self.bay_max:
+            bad('bay_min', 'The bay minimum must not exceed the maximum.')
+        if self.outer_row_centre_to_side_m <= 0:
+            bad('beam_m', 'The rows do not fit across the beam.')
+        if errors:
+            raise ValidationError(errors)
+
+
+QUAY_PROFILE_FLOAT_FIELDS = (
+    'quay_height_above_water_m', 'lane_centre_to_quay_face_m', 'qc_outreach_m',
+    'qc_lift_above_rail_m', 'qc_lift_below_rail_m', 'waterside_rail_setback_m',
+    'rail_top_above_quay_m',
+)
+
+
+class QuayProfile(models.Model):
+    """Quay height, truck lane offset and typical QC reach limits, one per site."""
+
+    REACH_TYPICAL = 'typical'
+    REACH_RECORDED = 'recorded'
+    REACH_SOURCE_CHOICES = [(REACH_TYPICAL, 'Typical'), (REACH_RECORDED, 'Recorded')]
+
+    site = models.OneToOneField('Site', related_name='quay_profile', on_delete=models.CASCADE)
+    quay_height_above_water_m = ProfileFloatField()
+    lane_centre_to_quay_face_m = ProfileFloatField()
+    qc_outreach_m = ProfileFloatField()
+    qc_lift_above_rail_m = ProfileFloatField()
+    qc_lift_below_rail_m = ProfileFloatField()
+    waterside_rail_setback_m = ProfileFloatField()
+    rail_top_above_quay_m = ProfileFloatField()
+    reach_source = models.CharField(max_length=10, choices=REACH_SOURCE_CHOICES, default=REACH_TYPICAL)
+
+    def __str__(self):
+        return f'Quay profile {self.site_id}'
+
+    @property
+    def outreach_limit_m(self):
+        return self.lane_centre_to_quay_face_m - self.waterside_rail_setback_m + self.qc_outreach_m
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        for field in QUAY_PROFILE_FLOAT_FIELDS:
+            value = getattr(self, field)
+            if value is not None and not math.isfinite(value):
+                errors[field] = 'Must be a finite number.'
+        if errors:
+            raise ValidationError(errors)
+        if any(getattr(self, field) is None for field in QUAY_PROFILE_FLOAT_FIELDS):
+            return
+        if self.quay_height_above_water_m <= 0:
+            errors['quay_height_above_water_m'] = 'Must be greater than zero.'
+        if self.lane_centre_to_quay_face_m < 0:
+            errors['lane_centre_to_quay_face_m'] = 'Must be zero or greater.'
+        if self.qc_outreach_m <= 0:
+            errors['qc_outreach_m'] = 'Must be greater than zero.'
+        if self.qc_lift_above_rail_m <= 0:
+            errors['qc_lift_above_rail_m'] = 'Must be greater than zero.'
+        if self.qc_lift_below_rail_m < 0:
+            errors['qc_lift_below_rail_m'] = 'Must be zero or greater.'
+        if self.waterside_rail_setback_m < 0:
+            errors['waterside_rail_setback_m'] = 'Must be zero or greater.'
+        if self.reach_source not in (self.REACH_TYPICAL, self.REACH_RECORDED):
+            errors['reach_source'] = 'Must be typical or recorded.'
+        if not errors and self.outreach_limit_m <= self.lane_centre_to_quay_face_m:
+            errors['qc_outreach_m'] = 'The outreach limit must be beyond the quay face.'
+        if errors:
+            raise ValidationError(errors)
+
+
 class CarrierVisit(models.Model):
     PLANNED = 'Created'
     ANNOUNCED = 'Announced'
@@ -2888,6 +3080,14 @@ class CarrierVisit(models.Model):
         'LinearMarker', on_delete=models.SET_NULL, related_name='visits_ending_here',
         blank=True, null=True,
     )
+    # S1b: berthing per call. Null means unknown; nothing assumes port.
+    SIDE_PORT = 'port'
+    SIDE_STARBOARD = 'starboard'
+    SIDE_ALONGSIDE_CHOICES = [(SIDE_PORT, 'Port'), (SIDE_STARBOARD, 'Starboard')]
+    side_alongside = models.CharField(
+        max_length=9, choices=SIDE_ALONGSIDE_CHOICES, blank=True, null=True,
+    )
+    quay_face_to_side_gap_m = ProfileFloatField(blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
     last_updated = models.DateTimeField(auto_now=True)
 
@@ -3134,6 +3334,13 @@ class CarrierVisit(models.Model):
         etd_error = self.manual_etd_before_eta_message(self.eta, self.etd, self.etd_is_manual)
         if etd_error:
             raise ValidationError({'etd': etd_error})
+        if self.side_alongside not in (None, '', self.SIDE_PORT, self.SIDE_STARBOARD):
+            raise ValidationError({'side_alongside': 'Side alongside is port, starboard or unknown.'})
+        gap = self.quay_face_to_side_gap_m
+        if isinstance(gap, bool):
+            raise ValidationError({'quay_face_to_side_gap_m': 'A boolean is not a gap.'})
+        if gap is not None and (not math.isfinite(gap) or gap < 0):
+            raise ValidationError({'quay_face_to_side_gap_m': 'The fender gap must be zero or greater.'})
         if self._enters_operation(self._stored_status()):
             # TCL-010: refuse InOperation in the form (field error on status)
             # if discharge planning could not run, instead of failing in save().
@@ -3760,3 +3967,5 @@ class ScenarioSeed(models.Model):
 
     def __str__(self):
         return f'{self.scenario} seed {self.seed}'
+
+
