@@ -347,12 +347,13 @@ class HistorianPostgresIntegrationTests(unittest.TestCase):
             ],
         )
 
-        # Ordering: sim_time_ms ascending, NULLS LAST (order_released has sim_time_ms=None).
+        # Ordering: sim_time_ms ascending; D-151 places order_released (sim_time_ms=None,
+        # occurred_at 10:00:02) right after In Operation (10:00:01) instead of last.
         sim_times = [e.sim_time_ms for e in tl_ep1]
         non_null = [t for t in sim_times if t is not None]
         self.assertEqual(non_null, sorted(non_null))
-        self.assertIsNone(sim_times[-1])
-        self.assertEqual(tl_ep1[-1].kind, "order_released")
+        self.assertEqual([(e.kind, e.sim_time_ms) for e in tl_ep1[:2]],
+                         [("visit_status", 100000), ("order_released", None)])
 
         # CLI produces valid JSON and table output.
         env = dict(os.environ, PYTHONPATH=f"{HISTORIAN_ROOT}:{REPO_ROOT}")
