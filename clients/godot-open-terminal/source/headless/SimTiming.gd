@@ -51,6 +51,20 @@ const SIMULATED_MOTION_S := {"qc": QC_SIMULATED_MOTION_S, "rtg": RTG_SIMULATED_M
 ## D-037: a fast-profile step never takes longer than this.
 const FAST_STEP_CAP_S := 5
 
+## D-152 / T-RTG missing-layout fallback bounds (whole seconds, realistic at
+## default 1.1 m/s hoist): 120 s gantry + 20 s return = 140 s positioning,
+## and 70 s longest path (22 s non-hoist + 48 s hoist scaled if lift < 1.1 m/s).
+const MISSING_LAYOUT_RTG_GANTRY_S := 120
+const MISSING_LAYOUT_RTG_RETURN_S := 20
+const MISSING_LAYOUT_RTG_POSITIONING_S := MISSING_LAYOUT_RTG_GANTRY_S + MISSING_LAYOUT_RTG_RETURN_S
+const MISSING_LAYOUT_RTG_PATH_MIN_S := 24
+const MISSING_LAYOUT_RTG_PATH_MAX_S := 70
+const MISSING_LAYOUT_RTG_PATH_NON_HOIST_S := 22.0
+const MISSING_LAYOUT_RTG_PATH_HOIST_S := 48.0
+const DEFAULT_RTG_HOIST_MPS := 1.1
+const MISSING_LAYOUT_FAST_RTG_POSITIONING_S := 1
+const MISSING_LAYOUT_FAST_RTG_PATH_RANGE := [2, 3]
+
 const DEFAULT_TT_NO_SHOW_TIMEOUT_S := 300
 const DEFAULT_QC_NO_SHOW_TIMEOUT_S := 300
 const DEFAULT_RTG_NO_SHOW_TIMEOUT_S := 300
@@ -83,11 +97,28 @@ static func hold_range(profile: String, che_kind: String) -> Array:
 	return hold_from_cycle(values[che_kind + "_cycle"], int(SIMULATED_MOTION_S.get(che_kind, 0)))
 
 
-## D-058: whole seconds the RTG spends in gantry_to_bay (positioning) before
-## it is ready to pick, in `profile`. fast: 0.
+## D-152 / T-RTG: fallback RTG positioning and spreader-path bounds when no
+## bootstrap layout is available. Scales the hoist portion of the 70 s path
+## bound when min_lift_mps < 1.1 m/s (realistic).
+static func missing_layout_rtg_bounds(profile: String, min_lift_mps: float = DEFAULT_RTG_HOIST_MPS) -> Dictionary:
+	if profile == PROFILE_FAST:
+		return {
+			"positioning_s": MISSING_LAYOUT_FAST_RTG_POSITIONING_S,
+			"path_range": MISSING_LAYOUT_FAST_RTG_PATH_RANGE.duplicate(),
+		}
+	var path_max = MISSING_LAYOUT_RTG_PATH_MAX_S
+	if min_lift_mps > 0.0 and min_lift_mps < DEFAULT_RTG_HOIST_MPS:
+		var scaled = int(ceil(MISSING_LAYOUT_RTG_PATH_NON_HOIST_S + MISSING_LAYOUT_RTG_PATH_HOIST_S * (DEFAULT_RTG_HOIST_MPS / min_lift_mps)))
+		path_max = maxi(path_max, scaled)
+	return {
+		"positioning_s": MISSING_LAYOUT_RTG_POSITIONING_S,
+		"path_range": [MISSING_LAYOUT_RTG_PATH_MIN_S, path_max],
+	}
+
+
+## D-152: default (no-layout) RTG positioning bound for `profile`.
 static func rtg_positioning_s(profile: String) -> int:
-	var values: Dictionary = PROFILES.get(profile, PROFILES[DEFAULT_PROFILE])
-	return int(values.get("rtg_positioning_s", 0))
+	return int(missing_layout_rtg_bounds(profile).positioning_s)
 
 
 ## D-051: hold = max(0, cycle - simulated motion), applied to both ends.

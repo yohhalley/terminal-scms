@@ -123,7 +123,7 @@ environment are allowlisted explicitly (see `ALLOWED_ENVIRONMENT`):
 `SIMULATOR_FIXED_STEP_MS`, `SIMULATOR_DEFAULT_SPEED_MPS`, `SIMULATOR_START_EPOCH_MS`, `SIMULATOR_DEVICE_ID_MODE`,
 `SIMULATOR_QC_WAIT_MIN_S`, `SIMULATOR_QC_WAIT_MAX_S`, `SIMULATOR_QC_HOLD_WAIT_MIN_S`,
 `SIMULATOR_QC_HOLD_WAIT_MAX_S`, `SIMULATOR_RTG_WAIT_MIN_S`, `SIMULATOR_RTG_WAIT_MAX_S`,
-`SIMULATOR_RTG_HOLD_WAIT_MIN_S`, `SIMULATOR_RTG_HOLD_WAIT_MAX_S`,
+`SIMULATOR_RTG_HOLD_WAIT_MIN_S`, `SIMULATOR_RTG_HOLD_WAIT_MAX_S` (accepted on the allowlist for backwards compatibility; ignored with a warning by Godot under D-152),
 `SIMULATOR_TIMING_PROFILE` (`realistic`, the simulator default per D-039, or
 `fast` for tests and CI; explicit wait keys override the profile), the no-show time-outs per absent CHE
 `SIMULATOR_TT_NO_SHOW_TIMEOUT_S`, `SIMULATOR_QC_NO_SHOW_TIMEOUT_S`,

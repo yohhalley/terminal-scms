@@ -123,7 +123,7 @@ func _test_d140_locked_constants():
 	_assert(is_equal_approx(float(rs.qc_hoist_laden_up_mps), 2.06), "D-140: QC hoist laden up = 2.06 m/s")
 	_assert(is_equal_approx(float(rs.qc_hoist_laden_down_mps), 1.63), "D-140: QC hoist laden down = 1.63 m/s")
 	_assert(is_equal_approx(float(rs.qc_trolley_mps), 2.05), "D-140: QC trolley = 2.05 m/s")
-	_assert(is_equal_approx(float(rs.rtg_trolley_mps), 1.27), "D-140: RTG trolley = 1.27 m/s")
+	_assert(is_equal_approx(float(rs.rtg_trolley_mps), 76.0 / 60.0), "D-152: RTG trolley = 76/60 m/s")
 	_assert(is_equal_approx(float(rs.rtg_gantry_mps), 2.17), "D-140: RTG gantry = 2.17 m/s")
 	_assert(is_equal_approx(float(rs.lock_dwell_s), 3.0), "D-140: lock dwell = 3.0 s realistic")
 	_assert(is_equal_approx(float(rs.unlock_dwell_s), 2.0), "D-140: unlock dwell = 2.0 s realistic")
@@ -241,6 +241,7 @@ func _test_rtg_spreader_and_gantry_realistic():
 		"container_visit_id": 99,
 		"counterpart_che_id": RTG_ID,
 	}
+	simulator._ches[RTG_ID]["prev_bay"] = {"block": "BLOCK01", "bay_label": "1"}
 	var rtg_cmd = _rtg_metrics("h-rtg-real")
 	rtg_cmd["Command/DestinationPositionCode"] = "BLOCK01.5.3.02"
 	_send(simulator, RTG_ID, _command(RTG_ID, rtg_cmd))
@@ -258,10 +259,10 @@ func _test_rtg_spreader_and_gantry_realistic():
 		"RTG parses row 3 offset from slot code")
 	_assert(is_equal_approx(float(rtg_sp.drop_height_m), SpreaderModel.rtg_tier_top_m(2)),
 		"RTG parses tier 2 height from slot code")
-	var expected_down_s = absf(float(rtg_sp.h_top) - SpreaderModel.TT_CHASSIS_TOP_M) / 1.1
+	var expected_down_s = absf(float(rtg_sp.h_top) - SpreaderModel.TT_CHASSIS_TOP_M) / 1.1 + float(SpreaderModel.speeds_for("realistic").landing_dwell_s)
 	var actual_down_ms = int(rtg_sp.durations_ms.hoist_down_source)
 	_assert(abs(actual_down_ms - int(ceil(expected_down_s * 10.0) * 100)) <= 100,
-		"RTG hoist_down_source uses D-140 1.1 m/s (got %s ms)" % actual_down_ms)
+		"RTG hoist_down_source uses D-140 1.1 m/s + 2.0 s landing dwell (got %s ms)" % actual_down_ms)
 	_free_simulator(simulator)
 
 
@@ -661,8 +662,8 @@ func _test_m1_cancel_during_post_release_clear():
 
 func _test_m1_single_move_chain_unchanged():
 	var expected := {
-		"realistic": ["QC01 acknowledged @0","QC01 started @0","TT01 acknowledged @0","TT01 started @0","QC01 container_picked_up @26100","TT01 arrived_at_source @27900","TT01 waiting_for_handoff @27900","QC01 handoff_completed @60500","QC01 completed @60500","TT01 handoff_completed @60500","TT01 arrived_at_destination @88400","TT01 waiting_for_handoff @88400","RTG01 acknowledged @88400","RTG01 started @88400","TT01 handoff_completed @118400","TT01 completed @118400","RTG01 handoff_completed @118400","RTG01 container_dropped @148400","RTG01 completed @148400"],
-		"fast": ["QC01 acknowledged @0","QC01 started @0","TT01 acknowledged @0","TT01 started @0","QC01 container_picked_up @900","QC01 waiting_for_handoff @3000","TT01 arrived_at_source @27900","TT01 waiting_for_handoff @27900","QC01 handoff_completed @27900","QC01 completed @27900","TT01 handoff_completed @27900","TT01 arrived_at_destination @55800","TT01 waiting_for_handoff @55800","RTG01 acknowledged @55800","RTG01 started @55800","TT01 handoff_completed @55900","TT01 completed @55900","RTG01 handoff_completed @55900","RTG01 container_dropped @60900","RTG01 completed @60900"],
+		"realistic": ["QC01 acknowledged @0","QC01 started @0","TT01 acknowledged @0","TT01 started @0","QC01 container_picked_up @26100","TT01 arrived_at_source @27900","TT01 waiting_for_handoff @27900","QC01 handoff_completed @60500","QC01 completed @60500","TT01 handoff_completed @60500","TT01 arrived_at_destination @88400","TT01 waiting_for_handoff @88400","RTG01 acknowledged @88400","RTG01 started @88400","TT01 handoff_completed @88500","TT01 completed @88500","RTG01 handoff_completed @88500","RTG01 container_dropped @114400","RTG01 completed @121400"],
+		"fast": ["QC01 acknowledged @0","QC01 started @0","TT01 acknowledged @0","TT01 started @0","QC01 container_picked_up @900","QC01 waiting_for_handoff @3000","TT01 arrived_at_source @27900","TT01 waiting_for_handoff @27900","QC01 handoff_completed @27900","QC01 completed @27900","TT01 handoff_completed @27900","TT01 arrived_at_destination @55800","TT01 waiting_for_handoff @55800","RTG01 acknowledged @55800","RTG01 started @55800","TT01 handoff_completed @55900","TT01 completed @55900","RTG01 handoff_completed @55900","RTG01 container_dropped @57500","RTG01 completed @57800"],
 	}
 	for profile in ["realistic", "fast"]:
 		var rec = _fu_record_chain(profile)
@@ -694,9 +695,9 @@ func _test_m1_rtg_resume_below_clear_through_pick():
 		_fu_send_rtg_when_ready(s, sent)
 		if not _find(_results(s), "RTG01", "completed").is_empty():
 			break
-	_assert(_m1_force_rtg_clear_low(s), "RTG realistic: pending post-release clear available")
+	_assert(_f1_pending_clear_low(s, profile), "RTG realistic: pending post-release clear available")
 	var m = _rtg_metrics("H-M1-RTG2")
-	m["Command/DestinationPositionCode"] = "BLOCK01.05.3.1"
+	m["Command/DestinationPositionCode"] = "BLOCK01.09.3.1"
 	_send(s, RTG_ID, _command(RTG_ID, m))
 	_assert(s._active_commands.has(RTG_ID), "RTG realistic: back-to-back RTG leg accepted during the clear")
 	var cmd: Dictionary = s._active_commands.get(RTG_ID, {})
@@ -766,7 +767,7 @@ func _test_m1_rtg_resume_below_clear_through_pick():
 	command["hold_wait_ms"] = 0
 	var released_early := false
 	var saw_down := false
-	for t in range(1100, 40000, 100):
+	for t in range(1100, 60000, 100):
 		var ev = RtgStack.step(command, t, 0, false)
 		var cur: Dictionary = command.get("spreader", {})
 		if SpreaderModel.resume_in_progress(cur) and not ev.is_empty():
@@ -1201,13 +1202,14 @@ func _test_qa192_skip_does_not_start_post_release_clear():
 		rp["twistlock_closed"] = false
 		rp["hoist_height_m"] = 3.0
 		var rc := {"spreader": rp, "skip_force_deposit": skip, "slot_position_id": 1}
-		RtgStack._drop(rc, 1000)
-		var rpost: Dictionary = rc.get("post_release_spreader", {})
 		if skip:
-			_assert(rpost.is_empty(), "M15: RTG skip leaves post_release_spreader empty (got %s)" % [rpost.get("phase", "")])
+			RtgStack._drop_skip(rc)
 		else:
-			_assert(str(rpost.get("phase", "")) == SpreaderModel.PHASE_HOIST_UP_CLEAR,
-				"M15 control: normal RTG release builds the post-release hoist_up_clear")
+			RtgStack._emit_drop(rc)
+		var rpost: Dictionary = rc.get("post_release_spreader", {})
+		_assert(rpost.is_empty(), "M15/D-152: RTG hoist_up_clear stays inside the leg, never in post_release_spreader (got %s)" % [rpost.get("phase", "")])
+		if skip:
+			_assert(bool(rc.get("skip_parked", false)), "M15/D-152: RTG skip marks skip_parked immediately")
 
 	# Simulator level, realistic: QC skip during traverse with the TT at the lane.
 	var s = _fu_chain("realistic")
@@ -1310,8 +1312,6 @@ func _f1_first_rtg_done(profile: String, energy_source := "", with_returning_tt 
 ## fast: the fast hold lets the clear finish before the leg completes, so a
 ## fresh post-release clear from 2.59 m is put on the idle RTG instead.
 func _f1_pending_clear_low(s, profile: String) -> bool:
-	if profile != "fast":
-		return _m1_force_rtg_clear_low(s)
 	if s._active_commands.has(RTG_ID):
 		return false
 	var now = int(s._clock.now_ms)
@@ -1322,6 +1322,7 @@ func _f1_pending_clear_low(s, profile: String) -> bool:
 	var ret: Dictionary = SpreaderModel.begin_post_release_clear(st, now)
 	if ret.is_empty():
 		return false
+	s._ches[RTG_ID]["prev_bay"] = {"block": "BLOCK01", "bay_label": "5"}
 	s._ches[RTG_ID]["spreader_return"] = ret
 	SpreaderModel.apply_state_to_che(s._ches[RTG_ID], ret)
 	return true
@@ -1329,7 +1330,7 @@ func _f1_pending_clear_low(s, profile: String) -> bool:
 
 func _f1_send_rtg2(s, handoff_id: String):
 	var m = _rtg_metrics(handoff_id)
-	m["Command/DestinationPositionCode"] = "BLOCK01.05.3.1"
+	m["Command/DestinationPositionCode"] = "BLOCK01.09.3.1"
 	_send(s, RTG_ID, _command(RTG_ID, m))
 
 

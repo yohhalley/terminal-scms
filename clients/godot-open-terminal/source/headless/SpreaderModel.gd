@@ -60,6 +60,9 @@ const RTG_LANE_TO_ROW1_M := 4.0
 const RTG_MAX_BLOCK_TIERS := 3
 const RTG_CLEAR_HEIGHT_M := RTG_MAX_BLOCK_TIERS * CONTAINER_HEIGHT_M + RTG_CLEARANCE_MARGIN_M  # 8.77 m
 const RTG_TOP_HEIGHT_M := RTG_CLEAR_HEIGHT_M + RTG_ARC_RISE_M                                   # 10.27 m
+const RTG_GANTRY_START_STOP_S := 5.0
+const RTG_BAY_PITCH_M := 6.4
+const RTG_GANTRY_MPS := 130.0 / 60.0
 
 # --- D-140 locked speed & twistlock dwell tables ---
 const SPEEDS := {
@@ -73,8 +76,9 @@ const SPEEDS := {
 		"rtg_hoist_empty_down_mps": 1.1,
 		"rtg_hoist_laden_up_mps": 1.1,   # ~66 m/min (replaces 0.43 m/s draft)
 		"rtg_hoist_laden_down_mps": 1.1,
-		"rtg_trolley_mps": 1.27,        # 76 m/min (telemetry cruise)
-		"rtg_gantry_mps": 2.17,         # 130 m/min (SME placeholder)
+		"rtg_trolley_mps": 76.0 / 60.0, # 76 m/min (D-152 / T-RTG, matches ideal)
+		"rtg_gantry_mps": 2.17,         # 130 m/min (telemetry display)
+		"landing_dwell_s": 2.0,
 		"lock_dwell_s": 3.0,
 		"unlock_dwell_s": 2.0,
 	},
@@ -90,6 +94,7 @@ const SPEEDS := {
 		"rtg_hoist_laden_down_mps": 30.0,
 		"rtg_trolley_mps": 50.0,
 		"rtg_gantry_mps": 30.0,
+		"landing_dwell_s": 0.2,
 		"lock_dwell_s": 0.2,
 		"unlock_dwell_s": 0.2,
 	},
@@ -195,6 +200,64 @@ static func rtg_tier_top_m(tier: int) -> float:
 	return float(maxi(1, tier)) * CONTAINER_HEIGHT_M
 
 
+## Pure D-152 RTG gantry duration (ms) for bay_steps (> 0).
+## Fast profile keeps 0 s gantry; realistic uses 130/60 m/s rounded up to 0.1 s.
+static func rtg_gantry_ms(bay_steps: float, profile: String) -> int:
+	if profile == PROFILE_FAST or bay_steps <= 0.0:
+		return 0
+	var raw_s = RTG_GANTRY_START_STOP_S + (bay_steps * RTG_BAY_PITCH_M) / RTG_GANTRY_MPS
+	return segment_ms(raw_s, profile, true)
+
+
+## Pure D-152 RTG empty trolley return duration (ms) from prev_offset_m to
+## pick_offset_m. Uses allow_zero so a zero-distance return is 0 ms.
+static func rtg_empty_trolley_ms(prev_offset_m: float, pick_offset_m: float, profile: String) -> int:
+	var dist = absf(prev_offset_m - pick_offset_m)
+	if dist <= 0.0001:
+		return 0
+	var v_trolley = _profile_speed(profile, "rtg_trolley_mps")
+	return segment_ms(dist / maxf(v_trolley, 0.01), profile, true)
+
+
+## Builds the serialisable spreader state for the timed RTG empty trolley
+## return (Spreader/Phase = trolley_to_source, horizontal at h_top).
+static func new_rtg_empty_return_state(
+	profile: String,
+	now_ms: int,
+	from_offset_m: float,
+	to_offset_m: float,
+	h_top: float,
+	duration_ms: int
+) -> Dictionary:
+	var state := {
+		"kind": "rtg",
+		"profile": profile,
+		"phase": PHASE_TROLLEY_TO_SOURCE,
+		"phase_start_ms": now_ms,
+		"phase_end_ms": now_ms + maxi(duration_ms, 0),
+		"empty_return_only": true,
+		"twistlock_closed": false,
+		"laden": false,
+		"hoist_height_m": h_top,
+		"trolley_offset_m": from_offset_m,
+		"hoist_speed_mps": 0.0,
+		"trolley_speed_mps": 0.0,
+		"h_clear": maxf(h_top - RTG_ARC_RISE_M, 0.0),
+		"h_top": h_top,
+		"pick_height_m": TT_CHASSIS_TOP_M,
+		"drop_height_m": TT_CHASSIS_TOP_M,
+		"return_from_offset_m": from_offset_m,
+		"source_offset_m": to_offset_m,
+		"target_offset_m": to_offset_m,
+		"idle_offset_m": to_offset_m,
+		"durations_ms": {
+			PHASE_TROLLEY_TO_SOURCE: maxi(duration_ms, 0),
+		},
+	}
+	_sample_position(state, now_ms)
+	return state
+
+
 ## Builds the initial serialisable spreader state for a QC discharge move.
 ## `pick_height_m` can be negative for below-deck vessel slots.
 static func new_qc_state(
@@ -278,12 +341,15 @@ static func new_rtg_state(
 	now_ms: int,
 	slot_code: String = "",
 	lift_empty_m_per_min: float = 0.0,
-	lift_laden_m_per_min: float = 0.0
+	lift_laden_m_per_min: float = 0.0,
+	block_max_tier: int = RTG_MAX_BLOCK_TIERS
 ) -> Dictionary:
 	var rt = parse_slot_row_tier(slot_code)
 	var target_offset_m = rtg_row_offset_m(int(rt.row))
 	var drop_height_m = rtg_tier_top_m(int(rt.tier))
-	var h_clear = maxf(RTG_CLEAR_HEIGHT_M, drop_height_m + RTG_CLEARANCE_MARGIN_M)
+	var eff_max_tier = block_max_tier if block_max_tier >= 1 else RTG_MAX_BLOCK_TIERS
+	var block_clear_h = float(eff_max_tier) * CONTAINER_HEIGHT_M + RTG_CLEARANCE_MARGIN_M
+	var h_clear = maxf(block_clear_h, drop_height_m + RTG_CLEARANCE_MARGIN_M)
 	var h_top = h_clear + RTG_ARC_RISE_M
 	var v_trolley = _profile_speed(profile, "rtg_trolley_mps")
 	var v_he_up = _profile_speed(profile, "rtg_hoist_empty_up_mps", lift_empty_m_per_min)
@@ -292,7 +358,9 @@ static func new_rtg_state(
 	var v_hl_dn = _profile_speed(profile, "rtg_hoist_laden_down_mps", lift_laden_m_per_min)
 	var sp = speeds_for(profile)
 
-	var t_down_src_ms = segment_ms(absf(h_top - TT_CHASSIS_TOP_M) / maxf(v_he_dn, 0.01), profile)
+	var t_down_only_ms = segment_ms(absf(h_top - TT_CHASSIS_TOP_M) / maxf(v_he_dn, 0.01), profile)
+	var t_land_ms = segment_ms(float(sp.landing_dwell_s), profile)
+	var t_down_src_ms = t_down_only_ms + t_land_ms
 	var t_lock_ms = segment_ms(float(sp.lock_dwell_s), profile)
 	var t_clear_up_ms = segment_ms(absf(h_clear - TT_CHASSIS_TOP_M) / maxf(v_hl_up, 0.01), profile)
 	var arc_hoist_s = absf(h_top - h_clear) / maxf(v_hl_up, 0.01) + absf(h_top - h_clear) / maxf(v_hl_dn, 0.01)
@@ -310,6 +378,7 @@ static func new_rtg_state(
 		"phase": PHASE_HOIST_DOWN_SOURCE,
 		"phase_start_ms": now_ms,
 		"phase_end_ms": now_ms + t_down_src_ms,
+		"landing_dwell_ms": t_land_ms,
 		"twistlock_closed": false,
 		"laden": false,
 		"hoist_height_m": h_top,
@@ -322,6 +391,7 @@ static func new_rtg_state(
 		"drop_height_m": drop_height_m,
 		"source_offset_m": 0.0,
 		"target_offset_m": target_offset_m,
+		"idle_offset_m": 0.0,
 		"durations_ms": {
 			PHASE_HOIST_DOWN_SOURCE: t_down_src_ms,
 			PHASE_LOCKING: t_lock_ms,
@@ -332,6 +402,28 @@ static func new_rtg_state(
 			PHASE_HOIST_UP_CLEAR: t_hoist_clear_ms,
 		},
 	}
+
+
+## Total RTG spreader path duration (ms) from pick to the end of hoist_up_clear
+## (including landing dwell) for (row, tier, block_max_tier) and effective lift
+## speeds. Used by margin checks and Sim/Timing/RtgHold{Min,Max}S bounds.
+static func rtg_spreader_path_ms(
+	profile: String,
+	row: int,
+	tier: int,
+	block_max_tier: int = RTG_MAX_BLOCK_TIERS,
+	lift_empty_m_per_min: float = 0.0,
+	lift_laden_m_per_min: float = 0.0
+) -> int:
+	var st = new_rtg_state(
+		profile, 0, "BLOCK.1.%d.%d" % [maxi(1, row), maxi(1, tier)],
+		lift_empty_m_per_min, lift_laden_m_per_min, block_max_tier
+	)
+	var d: Dictionary = st.get("durations_ms", {})
+	var total = 0
+	for k in d.keys():
+		total += int(d[k])
+	return total
 
 
 ## Post-release empty hoist clear (D-139 §5). Given the spreader state of a
@@ -376,11 +468,16 @@ static func begin_post_release_clear(state: Dictionary, now_ms: int) -> Dictiona
 	return ret
 
 
-static func parked_che_fields(equipment_type_code: String) -> Dictionary:
+static func parked_che_fields(
+	equipment_type_code: String,
+	trolley_offset_m: float = 0.0,
+	park_height: float = -1.0
+) -> Dictionary:
+	var h = park_height if park_height >= 0.0 else parked_height_m(equipment_type_code)
 	return {
 		"twistlock_closed": false,
-		"hoist_height_m": parked_height_m(equipment_type_code),
-		"trolley_offset_m": 0.0,
+		"hoist_height_m": h,
+		"trolley_offset_m": trolley_offset_m,
 		"hoist_speed_mps": 0.0,
 		"trolley_speed_mps": 0.0,
 		"spreader_phase": PHASE_IDLE,
@@ -405,8 +502,12 @@ static func apply_state_to_che(che: Dictionary, state: Dictionary) -> bool:
 	return changed
 
 
-static func reset_che_to_parked(che: Dictionary) -> bool:
-	var fields = parked_che_fields(str(che.get("equipment_type_code", "")))
+static func reset_che_to_parked(
+	che: Dictionary,
+	trolley_offset_m: float = 0.0,
+	park_height: float = -1.0
+) -> bool:
+	var fields = parked_che_fields(str(che.get("equipment_type_code", "")), trolley_offset_m, park_height)
 	return apply_state_to_che(che, fields)
 
 
@@ -444,6 +545,10 @@ static func step(state: Dictionary, now_ms: int, allow_lower: bool = false) -> D
 			continue
 		# Phase reached its end boundary — transition cleanly.
 		if phase == PHASE_TROLLEY_TO_SOURCE:
+			if bool(state.get("empty_return_only", false)):
+				state["idle_offset_m"] = float(state.get("source_offset_m", 0.0))
+				_enter_phase(state, PHASE_IDLE, end_ms, 0)
+				break
 			_enter_phase(state, PHASE_HOIST_DOWN_SOURCE, end_ms, int(d.get(PHASE_HOIST_DOWN_SOURCE, 0)))
 		elif phase == PHASE_HOIST_DOWN_SOURCE:
 			_enter_phase(state, PHASE_LOCKING, end_ms, int(d.get(PHASE_LOCKING, 0)))
@@ -472,6 +577,8 @@ static func step(state: Dictionary, now_ms: int, allow_lower: bool = false) -> D
 			# release, so unlock enters hoist_up_clear (back to h_top) instead of idle.
 			_enter_phase(state, PHASE_HOIST_UP_CLEAR, end_ms, int(d.get(PHASE_HOIST_UP_CLEAR, 0)))
 		elif phase == PHASE_HOIST_UP_CLEAR:
+			if kind == "rtg":
+				state["idle_offset_m"] = float(state.get("target_offset_m", 0.0))
 			_enter_phase(state, PHASE_IDLE, end_ms, 0)
 			if state.has("park_height_m"):
 				state["h_top"] = float(state["park_height_m"])
@@ -530,21 +637,42 @@ static func _sample_position(state: Dictionary, now_ms: int):
 	var vh = 0.0
 
 	if phase == PHASE_IDLE:
-		x = 0.0
+		x = float(state.get("idle_offset_m", 0.0)) if str(state.get("kind", "qc")) == "rtg" else 0.0
 		h = h_top
 	elif phase == PHASE_TROLLEY_TO_SOURCE:
-		# Reverse half-parabola from (0, h_top) -> (src_x, h_clear)
-		x = lerpf(0.0, src_x, u)
-		h = h_clear + (h_top - h_clear) * (1.0 - u * u)
-		if dur_s > 0.0:
-			vx = absf(src_x) / dur_s
-			vh = absf((h_top - h_clear) * 2.0 * u) / dur_s
+		if str(state.get("kind", "qc")) == "rtg":
+			# D-152 RTG empty trolley return: horizontal at h_top from previous offset to pick.
+			var from_x = float(state.get("return_from_offset_m", 0.0))
+			x = lerpf(from_x, src_x, u)
+			h = h_top
+			if dur_s > 0.0:
+				vx = absf(src_x - from_x) / dur_s
+			vh = 0.0
+		else:
+			# QC reverse half-parabola from (0, h_top) -> (src_x, h_clear)
+			x = lerpf(0.0, src_x, u)
+			h = h_clear + (h_top - h_clear) * (1.0 - u * u)
+			if dur_s > 0.0:
+				vx = absf(src_x) / dur_s
+				vh = absf((h_top - h_clear) * 2.0 * u) / dur_s
 	elif phase == PHASE_HOIST_DOWN_SOURCE:
 		var from_h = h_clear if str(state.get("kind", "qc")) == "qc" else h_top
 		x = src_x
-		h = lerpf(from_h, pick_h, u)
-		if dur_s > 0.0:
-			vh = absf(from_h - pick_h) / dur_s
+		var land_ms = int(state.get("landing_dwell_ms", 0)) if str(state.get("kind", "qc")) == "rtg" else 0
+		if land_ms > 0 and dur_ms > 0:
+			var move_ms = maxi(dur_ms - land_ms, 0)
+			var elapsed_ms = clampi(now_ms - start_ms, 0, dur_ms)
+			if move_ms <= 0 or elapsed_ms >= move_ms:
+				h = pick_h
+				vh = 0.0
+			else:
+				var u_move = clampf(float(elapsed_ms) / float(move_ms), 0.0, 1.0)
+				h = lerpf(from_h, pick_h, u_move)
+				vh = absf(from_h - pick_h) / (float(move_ms) / 1000.0)
+		else:
+			h = lerpf(from_h, pick_h, u)
+			if dur_s > 0.0:
+				vh = absf(from_h - pick_h) / dur_s
 	elif phase == PHASE_LOCKING:
 		x = src_x
 		h = pick_h
