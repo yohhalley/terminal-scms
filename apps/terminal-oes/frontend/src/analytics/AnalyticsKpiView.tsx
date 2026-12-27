@@ -370,10 +370,10 @@ export function AnalyticsKpiView({
               </div>
               <div className="an-kpi-sub">
                 {qc.wait_s !== null
-                  ? "Total wait (in T_actual)"
+                  ? "QC waiting for truck (in T_actual)"
                   : qc.wait_reason === "wait_phases_not_recorded"
-                    ? "Wait phases not recorded"
-                    : "Wait time"}
+                    ? "QC waiting for truck: wait phases not recorded"
+                    : "QC waiting for truck"}
               </div>
             </div>
           </div>
