@@ -315,3 +315,14 @@ on QC and TT results, and on a refused leg.
   (`BlockCheckProbeTests`).
 - **Deploy order:** OES before Godot is safe either way (OES accepts any
   `tcl-002.x` and ignores the metric beyond storing it).
+
+## Site execution snapshot: `vessel_profiles` (S1b, additive, still `scms.site.execution-snapshot.v1`)
+
+The stored execution snapshot gains one additive top-level key, `vessel_profiles`. `scms.site.configuration.published.v1` is unchanged and still carries only the revision, checksum and snapshot path. Existing snapshot consumers read named keys (`layout`, `equipment`, `location`) and ignore the new key.
+
+- `quay`: `quay_height_above_water_m`, `lane_centre_to_quay_face_m`, and `qc_reach` (`outreach_m`, `lift_above_rail_m`, `lift_below_rail_m`, `waterside_rail_setback_m`, `rail_top_above_quay_m`, `source` = `typical` or `recorded`). `null` when the site has no quay profile.
+- `vessels`: one entry per `VesselProfile`, keyed by `vessel_name`: `loa_m`, `beam_m`, `draft_m`, `main_deck_above_keel_m`, `hatch_coaming_height_m`, `tank_top_above_keel_m`, `tier_pitch_m`, `row_pitch_m`, `bay_pitch_20ft_m`, `deck_rows`, `hold_rows`, deck and hold tier ranges, `bay_min`, `bay_max`. Hull heights are above the keel. `loa_m` is not read by berth validation.
+- `visits`: vessel visits of the site that are not `Departed`, plus a `Departed` visit while at least one order tied to it exists. Each entry has `carrier_visit_id`, `visit_name`, `vessel_name`, `side_alongside` (`port`, `starboard` or `null`), `quay_face_to_side_gap_m`, `berth` (`code`, `water_side`, `axis_heading_deg`, `start_bollard` and `end_bollard` with `code` and `chainage_m`, or `null`), `bow_direction` (`along_axis` = `increasing_chainage` or `decreasing_chainage`, `heading_deg`, `compass`, or `null`), `status`, and `profile_status` (`present` or `missing`).
+- `bow_direction`: `water_side` is left or right looking toward increasing chainage. With water on the left, port alongside points the bow opposite to increasing chainage and starboard the same way; water on the right reverses that. `bollard_direction` is not used. Null if `water_side`, `side_alongside` or the berth is missing.
+
+Producer: MiniTOS `services/site_sync.build_execution_snapshot` via `services/vessel_profiles.py`. The OES replay fixture `apps/terminal-oes/execution/fixtures/scenario_import_v1_events.json` includes the seeded section.
