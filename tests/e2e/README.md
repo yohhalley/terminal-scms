@@ -70,7 +70,9 @@ The exit code is 0 only when every step passes.
     `RtgPositioningS`, all required; the runner fails if one is missing,
     since every simulator on main publishes them from TCL-034e /
     `Contract/Version` tcl-002.4). Those already include env
-    overrides (`SIMULATOR_{QC,RTG}_[HOLD_]WAIT_*`). The runner does not
+    overrides (`SIMULATOR_QC_[HOLD_]WAIT_*`; D-152 dropped the fixed RTG
+    hold, so `SIMULATOR_RTG_[HOLD_]WAIT_*` are ignored with a warning and
+    the RTG values are layout-based bounds). The runner does not
     parse `SimTiming.gd`. Slack is `2 × Sim/FixedStepMs` (else
     `SIMULATOR_FIXED_STEP_MS`, else `SimClock.DEFAULT_STEP_MS`).
   - Formulas (Δ is the configured tick; slack is 2 ticks, e.g. 0.2 s at 100 ms):
@@ -80,8 +82,12 @@ The exit code is 0 only when every step passes.
     - 4: `max(TT drive QC01-L1.01 -> BLOCK01-TL.01 + 2Δ, (RTG leg_started − H1) + 2Δ + RTG positioning) + RTG hold max`.
       Both branches carry 2Δ: with one tick, a late RTG (arrival branch
       active) measured exactly at the bound.
-      Positioning is the profile value (fast 0 s, realistic 30 s after
-      TCL-034e / D-058) and must not be added on top of the drive. The
+      Positioning is the NBIRTH `Sim/Timing/RtgPositioningS` bound: since
+      D-152 (T-RTG) the worst gantry plus the worst empty trolley return for
+      the bootstrapped layout (fast: 1 s; realistic: e.g. 42 s on a 4×3
+      block, 140 s when no layout is known), no longer the fixed profile
+      value (fast 0 s, realistic 30 s, TCL-034e / D-058). It must not be
+      added on top of the drive. The
       second dispatch's wall-clock latency is not counted as sim time;
       that dispatch itself is still checked against the 5 s wall-clock
       reaction limit.

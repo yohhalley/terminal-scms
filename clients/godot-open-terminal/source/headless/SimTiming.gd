@@ -155,20 +155,33 @@ static func longest_motion_or_work_s(qc_hold: Array, rtg_hold: Array, speed_mps:
 ## single motion/work phase (a crane hold or the TT drive), not a no-show wait.
 ## D-060: with the no-show switch off the stall clock also runs in hand-off
 ## waits (it is the backstop), so it must clear the worst normal wait too.
-static func margin_violations(qc_hold: Array, rtg_hold: Array, speed_mps: float, timeouts: Dictionary, no_show_enabled := true, rtg_positioning_s := 0) -> Array:
+## include_rtg = false leaves out every check that depends on the RTG bounds
+## (W1, W3, and the RTG hold / positioning terms of the stall phase, including
+## the D-060 backstop over W1/W3). Used before bootstrap, when the layout that
+## sets those bounds is not known yet (D-152 n-3).
+static func margin_violations(qc_hold: Array, rtg_hold: Array, speed_mps: float, timeouts: Dictionary, no_show_enabled := true, rtg_positioning_s := 0, include_rtg := true) -> Array:
 	var waits = worst_normal_waits_s(qc_hold, rtg_hold, speed_mps, rtg_positioning_s)
 	var checks = []
 	if no_show_enabled:
-		checks = [
-			["TtNoShowTimeoutS", int(timeouts.tt), "W1", waits.W1],
-			["QcNoShowTimeoutS", int(timeouts.qc), "W2", waits.W2],
-			["RtgNoShowTimeoutS", int(timeouts.rtg), "W3", waits.W3],
-			["TtNoShowTimeoutS", int(timeouts.tt), "W4", waits.W4],
-		]
+		if include_rtg:
+			checks = [
+				["TtNoShowTimeoutS", int(timeouts.tt), "W1", waits.W1],
+				["QcNoShowTimeoutS", int(timeouts.qc), "W2", waits.W2],
+				["RtgNoShowTimeoutS", int(timeouts.rtg), "W3", waits.W3],
+				["TtNoShowTimeoutS", int(timeouts.tt), "W4", waits.W4],
+			]
+		else:
+			checks = [
+				["QcNoShowTimeoutS", int(timeouts.qc), "W2", waits.W2],
+				["TtNoShowTimeoutS", int(timeouts.tt), "W4", waits.W4],
+			]
 	var stall_phase_s = longest_motion_or_work_s(qc_hold, rtg_hold, speed_mps, rtg_positioning_s)
+	if not include_rtg:
+		var drive_s = int(ceil(DEMO_MAX_TT_DRIVE_M / max(speed_mps, 0.1)))
+		stall_phase_s = maxi(int(qc_hold[1]), drive_s)
 	var stall_what = "longest motion/work phase"
 	if not no_show_enabled:
-		for key in ["W1", "W2", "W3", "W4"]:
+		for key in (["W1", "W2", "W3", "W4"] if include_rtg else ["W2", "W4"]):
 			if int(waits[key]) > stall_phase_s:
 				stall_phase_s = int(waits[key])
 				stall_what = "worst wait %s (D-060 backstop)" % key

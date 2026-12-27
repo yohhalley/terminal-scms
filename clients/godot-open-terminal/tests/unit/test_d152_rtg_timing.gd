@@ -29,6 +29,10 @@ class FakeMqttManager extends Node:
 	func publish_device_death(device: String):
 		calls.append(["DDEATH", device, []])
 		return true
+	func set_node_birth_metrics(_metrics: Array):
+		pass
+	func configure(_host, _port, _user, _password, _protocol, _group, _node, _client_id = ""):
+		pass
 
 const TT_ID := 2
 const RTG_ID := 3
@@ -51,6 +55,8 @@ func _initialize():
 	_test_layout_bounds_margins_and_lift_speed()
 	_test_rtg_hold_env_overrides_ignored()
 	_test_determinism_and_checkpoint_restores()
+	_test_skip_and_stall_failure_restore_prev_bay()
+	_test_margin_check_waits_for_layout()
 	if _failures > 0:
 		push_error("D-152 T-RTG timing checks failed: %d failure(s)" % _failures)
 		quit(1)
@@ -600,3 +606,154 @@ func _test_determinism_and_checkpoint_restores():
 		_assert(not diverged, "checkpoint restore at tick %d replays identically to uninterrupted run" % save_tick)
 		_free_sim(a)
 		_free_sim(b)
+
+
+func _prev_bay_label(s: HeadlessSimulator) -> String:
+	return str(s._ches[RTG_ID].get("prev_bay", {}).get("bay_label", ""))
+
+
+func _seed_prev(s: HeadlessSimulator):
+	s._ches[RTG_ID]["prev_bay"] = {"block": "BLOCK01", "bay_label": "1"}
+	s._ches[RTG_ID]["spreader_offset_m"] = 12.4
+	s._ches[RTG_ID]["spreader_offset_known"] = true
+
+
+## TL review n-1: drop skip, positioning skip and stall failure.
+func _test_skip_and_stall_failure_restore_prev_bay():
+	# 1. Drop skip (rtg_drop): prev_bay restored, spreader parked at the lane.
+	var s = _new_sim(42, "realistic", _grid_projection(10, 4, 3))
+	_seed_prev(s)
+	_stage_tt_waiting(s, "h-dropskip")
+	var cid = _send_rtg(s, "BLOCK01.19.4.01", "h-dropskip")
+	var picked := false
+	for _i in range(1200):
+		_step(s, 1)
+		if not _find_ev(_results(s), "handoff_completed", cid).is_empty():
+			picked = true
+			break
+	_assert(picked and s._active_commands.has(RTG_ID), "drop skip setup: RTG picked and is holding")
+	_assert(_prev_bay_label(s) == "19", "drop skip setup: prev_bay is this move's bay 19 while the leg runs")
+	if s._active_commands.has(RTG_ID):
+		var cmd: Dictionary = s._active_commands[RTG_ID]
+		cmd["skip_force_deposit"] = true
+		cmd["wait_until_ms"] = s._clock.now_ms
+		_step(s, 3)
+	_assert(not s._active_commands.has(RTG_ID), "drop skip ends the RTG leg")
+	_assert(not _find_ev(_results(s), "container_dropped", cid).is_empty(), "drop skip deposits the container")
+	_assert(_prev_bay_label(s) == "1", "drop skip restores prev_bay=1 (got %s)" % _prev_bay_label(s))
+	_assert(is_equal_approx(float(s._ches[RTG_ID].get("spreader_offset_m", -1.0)), 0.0), "drop skip parks spreader_offset_m at the lane 0 (got %s)" % s._ches[RTG_ID].get("spreader_offset_m"))
+	_assert(is_equal_approx(float(s._ches[RTG_ID].get("trolley_offset_m", -1.0)), 0.0), "drop skip parks trolley_offset_m at the lane 0 (got %s)" % s._ches[RTG_ID].get("trolley_offset_m"))
+	_free_sim(s)
+
+	# 2. Positioning skip (W3 / stall rtg_positioning): positioning ends now and
+	# the spreader is placed over the pick; the leg continues. When it ends,
+	# prev_bay is restored; the trolley offset is the set-down row of this move.
+	s = _new_sim(42, "realistic", _grid_projection(10, 4, 3))
+	_seed_prev(s)
+	cid = _send_rtg(s, "BLOCK01.19.4.01", "h-posskip")
+	_step(s, 50)
+	_assert(s._active_commands.has(RTG_ID) and str(s._active_commands[RTG_ID].get("work_state", "")) == RtgStack.GANTRY_TO_BAY, "positioning skip setup: RTG positioning")
+	_assert(_prev_bay_label(s) == "19", "positioning skip setup: prev_bay is bay 19")
+	if s._active_commands.has(RTG_ID):
+		s._end_rtg_positioning_for_skip(s._active_commands[RTG_ID])
+		_step(s, 2)
+	_assert(s._active_commands.has(RTG_ID) and str(s._active_commands[RTG_ID].get("work_state", "")) != RtgStack.GANTRY_TO_BAY, "positioning skip ends positioning (state %s)" % s._active_commands.get(RTG_ID, {}).get("work_state", ""))
+	_stage_tt_waiting(s, "h-posskip")
+	for _i in range(1200):
+		_step(s, 1)
+		if not s._active_commands.has(RTG_ID):
+			break
+	_assert(not s._active_commands.has(RTG_ID), "positioning skip: the leg completes after the TT arrives")
+	_assert(not _find_ev(_results(s), "completed", cid).is_empty(), "positioning skip: completed published")
+	_assert(_prev_bay_label(s) == "1", "positioning skip restores prev_bay=1 at the leg end (got %s)" % _prev_bay_label(s))
+	_assert(is_equal_approx(float(s._ches[RTG_ID].get("spreader_offset_m", -1.0)), 12.4), "positioning skip: leg ends normally, set-down row 4 offset 12.4 m kept (got %s)" % s._ches[RTG_ID].get("spreader_offset_m"))
+	_free_sim(s)
+
+	# 3. Stall failure (_fail_stalled_leg): prev_bay restored, parked at the lane.
+	s = _new_sim(42, "realistic", _grid_projection(10, 4, 3))
+	_seed_prev(s)
+	cid = _send_rtg(s, "BLOCK01.19.4.01", "h-stallfail")
+	_step(s, 50)
+	_assert(s._active_commands.has(RTG_ID) and _prev_bay_label(s) == "19", "stall failure setup: RTG leg active, prev_bay bay 19")
+	if s._active_commands.has(RTG_ID):
+		s._fail_stalled_leg(RTG_ID, s._active_commands[RTG_ID])
+	_assert(not s._active_commands.has(RTG_ID), "stall failure ends the RTG leg")
+	_assert(_prev_bay_label(s) == "1", "stall failure restores prev_bay=1 (got %s)" % _prev_bay_label(s))
+	_assert(is_equal_approx(float(s._ches[RTG_ID].get("spreader_offset_m", -1.0)), 0.0), "stall failure parks spreader_offset_m at the lane 0 (got %s)" % s._ches[RTG_ID].get("spreader_offset_m"))
+	_assert(bool(s._ches[RTG_ID].get("spreader_offset_known", false)), "stall failure: lane offset is known")
+	_free_sim(s)
+
+
+func _has_rtg_margin(violations: Array) -> bool:
+	for v in violations:
+		if str(v).contains("W1") or str(v).contains("W3"):
+			return true
+	return false
+
+
+func _bootstrap_doc(s: HeadlessSimulator, projection: Dictionary) -> Dictionary:
+	return {
+		"session": {
+			"id": s._session_id, "site_id": s._site_id,
+			"configuration_revision": 0, "configuration_checksum": "",
+			"sparkplug_group_id": "G", "sparkplug_node_id": "N",
+		},
+		"projection": projection,
+	}
+
+
+## TL review n-3: the pre-bootstrap margin check skips the RTG checks; after
+## bootstrap (also on checkpoint restore) the RTG checks use the real layout,
+## and the missing-layout bounds only when there is no layout.
+func _test_margin_check_waits_for_layout():
+	var saved_profile = OS.get_environment("SIMULATOR_TIMING_PROFILE")
+	OS.set_environment("SIMULATOR_TIMING_PROFILE", "realistic")
+	for with_layout in [true, false]:
+		var label = "4x3 layout" if with_layout else "no layout"
+		var s = HeadlessSimulator.new()
+		s._session_id = "11111111-2222-4333-8444-555555555555"
+		s._site_id = "site-test"
+		s._mqtt._manager = FakeMqttManager.new()
+		s._mqtt._connected = true
+		s._mqtt_connected = true
+		s._configure_simulation()
+		_assert(s._timing_profile == "realistic", "%s: realistic profile configured" % label)
+		var pre = s.timing_margin_violations()
+		_assert(not _has_rtg_margin(pre), "%s: pre-bootstrap check logs no RTG W1/W3 margin warning (got %s)" % [label, pre])
+		# Non-RTG checks still run before bootstrap.
+		s.configure_qc_no_show_timeout("1")
+		var pre_w2 = s.timing_margin_violations()
+		_assert(pre_w2.size() == 1 and str(pre_w2[0]).contains("W2"), "%s: pre-bootstrap check still reports a W2 margin break (got %s)" % [label, pre_w2])
+		s.configure_qc_no_show_timeout("300")
+		var proj: Dictionary = _grid_projection(10, 4, 3) if with_layout else {}
+		s._on_bootstrap_loaded(true, _bootstrap_doc(s, proj), "")
+		_assert(s._configuration_loaded, "%s: bootstrap loaded" % label)
+		var post = s.timing_margin_violations()
+		if with_layout:
+			_assert(post.is_empty(), "4x3 layout: realistic start logs no margin warning after bootstrap (got %s)" % [post])
+			_assert(s._rtg_positioning_s == 42, "4x3 layout: bounds from the layout (got %s)" % s._rtg_positioning_s)
+		else:
+			_assert(_has_rtg_margin(post), "no layout: missing-layout RTG margin warning still logged after bootstrap (got %s)" % [post])
+		_free_sim(s)
+
+	# Checkpoint restore: a restart with a saved checkpoint of the same session
+	# goes through the same post-restore check with the layout known.
+	var a = _new_sim(42, "realistic", _grid_projection(10, 4, 3))
+	_seed_prev(a)
+	_send_rtg(a, "BLOCK01.19.4.01", "h-restore-margin")
+	_step(a, 20)
+	var saved = JSON.parse_string(a._runtime_state_json())
+	_free_sim(a)
+	var b = HeadlessSimulator.new()
+	b._session_id = "11111111-2222-4333-8444-555555555555"
+	b._site_id = "site-test"
+	b._mqtt._manager = FakeMqttManager.new()
+	b._mqtt._connected = true
+	b._mqtt_connected = true
+	b._configure_simulation()
+	b._persisted_runtime_state = saved
+	b._on_bootstrap_loaded(true, _bootstrap_doc(b, _grid_projection(10, 4, 3)), "")
+	_assert(b._configuration_loaded and b._rtg_layout_known, "checkpoint restore: layout known after bootstrap")
+	_assert(b.timing_margin_violations().is_empty(), "checkpoint restore: 4x3 layout logs no RTG margin warning (got %s)" % [b.timing_margin_violations()])
+	_free_sim(b)
+	OS.set_environment("SIMULATOR_TIMING_PROFILE", saved_profile)

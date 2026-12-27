@@ -168,6 +168,9 @@ var _sparkplug_group_id := ""
 var _sparkplug_node_id := ""
 var _mqtt_connected := false
 var _configuration_loaded := false
+## D-152 n-3: false only between _configure_simulation() and bootstrap, while
+## the RTG bounds are still the missing-layout fallback.
+var _rtg_layout_known := true
 var _bootstrap_retry_pending := false
 var _mqtt_retry_pending := false
 var _ches := {}
@@ -297,6 +300,7 @@ func _ready():
 
 
 func _configure_simulation():
+	_rtg_layout_known = false
 	var seed_text = _env_any(["SIMULATOR_SEED", "SIM_SEED"], str(SimRandom.DEFAULT_SEED))
 	var run_seed = SimRandom.parse_seed(seed_text, SimRandom.DEFAULT_SEED)
 	if str(run_seed) != seed_text.strip_edges():
@@ -424,10 +428,13 @@ func _fault_frozen(che_id) -> bool:
 
 ## Margin rule of TCL-011 §8(g) for the current values ([] = ok).
 func timing_margin_violations() -> Array:
+	# D-152 n-3: before bootstrap the layout is unknown and the RTG bounds are
+	# the missing-layout fallback, so the RTG-dependent checks wait until the
+	# layout is known (post-bootstrap check, after checkpoint restore).
 	return SimTiming.margin_violations(_qc_wait_s.hold, _rtg_wait_s.hold, _default_speed_mps, {
 		"tt": _tt_no_show_timeout_s, "qc": _qc_no_show_timeout_s,
 		"rtg": _rtg_no_show_timeout_s, "leg_stall": _leg_stall_timeout_s,
-	}, _no_show_timeout_enabled, _rtg_positioning_s)
+	}, _no_show_timeout_enabled, _rtg_positioning_s, _rtg_layout_known)
 
 
 static func _positive_s(text: String) -> int:
@@ -687,6 +694,7 @@ func _on_bootstrap_loaded(ok: bool, document: Dictionary, message: String):
 		_random.run_seed = SimRandom.parse_seed(str(session.get("seed")), _random.run_seed)
 	_load_equipment(document)
 	_restore_runtime_state()
+	_rtg_layout_known = true
 	_recompute_rtg_timing_bounds()
 	for violation in timing_margin_violations():
 		push_warning("Timing margin (TCL-011 §8 g, post-bootstrap): %s" % violation)
