@@ -9,6 +9,8 @@ import { caveatFor, headerChips, phaseLabel } from "./chips";
 import { computeRanges, deckMode, fmt, growRanges, guidesFor, makePlot, refNum, SVG_H, SVG_W, type Ranges } from "./geometry";
 import { directions, displayTime, positionAt, steppedPosition, toPoints, trailSegments, unmovedForCadence, type Anchor } from "./motion";
 import { isSpreaderPayload, type SpreaderPayload } from "./types";
+import { rtgContextOf } from "./rtgContext";
+import { rtgBayView } from "./rtgBayView";
 
 const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
@@ -114,11 +116,23 @@ export function SpreaderSideProfile({ equipmentId, detailUrl }: { equipmentId: n
   const kind = payload ? payload.kind : null;
   const reference = payload ? payload.reference : null;
 
+  const bayContext = useMemo(() => (payload ? rtgContextOf(payload) : null), [payload]);
+
   useEffect(() => {
     if (!kind || !reference) return;
-    const next = computeRanges(kind, reference, samples);
+    let next = computeRanges(kind, reference, samples);
+    if (next && bayContext) {
+      // Keep the whole bay cross-section inside the plot even if reference lags behind it.
+      const lastRow = Math.max(...bayContext.rows.map((r) => r.offset_m));
+      const topTier = Math.max(...bayContext.tiers.map((t) => t.top_m));
+      next = {
+        ...next,
+        xMax: Math.max(next.xMax, lastRow),
+        hMax: Math.max(next.hMax, bayContext.h_top_m ?? topTier),
+      };
+    }
     setRanges((prev) => growRanges(prev, next));
-  }, [kind, reference, samples]);
+  }, [kind, reference, samples, bayContext]);
 
   const chips = payload ? payload.chips : null;
   const frozen = !!chips && (chips.freshness.connected === false || chips.freshness.stale === true);
@@ -172,6 +186,7 @@ export function SpreaderSideProfile({ equipmentId, detailUrl }: { equipmentId: n
   const lockText = latest && latest.twistlock_locked === true ? "Locked" : latest && latest.twistlock_locked === false ? "Open" : "—";
 
   let svg = "";
+  let bayNotes: string[] = [];
   if (plot) {
     const right = plot.x0 + plot.plotW;
     const bottom = plot.yTop + plot.plotH;
@@ -181,7 +196,10 @@ export function SpreaderSideProfile({ equipmentId, detailUrl }: { equipmentId: n
     if (below && datum !== null) {
       parts.push(tag("rect", ["class", "sp-below", "x", plot.x0, "y", plot.y(datum), "width", plot.plotW, "height", Math.max(0, bottom - plot.y(datum))]));
     }
-    for (const g of guidesFor(payload.kind, payload.reference, mode)) {
+    const bay = bayContext ? rtgBayView(bayContext, plot, payload.reference, SVG_H) : null;
+    if (bay) parts.push(bay.back);
+    bayNotes = bay ? bay.notes : [];
+    for (const g of bay ? [] : guidesFor(payload.kind, payload.reference, mode)) {
       const tip = tag("title", [], esc(g.title));
       let inner: string;
       if (g.axis === "h") {
@@ -241,6 +259,7 @@ export function SpreaderSideProfile({ equipmentId, detailUrl }: { equipmentId: n
         </p>
       ) : null}
       {svg ? <div dangerouslySetInnerHTML={{ __html: svg }} /> : null}
+      {bayNotes.length ? <p className="sp-note" data-role="rtg-bay-notes">{bayNotes.join(" · ")}</p> : null}
       {!points.length ? <p className="sp-msg">No spreader telemetry yet.</p> : null}
       <div className="sp-legend" aria-label="Trail legend">
         <span><i />Laden (twistlock locked)</span>

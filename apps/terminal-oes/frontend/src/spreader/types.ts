@@ -65,6 +65,8 @@ export interface SpreaderPayload {
   chips: SpreaderChips;
   reference: SpreaderReference;
   cadence: SpreaderCadence;
+  /** Optional RTG bay cross-section (S3). Absent on older backends, null when unknown or QC. */
+  context?: unknown;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
