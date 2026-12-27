@@ -680,6 +680,9 @@ class StepResult:
     # Step 4: RTG leg_started envelope stamp, used to keep dispatch latency
     # out of the sim-time bound (M2).
     rtg_leg_started_at: datetime | None = None
+    # Step 3d: TT leg_started envelope stamp. Used as the start even when the
+    # QC container_picked_up is recorded first.
+    tt_leg_started_at: datetime | None = None
     # Wall-clock time from the step-4 dispatch request to the first
     # leg_dispatched; asserted against the 5 s reaction limit.
     dispatch_wall_s: float | None = None
@@ -787,13 +790,15 @@ def record_sim_time(step: StepResult, message: UnsMessage) -> None:
     che = str(message.data.get("che_name") or "")
     if message.event == "leg_started" and che.startswith("RTG"):
         step.rtg_leg_started_at = stamp
+    if message.event == "leg_started" and che.startswith("TT"):
+        step.tt_leg_started_at = stamp
 
 
 def annotate_sim_elapsed(results: list[StepResult]) -> None:
     """Fill sim_elapsed_s from envelope stamps for the step's physical work.
 
-    Step 3d is measured from this step's first sim stamp (TT ``leg_started``,
-    when the drive begins) to its last stamp. A short gap after the QC pick,
+    Step 3d is measured from the TT ``leg_started`` stamp (when the drive
+    begins) to its last stamp, regardless of arrival order. A short gap after the QC pick,
     while the TT DCMD is still in flight, is not layout work and is not
     counted (CI run 43977160552: pick at 26.900 s, TT start at 27.500 s,
     transfer at 56.000 s → drive 28.5 s, not 29.1 s).
@@ -809,7 +814,9 @@ def annotate_sim_elapsed(results: list[StepResult]) -> None:
     for step in results:
         if step.last_sim_at is None:
             continue
-        if step.step == "3d" and step.first_sim_at is not None:
+        if step.step == "3d" and step.tt_leg_started_at is not None:
+            start = step.tt_leg_started_at
+        elif step.step == "3d" and step.first_sim_at is not None:
             start = step.first_sim_at
         elif prev_end is not None:
             start = prev_end
