@@ -793,6 +793,26 @@ def compute_visit_kpis(
 
         order_ids = set(orders_by_id.keys())
 
+        execution_contexts: list[dict[str, Any]] = []
+        if epoch:
+            cur.execute(
+                """
+                SELECT occurred_at, event_id, payload
+                  FROM uns_event
+                 WHERE reset_epoch = %(reset_epoch)s
+                   AND schema = 'scms.site.execution-context.v1'
+                 ORDER BY occurred_at ASC, event_id ASC
+                """,
+                {"reset_epoch": epoch},
+            )
+            for occ, ev_id, payload in cur.fetchall():
+                pdict = _as_dict(payload)
+                execution_contexts.append({
+                    "occurred_at": occ,
+                    "event_id": str(ev_id),
+                    "data": pdict.get("data") if isinstance(pdict.get("data"), dict) else {},
+                })
+
         exec_events: list[dict[str, Any]] = []
         if order_ids or box_ids:
             cur.execute(
@@ -1334,6 +1354,7 @@ def compute_visit_kpis(
         state_spans=state_spans,
         tt_spans_by_order=tt_spans_by_order,
         is_fast=is_fast,
+        execution_contexts=execution_contexts,
     )
 
     payload: dict[str, Any] = {

@@ -47,10 +47,11 @@ class ExecutionContextEventTests(TestCase):
 
     def test_publish_records_configured_rtg_lift_speeds_and_carries_vessel_profiles_when_present(self):
         reset_scenario("import_v1", containers=1, reset_epoch="20261227T180500Z-test02")
-        rtg = Che.objects.filter(equipment_type__code=EquipmentType.RTG).first()
+        rtg = Che.objects.filter(equipment_type__equipment_type=EquipmentType.RTG).first()
         self.assertIsNotNone(rtg)
         rtg.equipment_type.lifting_speed_empty_m_per_min = 90.0
         rtg.equipment_type.lifting_speed_full_load_m_per_min = 45.0
+        rtg.equipment_type.save()
 
         layout = LayoutVersion.objects.order_by("-pk").first()
         fake_vp = {"quay": {"height_m": 15.0}, "vessels": [], "visits": []}

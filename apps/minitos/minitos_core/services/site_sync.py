@@ -19,6 +19,7 @@ from minitos_core.services.yard_geometry import PILE_FIELDS, yard_grid_geometry
 DEFAULT_ENTERPRISE_CODE = 'terminal-velocity'
 DEFAULT_ENTERPRISE_NAME = 'Terminal Velocity'
 SNAPSHOT_SCHEMA = 'scms.site.execution-snapshot.v1'
+EXECUTION_CONTEXT_SCHEMA = 'scms.site.execution-context.v1'
 
 
 def _topic_root(site):
@@ -299,6 +300,56 @@ def build_execution_snapshot(site, layout, revision):
     }
 
 
+def build_execution_context_data(site, layout, revision, checksum, snapshot_payload):
+    """Build the compact data payload for scms.site.execution-context.v1 (D-152 / S1b)."""
+    grids = (
+        domain.StorageGrid.objects.filter(layout_asset__layout_version=layout)
+        .select_related('layout_asset')
+        .order_by('pk')
+    )
+    storage_grids = []
+    for grid in grids:
+        code = (grid.name or '').strip() or (grid.layout_asset.code or '').strip()
+        if not code:
+            continue
+        storage_grids.append({
+            'code': code,
+            'max_block_tier': int(grid.max_tier),
+            'bay_naming': grid.bay_naming,
+            'initial_bay': grid.initial_bay,
+        })
+
+    rtgs = (
+        domain.Che.objects.filter(
+            location=site.location,
+            equipment_type__equipment_type__in=(domain.EquipmentType.RTG, domain.EquipmentType.ARTG),
+        )
+        .select_related('equipment_type')
+        .order_by('pk')
+    )
+    rtg_lift_speeds = [
+        {
+            'che_id': che.pk,
+            'che_name': che.name,
+            'lift_empty_m_per_min': float(che.equipment_type.lifting_speed_empty_m_per_min or 0.0),
+            'lift_laden_m_per_min': float(che.equipment_type.lifting_speed_full_load_m_per_min or 0.0),
+        }
+        for che in rtgs
+    ]
+    vessel_profiles = (
+        snapshot_payload.get('vessel_profiles')
+        if isinstance(snapshot_payload, dict)
+        else None
+    )
+    return {
+        'configuration_revision': revision,
+        'snapshot_checksum': checksum,
+        'storage_grids': storage_grids,
+        'rtg_lift_speeds': rtg_lift_speeds,
+        'vessel_profiles': vessel_profiles,
+    }
+
+
 @transaction.atomic
 def publish_site_configuration(layout):
     site, _ = ensure_site_for_location(layout.location)
@@ -345,6 +396,19 @@ def publish_site_configuration(layout):
                 'snapshot_checksum': checksum,
                 'snapshot_path': snapshot_path,
             },
+        ),
+    )
+    context_event_id = uuid.uuid4()
+    domain.IntegrationOutbox.objects.create(
+        event_id=context_event_id,
+        topic=f'{_topic_root(site)}/tos/execution-context',
+        schema=EXECUTION_CONTEXT_SCHEMA,
+        retain=True,
+        payload=_event_payload(
+            site,
+            EXECUTION_CONTEXT_SCHEMA,
+            context_event_id,
+            build_execution_context_data(site, layout, revision, checksum, payload),
         ),
     )
     return snapshot

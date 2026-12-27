@@ -34,8 +34,9 @@
     },
     "terminal-oes-django": {
       "runner": "python-unittest",
-      "max_skipped": 43,
-      "note": "OES Django suite on SQLite with jsonschema installed (17 Postgres-only select_for_update/concurrency tests + 1 OT-1(b) skip; was 19 before jsonschema). 23 on main after #211; PR #208 adds 20 Postgres-only RTG OEE KPI tests."
+      "max_skipped": 52,
+      "note": "OES Django suite on SQLite with jsonschema installed (17 Postgres-only select_for_update/concurrency tests + 1 OT-1(b) skip; was 19 before jsonschema). 23 on main after #211; PR #208 adds 20 Postgres-only RTG OEE KPI tests.",
+      "notes": "9 skipped in SQLite for Postgres-only D-134 KPI/timeline/materializer tests + 15 in test_rtg_oee_kpis (PR #208) + 9 in test_rtg_oee_kpis (T-RTG KPI alignment) + existing PG-only tests; confirmed 52/951 with jsonschema installed."
     },
     "terminal-oes-js": {
       "runner": "node-test",

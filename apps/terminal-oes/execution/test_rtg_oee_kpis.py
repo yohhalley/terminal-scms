@@ -203,9 +203,9 @@ class RtgOeeKpiTests(TestCase):
         self.assertEqual(m["move_type"], "discharge")
         self.assertEqual(m["ideal_source"], "computed")
         self.assertEqual(m["geometry_source"], "released_leg_slot_code")
-        self.assertAlmostEqual(m["t_ideal_s"], 22.2, places=1)
+        self.assertAlmostEqual(m["t_ideal_s"], 19.5, places=1)
         self.assertAlmostEqual(m["t_actual_s"], 60.0, places=2)
-        self.assertAlmostEqual(m["p"], round(22.2 / 60.0, 4), places=4)
+        self.assertAlmostEqual(m["p"], round(19.5 / 60.0, 4), places=4)
         self.assertEqual(m["destination_position_code"], "BLOCK01.5.1.01")
         self.assertEqual(m["slot"], {"block": "BLOCK01", "bay_label": "5", "row": 1, "tier": 1})
         self.assertIn("obstacle_estimated", m["assumption_flags"])
@@ -220,7 +220,7 @@ class RtgOeeKpiTests(TestCase):
         self.assertEqual(r["quality"], "not_yet_measured")
         self.assertEqual(r["fallback_count"], 0)
         self.assertFalse(r["fallback_warning"])
-        self.assertAlmostEqual(r["performance"], round(22.2 / 60.0, 4), places=4)
+        self.assertAlmostEqual(r["performance"], round(19.5 / 60.0, 4), places=4)
         self.assertEqual(r["actual_basis"], "includes_truck_waits")
 
     def test_missing_or_unreadable_slot_falls_back_to_60s_with_warning(self):
@@ -248,7 +248,7 @@ class RtgOeeKpiTests(TestCase):
                         rtg_leg_extra={"move_context": ctx})
         m = self._kpis()["rtg_moves"][0]
         self.assertEqual(m["geometry_source"], "move_context")
-        self.assertAlmostEqual(m["t_ideal_s"], 28.8, places=1)
+        self.assertAlmostEqual(m["t_ideal_s"], 26.1, places=1)
 
     def test_explicit_move_context_without_crane_type_is_read_as_rtg(self):
         ctx = {"move_type": "discharge", "set_down_row": 4, "set_down_tier": 1}
@@ -258,7 +258,7 @@ class RtgOeeKpiTests(TestCase):
                         order_extra={"move_context": ctx})
         m = self._kpis()["rtg_moves"][0]
         self.assertEqual(m["ideal_source"], "computed")
-        self.assertAlmostEqual(m["t_ideal_s"], 28.8, places=1)
+        self.assertAlmostEqual(m["t_ideal_s"], 26.1, places=1)
 
     def test_leg_starting_from_a_yard_slot_is_not_scored_as_discharge(self):
         with connection.cursor() as cur:
@@ -520,17 +520,17 @@ class RtgOeeKpiTests(TestCase):
             self._insert_exec_context(
                 cur,
                 storage_grids=[{"code": "BLOCK01", "max_block_tier": 3, "bay_naming": "1,3,5...", "initial_bay": "1"}],
-                rev=1, sec=200,
+                rev=1, sec=20,
             )
             self._insert_exec_context(
                 cur,
                 storage_grids=[{"code": "BLOCK01", "max_block_tier": 5, "bay_naming": "1,3,5...", "initial_bay": "1"}],
-                rev=2, sec=500,
+                rev=2, sec=40,
             )
             # Move 1 at sec=100 (earlier than both -> uses earliest in epoch, rev 1 = 3-tier).
-            self._order(cur, order_id=1, cvid=101, rtg_leg_id=3, dest_code="BLOCK01.5.1.01", start=100000, sec=100)
+            self._order(cur, order_id=1, cvid=101, rtg_leg_id=3, dest_code="BLOCK01.5.1.01", start=100000, sec=10)
             # Move 2 at sec=600 (after rev 2 -> uses rev 2 = 5-tier).
-            self._order(cur, order_id=2, cvid=102, rtg_leg_id=6, dest_code="BLOCK01.5.1.01", start=200000, sec=600)
+            self._order(cur, order_id=2, cvid=102, rtg_leg_id=6, dest_code="BLOCK01.5.1.01", start=200000, sec=50)
         moves = {m["order_id"]: m for m in self._kpis()["rtg_moves"]}
         self.assertAlmostEqual(moves[1]["t_ideal_s"], 32.9, places=1)
         # Move 2: 5-tier block (h_clear 13.95, h_top 15.45) + 3.2 s return from row 1 -> much larger than 32.9.
@@ -538,38 +538,19 @@ class RtgOeeKpiTests(TestCase):
 
     def test_no_reset_epoch_keeps_fallback(self):
         with connection.cursor() as cur:
-            d134._insert_raw(cur, epoch="", sec=1)
-            d134._insert_event(
-                cur, epoch="", schema="scms.visit.status_changed.v1",
-                entity_type="carrier_visit", entity_id=1, revision=1,
-                event_name="InOperation", sim_time_ms=0,
-                payload={"data": {"entity_code": "V001"}}, sec=2,
-            )
+            # Un-epoched context event (published outside a reset epoch) must NOT leak into a run.
             self._insert_exec_context(
                 cur, epoch="",
                 storage_grids=[{"code": "BLOCK01", "max_block_tier": 5, "bay_naming": "1,2,3...", "initial_bay": "1"}],
-                rev=1, sec=3,
+                rev=1, sec=1,
             )
-            d134._insert_event(
-                cur, epoch="", schema="scms.order.released.v1", order_id=1, container_visit_id=101,
-                carrier_visit_ids=[1], event_name="released",
-                payload={"data": {"order": {"id": 1, "carrier_visit_ids": [1]}, "legs": [_rtg_leg(1, 3, "BLOCK01.5.1.01")]}},
-                sec=5,
-            )
-            d134._insert_event(
-                cur, epoch="", schema="scms.execution.event.v1", order_id=1, leg_id=3, che_id=RTG1_ID,
-                container_visit_id=101, event_name="leg_started", sim_time_ms=100000,
-                payload={"data": {"che_name": "RTG01", "event": "leg_started"}}, sec=10,
-            )
-            d134._insert_event(
-                cur, epoch="", schema="scms.execution.event.v1", order_id=1, leg_id=3, che_id=RTG1_ID,
-                container_visit_id=101, event_name="leg_completed", sim_time_ms=160000,
-                payload={"data": {"che_name": "RTG01", "event": "leg_completed"}}, sec=20,
-            )
-        p, _ = compute_visit_kpis(connection, 1, reset_epoch="")
+            self._visit(cur)
+            self._order(cur, order_id=1, cvid=101, rtg_leg_id=3, dest_code="BLOCK01.5.1.01", start=100000, sec=10)
+        p = self._kpis()
         m = p["rtg_moves"][0]
-        # Without a reset epoch, the 5-tier context event is NOT applied -> obstacle estimated (h_top 6.6 -> < 25 s).
+        # Without an execution-context event in this epoch, obstacle is estimated (h_clear 6.6 -> 19.5 s < 25 s).
         self.assertLess(m["t_ideal_s"], 25.0)
+        self.assertIn("obstacle_estimated", m["assumption_flags"])
 
     def test_approach_distance_follows_previous_set_down_and_reset_rules(self):
         with connection.cursor() as cur:
@@ -723,10 +704,15 @@ class ExistingKpiPayloadUnchangedTests(TestCase):
             with self.subTest(profile=profile):
                 self._seed_profile(profile)
                 payload, _ = compute_visit_kpis(connection, 1)
+                from execution.services.oee_ideal_cycle import FORMULA_VERSION
                 existing = {k: v for k, v in payload.items() if k not in ("rtg_oee", "rtg_moves")}
+                expected = json.loads(json.dumps(baseline[profile]))
+                # D-152 bumps formula_version only; every other QC/TT/visit field stays identical.
+                self.assertEqual(existing["qc_oee"]["formula_version"], FORMULA_VERSION)
+                expected["qc_oee"]["formula_version"] = FORMULA_VERSION
                 self.assertEqual(
                     json.dumps(existing, sort_keys=True, default=str),
-                    json.dumps(baseline[profile], sort_keys=True, default=str),
+                    json.dumps(expected, sort_keys=True, default=str),
                 )
                 with connection.cursor() as cur:
                     self._reset_schema(cur)
@@ -740,7 +726,10 @@ class ExistingKpiPayloadUnchangedTests(TestCase):
                 revision=1, event_name="Arrived", sim_time_ms=0, payload={"data": {"entity_code": "V005"}}, sec=2,
             )
         payload, _ = compute_visit_kpis(connection, 5)
+        from execution.services.oee_ideal_cycle import FORMULA_VERSION
         existing = {k: v for k, v in payload.items() if k not in ("rtg_oee", "rtg_moves")}
-        self.assertEqual(existing, baseline["empty"])
+        expected = json.loads(json.dumps(baseline["empty"]))
+        expected["qc_oee"]["formula_version"] = FORMULA_VERSION
+        self.assertEqual(existing, expected)
         self.assertEqual(payload["rtg_moves"], [])
         self.assertEqual(payload["rtg_oee"]["reason"], "no_data")

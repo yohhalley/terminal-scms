@@ -32,19 +32,14 @@ from .oee_ideal_cycle import (
     normalize_wait_attribution,
 )
 
-# --- T_actual boundary (open question Q1, with Yael) ---------------------------
-# BOUNDARY_LEG_STARTED: leg_started -> completion, the same window as QC. The
-#   D-058 gantry_to_bay positioning (30 s realistic) stays inside T_actual, and
-#   the ideal keeps its gantry segment on a bay change. This is the draft
-#   contract behaviour.
-# BOUNDARY_AFTER_POSITIONING: the window starts when gantry_to_bay positioning
-#   ends. Because positioning is then outside T_actual, the ideal's gantry
-#   segment is removed as well, so ideal and actual keep the same boundary.
-# Both halves of the coupling live in this module: ``rtg_actual_window`` picks
-# the actual start and ``apply_boundary_to_ideal`` adjusts the ideal. Switching
-# is one constant. The SME recommendation (keep positioning in T_actual and add
-# a positioning allowance to the RTG ideal) would be a third value handled in
-# the same two functions.
+# --- T_actual boundary (D-152) -------------------------------------------------
+# D-152 settles the RTG cycle boundary: T_actual starts at leg_started (the
+# beginning of gantry_to_bay positioning) and runs to completion (end of
+# hoist_clear), and the ideal includes the matching distance-based gantry
+# segment and empty trolley return.
+# BOUNDARY_LEG_STARTED: leg_started -> completion (D-152 default).
+# BOUNDARY_AFTER_POSITIONING: kept isolated for boundary-coupling tests only;
+#   removes the gantry segment from the ideal to match the shifted window.
 BOUNDARY_LEG_STARTED = "leg_started"
 BOUNDARY_AFTER_POSITIONING = "after_positioning"
 RTG_ACTUAL_BOUNDARY = BOUNDARY_LEG_STARTED
@@ -120,12 +115,102 @@ def bay_label_index(label: Any) -> tuple[int, str] | None:
     return None
 
 
-def bay_steps(prev_label: str, label: str) -> int | None:
+_NAMING_NUMBERS = frozenset({"1,2,3...", "NUMBERS"})
+_NAMING_ODD_NUMBERS = frozenset({"1,3,5...", "ODD_NUMBERS"})
+_NAMING_LETTERS = frozenset({"A,B,C...", "LETTERS"})
+
+# Default RTG row-1 trolley offset (D-139 / D-152 §4a): lane to row 1 = 4.0 m,
+# row pitch = 2.8 m. Used for empty trolley return and normal dummy/unreadable legs.
+RTG_LANE_TO_ROW1_M = 4.0
+RTG_ROW_PITCH_M = 2.8
+
+
+def rtg_row_offset_m(row: int) -> float:
+    return RTG_LANE_TO_ROW1_M + max(0, int(row) - 1) * RTG_ROW_PITCH_M
+
+
+def _ascii_letters_index(text: Any) -> int | None:
+    if not isinstance(text, str):
+        return None
+    cleaned = text.strip().upper()
+    if not cleaned or not (cleaned.isalpha() and cleaned.isascii()):
+        return None
+    idx = 0
+    for ch in cleaned:
+        idx = idx * 26 + (ord(ch) - 64)
+    return idx
+
+
+def _positive_int(text: Any) -> int | None:
+    if isinstance(text, bool) or text is None:
+        return None
+    cleaned = str(text).strip()
+    if not cleaned or not cleaned.isdigit():
+        return None
+    val = int(cleaned)
+    return val if val >= 1 else None
+
+
+def bay_position_for_naming(
+    label: Any,
+    bay_naming: str | None,
+    initial_bay: str | None = "1",
+) -> float | None:
+    """Physical bay position under explicit bay_naming and initial_bay (D-152).
+
+    On odd numbering (``1,3,5...``), an even 40 ft label sits halfway between
+    its two odd neighbours (D-115), giving a half-integer position (x.5).
+    """
+    if not isinstance(label, str) or not isinstance(bay_naming, str):
+        return None
+    naming = bay_naming.strip()
+    init_text = (initial_bay or "1").strip() if isinstance(initial_bay, str) else "1"
+    if not init_text:
+        init_text = "1"
+    if naming in _NAMING_LETTERS:
+        idx = _ascii_letters_index(label)
+        if idx is None:
+            return None
+        init_idx = _ascii_letters_index(init_text) or 1
+        return float(idx - init_idx + 1)
+    if naming in _NAMING_NUMBERS:
+        val = _positive_int(label)
+        if val is None:
+            return None
+        init_val = _positive_int(init_text) or 1
+        return float(val - init_val + 1)
+    if naming in _NAMING_ODD_NUMBERS:
+        val = _positive_int(label)
+        if val is None:
+            return None
+        init_val = _positive_int(init_text) or 1
+        return float(val - init_val) / 2.0 + 1.0
+    return None
+
+
+def bay_steps(
+    prev_label: str,
+    label: str,
+    *,
+    bay_naming: str | None = None,
+    initial_bay: str | None = None,
+) -> float | None:
     """Bay steps between two bay labels of the same block, on the physical bay index.
 
-    Returns None when the labels cannot be placed on one physical index scale
-    (unreadable label, or mixed letter/number numbering).
+    D-152: uses explicit ``bay_naming`` + ``initial_bay`` when provided (returning
+    fractional steps such as 0.5 for even 40 ft bays on odd-numbered blocks),
+    and falls back to label inference when ``bay_naming`` is missing.
+    Returns None when the labels cannot be placed on one physical index scale.
     """
+    if isinstance(bay_naming, str) and bay_naming.strip() in (
+        _NAMING_NUMBERS | _NAMING_ODD_NUMBERS | _NAMING_LETTERS
+    ):
+        pos_a = bay_position_for_naming(prev_label, bay_naming, initial_bay or "1")
+        pos_b = bay_position_for_naming(label, bay_naming, initial_bay or "1")
+        if pos_a is None or pos_b is None:
+            return None
+        return abs(pos_a - pos_b)
+
     a = bay_label_index(prev_label)
     b = bay_label_index(label)
     if a is None or b is None:
@@ -135,8 +220,111 @@ def bay_steps(prev_label: str, label: str) -> int | None:
         return None
     if "sequential" in kinds:
         # An even label means sequential numbering, so odd labels are their own index.
-        return abs(int(prev_label) - int(label))
-    return abs(a[0] - b[0])
+        return float(abs(int(prev_label) - int(label)))
+    return float(abs(a[0] - b[0]))
+
+
+def select_execution_context(
+    contexts: list[dict[str, Any]] | None,
+    move_occurred_at: Any,
+) -> dict[str, Any] | None:
+    """Pick the latest execution-context event at or before ``move_occurred_at``.
+
+    Ordered by producer ``occurred_at`` (never receive time). If no event in
+    the epoch is earlier than the move, falls back to the earliest in the epoch.
+    """
+    if not contexts:
+        return None
+    if move_occurred_at is None:
+        return contexts[0]
+    chosen = None
+    for ctx in contexts:
+        occ = ctx.get("occurred_at")
+        if occ is not None and occ <= move_occurred_at:
+            chosen = ctx
+    return chosen if chosen is not None else contexts[0]
+
+
+def _context_block_meta(exec_ctx: dict[str, Any] | None, block_code: str | None) -> dict[str, Any] | None:
+    if not exec_ctx or not block_code:
+        return None
+    grids = (exec_ctx.get("data") or {}).get("storage_grids")
+    if not isinstance(grids, list):
+        return None
+    target = block_code.strip().upper()
+    for grid in grids:
+        if isinstance(grid, dict) and str(grid.get("code") or "").strip().upper() == target:
+            return grid
+    return None
+
+
+def _context_lift_speeds(
+    exec_ctx: dict[str, Any] | None,
+    *,
+    che_id: int | None,
+    che_name: str | None,
+) -> tuple[float | None, float | None]:
+    if not exec_ctx:
+        return None, None
+    entries = (exec_ctx.get("data") or {}).get("rtg_lift_speeds")
+    if not isinstance(entries, list):
+        return None, None
+    name_key = che_name.strip().upper() if isinstance(che_name, str) else None
+    matched = None
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if che_id is not None and entry.get("che_id") == che_id:
+            matched = entry
+            break
+        if name_key and str(entry.get("che_name") or "").strip().upper() == name_key:
+            matched = entry
+    if matched is None:
+        return None, None
+    empty = matched.get("lift_empty_m_per_min")
+    laden = matched.get("lift_laden_m_per_min")
+    e_val = float(empty) if isinstance(empty, (int, float)) and not isinstance(empty, bool) and empty > 0 else None
+    l_val = float(laden) if isinstance(laden, (int, float)) and not isinstance(laden, bool) and laden > 0 else None
+    return e_val, l_val
+
+
+def _is_positioning_skip_only(
+    *,
+    excluded: bool,
+    oid: int | None,
+    order_excluded_reason: dict[int, str],
+    leg_events: list[dict[str, Any]],
+) -> bool:
+    """True when an excluded RTG leg had only an rtg_positioning skip (PR #215).
+
+    In Godot PR #215, a positioning skip restores prev_bay (was_skipped=true)
+    but lets the leg complete its normal drop and keep the real set-down
+    trolley offset (skip_parked=false). Cancel, failure and rtg_drop skip park
+    the spreader at the lane (0.0 m).
+    """
+    if not excluded:
+        return False
+    if oid is not None and order_excluded_reason.get(oid) in (
+        "order_cancelled",
+        "order_failed",
+        "simulator_failure",
+    ):
+        return False
+    has_pos_skip = False
+    for ev in leg_events:
+        name = ev.get("event_name")
+        data = (ev.get("payload") or {}).get("data") or {}
+        if name in ("order_cancelled", "leg_failed", "order_failed", "handoff_exception", "leg_exception"):
+            return False
+        if name in ("container_dropped", "leg_completed") and data.get("synthetic") is True:
+            return False
+        if name == "step_skipped":
+            step = data.get("skipped_step")
+            if step == "rtg_positioning":
+                has_pos_skip = True
+            else:
+                return False
+    return has_pos_skip
 
 
 def _explicit_rtg_context(order_payload, leg_meta, leg_events) -> MoveGeometryContext | None:
@@ -199,7 +387,7 @@ def rtg_actual_window(leg_events, positioning_spans, boundary: str) -> tuple[int
 
 
 def apply_boundary_to_ideal(ideal: IdealCycleResult, boundary: str) -> IdealCycleResult:
-    """Keep the ideal on the same boundary as the actual (see Q1 note above)."""
+    """Keep the ideal on the same boundary as the actual (D-152)."""
     if boundary != BOUNDARY_AFTER_POSITIONING or ideal.ideal_source != "computed":
         return ideal
     gantry = sum(s["seconds"] for s in ideal.segments if s["name"] == "gantry")
@@ -299,6 +487,7 @@ def compute_rtg_kpis(
     state_spans,
     tt_spans_by_order,
     is_fast: bool,
+    execution_contexts: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     boundary = RTG_ACTUAL_BOUNDARY
     rtg_spans = [s for s in state_spans if is_rtg_name(s["che_name"])]
@@ -331,6 +520,18 @@ def compute_rtg_kpis(
         excluded = (oid is not None and oid in order_excluded_reason) or any(
             ev["event_name"] in excluded_events for ev in leg_events
         )
+        move_occ = next(
+            (e.get("occurred_at") for e in leg_events if e["event_name"] == "leg_started" and e.get("occurred_at") is not None),
+            next((e.get("occurred_at") for e in leg_events if e.get("occurred_at") is not None), None),
+        )
+        ended = any(e["event_name"] in END_EVENTS and e["sim_time_ms"] is not None for e in leg_events)
+        exec_ctx = select_execution_context(execution_contexts, move_occ)
+        pos_skip_only = _is_positioning_skip_only(
+            excluded=excluded,
+            oid=oid,
+            order_excluded_reason=order_excluded_reason,
+            leg_events=leg_events,
+        )
         prepared[(oid, lid)] = {
             "code": code if isinstance(code, str) else None,
             "slot": slot,
@@ -338,13 +539,20 @@ def compute_rtg_kpis(
             "source_is_slot": source_is_slot,
             "stale": stale,
             "started": started,
+            "ended": ended,
             "excluded": excluded,
+            "pos_skip_only": pos_skip_only,
             "che_name": che_name,
-            "bay_change_count": 0,
+            "exec_ctx": exec_ctx,
+            "bay_change_count": 0.0,
             "bay_change_unknown": True,
+            "approach_distance_m": None,
+            "spreader_start_known": None,
         }
 
-    # Bay changes: per RTG, previous executed RTG leg by leg_started sim time.
+    # D-152: per RTG, track previous bay and previous spreader trolley offset in
+    # leg_started sim-time order. Bay and trolley follow different rules after
+    # cancel/skip/failure and dummy slots (design §2, §4a, and PR #215).
     by_rtg: dict[str, list[tuple]] = {}
     for key, info in prepared.items():
         by_rtg.setdefault(info["che_name"].upper(), []).append(key)
@@ -356,19 +564,54 @@ def compute_rtg_kpis(
             k[1] if k[1] is not None else -1,
         ))
         prev_slot = None
+        prev_trolley_offset_m: float | None = None
         for key in keys:
             info = prepared[key]
             slot = info["slot"]
-            if slot is None or info["excluded"] or info["started"] is None:
+            if info["started"] is None:
                 continue
-            if prev_slot is not None and prev_slot["block"] == slot["block"]:
-                steps = bay_steps(prev_slot["bay_label"], slot["bay_label"])
-                if steps is not None:
-                    info["bay_change_count"] = steps
-                    info["bay_change_unknown"] = False
-            # A move to another block is not a bay step: gantry stays unknown
-            # (bay_change_count 0, bay_change_unknown), as for the first move.
-            prev_slot = slot
+
+            if not info["excluded"]:
+                if prev_trolley_offset_m is not None:
+                    info["approach_distance_m"] = prev_trolley_offset_m
+                    info["spreader_start_known"] = True
+                if slot is not None:
+                    if prev_slot is not None and prev_slot["block"] == slot["block"]:
+                        grid_meta = _context_block_meta(info["exec_ctx"], slot["block"])
+                        steps = bay_steps(
+                            prev_slot["bay_label"],
+                            slot["bay_label"],
+                            bay_naming=grid_meta.get("bay_naming") if grid_meta else None,
+                            initial_bay=grid_meta.get("initial_bay") if grid_meta else None,
+                        )
+                        if steps is not None:
+                            info["bay_change_count"] = steps
+                            info["bay_change_unknown"] = False
+                    # A move to another block is not a bay step: gantry stays unknown
+                    # (bay_change_count 0.0, bay_change_unknown), as for the first move.
+                    prev_slot = slot
+                if info["ended"]:
+                    if info["stale"]:
+                        prev_trolley_offset_m = None
+                    elif slot is not None:
+                        prev_trolley_offset_m = rtg_row_offset_m(slot["row"])
+                    else:
+                        # Normal completed dummy/unreadable leg: Godot drops at row 1 (4.0 m).
+                        prev_trolley_offset_m = RTG_LANE_TO_ROW1_M
+            elif info["pos_skip_only"]:
+                # PR #215: positioning skip restores prev_bay (unchanged), but
+                # the leg completes its normal drop and keeps the real set-down offset.
+                if info["ended"]:
+                    if info["stale"]:
+                        prev_trolley_offset_m = None
+                    elif slot is not None:
+                        prev_trolley_offset_m = rtg_row_offset_m(slot["row"])
+                    else:
+                        prev_trolley_offset_m = RTG_LANE_TO_ROW1_M
+            else:
+                # Cancel, rtg_drop skip, or failure: prev_bay restored (unchanged),
+                # spreader parked at the lane (0.0 m, known).
+                prev_trolley_offset_m = 0.0
 
     rtg_moves: list[dict[str, Any]] = []
     scored_pairs: list[tuple[float, float]] = []
@@ -447,12 +690,29 @@ def compute_rtg_kpis(
             extra_flags.append("slot_code_stale")
         elif info["slot"] is not None and not info["source_is_slot"]:
             slot = info["slot"]
+            grid_meta = _context_block_meta(info["exec_ctx"], slot["block"])
+            raw_max_tier = grid_meta.get("max_block_tier") if grid_meta else None
+            max_block_tier = (
+                int(raw_max_tier)
+                if isinstance(raw_max_tier, int) and not isinstance(raw_max_tier, bool) and raw_max_tier >= 1
+                else None
+            )
+            lift_empty, lift_laden = (
+                _context_lift_speeds(info["exec_ctx"], che_id=che_id, che_name=che_name)
+                if not is_fast
+                else (None, None)
+            )
             ctx = MoveGeometryContext(
                 crane_type="RTG",
                 move_type="discharge",
                 set_down_row=slot["row"],
                 set_down_tier=slot["tier"],
                 bay_change_count=info["bay_change_count"],
+                max_block_tier=max_block_tier,
+                approach_distance_m=info["approach_distance_m"],
+                spreader_start_known=info["spreader_start_known"],
+                lift_empty_m_per_min=lift_empty,
+                lift_laden_m_per_min=lift_laden,
             )
             geometry_source = "released_leg_slot_code"
         ideal = apply_boundary_to_ideal(compute_ideal_cycle(ctx), boundary)
