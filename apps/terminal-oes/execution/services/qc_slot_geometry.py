@@ -14,6 +14,23 @@ FLAGS = (
     'beyond_outreach', 'above_lift_limit', 'below_lift_limit', 'reach_unknown',
 )
 
+# Profile and quay fields S2 reads (contract sections 5.1 and 5.2). A profile or
+# quay whose contents are missing or not usable numbers is treated as missing,
+# so malformed stored snapshots return a flag instead of raising.
+_PROFILE_MEASURES = (
+    'draft_m', 'main_deck_above_keel_m', 'hatch_coaming_height_m', 'tank_top_above_keel_m',
+    'tier_pitch_m', 'row_pitch_m', 'bay_pitch_20ft_m', 'beam_m', 'loa_m',
+)
+_PROFILE_COUNTS = (
+    'deck_rows', 'hold_rows', 'deck_tier_min', 'deck_tier_max',
+    'hold_tier_min', 'hold_tier_max', 'bay_min', 'bay_max',
+)
+_QUAY_MEASURES = ('quay_height_above_water_m', 'lane_centre_to_quay_face_m')
+_REACH_MEASURES = (
+    'outreach_m', 'lift_above_rail_m', 'lift_below_rail_m',
+    'waterside_rail_setback_m', 'rail_top_above_quay_m',
+)
+
 FRAME = {
     'height_zero': 'quay_apron',
     'height_positive': 'up',
@@ -45,6 +62,32 @@ def _slot_int(value):
     return value
 
 
+def _profile_usable(profile):
+    if not isinstance(profile.get('vessel_name'), str) or not profile['vessel_name'].strip():
+        return False
+    if any(_number(profile.get(key)) is None for key in _PROFILE_MEASURES):
+        return False
+    if any(_slot_int(profile.get(key)) is None for key in _PROFILE_COUNTS):
+        return False
+    # The cross-section takes the outermost even and odd hold rows, so the hold
+    # needs at least one row on each side.
+    return profile['deck_rows'] >= 1 and profile['hold_rows'] >= 2
+
+
+def _quay_usable(quay):
+    return all(_number(quay.get(key)) is not None for key in _QUAY_MEASURES)
+
+
+def _gap_known(gap):
+    """A gap is known when it is a finite number >= 0 (0 allowed, negative unknown)."""
+    number = _number(gap)
+    return number is not None and number >= 0
+
+
+def _entries(value):
+    return value if isinstance(value, list) else []
+
+
 def _resolve(carrier_visit_ids, vessel_profiles):
     """Return (visit, profile, quay, flags). flags is non-empty when metres cannot be computed."""
     if not isinstance(vessel_profiles, dict):
@@ -54,8 +97,11 @@ def _resolve(carrier_visit_ids, vessel_profiles):
     if len(carrier_visit_ids) > 1:
         return None, None, None, ['vessel_visit_ambiguous']
     visit_id = carrier_visit_ids[0]
+    # Only integer ids match; True == 1 and 1.0 == 1 must not find visit 1.
+    if isinstance(visit_id, bool) or not isinstance(visit_id, int):
+        return None, None, None, ['vessel_visit_unknown']
     visit = None
-    for entry in vessel_profiles.get('visits') or []:
+    for entry in _entries(vessel_profiles.get('visits')):
         if isinstance(entry, dict) and entry.get('carrier_visit_id') == visit_id:
             visit = entry
             break
@@ -64,16 +110,19 @@ def _resolve(carrier_visit_ids, vessel_profiles):
 
     flags = []
     profile = None
-    name = (visit.get('vessel_name') or '').strip()
+    raw_name = visit.get('vessel_name')
+    name = raw_name.strip() if isinstance(raw_name, str) else ''
     if visit.get('profile_status') == 'present' and name:
-        for candidate in vessel_profiles.get('vessels') or []:
+        for candidate in _entries(vessel_profiles.get('vessels')):
             if isinstance(candidate, dict) and candidate.get('vessel_name') == name:
                 profile = candidate
                 break
+    if profile is not None and not _profile_usable(profile):
+        profile = None
     if profile is None:
         flags.append('vessel_profile_missing')
     quay = vessel_profiles.get('quay')
-    if not isinstance(quay, dict):
+    if not isinstance(quay, dict) or not _quay_usable(quay):
         quay = None
         flags.append('quay_profile_missing')
     return visit, profile, quay, flags
@@ -137,6 +186,8 @@ def _trolley(row, profile, quay, visit):
 def _reach(quay):
     reach = quay.get('qc_reach')
     if not isinstance(reach, dict):
+        return None
+    if any(_number(reach.get(key)) is None for key in _REACH_MEASURES):
         return None
     lane = quay['lane_centre_to_quay_face_m']
     return {
@@ -241,7 +292,7 @@ def convert_vessel_slot(vessel_slot, carrier_visit_ids, vessel_profiles):
     trolley = None
     if side not in ('port', 'starboard'):
         result_flags.append('side_alongside_unknown')
-    if _number(gap) is None:
+    if not _gap_known(gap):
         result_flags.append('fender_gap_unknown')
     if not result_flags:
         trolley = _trolley(row, profile, quay, visit)
@@ -294,7 +345,9 @@ def _row_list(count, profile, quay, visit):
 def vessel_cross_section(carrier_visit_ids, vessel_profiles):
     """Whole cross-section for one visit, contract section 8.8.
 
-    When the profile or quay is missing, returns {'cross_section': None, 'flags': [...]}.
+    Always returns {'cross_section': <section 8.8 dict>, 'flags': [...]}, or
+    {'cross_section': None, 'flags': [...]} when the profile or quay is missing
+    or malformed, or the visit is unknown or ambiguous.
     """
     visit, profile, quay, flags = _resolve(carrier_visit_ids, vessel_profiles)
     if flags:
@@ -305,7 +358,7 @@ def vessel_cross_section(carrier_visit_ids, vessel_profiles):
     gap = visit.get('quay_face_to_side_gap_m')
     result_flags = []
     side_known = side in ('port', 'starboard')
-    gap_known = _number(gap) is not None
+    gap_known = _gap_known(gap)
     if not side_known:
         result_flags.append('side_alongside_unknown')
     if not gap_known:
@@ -338,7 +391,7 @@ def vessel_cross_section(carrier_visit_ids, vessel_profiles):
     reach = _reach(quay)
     if reach is None:
         result_flags.append('reach_unknown')
-    return {
+    return {'cross_section': {
         'vessel_name': profile['vessel_name'],
         'frame': dict(FRAME),
         'quay_truck_lane_offset_m': 0.0,
@@ -366,7 +419,7 @@ def vessel_cross_section(carrier_visit_ids, vessel_profiles):
         'hold_tiers': _tier_rows(profile, heights, 'hold'),
         'reach': reach,
         'flags': result_flags,
-    }
+    }, 'flags': result_flags}
 
 
 def coaming_top_m(carrier_visit_ids, vessel_profiles):
