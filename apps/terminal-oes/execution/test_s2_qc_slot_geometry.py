@@ -4,8 +4,8 @@ Contract: vault Design/BE-vessel-profile-s1b-s2-contract-2026-12-27.md (accepted
 cfc60cb, re-review f637602), sections 4, 5.3, 7, 8 and 9 (S2).
 
 Fixtures match the shapes as implemented:
-- vessel_slot: S1 PR #214 head 7911254, {"bay", "row", "tier", "stow", "deck_or_hold"}.
-- vessel_profiles: S1b PR #216 head 3ca3a5f, copied from its OES replay fixture
+- vessel_slot: S1 (PR #214), {"bay", "row", "tier", "stow", "deck_or_hold"}.
+- vessel_profiles: S1b (PR #216), copied from its OES replay fixture
   apps/terminal-oes/execution/fixtures/scenario_import_v1_events.json.
 """
 import copy
@@ -92,16 +92,8 @@ class FixtureShapeTests(SimpleTestCase):
         document = json.loads(OES_FIXTURE.read_text())
         section = document['snapshot_document']['payload'].get('vessel_profiles')
         if section is None:
-            # S1b (PR #216) is not on this base. Compare with its fixture when that commit is available.
-            import subprocess
-            repo = Path(__file__).resolve().parents[3]
-            shown = subprocess.run(
-                ['git', 'show', '3ca3a5f:apps/terminal-oes/execution/fixtures/scenario_import_v1_events.json'],
-                cwd=repo, capture_output=True, text=True,
-            )
-            if shown.returncode != 0:
-                self.skipTest('S1b fixture not available')
-            section = json.loads(shown.stdout)['snapshot_document']['payload']['vessel_profiles']
+            # S1b (PR #216) is not on this base yet.
+            self.skipTest('vessel_profiles is not in the OES replay fixture yet')
         self.assertEqual(section, VESSEL_PROFILES)
 
 
