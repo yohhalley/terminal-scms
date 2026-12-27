@@ -393,7 +393,7 @@ export function RtgOeePanel({
           <h3>{`RTG Moves (${moves.length})`}</h3>
           <span className="muted" style={{ fontSize: 12 }}>
             RTG waiting for truck and bay travel (positioning) are shown beside P for context. RTG T_actual starts at
-            the beginning of positioning, and bay travel is included in both actual and ideal (D-152).
+            the beginning of positioning, and bay travel is included in both actual and ideal.
           </span>
         </div>
         {moves.length === 0 ? (

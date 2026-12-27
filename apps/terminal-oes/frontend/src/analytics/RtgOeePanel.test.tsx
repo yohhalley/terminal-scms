@@ -435,7 +435,8 @@ describe("RTG OEE panel — D-152 wording", () => {
     payload.rtg_moves = [rtgMove()];
     renderView(payload);
     const panel = screen.getByTestId("rtg-oee-panel");
-    expect(panel.textContent).toContain("bay travel is included in both actual and ideal (D-152)");
+    expect(panel.textContent).toContain("bay travel is included in both actual and ideal.");
+    expect(panel.textContent).not.toContain("(D-152)");
     expect(panel.textContent).not.toContain("neither is subtracted");
   });
 
@@ -445,5 +446,20 @@ describe("RTG OEE panel — D-152 wording", () => {
     renderView(payload);
     expect(screen.getByTestId("rtg-oee-panel")).toBeTruthy();
     expect(screen.getByTestId("rtg-oee-rollup-missing")).toBeTruthy();
+  });
+});
+
+describe("Wait labels after #210 — QC and RTG", () => {
+  it("keeps the QC card label exactly 'QC waiting for truck (in T_actual)' next to the RTG 'RTG waiting for truck' label", () => {
+    const payload = basePayload();
+    payload.rtg_oee = rtgOee({ wait_s: 0 });
+    payload.rtg_moves = [rtgMove()];
+    renderView(payload);
+    const qcCard = screen.getByRole("region", { name: "QC OEE Performance" });
+    const qcWait = within(qcCard).getByTestId("qc-wait-beside-p");
+    expect(qcWait.nextElementSibling?.textContent).toBe("QC waiting for truck (in T_actual)");
+    expect(screen.getByTestId("rtg-wait-label").textContent).toBe("RTG waiting for truck (in T_actual)");
+    const row = screen.getByTestId("rtg-move-row");
+    expect(within(row).getByTestId("rtg-move-wait").textContent).toContain("RTG waiting for truck:");
   });
 });
