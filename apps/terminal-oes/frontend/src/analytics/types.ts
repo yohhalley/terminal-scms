@@ -107,6 +107,97 @@ export interface QcOeeSummary {
   moves: number;
 }
 
+/** RTG OEE contract (BE-rtg-oee-contract-2026-12-27). Every field is optional/nullable
+ * defensively: the frontend must render payloads from before the backend lands. */
+export interface RtgByCraneItem {
+  crane?: string | null;
+  che_id?: number | null;
+  performance?: number | null;
+  sum_ideal_s?: number | null;
+  sum_actual_s?: number | null;
+  moves?: number | null;
+  fallback_count?: number | null;
+  wait_s?: number | null;
+}
+
+export interface RtgOeeSummary {
+  value?: number | null;
+  performance?: number | null;
+  reason?: string | null;
+  sum_ideal_s?: number | null;
+  sum_actual_s?: number | null;
+  effective_mean_ideal_cycle_s?: number | null;
+  ideal_label?: string | null;
+  definition?: string | null;
+  availability?: string | null;
+  quality?: string | null;
+  actual_basis?: string | null;
+  wait_s?: number | null;
+  wait_reason?: string | null;
+  wait_by_cause?: WaitByCauseItem[] | null;
+  wait_attribution_source?: string | null;
+  speed_basis?: string | null;
+  formula_version?: string | null;
+  fallback_ideal_s?: number | null;
+  fallback_policy?: string | null;
+  fallback_count?: number | null;
+  fallback_warning?: boolean | null;
+  fallback_warning_text?: string | null;
+  above_standard_count?: number | null;
+  above_standard_warning?: string | null;
+  excluded_count?: number | null;
+  cycle_s?: number | null;
+  implied_moves_per_h?: number | null;
+  moves?: number | null;
+  by_crane?: RtgByCraneItem[] | null;
+}
+
+export interface RtgSlot {
+  block?: string | null;
+  bay_label?: string | null;
+  row?: number | string | null;
+  tier?: number | string | null;
+}
+
+export interface RtgMoveSegment {
+  name?: string;
+  label?: string;
+  seconds?: number;
+  duration_s?: number;
+  [key: string]: unknown;
+}
+
+export interface RtgMove {
+  order_id?: number | null;
+  leg_id?: number | null;
+  container_visit_id?: number | null;
+  che_id?: number | null;
+  crane?: string | null;
+  move_type?: string | null;
+  excluded?: boolean | null;
+  excluded_reason?: string | null;
+  t_ideal_s?: number | null;
+  t_actual_s?: number | null;
+  p?: number | null;
+  above_standard?: boolean | null;
+  above_standard_flag?: string | null;
+  ideal_source?: string | null;
+  fallback_warning?: boolean | null;
+  fallback_warning_text?: string | null;
+  assumption_flags?: string[] | null;
+  wait_s?: number | null;
+  wait_cause_che?: string | null;
+  wait_cause_kind?: WaitCauseKind | string | null;
+  wait_phase?: string | null;
+  segments?: RtgMoveSegment[] | null;
+  deltas?: Record<string, unknown> | null;
+  crane_controlled_s?: number | null;
+  destination_position_code?: string | null;
+  slot?: RtgSlot | null;
+  geometry_source?: string | null;
+  positioning_s?: number | null;
+}
+
 export interface TtOeeSummary {
   gross: number | null;
   u: number | null;
@@ -172,6 +263,9 @@ export interface KpisResponse {
   };
   qc_oee: QcOeeSummary;
   qc_moves: QcMove[];
+  /** Added by the RTG OEE backend slice; absent on older payloads. */
+  rtg_oee?: RtgOeeSummary | null;
+  rtg_moves?: RtgMove[] | null;
   tt_oee: TtOeeSummary;
   tt_buckets: TtBucket[];
   tail_idle_s: number | null;

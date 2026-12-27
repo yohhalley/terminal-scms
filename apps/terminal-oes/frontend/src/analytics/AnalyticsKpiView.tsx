@@ -9,6 +9,7 @@ import {
   formatWaitCauseChe,
   formatWaitCauseKind,
 } from "./format";
+import { RtgOeePanel } from "./RtgOeePanel";
 import type { KpisResponse, QcMove, TtBucket, WaitByCauseItem } from "./types";
 
 interface AnalyticsKpiViewProps {
@@ -664,6 +665,13 @@ export function AnalyticsKpiView({
           </div>
         )}
       </section>
+
+      {/* RTG OEE (KG and KPI iteration 2, slice S1). Tolerates payloads without rtg_oee / rtg_moves. */}
+      <RtgOeePanel
+        rtgOee={kpis.rtg_oee}
+        rtgMoves={kpis.rtg_moves}
+        onInspectContainerInKg={onInspectContainerInKg}
+      />
     </div>
   );
 }
