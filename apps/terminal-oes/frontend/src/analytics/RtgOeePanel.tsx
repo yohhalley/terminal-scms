@@ -173,11 +173,13 @@ function RtgMoveRow({
         </td>
         <td>
           {excluded ? (
-            <span className="an-badge muted">
+            <span className="an-badge muted" data-testid="rtg-move-status">
               {`Excluded${str(move.excluded_reason) ? `: ${move.excluded_reason}` : ""}`}
             </span>
+          ) : num(move.t_actual_s) === null ? (
+            <span className="an-badge blue" data-testid="rtg-move-status">In progress</span>
           ) : (
-            <span className="an-badge green">Scored</span>
+            <span className="an-badge green" data-testid="rtg-move-status">Scored</span>
           )}
           {assumptionFlags.length > 0 && (
             <div className="muted" style={{ fontSize: 11, marginTop: 3 }}>
