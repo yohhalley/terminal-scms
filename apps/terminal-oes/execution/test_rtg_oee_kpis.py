@@ -713,7 +713,7 @@ class RtgOeeKpiTests(TestCase):
         with connection.cursor() as cur:
             self._visit(cur)
             self._order(cur, order_id=1, cvid=101, rtg_leg_id=3, dest_code="BLOCK01.5.1.01", start=100000, sec=10)
-            self._order(cur, order_id=2, cvid=102, rtg_leg_id=6, dest_code="BLOCK01.5.1.01", start=200000, complete=False, sec=20)
+            self._order(cur, order_id=2, cvid=102, rtg_leg_id=6, dest_code="BLOCK01.7.1.01", start=200000, complete=False, sec=20)
             _exec(cur, order_id=2, leg_id=6, che_id=RTG1_ID, che_name="RTG01", event="leg_failed", sim=210000, cvid=102, sec=21)
             self._order(cur, order_id=3, cvid=103, rtg_leg_id=9, dest_code="BLOCK01.7.1.01", start=300000, sec=30)
         moves = {m["order_id"]: m for m in self._kpis()["rtg_moves"]}
