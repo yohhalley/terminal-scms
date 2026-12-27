@@ -187,13 +187,30 @@ def _position_coordinates(position):
 DECK_TIER_MIN = 80
 
 
+def _ascii_digits(value):
+    """True only for a non-empty string of ASCII digits 0-9.
+
+    ``str.isdigit()`` also accepts superscripts such as "²" (which ``int()``
+    rejects) and other Unicode digits (which ``int()`` converts).
+    """
+    return (
+        isinstance(value, str)
+        and value != ''
+        and all(ch in '0123456789' for ch in value)
+    )
+
+
 def _slot_int(value):
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value if value >= 0 else None
-    if isinstance(value, str) and value.isdigit():
-        return int(value)
+    if _ascii_digits(value):
+        try:
+            return int(value)
+        except ValueError:
+            # Longer than Python's integer string conversion limit.
+            return None
     return None
 
 
@@ -205,14 +222,18 @@ def _vessel_slot_doc(position):
     """
     if position is None or position.position_kind != position.VESSEL_SLOT:
         return None
-    address = position.logical_address or {}
+    address = position.logical_address
+    if address is None:
+        address = {}
+    if not isinstance(address, dict):
+        return None
     bay = _slot_int(address.get('bay'))
     row = _slot_int(address.get('row'))
     tier = _slot_int(address.get('tier'))
     stow = address.get('stow')
     if bay is None or row is None or tier is None:
         return None
-    if not isinstance(stow, str) or len(stow) != 7 or not stow.isdigit():
+    if not _ascii_digits(stow) or len(stow) != 7:
         return None
     return {
         'bay': bay,
