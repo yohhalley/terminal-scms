@@ -3,7 +3,6 @@
 Contract: vault Design/BE-vessel-profile-s1b-s2-contract-2026-12-27.md (accepted at cfc60cb), sections 3, 5, 5.4, 6 and 9 (S1b).
 """
 import copy
-import subprocess
 import json
 
 from django.core.exceptions import ValidationError
@@ -398,34 +397,40 @@ class UnchangedBehaviourTests(TestCase):
         self.assertEqual(DEFAULT_SIDE_ALONGSIDE, 'port')
         self.assertEqual(DECK_FIRST_TIER, 50)
 
+    def _release_flow(self, name):
+        document = scenario_events(name)
+        orders = list(Order.objects.order_by('pk').values())
+        return document, orders
+
     def test_seeded_release_flow_is_unchanged_apart_from_the_snapshot_key(self):
+        from unittest import mock
+        from minitos_core.scenarios.base import _canonical_value
+
+        def comparable(document, orders):
+            events = copy.deepcopy(document['events'])
+            snapshot = copy.deepcopy(document['snapshot_document'])
+            snapshot.pop('checksum', None)
+            snapshot['payload'].pop('vessel_profiles', None)
+            return _canonical_value({'events': events, 'snapshot': snapshot, 'orders': orders})
+
         for name in SCENARIOS:
             with self.subTest(scenario=name):
-                document = scenario_events(name)
-                events = document['events']
-                released = events['scms.order.released.v1']['payload']
+                # Same seed with the S1b seeding disabled: the state before S1b.
+                with mock.patch(
+                    'minitos_core.services.vessel_profiles.seed_vessel_profiles', lambda site, visit: None,
+                ):
+                    before_doc, before_orders = self._release_flow(name)
+                before_section = before_doc['snapshot_document']['payload']['vessel_profiles']
+                self.assertEqual(before_section['vessels'], [])
+                self.assertIsNone(before_section['quay'])
+
+                after_doc, after_orders = self._release_flow(name)
+                after_snapshot = after_doc['snapshot_document']['payload']
+                self.assertIn('vessel_profiles', after_snapshot)
+                self.assertEqual(after_snapshot['vessel_profiles']['visits'][0]['profile_status'], 'present')
+
+                self.assertTrue(before_orders)
+                self.assertEqual(comparable(after_doc, after_orders), comparable(before_doc, before_orders))
+                released = after_doc['events']['scms.order.released.v1']['payload']
                 self.assertNotIn('vessel_profiles', json.dumps(released))
-                if name == 'import_v1':
-                    baseline = json.loads(subprocess.check_output([
-                        'git', 'show',
-                        'origin/main:apps/terminal-oes/execution/fixtures/scenario_import_v1_events.json',
-                    ]))
-                    from minitos_core.scenarios.base import _canonical_value
-                    self.assertEqual(
-                        _canonical_value(released),
-                        _canonical_value(baseline['events']['scms.order.released.v1']['payload']),
-                    )
-                    before = copy.deepcopy(baseline['snapshot_document']['payload'])
-                    after = copy.deepcopy(document['snapshot_document']['payload'])
-                    after.pop('vessel_profiles')
-                    self.assertEqual(_canonical_value(after), _canonical_value(before))
-                for leg in released['data']['legs']:
-                    self.assertNotIn('vessel_profiles', leg)
-                orders = list(Order.objects.order_by('pk').values('order_type', 'status'))
-                self.assertTrue(orders)
-                snapshot = copy.deepcopy(document['snapshot_document']['payload'])
-                self.assertIn('vessel_profiles', snapshot)
-                snapshot.pop('vessel_profiles')
-                self.assertEqual(set(snapshot), EXISTING_SNAPSHOT_KEYS)
-                self.assertIn('scms.order.released.v1', events)
-                self.assertIn('scms.site.configuration.published.v1', events)
+                self.assertEqual(set(after_snapshot) - {'vessel_profiles'}, EXISTING_SNAPSHOT_KEYS)
