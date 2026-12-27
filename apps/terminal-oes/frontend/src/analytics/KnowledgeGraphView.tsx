@@ -4,6 +4,7 @@ import {
   formatSimTimeMs,
   formatWaitCauseChe,
   formatWaitCauseKind,
+  kgDelayWaitLabel,
   nodeDisplayName,
 } from "./format";
 import type {
@@ -263,7 +264,7 @@ export function KnowledgeGraphView({
                   {formatDurationMs(summary.total_real_delay_ms)}
                 </div>
                 <div className="an-kpi-sub">
-                  {`${summary.real_delay_count} real / ${summary.excluded_delay_count} excl. delays (truck waiting for crane)`}
+                  {`${summary.real_delay_count} real / ${summary.excluded_delay_count} excl. delays`}
                 </div>
               </div>
             </div>
@@ -307,7 +308,6 @@ export function KnowledgeGraphView({
           <section className="an-card" aria-label="Top delay causes in Knowledge Graph">
             <div className="an-card-head">
               <h3>Top Delay Causes</h3>
-              <span className="an-badge muted">Truck waiting for crane</span>
               <span className="an-badge muted">{`${summary.top_causes.length} causes`}</span>
             </div>
             {summary.top_causes.length === 0 ? (
@@ -327,7 +327,14 @@ export function KnowledgeGraphView({
                   <tbody>
                     {summary.top_causes.slice(0, 8).map((c, idx) => (
                       <tr key={idx}>
-                        <td>{formatWaitCauseKind(c.cause)}</td>
+                        <td>
+                          {formatWaitCauseKind(c.cause)}
+                          {kgDelayWaitLabel(c) && (
+                            <span className="an-badge muted" style={{ marginLeft: 6 }}>
+                              {kgDelayWaitLabel(c)}
+                            </span>
+                          )}
+                        </td>
                         <td>
                           <span className="an-badge muted">{c.category ? formatWaitCauseKind(c.category) : "—"}</span>
                         </td>
@@ -727,7 +734,6 @@ export function KnowledgeGraphView({
               <section className="an-card" aria-label="Container delays">
                 <div className="an-card-head">
                   <h3>{`Container #${selectedContainerId} Delays`}</h3>
-                  <span className="an-badge muted">Truck waiting for crane</span>
                   {containerDelays && (
                     <span className="an-badge amber">
                       {`${formatDurationMs(containerDelays.total_delay_ms)} (${containerDelays.real_delay_count} real / ${containerDelays.excluded_count} excl.)`}
@@ -754,7 +760,14 @@ export function KnowledgeGraphView({
                       <tbody>
                         {containerDelays.delays.map((d) => (
                           <tr key={d.key} className={d.excluded ? "is-excluded" : undefined}>
-                            <td>{formatWaitCauseKind(d.wait_cause_kind ?? d.cause)}</td>
+                            <td>
+                              {formatWaitCauseKind(d.wait_cause_kind ?? d.cause)}
+                              {kgDelayWaitLabel(d) && (
+                                <span className="an-badge muted" style={{ marginLeft: 6 }}>
+                                  {kgDelayWaitLabel(d)}
+                                </span>
+                              )}
+                            </td>
                             <td>{d.owner_che_name || "—"}</td>
                             <td>{formatWaitCauseChe(d.wait_cause_che_name)}</td>
                             <td>{d.process_step || "—"}</td>

@@ -36,6 +36,25 @@ const FUEL_KEY_LABELS: Record<string, string> = {
   stationary: "Stationary",
 };
 
+/**
+ * D-151 / TL review of PR #210 (m-1): label each Knowledge Graph delay by its cause.
+ * The KG projection stores the wait phase in `cause`: `wait_at_qc` (TT waiting at QC) and
+ * `wait_at_rtg` (TT waiting at RTG) are truck waits; `waiting_for_tt` (QC/RTG waiting for a
+ * truck) is a crane wait. Excluded delays (synthetic skips, simulator failures) and any
+ * other cause get no such label.
+ */
+export function kgDelayWaitLabel(delay: {
+  cause?: string | null;
+  category?: string | null;
+  excluded?: boolean | null;
+}): string | null {
+  if (delay.excluded) return null;
+  if (delay.category === "synthetic_skip" || delay.category === "simulator_failure") return null;
+  if (delay.cause === "wait_at_qc" || delay.cause === "wait_at_rtg") return "Truck waiting for crane";
+  if (delay.cause === "waiting_for_tt") return "Crane waiting for truck";
+  return null;
+}
+
 export function formatWaitCauseKind(kind: WaitCauseKind | string | null | undefined): string {
   if (!kind) return "Unknown";
   if (kind in KG_DELAY_LABELS) {
