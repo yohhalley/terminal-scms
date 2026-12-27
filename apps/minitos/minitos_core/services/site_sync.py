@@ -208,6 +208,8 @@ def build_execution_snapshot(site, layout, revision):
     # need it, so the published snapshot (and its contract) stay as they were.
     location_row.pop('departed_window_days', None)
 
+    from minitos_core.services.vessel_profiles import vessel_profiles_section
+
     return {
         'schema': SNAPSHOT_SCHEMA,
         'generated_at': timezone.now().isoformat(),
@@ -296,6 +298,8 @@ def build_execution_snapshot(site, layout, revision):
                 domain.SignalBinding.objects.filter(component__che__location=site.location).order_by('pk')
             ),
         },
+        # S1b: additive vessel profile, quay and visit berthing section.
+        'vessel_profiles': vessel_profiles_section(site),
     }
 
 

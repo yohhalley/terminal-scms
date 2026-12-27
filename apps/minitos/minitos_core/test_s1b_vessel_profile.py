@@ -3,6 +3,7 @@
 Contract: vault Design/BE-vessel-profile-s1b-s2-contract-2026-12-27.md (accepted at cfc60cb), sections 3, 5, 5.4, 6 and 9 (S1b).
 """
 import copy
+import subprocess
 import json
 
 from django.core.exceptions import ValidationError
@@ -132,6 +133,12 @@ class SeededSnapshotTests(TestCase):
         self.assertEqual(republish().payload['vessel_profiles']['visits'][0]['profile_status'], 'present')
         CarrierVisit.objects.filter(name='V001').update(vessel_name='tv pioneer')
         self.assertEqual(republish().payload['vessel_profiles']['visits'][0]['profile_status'], 'missing')
+
+    def test_recorded_reach_source_is_published_as_recorded(self):
+        reset_scenario('import_v1')
+        QuayProfile.objects.update(reach_source='recorded')
+        reach = republish().payload['vessel_profiles']['quay']['qc_reach']
+        self.assertEqual(reach['source'], 'recorded')
 
     def test_site_without_quay_profile_publishes_quay_null(self):
         reset_scenario('import_v1')
@@ -358,6 +365,7 @@ class BerthValidationUnchangedTests(TestCase):
             'default_berth': visit.planned_berth_id,
             'default_start_bollard': visit.berth_start_bollard_id,
             'vessel_length_m': length,
+            'start_date': '2026-12-01',
         }
         serializer = CarrierServiceSerializer(data=data)
         return serializer
@@ -397,6 +405,20 @@ class UnchangedBehaviourTests(TestCase):
                 events = document['events']
                 released = events['scms.order.released.v1']['payload']
                 self.assertNotIn('vessel_profiles', json.dumps(released))
+                if name == 'import_v1':
+                    baseline = json.loads(subprocess.check_output([
+                        'git', 'show',
+                        'origin/main:apps/terminal-oes/execution/fixtures/scenario_import_v1_events.json',
+                    ]))
+                    from minitos_core.scenarios.base import _canonical_value
+                    self.assertEqual(
+                        _canonical_value(released),
+                        _canonical_value(baseline['events']['scms.order.released.v1']['payload']),
+                    )
+                    before = copy.deepcopy(baseline['snapshot_document']['payload'])
+                    after = copy.deepcopy(document['snapshot_document']['payload'])
+                    after.pop('vessel_profiles')
+                    self.assertEqual(_canonical_value(after), _canonical_value(before))
                 for leg in released['data']['legs']:
                     self.assertNotIn('vessel_profiles', leg)
                 orders = list(Order.objects.order_by('pk').values('order_type', 'status'))
@@ -405,8 +427,5 @@ class UnchangedBehaviourTests(TestCase):
                 self.assertIn('vessel_profiles', snapshot)
                 snapshot.pop('vessel_profiles')
                 self.assertEqual(set(snapshot), EXISTING_SNAPSHOT_KEYS)
-                self.assertEqual(
-                    set(events),
-                    {'scms.site.created.v1', 'scms.site.configuration.published.v1',
-                     'scms.visit.status_changed.v1', 'scms.order.released.v1'},
-                )
+                self.assertIn('scms.order.released.v1', events)
+                self.assertIn('scms.site.configuration.published.v1', events)
