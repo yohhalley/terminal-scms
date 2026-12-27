@@ -282,7 +282,10 @@ class ReachFlagTests(SimpleTestCase):
 
 class CrossSectionTests(SimpleTestCase):
     def test_tv_pioneer_cross_section(self):
-        section = vessel_cross_section([1], profiles())
+        result = vessel_cross_section([1], profiles())
+        self.assertEqual(sorted(result), ['cross_section', 'flags'])
+        self.assertEqual(result['flags'], [])
+        section = result['cross_section']
         self.assertEqual(section['frame'], {
             'height_zero': 'quay_apron', 'height_positive': 'up',
             'trolley_zero': 'quay_truck_lane_centre', 'trolley_positive': 'toward_vessel',
@@ -338,12 +341,15 @@ class CrossSectionTests(SimpleTestCase):
         section = profiles()
         section['visits'][0]['side_alongside'] = None
         result = vessel_cross_section([1], section)
-        self.assertEqual(result['coaming_top_m'], 14.0)
-        self.assertIsNone(result['deck_rows'])
-        self.assertIsNone(result['hold_rows'])
-        self.assertIsNone(result['quay_side_shell_offset_m'])
+        self.assertEqual(sorted(result), ['cross_section', 'flags'])
+        cross = result['cross_section']
+        self.assertEqual(cross['coaming_top_m'], 14.0)
+        self.assertIsNone(cross['deck_rows'])
+        self.assertIsNone(cross['hold_rows'])
+        self.assertIsNone(cross['quay_side_shell_offset_m'])
         self.assertIn('side_alongside_unknown', result['flags'])
-        self.assertEqual(len(result['deck_tiers']), 7)
+        self.assertEqual(cross['flags'], result['flags'])
+        self.assertEqual(len(cross['deck_tiers']), 7)
 
 
 class ClearanceInputTests(SimpleTestCase):
@@ -360,3 +366,179 @@ class ClearanceInputTests(SimpleTestCase):
         result = slot_top(33, 4, 80, [1], profiles())
         self.assertIsNone(result['slot_top_m'])
         self.assertEqual(result['flags'], ['slot_outside_profile'])
+
+
+class ReviewNitTests(SimpleTestCase):
+    """TL pre-merge review of PR #217 (adfab94), nits n-1 to n-5."""
+
+    def assertNoMetres(self, result, flag):
+        self.assertIsNone(result['pick_height_m'])
+        self.assertIsNone(result['trolley_offset_m'])
+        self.assertIn(flag, result['flags'])
+
+    def assertFlaggedEverywhere(self, section, flag):
+        """Every entry point returns the flag and does not raise."""
+        self.assertNoMetres(convert(section=section), flag)
+        cross = vessel_cross_section([1], section)
+        self.assertEqual(sorted(cross), ['cross_section', 'flags'])
+        self.assertIsNone(cross['cross_section'])
+        self.assertIn(flag, cross['flags'])
+        coaming = coaming_top_m([1], section)
+        self.assertIsNone(coaming['coaming_top_m'])
+        self.assertIn(flag, coaming['flags'])
+        top = slot_top(33, 6, 82, [1], section)
+        self.assertIsNone(top['slot_top_m'])
+        self.assertIn(flag, top['flags'])
+
+    # n-2: the 7 surviving mutants.
+    def test_slot_exactly_at_a_reach_limit_is_not_flagged(self):
+        # Row 06 trolley 40.85; outreach limit = 20.0 - 3.0 + outreach_m.
+        section = profiles()
+        section['quay']['qc_reach']['outreach_m'] = 23.85
+        result = convert(section=section)
+        self.assertEqual(result['trolley_offset_m'], 40.85)
+        self.assertEqual(result['reach']['outreach_limit_m'], 40.85)
+        self.assertEqual(result['flags'], [])
+        # Tier 82 top 16.59.
+        section = profiles()
+        section['quay']['qc_reach']['lift_above_rail_m'] = 16.59
+        result = convert(section=section)
+        self.assertEqual(result['reach']['max_spreader_height_m'], 16.59)
+        self.assertEqual(result['flags'], [])
+        # Hold tier 02 top -13.91.
+        section = profiles()
+        section['quay']['qc_reach']['lift_below_rail_m'] = 13.91
+        result = convert(slot(tier=2, deck_or_hold='hold'), section=section)
+        self.assertEqual(result['reach']['min_spreader_height_m'], -13.91)
+        self.assertEqual(result['flags'], [])
+
+    def test_hold_tier_below_hold_tier_min(self):
+        self.assertNoMetres(convert(slot(tier=0, deck_or_hold='hold')), 'slot_outside_profile')
+        result = slot_top(33, 6, 0, [1], profiles())
+        self.assertIsNone(result['slot_top_m'])
+        self.assertEqual(result['flags'], ['slot_outside_profile'])
+
+    def test_starboard_hold_extents(self):
+        section = profiles()
+        section['visits'][0]['side_alongside'] = 'starboard'
+        cross = vessel_cross_section([1], section)['cross_section']
+        self.assertEqual(cross['hold_quay_side_extent_m'], 24.6)
+        self.assertEqual(cross['hold_offshore_side_extent_m'], 69.6)
+        self.assertEqual(cross['quay_side_shell_offset_m'], 21.5)
+        self.assertEqual(cross['offshore_side_shell_offset_m'], 72.7)
+
+    def test_slot_top_rejects_out_of_range_bay_or_row(self):
+        cases = [(88, 4, 82), (1, 4, 82), (33, 21, 82), (33, 0, 82), (33, 20, 2), (33, 19, 2)]
+        for bay, row, tier in cases:
+            with self.subTest(bay=bay, row=row, tier=tier):
+                result = slot_top(bay, row, tier, [1], profiles())
+                self.assertIsNone(result['slot_top_m'])
+                self.assertIsNone(result['below_deck'])
+                self.assertEqual(result['flags'], ['slot_outside_profile'])
+
+    def test_stow_with_6_or_8_digits_is_malformed(self):
+        cases = [
+            {**SLOT, 'stow': '330682'},
+            {**SLOT, 'stow': '03306820'},
+            # bay 1000 formats to 8 characters, so only the length check rejects it.
+            {'bay': 1000, 'row': 6, 'tier': 82, 'stow': '10000682', 'deck_or_hold': 'deck'},
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                result = convert(case)
+                self.assertNoMetres(result, 'vessel_slot_malformed')
+                self.assertEqual(result['flags'], ['vessel_slot_malformed'])
+
+    # n-1: malformed profile or quay contents return a flag instead of raising.
+    def test_malformed_profile_contents(self):
+        cases = []
+        for key in ['draft_m', 'main_deck_above_keel_m', 'hatch_coaming_height_m', 'tank_top_above_keel_m',
+                    'tier_pitch_m', 'row_pitch_m', 'bay_pitch_20ft_m', 'beam_m', 'loa_m',
+                    'deck_rows', 'hold_rows', 'deck_tier_min', 'deck_tier_max',
+                    'hold_tier_min', 'hold_tier_max', 'bay_min', 'bay_max']:
+            s = profiles(); del s['vessels'][0][key]; cases.append((f'missing {key}', s))
+        for key, value in [
+            ('draft_m', '15'), ('draft_m', None), ('draft_m', True), ('draft_m', float('nan')),
+            ('tier_pitch_m', True), ('deck_rows', None), ('deck_rows', 20.0), ('deck_rows', 0),
+            ('hold_rows', 0), ('hold_rows', 1), ('deck_tier_min', 82.0), ('bay_min', '2'),
+            ('bay_max', False), ('vessel_name', 5),
+        ]:
+            s = profiles(); s['vessels'][0][key] = value; cases.append((f'{key}={value!r}', s))
+        s = profiles(); s['vessels'] = 5; cases.append(('vessels=5', s))
+        s = profiles(); s['visits'][0]['vessel_name'] = 5; cases.append(('visit vessel_name=5', s))
+        for label, section in cases:
+            with self.subTest(case=label):
+                self.assertFlaggedEverywhere(section, 'vessel_profile_missing')
+
+    def test_malformed_quay_contents(self):
+        cases = []
+        for key in ['quay_height_above_water_m', 'lane_centre_to_quay_face_m']:
+            s = profiles(); del s['quay'][key]; cases.append((f'missing {key}', s))
+        for key, value in [
+            ('quay_height_above_water_m', '3.5'), ('quay_height_above_water_m', None),
+            ('quay_height_above_water_m', True), ('lane_centre_to_quay_face_m', None),
+            ('lane_centre_to_quay_face_m', '20'),
+        ]:
+            s = profiles(); s['quay'][key] = value; cases.append((f'{key}={value!r}', s))
+        s = profiles(); s['visits'] = 5; cases.append(('visits=5', s))
+        for label, section in cases:
+            with self.subTest(case=label):
+                flag = 'vessel_visit_unknown' if label == 'visits=5' else 'quay_profile_missing'
+                self.assertFlaggedEverywhere(section, flag)
+
+    def test_partial_qc_reach_is_reach_unknown(self):
+        for reach in [{'outreach_m': 65.0}, {**profiles()['quay']['qc_reach'], 'lift_above_rail_m': '50'},
+                      {**profiles()['quay']['qc_reach'], 'outreach_m': True}]:
+            with self.subTest(reach=reach):
+                section = profiles()
+                section['quay']['qc_reach'] = reach
+                result = convert(section=section)
+                self.assertEqual(result['pick_height_m'], 16.59)
+                self.assertIsNone(result['reach'])
+                self.assertEqual(result['flags'], ['reach_unknown'])
+                cross = vessel_cross_section([1], section)
+                self.assertIsNone(cross['cross_section']['reach'])
+                self.assertEqual(cross['flags'], ['reach_unknown'])
+
+    # n-3: bool and float visit ids.
+    def test_bool_or_float_visit_id_is_unknown(self):
+        for ids in ([True], [1.0], [False], ['1']):
+            with self.subTest(ids=ids):
+                self.assertNoMetres(convert(ids=ids), 'vessel_visit_unknown')
+                cross = vessel_cross_section(ids, profiles())
+                self.assertIsNone(cross['cross_section'])
+                self.assertEqual(cross['flags'], ['vessel_visit_unknown'])
+                self.assertEqual(coaming_top_m(ids, profiles())['flags'], ['vessel_visit_unknown'])
+                self.assertEqual(slot_top(33, 6, 82, ids, profiles())['flags'], ['vessel_visit_unknown'])
+
+    # n-4: one cross-section return shape.
+    def test_cross_section_has_one_return_shape(self):
+        ok = vessel_cross_section([1], profiles())
+        self.assertEqual(sorted(ok), ['cross_section', 'flags'])
+        self.assertEqual(ok['cross_section']['vessel_name'], 'TV PIONEER')
+        self.assertEqual(ok['flags'], [])
+        missing = profiles()
+        missing['quay'] = None
+        failed = vessel_cross_section([1], missing)
+        self.assertEqual(sorted(failed), ['cross_section', 'flags'])
+        self.assertIsNone(failed['cross_section'])
+        self.assertEqual(failed['flags'], ['quay_profile_missing'])
+
+    # n-5: a negative gap is unknown.
+    def test_negative_gap_is_unknown(self):
+        for gap in (-1.0, -0.001):
+            with self.subTest(gap=gap):
+                section = profiles()
+                section['visits'][0]['quay_face_to_side_gap_m'] = gap
+                result = convert(section=section)
+                self.assertEqual(result['pick_height_m'], 16.59)
+                self.assertIsNone(result['trolley_offset_m'])
+                self.assertEqual(result['flags'], ['fender_gap_unknown'])
+                cross = vessel_cross_section([1], section)
+                body = cross['cross_section']
+                self.assertIsNotNone(body)
+                self.assertIsNone(body['fender_gap_m'])
+                self.assertIsNone(body['quay_side_shell_offset_m'])
+                self.assertIsNone(body['hold_quay_side_extent_m'])
+                self.assertEqual(body['coaming_top_m'], 14.0)
+                self.assertEqual(cross['flags'], ['fender_gap_unknown'])
