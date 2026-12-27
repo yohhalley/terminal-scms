@@ -227,22 +227,34 @@ def bay_steps(
 def select_execution_context(
     contexts: list[dict[str, Any]] | None,
     move_occurred_at: Any,
+    move_received_at: Any = None,
 ) -> dict[str, Any] | None:
-    """Pick the latest execution-context event at or before ``move_occurred_at``.
+    """Pick the latest execution-context event at or before the move (D-152, TL n-1).
 
-    Ordered by producer ``occurred_at`` (never receive time). If no event in
-    the epoch is earlier than the move, falls back to the earliest in the epoch.
+    When the Historian received_at is available for the move and for every
+    context event in the epoch, compare on that common clock: the move's
+    occurred_at is sim-clock stamped by OES and runs ahead of wall time at
+    time scale > 1, while the context occurred_at is MiniTOS wall time.
+    Otherwise compare producer occurred_at. If no event in the epoch is
+    earlier than the move, fall back to the earliest in the epoch.
     """
     if not contexts:
         return None
-    if move_occurred_at is None:
-        return contexts[0]
+    use_received = move_received_at is not None and all(c.get("received_at") is not None for c in contexts)
+    key = "received_at" if use_received else "occurred_at"
+    move_time = move_received_at if use_received else move_occurred_at
+    ordered = sorted(
+        contexts,
+        key=lambda c: (c.get(key) is None, c.get(key) or c.get("occurred_at"), str(c.get("event_id") or "")),
+    )
+    if move_time is None:
+        return ordered[0]
     chosen = None
-    for ctx in contexts:
-        occ = ctx.get("occurred_at")
-        if occ is not None and occ <= move_occurred_at:
+    for ctx in ordered:
+        stamp = ctx.get(key)
+        if stamp is not None and stamp <= move_time:
             chosen = ctx
-    return chosen if chosen is not None else contexts[0]
+    return chosen if chosen is not None else ordered[0]
 
 
 def _context_block_meta(exec_ctx: dict[str, Any] | None, block_code: str | None) -> dict[str, Any] | None:
@@ -520,12 +532,14 @@ def compute_rtg_kpis(
         excluded = (oid is not None and oid in order_excluded_reason) or any(
             ev["event_name"] in excluded_events for ev in leg_events
         )
-        move_occ = next(
-            (e.get("occurred_at") for e in leg_events if e["event_name"] == "leg_started" and e.get("occurred_at") is not None),
-            next((e.get("occurred_at") for e in leg_events if e.get("occurred_at") is not None), None),
+        started_ev = next(
+            (e for e in leg_events if e["event_name"] == "leg_started" and e.get("occurred_at") is not None),
+            next((e for e in leg_events if e.get("occurred_at") is not None), None),
         )
+        move_occ = started_ev.get("occurred_at") if started_ev else None
+        move_recv = started_ev.get("received_at") if started_ev else None
         ended = any(e["event_name"] in END_EVENTS and e["sim_time_ms"] is not None for e in leg_events)
-        exec_ctx = select_execution_context(execution_contexts, move_occ)
+        exec_ctx = select_execution_context(execution_contexts, move_occ, move_recv)
         pos_skip_only = _is_positioning_skip_only(
             excluded=excluded,
             oid=oid,

@@ -213,6 +213,13 @@ RETAIN_POLICY_RULES: tuple[TopicPolicyRule, ...] = (
         description="MiniTOS site-configuration-published event (non-retained).",
     ),
     TopicPolicyRule(
+        name="scms.tos.execution_context",
+        pattern=re.compile(rf"{_SCMS_V2}/tos/execution-context$"),
+        expected_retain=True,
+        category="retained_context",
+        description="MiniTOS execution-context epoch event (retained so a late Historian receives it; cleared on reset).",
+    ),
+    TopicPolicyRule(
         name="scms.tos.order.released",
         pattern=re.compile(rf"{_SCMS_V2}/tos/orders/(?P<entity_id>{_ID})/released$"),
         expected_retain=False,
@@ -798,6 +805,25 @@ def check_stale_ghost_retained(
                 expected=f"{db.enterprise_code}/{db.site_code}",
                 actual=f"{ent}/{site}",
             ))
+            continue
+
+        # D-152: the retained execution-context event must carry the current reset epoch.
+        if rule.name == "scms.tos.execution_context" and db.reset_epoch:
+            payload = msg.json_payload()
+            msg_epoch = _extract_reset_epoch(payload) if isinstance(payload, dict) else None
+            if msg_epoch != db.reset_epoch:
+                findings.append(Finding(
+                    pillar=PILLAR_B,
+                    severity="error",
+                    code="stale_reset_epoch_retained",
+                    topic=topic,
+                    message=(
+                        f"Retained execution context {topic!r} carries reset_epoch={msg_epoch!r}, "
+                        f"expected current reset_epoch={db.reset_epoch!r} at {checkpoint}."
+                    ),
+                    expected=db.reset_epoch,
+                    actual=msg_epoch,
+                ))
             continue
 
         # Reset-epoch staleness check on any scms/v2 retained state payload

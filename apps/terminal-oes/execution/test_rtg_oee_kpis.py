@@ -536,6 +536,59 @@ class RtgOeeKpiTests(TestCase):
         # Move 2: 5-tier block (h_clear 13.95, h_top 15.45) + 3.2 s return from row 1 -> much larger than 32.9.
         self.assertGreater(moves[2]["t_ideal_s"], 50.0)
 
+    def _stamp_received(self, cur, *, schema, received_sec, order_id=None, leg_id=None, event_name=None):
+        sql = "SELECT event_id FROM uns_event WHERE schema = %s"
+        params = [schema]
+        if order_id is not None:
+            sql += " AND order_id = %s"
+            params.append(order_id)
+        if leg_id is not None:
+            sql += " AND leg_id = %s"
+            params.append(leg_id)
+        if event_name is not None:
+            sql += " AND event_name = %s"
+            params.append(event_name)
+        cur.execute(sql, params)
+        ids = [row[0] for row in cur.fetchall()]
+        self.assertTrue(ids)
+        for event_id in ids:
+            d134._insert_raw(cur, schema=schema, dedup_key="evt:" + str(event_id), sec=received_sec)
+
+    def test_context_selection_uses_received_at_when_sim_clock_runs_ahead(self):
+        with connection.cursor() as cur:
+            self._visit(cur)
+            # rev 1 (3-tier) received at wall sec 5; rev 2 (5-tier) received at wall sec 40.
+            self._insert_exec_context(
+                cur,
+                storage_grids=[{"code": "BLOCK01", "max_block_tier": 3, "bay_naming": "1,3,5...", "initial_bay": "1"}],
+                rev=1, sec=5,
+            )
+            self._stamp_received(cur, schema="scms.site.execution-context.v1", received_sec=5)
+            self._insert_exec_context(
+                cur,
+                storage_grids=[{"code": "BLOCK01", "max_block_tier": 5, "bay_naming": "1,3,5...", "initial_bay": "1"}],
+                rev=2, sec=40,
+            )
+            cur.execute(
+                "SELECT event_id FROM uns_event WHERE schema = %s ORDER BY occurred_at DESC LIMIT 1",
+                ["scms.site.execution-context.v1"],
+            )
+            rev2_id = cur.fetchone()[0]
+            d134._insert_raw(
+                cur, schema="scms.site.execution-context.v1", dedup_key="evt:" + str(rev2_id), sec=40,
+            )
+            # Move occurred_at is sim-clock stamped at sec 50, ahead of wall time.
+            # Historian received it at wall sec 20, between rev 1 and rev 2.
+            self._order(cur, order_id=1, cvid=101, rtg_leg_id=3, dest_code="BLOCK01.5.1.01", start=100000, sec=50)
+            self._stamp_received(
+                cur, schema="scms.execution.event.v1", received_sec=20,
+                order_id=1, leg_id=3, event_name="leg_started",
+            )
+        moves = {m["order_id"]: m for m in self._kpis()["rtg_moves"]}
+        # received_at 20 is before rev 2 at 40, so the 3-tier context (32.9 s) applies.
+        # Comparing the sim-clock occurred_at 50 would wrongly pick the 5-tier revision (> 50 s).
+        self.assertAlmostEqual(moves[1]["t_ideal_s"], 32.9, places=1)
+
     def test_no_reset_epoch_keeps_fallback(self):
         with connection.cursor() as cur:
             # Un-epoched context event (published outside a reset epoch) must NOT leak into a run.
@@ -614,6 +667,26 @@ class RtgOeeKpiTests(TestCase):
         # 32.9 + 7.6 return from row 3 = 40.5 s.
         self.assertAlmostEqual(moves[3]["t_ideal_s"], 40.5, places=1)
 
+    def test_no_show_leaves_stored_spreader_position_unchanged(self):
+        with connection.cursor() as cur:
+            self._visit(cur)
+            self._insert_exec_context(
+                cur,
+                storage_grids=[{"code": "BLOCK01", "max_block_tier": 3, "bay_naming": "1,3,5...", "initial_bay": "1"}],
+                sec=1,
+            )
+            # Move 1: bay 5, row 4 set-down. Stored trolley offset 12.4 m.
+            self._order(cur, order_id=1, cvid=101, rtg_leg_id=3, dest_code="BLOCK01.5.4.01", start=100000, sec=10)
+            # Move 2: no-show (handoff_timed_out) at bay 5 row 1. The leg does not end and the spreader has not set down.
+            self._order(cur, order_id=2, cvid=102, rtg_leg_id=6, dest_code="BLOCK01.5.1.01", start=200000, complete=False, sec=20)
+            _exec(cur, order_id=2, leg_id=6, che_id=RTG1_ID, che_name="RTG01", event="handoff_timed_out", sim=210000, cvid=102, sec=21)
+            # Move 3: bay 5 row 1. Starts from Move 1's row 4 (12.4 m -> 9.8 s return), same as if the no-show had not happened.
+            self._order(cur, order_id=3, cvid=103, rtg_leg_id=9, dest_code="BLOCK01.5.1.01", start=300000, sec=30)
+        moves = {m["order_id"]: m for m in self._kpis()["rtg_moves"]}
+        self.assertNotIn("spreader_start_assumed", moves[3]["assumption_flags"])
+        # 32.9 + 9.8 s return from row 4 = 42.7 s.
+        self.assertAlmostEqual(moves[3]["t_ideal_s"], 42.7, places=1)
+
     def test_normal_dummy_slot_leaves_trolley_at_4m_for_next_move(self):
         with connection.cursor() as cur:
             self._visit(cur)
@@ -640,7 +713,7 @@ class RtgOeeKpiTests(TestCase):
         with connection.cursor() as cur:
             self._visit(cur)
             self._order(cur, order_id=1, cvid=101, rtg_leg_id=3, dest_code="BLOCK01.5.1.01", start=100000, sec=10)
-            self._order(cur, order_id=2, cvid=102, rtg_leg_id=6, dest_code="BLOCK01.7.1.01", start=200000, complete=False, sec=20)
+            self._order(cur, order_id=2, cvid=102, rtg_leg_id=6, dest_code="BLOCK01.5.1.01", start=200000, complete=False, sec=20)
             _exec(cur, order_id=2, leg_id=6, che_id=RTG1_ID, che_name="RTG01", event="leg_failed", sim=210000, cvid=102, sec=21)
             self._order(cur, order_id=3, cvid=103, rtg_leg_id=9, dest_code="BLOCK01.7.1.01", start=300000, sec=30)
         moves = {m["order_id"]: m for m in self._kpis()["rtg_moves"]}

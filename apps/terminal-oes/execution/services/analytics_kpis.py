@@ -797,18 +797,22 @@ def compute_visit_kpis(
         if epoch:
             cur.execute(
                 """
-                SELECT occurred_at, event_id, payload
-                  FROM uns_event
-                 WHERE reset_epoch = %(reset_epoch)s
-                   AND schema = 'scms.site.execution-context.v1'
-                 ORDER BY occurred_at ASC, event_id ASC
+                SELECT e.occurred_at, e.event_id, e.payload, r.received_at
+                  FROM uns_event e
+                  LEFT JOIN uns_raw r
+                    ON r.reset_epoch = e.reset_epoch
+                   AND r.dedup_key = 'evt:' || e.event_id::text
+                 WHERE e.reset_epoch = %(reset_epoch)s
+                   AND e.schema = 'scms.site.execution-context.v1'
+                 ORDER BY e.occurred_at ASC, e.event_id ASC
                 """,
                 {"reset_epoch": epoch},
             )
-            for occ, ev_id, payload in cur.fetchall():
+            for occ, ev_id, payload, received in cur.fetchall():
                 pdict = _as_dict(payload)
                 execution_contexts.append({
                     "occurred_at": occ,
+                    "received_at": received,
                     "event_id": str(ev_id),
                     "data": pdict.get("data") if isinstance(pdict.get("data"), dict) else {},
                 })
@@ -817,10 +821,13 @@ def compute_visit_kpis(
         if order_ids or box_ids:
             cur.execute(
                 """
-                SELECT order_id, leg_id, che_id, container_visit_id, event_name, sim_time_ms, occurred_at, payload
-                  FROM uns_event
-                 WHERE reset_epoch = %(reset_epoch)s
-                   AND schema = 'scms.execution.event.v1'
+                SELECT e.order_id, e.leg_id, e.che_id, e.container_visit_id, e.event_name, e.sim_time_ms, e.occurred_at, e.payload, r.received_at
+                  FROM uns_event e
+                  LEFT JOIN uns_raw r
+                    ON r.reset_epoch = e.reset_epoch
+                   AND r.dedup_key = 'evt:' || e.event_id::text
+                 WHERE e.reset_epoch = %(reset_epoch)s
+                   AND e.schema = 'scms.execution.event.v1'
                    AND (
                      order_id = ANY(%(order_ids)s)
                      OR container_visit_id = ANY(%(box_ids)s)
@@ -833,7 +840,7 @@ def compute_visit_kpis(
                     "box_ids": list(box_ids) or [-1],
                 },
             )
-            for oid, lid, cid, cvid, ev_name, sim_ms, occ, payload in cur.fetchall():
+            for oid, lid, cid, cvid, ev_name, sim_ms, occ, payload, received in cur.fetchall():
                 pdict = _as_dict(payload)
                 exec_events.append({
                     "order_id": int(oid) if oid is not None else None,
@@ -843,6 +850,7 @@ def compute_visit_kpis(
                     "event_name": ev_name,
                     "sim_time_ms": sim_ms,
                     "occurred_at": occ,
+                    "received_at": received,
                     "payload": pdict,
                     "che_name": _extract_che_name(pdict),
                 })
