@@ -337,19 +337,25 @@ file preserves active commands and recent CHE state across process restart.
   `synthetic` and `skip_id` when the landing was a skip, plus
   `discharged_at_ms`. See `contracts/README.md` and
   `contracts/sparkplug/tcl-002.5-skip.json`.
-- **RTG positioning (TCL-034e, D-058, `Contract/Version` `tcl-002.4`).** Godot publishes NBIRTH
-  `Sim/Timing/RtgPositioningS` (`Int64`, whole seconds of sim time). There
-  is no env key; the value comes from the timing profile only: `realistic`
-  30 (`SimTiming.REALISTIC_RTG_POSITIONING_S`), `fast` 0. From its command
-  the RTG stays in `gantry_to_bay` for this long and cannot pick, even if
-  the TT is already at the lane. The RTG no-show clock (W4) starts only when
-  positioning ends and the RTG is at the bay and ready to pick (D-052); if
-  the TT is already ready at that moment, the pick happens at once and no
-  W4 opens. `Sim/Timing/RtgHold{Min,Max}S` is the hold after the pick (on
-  `realistic`, hold = 60 s cycle − 30 s positioning = 30 s). OES does not
+- **RTG positioning & spreader bounds (TCL-034e, D-058, D-152).** Godot
+  publishes NBIRTH `Sim/Timing/RtgPositioningS` and `Sim/Timing/RtgHold{Min,Max}S`
+  (`Int64`, whole seconds of sim time, rounded up). Under D-152 (T-RTG), RTG
+  positioning is per-move: position-based gantry from the RTG's previous bay
+  (0 s on same bay / first move / `fast`) followed sequentially by timed empty
+  trolley return from the previous set-down row, and the pick-to-complete leg
+  runs the spreader path (including 2.0 s landing dwell and `hoist_up_clear`,
+  keeping `State/Working` and `State/IsDispatched` true until `completed`;
+  `container_dropped` stays at unlock). NBIRTH `RtgPositioningS` reports the
+  worst-case positioning bound for the bootstrapped layout (42 s on 4×3, 123 s
+  on 6×5, 140 s missing-layout fallback, 1 s on `fast`), and
+  `RtgHold{Min,Max}S` reports the shortest/longest spreader path (24..40 s on
+  4×3, 33..63 s on 6×5, 24..70 s fallback, 2..3 s on `fast`). The RTG no-show
+  clock (W4) starts only when both gantry and empty trolley return finish and
+  the RTG is ready to pick (D-052); if the TT is already ready at that moment,
+  the pick happens at once and no W4 opens. `SIMULATOR_RTG_HOLD_WAIT_*` /
+  `SIMULATOR_RTG_WAIT_*` env overrides are ignored with a warning. OES does not
   persist `RtgPositioningS` on the session (it stores the no-show and stall
-  timeouts, the profile, and the switch). MiniTOS does not consume the
-  metric.
+  timeouts, the profile, and the switch). MiniTOS does not consume the metric.
 - **Aborted hand-offs.** A failed or cancelled leg cancels its pending
   hand-off and the counterpart leg (cancel DCMD). Stopping, a runner
   stop/failure, NDEATH after stop, or NBIRTH of a new session closes the

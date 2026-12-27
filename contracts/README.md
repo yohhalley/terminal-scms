@@ -134,8 +134,9 @@ QC->TT and TT->RTG (T-006) and `handoff_exception` with reason
 supersedes `NO_TT_TIMEOUT`). That golden is a W1 (QC waits for the TT). Any waiter
 may report `handoff_timed_out` (QC or TT at H1, TT or RTG at H2); the `detail`
 names the absent type (`no <QC|TT|RTG> within <N> s`) and N is that type's
-session timeout. An RTG report (W4) cannot be due until after
-`Sim/Timing/RtgPositioningS` of positioning has ended (D-058). A CHE that
+session timeout. An RTG report (W4) cannot be due until after the leg's positioning
+(gantry + empty trolley return, bounded by `Sim/Timing/RtgPositioningS`) has
+ended (D-052, D-152). A CHE that
 keeps waiting re-reports `handoff_timed_out` every timeout period until the
 wait ends (D-059). `data.handoff_id` is also ignored when comparing (derived from the
 session pk). Producer test `execution/test_contract_handoff_events.py`, consumer
@@ -194,15 +195,25 @@ the real failures. When a bug is fixed the test reports "unexpected success":
 remove its marker in the same change.
 
 
-## Sparkplug timing: `Sim/Timing/RtgPositioningS` (TCL-034e, D-058, `Contract/Version` `tcl-002.4`)
+## Sparkplug timing: `Sim/Timing/RtgPositioningS` and `RtgHold{Min,Max}S` (TCL-034e, D-058, D-152)
 
-Godot publishes this NBIRTH metric as `Int64` (whole seconds of sim time).
-The value comes from the timing profile only; there is no env key:
-`realistic` 30 (`SimTiming.REALISTIC_RTG_POSITIONING_S`), `fast` 0. From
-its command the RTG stays in `gantry_to_bay` for this long and cannot pick;
-the RTG no-show clock (W4) starts when positioning ends and the RTG is
-ready to pick (D-052). `Sim/Timing/RtgHold{Min,Max}S` is the hold after
-the pick (on `realistic`, 60 s cycle − 30 s positioning = 30 s). The
+Godot publishes `Sim/Timing/RtgPositioningS` and `Sim/Timing/RtgHold{Min,Max}S`
+as `Int64` (whole seconds of sim time, rounded up) in NBIRTH. Under D-152
+(T-RTG), RTG moves are no longer padded to a fixed 30 s + 30 s cycle: each move
+runs position-based gantry (`ceil_0.1(5.0 + steps * 6.4 / (130/60))`, 0 s on
+same bay / first move / `fast`), followed by timed empty trolley return from
+the previous set-down row, then the spreader path (including 2.0 s landing
+dwell and `hoist_up_clear` inside the leg, with `State/Working` and
+`State/IsDispatched` kept true until `completed`). NBIRTH reports the
+layout-derived worst-case positioning bound (`RtgPositioningS` = worst
+full-block gantry + worst empty return; e.g. 42 s on a 4×3 block, 123 s on a
+6×5 block, 140 s missing-layout fallback, 1 s on `fast`) and shortest/longest
+spreader path (`RtgHold{Min,Max}S`; e.g. 24..40 s on 4×3, 33..63 s on 6×5,
+24..70 s missing-layout fallback, 2..3 s on `fast`), scaled when a slower RTG
+lift speed is configured. The RTG no-show clock (W4) starts when the leg's
+actual positioning (gantry + empty return) ends and the RTG is ready to pick
+(D-052). `SIMULATOR_RTG_HOLD_WAIT_*` / `SIMULATOR_RTG_WAIT_*` env overrides
+are ignored with a warning. The
 execution-event goldens above do not carry this metric (it is Sparkplug,
 not an OES→MiniTOS envelope). OES does not persist it on the session;
 MiniTOS does not consume it. See `apps/terminal-oes/docs/UNS_CONTRACT.md`.
