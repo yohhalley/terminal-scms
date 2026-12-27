@@ -1357,6 +1357,11 @@ func _test_f1_rtg_gantry_hold_telemetry():
 		_assert(s._active_commands.has(RTG_ID), "%s: back-to-back RTG leg accepted" % label)
 		var held_samples := 0
 		var gantry_samples := 0
+		# #200 n-1: held steps on which the spreader has reached h_clear (the
+		# crossing step), and the step right after the last held step.
+		var boundary_samples := 0
+		var prev_held := false
+		var after_hold_checked := false
 		var saved_hold := false
 		var b = null
 		var diverged := false
@@ -1383,9 +1388,12 @@ func _test_f1_rtg_gantry_hold_telemetry():
 			var fuel = float(c.get("fuel_consumption_rate_lph", -1.0))
 			var kw = float(c.get("energy_power_kw", -1.0))
 			var held_now = ws == RtgStack.GANTRY_TO_BAY and int(cmd.get("positioned_at_ms", 0)) > pre_pos
-			if ws == RtgStack.GANTRY_TO_BAY and h < hc - 0.001 and SpreaderModel.resume_in_progress(sp):
+			# #200 n-1: held steps are identified by the gantry clock itself
+			# (positioned_at_ms advanced this step), not by the post-step height.
+			if held_now:
 				held_samples += 1
-				_assert(held_now, "%s: gantry clock held below h_clear (t=%s h=%.2f)" % [label, s._clock.now_ms, h])
+				if h >= hc - 0.001:
+					boundary_samples += 1
 				_assert(is_equal_approx(speed, 0.0), "%s: driving speed 0 while the gantry is held (t=%s h=%.2f got %s)" % [label, s._clock.now_ms, h, speed])
 				_assert(is_equal_approx(float(pm.get("Motion/DrivingSpeedMps", -1.0)), 0.0),
 					"%s: published Motion/DrivingSpeedMps 0 while held (t=%s got %s)" % [label, s._clock.now_ms, pm.get("Motion/DrivingSpeedMps")])
@@ -1416,14 +1424,22 @@ func _test_f1_rtg_gantry_hold_telemetry():
 						"%s: restored speed/fuel rate equal the saved hold telemetry" % label)
 			elif ws == RtgStack.GANTRY_TO_BAY and h >= hc - 0.001 and int(s._clock.now_ms) < int(cmd.get("positioned_at_ms", 0)):
 				gantry_samples += 1
+				if prev_held:
+					after_hold_checked = true
+					_assert(is_equal_approx(speed, 2.17), "%s: step after the last held step restores gantry speed 2.17 (t=%s got %s)" % [label, s._clock.now_ms, speed])
+					if src != "Electric":
+						_assert(is_equal_approx(fuel, SpreaderModel.RTG_FUEL_GANTRY_LPH), "%s: step after the last held step restores gantry fuel (t=%s got %s)" % [label, s._clock.now_ms, fuel])
 				_assert(is_equal_approx(speed, 2.17), "%s: gantry speed 2.17 once h >= h_clear in gantry_to_bay (t=%s h=%.2f got %s)" % [label, s._clock.now_ms, h, speed])
 				_assert(is_equal_approx(float(pm.get("Motion/DrivingSpeedMps", -1.0)), 2.17),
 					"%s: published Motion/DrivingSpeedMps 2.17 once h >= h_clear (got %s)" % [label, pm.get("Motion/DrivingSpeedMps")])
 				if src != "Electric":
 					_assert(is_equal_approx(fuel, SpreaderModel.RTG_FUEL_GANTRY_LPH),
 						"%s: gantry fuel rate %s L/h resumes once h >= h_clear (t=%s got %s)" % [label, SpreaderModel.RTG_FUEL_GANTRY_LPH, s._clock.now_ms, fuel])
+			prev_held = held_now
 			if ws == RtgStack.WAITING_FOR_TT:
 				break
+		_assert(boundary_samples == 1, "%s: exactly one held step reaches h_clear, the crossing step (got %d)" % [label, boundary_samples])
+		_assert(after_hold_checked, "%s: the step right after the last held step was checked" % label)
 		_assert(held_samples > 40, "%s: gantry hold below h_clear observed (samples %d)" % [label, held_samples])
 		_assert(gantry_samples > 0, "%s: gantry_to_bay continues at/above h_clear after the hold (samples %d)" % [label, gantry_samples])
 		_assert(saved_hold and not diverged, "%s: checkpoint save/restore during the hold replays identically" % label)
@@ -1492,7 +1508,6 @@ func _test_n2_rtg_pick_while_clearing_returning_tt():
 		var pick_stage := ""
 		var pick_h := -1.0
 		var resumed_after_pick := false
-		var released_early := false
 		var saw_down := false
 		var locked_after := false
 		for _i in range(3000):

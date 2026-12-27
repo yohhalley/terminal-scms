@@ -1334,7 +1334,7 @@ func _complete_tt_handoff(tt_id: int, qc_id: int):
 
 func _step_rtg(che_id: int, che: Dictionary, command: Dictionary):
 	var ready_id = _ready_tt_for_rtg(che_id, command)
-	_step_rtg_resume_before_pick(command, _clock.step_seconds())
+	var gantry_held_this_step = _step_rtg_resume_before_pick(command, _clock.step_seconds())
 	var events = RtgStack.step(command, _clock.now_ms, ready_id, false)
 	var finished = RtgStack.is_finished(command)
 	var spreader_changed = false
@@ -1348,7 +1348,10 @@ func _step_rtg(che_id: int, che: Dictionary, command: Dictionary):
 		# spreader is still below this move's h_clear, the RTG stands and hoists:
 		# report driving speed 0 and the hoist/motion rate, not the gantry ones.
 		# Telemetry only; the hold itself and all timing are unchanged.
-		if is_gantry and _rtg_gantry_held_below_clear(command):
+		# #200 n-1: use this step's own hold decision (taken on the pre-step
+		# height), so the step on which the spreader crosses h_clear, which is
+		# still held, also reports the held telemetry.
+		if gantry_held_this_step:
 			is_gantry = false
 		che["speed_mps"] = SpreaderModel.g_mps(_timing_profile) if is_gantry else 0.0
 		if sp.is_empty():
@@ -2372,36 +2375,27 @@ func _pending_clear_position(pending_return: Dictionary) -> Dictionary:
 ## clearing and returning to the truck lane. While it is still below this
 ## move's h_clear the gantry positioning clock is held (the RTG does not gantry
 ## out of the bay with the spreader under the stack clearance height).
-func _step_rtg_resume_before_pick(command: Dictionary, step_s: float):
+## Returns true when this step held the gantry positioning clock (#200 n-1:
+## the decision is taken on the pre-step height and reused for telemetry).
+func _step_rtg_resume_before_pick(command: Dictionary, step_s: float) -> bool:
 	var sp: Dictionary = command.get("spreader", {})
 	if sp.is_empty() or not bool(sp.get("resume_clear", false)):
-		return
+		return false
 	var ws = str(command.get("work_state", ""))
 	if ws != RtgStack.GANTRY_TO_BAY and ws != RtgStack.WAITING_FOR_TT:
-		return
+		return false
 	var step_ms = int(round(step_s * 1000.0))
-	if (
+	var held = (
 		ws == RtgStack.GANTRY_TO_BAY
 		and SpreaderModel.resume_in_progress(sp)
 		and float(sp.get("hoist_height_m", 0.0)) < float(sp.get("h_clear", SpreaderModel.RTG_CLEAR_HEIGHT_M)) - 0.001
-	):
+	)
+	if held:
 		command["positioned_at_ms"] = int(command.get("positioned_at_ms", 0)) + step_ms
 	if str(sp.get("resume_stage", "")) != SpreaderModel.RESUME_HOLD:
 		SpreaderModel.step(sp, _clock.now_ms, true)
 		command["spreader"] = sp
-
-
-## #198 F-1: true while _step_rtg_resume_before_pick holds the gantry
-## positioning clock because the resumed RTG spreader is still below h_clear.
-func _rtg_gantry_held_below_clear(command: Dictionary) -> bool:
-	var sp: Dictionary = command.get("spreader", {})
-	if sp.is_empty() or not bool(sp.get("resume_clear", false)):
-		return false
-	return (
-		str(command.get("work_state", "")) == RtgStack.GANTRY_TO_BAY
-		and SpreaderModel.resume_in_progress(sp)
-		and float(sp.get("hoist_height_m", 0.0)) < float(sp.get("h_clear", SpreaderModel.RTG_CLEAR_HEIGHT_M)) - 0.001
-	)
+	return held
 
 
 ## D-139 §5: after a normal QC/RTG release the finished command hands its

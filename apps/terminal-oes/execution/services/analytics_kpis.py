@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 import psycopg
@@ -198,6 +198,121 @@ WHERE (
   )
 ORDER BY sim_time_ms NULLS LAST, occurred_at, kind;
 """
+
+
+_DAY_MS = 86_400_000
+_SIM_CLOCK_TOLERANCE_MS = 1_000
+_SAME_CLOCK_WINDOW_MS = 6 * 3_600_000
+
+
+def _as_datetime(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _wall_ms(value: Any) -> float | None:
+    parsed = _as_datetime(value)
+    return None if parsed is None else parsed.timestamp() * 1000.0
+
+
+def _time_of_day_ms(value: Any) -> int | None:
+    parsed = _as_datetime(value)
+    if parsed is None:
+        return None
+    parsed = parsed.astimezone(timezone.utc)
+    return ((parsed.hour * 60 + parsed.minute) * 60 + parsed.second) * 1000 + parsed.microsecond // 1000
+
+
+def _occurred_at_is_sim_clock(occurred_at: Any, sim_time_ms: int) -> bool:
+    """Simulator events stamp occurred_at with the sim clock (time of day == sim_time_ms)."""
+    tod = _time_of_day_ms(occurred_at)
+    if tod is None:
+        return False
+    diff = abs(tod - (int(sim_time_ms) % _DAY_MS))
+    return min(diff, _DAY_MS - diff) <= _SIM_CLOCK_TOLERANCE_MS
+
+
+def _estimate_sim_ms(
+    wall_ms: float,
+    anchors: list[tuple[float, int]],
+    sim_clock_ref: tuple[float, int] | None,
+) -> float:
+    """Map the occurred_at of an event without sim time onto the sim-time axis."""
+    if anchors:
+        if len(anchors) == 1:
+            return anchors[0][1] + (wall_ms - anchors[0][0])
+        if wall_ms <= anchors[0][0]:
+            (w0, s0), (w1, s1) = anchors[0], anchors[1]
+        elif wall_ms >= anchors[-1][0]:
+            (w0, s0), (w1, s1) = anchors[-2], anchors[-1]
+        else:
+            (w0, s0), (w1, s1) = anchors[0], anchors[1]
+            for i in range(len(anchors) - 1):
+                if anchors[i][0] <= wall_ms <= anchors[i + 1][0]:
+                    (w0, s0), (w1, s1) = anchors[i], anchors[i + 1]
+                    break
+        slope = (s1 - s0) / (w1 - w0) if w1 != w0 and s1 >= s0 else 1.0
+        return s0 + (wall_ms - w0) * slope
+    if sim_clock_ref is not None:
+        ref_wall, ref_sim = sim_clock_ref
+        if abs(wall_ms - ref_wall) <= _SAME_CLOCK_WINDOW_MS:
+            # occurred_at is on the sim clock too: shift it by the sim offset.
+            return ref_sim + (wall_ms - ref_wall)
+        # Mixed clocks and nothing yet links them: these are the start-of-visit
+        # events (Preadvised, Arrived, In Operation, first releases), so lead.
+        return float("-inf")
+    return wall_ms
+
+
+def order_timeline_entries(entries: list[Any]) -> list[Any]:
+    """Order timeline entries, placing entries without sim time where they happened (D-151).
+
+    Entries are dicts or objects with sim_time_ms and occurred_at. Entries with a
+    sim time keep their sim-time order. An entry without sim time is placed by its
+    occurred_at, mapped onto sim time through the entries that carry both a sim time
+    and a wall-clock occurred_at (container status events). Displayed fields are not
+    changed.
+    """
+    def get(entry: Any, key: str) -> Any:
+        return entry[key] if isinstance(entry, dict) else getattr(entry, key)
+
+    anchors: list[tuple[float, int]] = []
+    sim_clock_ref: tuple[float, int] | None = None
+    for entry in entries:
+        sim = get(entry, "sim_time_ms")
+        if sim is None:
+            continue
+        wall = _wall_ms(get(entry, "occurred_at"))
+        if wall is None:
+            continue
+        if _occurred_at_is_sim_clock(get(entry, "occurred_at"), sim):
+            if sim_clock_ref is None:
+                sim_clock_ref = (wall, int(sim))
+        else:
+            anchors.append((wall, int(sim)))
+    anchors.sort()
+
+    keyed = []
+    for index, entry in enumerate(entries):
+        sim = get(entry, "sim_time_ms")
+        if sim is not None:
+            keyed.append(((float(sim), 1, 0.0, index), entry))
+            continue
+        wall = _wall_ms(get(entry, "occurred_at"))
+        placed = _estimate_sim_ms(wall, anchors, sim_clock_ref) if wall is not None else float("-inf")
+        keyed.append(((placed, 0, wall if wall is not None else 0.0, index), entry))
+    keyed.sort(key=lambda item: item[0])
+    return [entry for _, entry in keyed]
 
 
 class HistorianUnavailableError(Exception):
@@ -425,6 +540,8 @@ def query_visit_timeline_payload(
             "session_id": session_id,
         })
 
+    entries = order_timeline_entries(entries)
+
     payload: dict[str, Any] = {
         "reset_epoch": epoch,
         "carrier_visit_id": int(carrier_visit_id),
@@ -605,6 +722,10 @@ def _compute_qc_wait_for_move(
 
     cause_che, cause_kind, phase = normalize_wait_attribution(cause_che, cause_kind, phase)
     return round(total_ms / 1000.0, 2), cause_che, cause_kind, phase, True
+
+
+# D-151: boxes in the yard are "AtYard" (MiniTOS status); "InYard" is kept for older rows.
+YARD_DWELL_STATUSES = frozenset({"AtYard", "InYard"})
 
 
 def compute_visit_kpis(
@@ -1184,13 +1305,13 @@ def compute_visit_kpis(
             continue
         vid = int(entity_id)
         latest_cvisit_status[vid] = (ev_name, sim_ms)
-        if ev_name == "InYard" and sim_ms is not None and vid not in yard_entry_sim:
+        if ev_name in YARD_DWELL_STATUSES and sim_ms is not None and vid not in yard_entry_sim:
             yard_entry_sim[vid] = sim_ms
 
     dwell_values = [
         (end_sim_ms - yard_entry_sim[vid]) / 1000.0
         for vid, (status_name, _sms) in latest_cvisit_status.items()
-        if status_name == "InYard" and vid in yard_entry_sim and end_sim_ms is not None and end_sim_ms >= yard_entry_sim[vid]
+        if status_name in YARD_DWELL_STATUSES and vid in yard_entry_sim and end_sim_ms is not None and end_sim_ms >= yard_entry_sim[vid]
     ]
     dwell_so_far_s = round(sum(dwell_values) / len(dwell_values), 2) if dwell_values else None
 
