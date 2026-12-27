@@ -31,6 +31,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -1804,8 +1805,14 @@ def collect_broker_snapshot(
     rebirth_wait_seconds: float = 3.0,
     username: str | None = None,
     password: str | None = None,
+    connack_timeout_seconds: float = 5.0,
 ) -> BrokerSnapshot:
-    """Connect as a fresh cold subscriber, collect retained state + optional Sparkplug rebirth."""
+    """Connect as a fresh cold subscriber, collect retained state + optional Sparkplug rebirth.
+
+    Waits for a successful MQTT CONNACK before subscribing. A refused connection,
+    a broker that accepts and drops, a hang before CONNACK, or a rejected CONNACK
+    raises RuntimeError instead of returning an empty snapshot.
+    """
     import paho.mqtt.client as mqtt
 
     retained: list[BrokerMessage] = []
@@ -1832,11 +1839,53 @@ def collect_broker_snapshot(
     if username:
         client.username_pw_set(username, password)
     client.on_message = _on_message
-    client.connect(host, port, keepalive=30)
-    for topic_filter in filters:
-        client.subscribe(topic_filter, qos=1)
+
+    connack = threading.Event()
+    outcome: dict[str, Any] = {}
+
+    def _on_connect(_client: Any, _userdata: Any, _flags: Any, reason_code: Any, _properties: Any = None) -> None:
+        outcome["reason_code"] = reason_code
+        connack.set()
+
+    def _on_disconnect(
+        _client: Any,
+        _userdata: Any,
+        _flags: Any,
+        reason_code: Any,
+        _properties: Any = None,
+    ) -> None:
+        if "reason_code" not in outcome:
+            outcome["disconnected_before_connack"] = True
+            outcome["disconnect_reason"] = reason_code
+            connack.set()
+
+    client.on_connect = _on_connect
+    client.on_disconnect = _on_disconnect
+    try:
+        client.connect(host, port, keepalive=30)
+    except OSError as exc:
+        raise RuntimeError(
+            f"MQTT broker at {host}:{port} refused the connection before CONNACK: {exc}"
+        ) from exc
+
     client.loop_start()
     try:
+        if not connack.wait(connack_timeout_seconds):
+            raise RuntimeError(
+                f"MQTT broker at {host}:{port} did not send CONNACK within {connack_timeout_seconds:g}s"
+            )
+        if outcome.get("disconnected_before_connack"):
+            raise RuntimeError(
+                f"MQTT broker at {host}:{port} closed the connection before CONNACK"
+            )
+        reason_code = outcome.get("reason_code")
+        failed = bool(getattr(reason_code, "is_failure", reason_code != 0))
+        if failed:
+            raise RuntimeError(
+                f"MQTT broker at {host}:{port} rejected the connection (CONNACK {reason_code})"
+            )
+        for topic_filter in filters:
+            client.subscribe(topic_filter, qos=1)
         time.sleep(settle_seconds)
         if rebirth_target is not None:
             group_id, node_id = rebirth_target
@@ -2087,13 +2136,17 @@ def main(argv: list[str] | None = None) -> int:
                 message="MiniTOS has no stored reset epoch (reset without --reset-epoch); epoch fencing is skipped.",
             ))
         send_rebirth = args.request_rebirth and rebirth_target is not None
-        snapshot = collect_broker_snapshot(
-            host=args.mqtt_host,
-            port=args.mqtt_port,
-            settle_seconds=args.settle_seconds,
-            rebirth_target=rebirth_target if send_rebirth else None,
-            rebirth_wait_seconds=args.rebirth_wait_seconds,
-        )
+        try:
+            snapshot = collect_broker_snapshot(
+                host=args.mqtt_host,
+                port=args.mqtt_port,
+                settle_seconds=args.settle_seconds,
+                rebirth_target=rebirth_target if send_rebirth else None,
+                rebirth_wait_seconds=args.rebirth_wait_seconds,
+            )
+        except RuntimeError as exc:
+            print(f"UNS current-state verification failed: {exc}", file=sys.stderr)
+            return 1
         report = verify_uns_current_state(
             snapshot,
             db,
