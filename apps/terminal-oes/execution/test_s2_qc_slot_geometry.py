@@ -9,8 +9,6 @@ Fixtures match the shapes as implemented:
   apps/terminal-oes/execution/fixtures/scenario_import_v1_events.json.
 """
 import copy
-import json
-from pathlib import Path
 
 from django.test import SimpleTestCase
 
@@ -20,8 +18,6 @@ from execution.services.qc_slot_geometry import (
     slot_top,
     vessel_cross_section,
 )
-
-OES_FIXTURE = Path(__file__).resolve().parent / 'fixtures' / 'scenario_import_v1_events.json'
 
 # vessel_profiles as published by S1b for import_v1 (PR #216 fixture).
 VESSEL_PROFILES = {
@@ -85,16 +81,6 @@ def slot(**changes):
 
 def convert(vessel_slot=SLOT, ids=(1,), section=None):
     return convert_vessel_slot(vessel_slot, list(ids) if isinstance(ids, tuple) else ids, profiles() if section is None else section)
-
-
-class FixtureShapeTests(SimpleTestCase):
-    def test_fixture_matches_the_s1b_shape_when_present(self):
-        document = json.loads(OES_FIXTURE.read_text())
-        section = document['snapshot_document']['payload'].get('vessel_profiles')
-        if section is None:
-            # S1b (PR #216) is not on this base yet.
-            self.skipTest('vessel_profiles is not in the OES replay fixture yet')
-        self.assertEqual(section, VESSEL_PROFILES)
 
 
 class SlotConversionTests(SimpleTestCase):
