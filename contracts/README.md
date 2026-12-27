@@ -55,6 +55,25 @@ queue (keyed together with the vessel visit) from `work_queue_id`, falls back to
 Producer check: `minitos_core/test_d138_track2_followups.py`; consumer check:
 `execution/test_d138_track2_followups.py`.
 
+S1 of the spreader side-view plan (additive and optional, still v1): the QC leg
+(the STS handle leg) in `scms.order.released.v1` `data.legs` carries
+`vessel_slot`, the vessel end of the QC move (its start on discharge, its end on
+load):
+
+    "vessel_slot": {"bay": 33, "row": 6, "tier": 82, "stow": "0330682", "deck_or_hold": "deck"}
+
+`bay`, `row` and `tier` are the ISO 9711 numbers from the MiniTOS vessel slot's
+`logical_address` (integers), `stow` is its 7-digit BBBRRTT code, and
+`deck_or_hold` is derived in MiniTOS from the tier (`deck` for tier 80 and
+above, `hold` below). The key is absent on every other leg, and on a QC leg
+whose vessel slot is not a real BBBRRTT slot (planning's placeholder with
+`stow: null`). Orders released before this field existed carry no `vessel_slot`;
+consumers that do not know the key ignore it. No JSON schema exists for
+`scms.order.released.v1`, so there is no schema or golden file to change.
+Producer check: `minitos_core/test_s1_vessel_slot_release.py`; consumer checks:
+`execution/test_s1_vessel_slot_release.py` (OES stores the leg whole) and
+`apps/historian/tests/test_s1_vessel_slot_release.py`.
+
 ## `schemas/scms.visit.status_changed.v1.schema.json`
 TCL-003b (S2 slice of D-026, timestamps per D-024): the MiniTOS -> UNS visit
 milestone event. One event per saved status change of a carrier visit (vessel,

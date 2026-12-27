@@ -22,7 +22,14 @@
        "source_latitude": 17.970480584961443,
        "source_longitude": -102.16631183937517,
        "start_position": 124,
-       "status": "planned"
+       "status": "planned",
+       "vessel_slot": {
+        "bay": 33,
+        "deck_or_hold": "deck",
+        "row": 6,
+        "stow": "0330682",
+        "tier": 82
+       }
       },
       {
        "destination_inventory_position_id": null,
