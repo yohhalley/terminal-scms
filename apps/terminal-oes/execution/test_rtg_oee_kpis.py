@@ -83,7 +83,7 @@ class RtgGeometryPureTests(TestCase):
     def test_non_slot_codes_are_not_slots(self):
         from execution.services.rtg_oee import parse_yard_slot_code
 
-        for code in ("BLOCK01-TL.01", "QC01-L1.01", "BLOCK01-DUMMY-03", "", None, 17, "BLOCK01.A.1.01"):
+        for code in ("BLOCK01-TL.01", "QC01-L1.01", "BLOCK01-DUMMY-03", "", None, 17):
             self.assertIsNone(parse_yard_slot_code(code), code)
 
     def test_bay_steps_odd_labels(self):
@@ -93,6 +93,37 @@ class RtgGeometryPureTests(TestCase):
         self.assertEqual(bay_steps("5", "5"), 0)
         self.assertEqual(bay_steps("1", "7"), 3)
         self.assertEqual(bay_steps("2", "4"), 2)
+
+    def test_bay_steps_on_physical_bay_index_for_sequential_and_letter_labels(self):
+        from execution.services.rtg_oee import bay_steps
+
+        # Sequential numbering: labels step by 1, even when both are odd.
+        self.assertEqual(bay_steps("1", "2"), 1)
+        self.assertEqual(bay_steps("2", "5"), 3)
+        # Letter numbering.
+        self.assertEqual(bay_steps("A", "C"), 2)
+        self.assertEqual(bay_steps("Z", "AA"), 1)
+        # Mixed or unreadable labels cannot be placed on one index.
+        self.assertIsNone(bay_steps("5", "A"))
+        self.assertIsNone(bay_steps("x", "1"))
+
+    def test_letter_bay_slot_code_is_parsed(self):
+        from execution.services.rtg_oee import parse_yard_slot_code
+
+        self.assertEqual(
+            parse_yard_slot_code("BLOCK01.C.2.01"),
+            {"block": "BLOCK01", "bay_label": "C", "row": 2, "tier": 1},
+        )
+
+    def test_lane_dummy_and_malformed_codes_are_rejected_not_defaulted(self):
+        from execution.services.rtg_oee import parse_yard_slot_code
+
+        for code in (
+            "BLOCK01-TL.01", "BLOCK01.TL", "BLOCK01-DUMMY-03", "BLOCK01.5.1", "BLOCK01.5.1.01.2",
+            "BLOCK01.5.1.", "BLOCK01.5..01", "BLOCK01.5.0.01", "BLOCK01.5.1.00", "BLOCK01.5.A.01",
+            "BLOCK01-TL-01-1", "QC01-L1.01", "  ",
+        ):
+            self.assertIsNone(parse_yard_slot_code(code), code)
 
 
 @skipUnlessDBFeature("has_select_for_update")
@@ -284,6 +315,8 @@ class RtgOeeKpiTests(TestCase):
             _state(cur, che_id=RTG1_ID, che_name="RTG01", state="waiting_for_tt", prev="gantry_to_bay", sim=130000, order_id=1, leg_id=3, seq=2)
             _state(cur, che_id=RTG1_ID, che_name="RTG01", state="picking_from_tt", prev="waiting_for_tt", sim=150000, order_id=1, leg_id=3, seq=3)
             _state(cur, che_id=RTG1_ID, che_name="RTG01", state="idle", prev="picking_from_tt", sim=180000, order_id=1, leg_id=3, seq=4)
+            # The RTG pick from the TT is recorded as container_transferred when the wait ends.
+            cur.execute("UPDATE uns_event SET sim_time_ms = 150000 WHERE event_name = 'container_transferred' AND leg_id = 3")
             _state(cur, che_id=TT_ID, che_name="TT01", state="driving_to_destination", prev="at_source_waiting", sim=120000, order_id=1, leg_id=2, seq=1)
             _state(cur, che_id=TT_ID, che_name="TT01", state="at_destination_waiting", prev="driving_to_destination", sim=150000, order_id=1, leg_id=2, seq=2)
         p = self._kpis()
@@ -367,6 +400,63 @@ class RtgOeeKpiTests(TestCase):
         self.assertAlmostEqual(after[2]["t_actual_s"], 30.0, places=2)
         self.assertEqual(next(s["seconds"] for s in after[2]["segments"] if s["name"] == "gantry"), 0.0)
         self.assertAlmostEqual(after[2]["t_ideal_s"], round(before[2]["t_ideal_s"] - gantry, 1), places=1)
+
+    def test_lane_dummy_and_malformed_destination_codes_fall_back(self):
+        with connection.cursor() as cur:
+            self._visit(cur)
+            self._order(cur, order_id=1, cvid=101, rtg_leg_id=3, dest_code="BLOCK01-TL.01", start=100000)
+            self._order(cur, order_id=2, cvid=102, rtg_leg_id=6, dest_code="BLOCK02-DUMMY-03", start=200000)
+            self._order(cur, order_id=3, cvid=103, rtg_leg_id=9, dest_code="BLOCK01.5.1", start=300000)
+            self._order(cur, order_id=4, cvid=104, rtg_leg_id=12, dest_code="BLOCK01.5.A.01", start=400000)
+        p = self._kpis()
+        self.assertEqual(len(p["rtg_moves"]), 4)
+        for m in p["rtg_moves"]:
+            self.assertEqual(m["ideal_source"], "fallback", m["destination_position_code"])
+            self.assertEqual(m["t_ideal_s"], 60.0)
+            self.assertIsNone(m["slot"])
+            self.assertIsNone(m["geometry_source"])
+        self.assertEqual(p["rtg_oee"]["fallback_count"], 4)
+
+    def test_move_to_another_block_is_bay_change_unknown(self):
+        with connection.cursor() as cur:
+            self._visit(cur)
+            self._order(cur, order_id=1, cvid=101, rtg_leg_id=3, dest_code="BLOCK01.5.1.01", start=100000)
+            self._order(cur, order_id=2, cvid=102, rtg_leg_id=6, dest_code="BLOCK02.7.1.01", start=200000)
+            self._order(cur, order_id=3, cvid=103, rtg_leg_id=9, dest_code="BLOCK02.5.1.01", start=300000)
+        moves = {m["order_id"]: m for m in self._kpis()["rtg_moves"]}
+        self.assertIn("bay_change_unknown", moves[2]["assumption_flags"])
+        self.assertEqual(next(s["seconds"] for s in moves[2]["segments"] if s["name"] == "gantry"), 0.0)
+        # Next move stays in BLOCK02 and is compared with the BLOCK02 move.
+        self.assertNotIn("bay_change_unknown", moves[3]["assumption_flags"])
+        self.assertGreater(next(s["seconds"] for s in moves[3]["segments"] if s["name"] == "gantry"), 0.0)
+
+    def test_wait_phase_uses_container_transferred_as_rtg_pick_marker(self):
+        # RTG picks from the TT at 150 s (container_transferred), then waits 160-170 s.
+        with connection.cursor() as cur:
+            self._visit(cur)
+            self._order(cur, order_id=1, cvid=101, rtg_leg_id=3, dest_code="BLOCK01.5.1.01", start=100000,
+                        duration=90000, positioning=50000, states=False)
+            _state(cur, che_id=RTG1_ID, che_name="RTG01", state="gantry_to_bay", prev="idle", sim=100000, order_id=1, leg_id=3, seq=1)
+            _state(cur, che_id=RTG1_ID, che_name="RTG01", state="picking_from_tt", prev="gantry_to_bay", sim=150000, order_id=1, leg_id=3, seq=2)
+            _state(cur, che_id=RTG1_ID, che_name="RTG01", state="waiting_for_tt", prev="holding", sim=160000, order_id=1, leg_id=3, seq=3)
+            _state(cur, che_id=RTG1_ID, che_name="RTG01", state="holding", prev="waiting_for_tt", sim=170000, order_id=1, leg_id=3, seq=4)
+            _state(cur, che_id=RTG1_ID, che_name="RTG01", state="idle", prev="holding", sim=190000, order_id=1, leg_id=3, seq=5)
+        m = self._kpis()["rtg_moves"][0]
+        self.assertAlmostEqual(m["wait_s"], 10.0, places=2)
+        self.assertEqual(m["wait_phase"], "before_set_down")
+
+    def test_in_progress_rtg_leg_after_pick_has_no_actual_yet(self):
+        # Picked from the TT (container_transferred) but not yet dropped.
+        with connection.cursor() as cur:
+            self._visit(cur)
+            self._order(cur, order_id=1, cvid=101, rtg_leg_id=3, dest_code="BLOCK01.5.1.01", start=100000, complete=False)
+            _exec(cur, order_id=1, leg_id=3, che_id=RTG1_ID, che_name="RTG01", event="container_transferred", sim=130000, cvid=101)
+        p = self._kpis()
+        m = p["rtg_moves"][0]
+        self.assertIsNone(m["t_actual_s"])
+        self.assertIsNone(m["p"])
+        self.assertIsNone(p["rtg_oee"]["performance"])
+        self.assertEqual(p["rtg_oee"]["reason"], "missing_cycle_times")
 
 
 @skipUnlessDBFeature("has_select_for_update")
