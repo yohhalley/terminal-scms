@@ -205,11 +205,13 @@ function QcMoveRow({
         </td>
         <td>
           {move.excluded ? (
-            <span className="an-badge muted">
+            <span className="an-badge muted" data-testid="qc-move-status">
               {`Excluded${move.excluded_reason ? `: ${move.excluded_reason}` : ""}`}
             </span>
+          ) : move.t_actual_s === null ? (
+            <span className="an-badge blue" data-testid="qc-move-status">In progress</span>
           ) : (
-            <span className="an-badge green">Scored</span>
+            <span className="an-badge green" data-testid="qc-move-status">Scored</span>
           )}
           {move.assumption_flags.length > 0 && (
             <div className="muted" style={{ fontSize: 11, marginTop: 3 }}>
