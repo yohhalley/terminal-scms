@@ -7,6 +7,7 @@ with Design/FE-spreader-side-profile-2026-12-24.md v0.2.
 import hashlib
 import json
 import math
+import uuid
 
 from django.db.models import Max
 from django.utils import timezone
@@ -31,6 +32,11 @@ KIND_RTG = "RTG"
 
 WINDOW_MS = 120_000
 MAX_SAMPLES_PER_CRANE = 300
+# QA #194 n-2: a Sim/TimeMs more than this far ahead of the crane's newest
+# stored sample is far-future (QA probe 2^63-1, TL probe 10^18). It is not
+# stored, so it cannot become the prune anchor. A forward jump of up to this
+# horizon, including the QA probe at 10,000,000 ms, still prunes normally.
+FAR_FUTURE_AHEAD_MS = 365 * 24 * 60 * 60 * 1000  # 31,536,000,000 ms
 
 SPREADER_METRICS = ("Position/HoistHeightM", "Position/TrolleyOffsetM", "Spreader/Phase")
 
@@ -107,6 +113,9 @@ def record_spreader_sample(equipment, metrics, *, received_at=None, birth=False)
         sim_time_ms < newest - WINDOW_MS or (birth and sim_time_ms < newest)
     ):
         rows.delete()
+    if newest is not None and sim_time_ms > newest + FAR_FUTURE_AHEAD_MS:
+        # Do not store it and do not prune: the real samples stay.
+        return None
     previous = (
         rows
         .order_by("-sim_time_ms", "-id")
@@ -389,6 +398,21 @@ def _representative(session):
     return None
 
 
+def _raw_state_from_other_session(equipment, raw):
+    """True when raw_state was written by a different simulation session."""
+    reported = raw.get("Session/Id")
+    if reported in (None, ""):
+        return False
+    current = equipment.simulation_session_id
+    try:
+        reported_id = uuid.UUID(str(reported))
+    except (ValueError, TypeError, AttributeError):
+        return False
+    if current is None:
+        return True
+    return reported_id != current
+
+
 def build_spreader_payload(equipment, *, since_sim_ms=None, now=None):
     """Return (payload, etag) for one QC/RTG. The caller checks the kind."""
     now = now or timezone.now()
@@ -402,10 +426,26 @@ def build_spreader_payload(equipment, *, since_sim_ms=None, now=None):
     rows = list(window.order_by("sim_time_ms", "id"))
     latest_row = rows[-1] if rows else None
     has_telemetry = any(name in raw for name in SPREADER_METRICS)
+    latest_sim_time_ms = _int(raw.get("Sim/TimeMs"))
+    # QA #194 n-2: a far-future message is not stored, but it still replaces
+    # raw_state. Serving that Sim/TimeMs as latest would make the side-profile
+    # drop the retained real samples, so latest keeps the newest retained clock.
+    if (
+        latest_row is not None
+        and latest_sim_time_ms is not None
+        and latest_sim_time_ms > latest_row.sim_time_ms + FAR_FUTURE_AHEAD_MS
+    ):
+        latest_sim_time_ms = latest_row.sim_time_ms
     latest = None
+    # QA #194 n-4: NBIRTH rebinds the CHE to the new session but leaves the
+    # previous run's raw_state. Until this crane reports in its current
+    # session, do not serve that previous-run latest. latest: null is already
+    # the no-telemetry shape.
+    if has_telemetry and _raw_state_from_other_session(equipment, raw):
+        has_telemetry = False
     if has_telemetry:
         latest = {
-            "sim_time_ms": _int(raw.get("Sim/TimeMs")),
+            "sim_time_ms": latest_sim_time_ms,
             "received_at": iso_utc(equipment.source_timestamp or equipment.last_seen_at),
             "hoist_height_m": _finite(raw.get("Position/HoistHeightM")),
             "trolley_offset_m": _finite(raw.get("Position/TrolleyOffsetM")),
