@@ -289,3 +289,125 @@ class Import100VesselSlotTests(VesselSlotReleaseTestBase):
         self.assertEqual(len(seen), 100)
         self.assertEqual({s[3:5] for s in seen}, {'02', '04', '06', '08'})
         self.assertEqual({s[5:7] for s in seen}, {'82', '84', '86', '88', '90'})
+
+
+class UnreadableVesselSlotTests(VesselSlotReleaseTestBase):
+    """QA PR #214 m-1 and nits n-1, n-2, n-3, n-4: unreadable slot data omits vessel_slot
+    and never makes release fail."""
+
+    scenario = 'import_v1'
+
+    def set_address(self, address):
+        order = Order.objects.get(status=Order.PLANNED)
+        slot = order.from_position
+        slot.logical_address = address
+        slot.save(update_fields=['logical_address'])
+        return order
+
+    def set_slot(self, **changes):
+        order = Order.objects.get(status=Order.PLANNED)
+        slot = order.from_position
+        address = dict(slot.logical_address)
+        for key, value in changes.items():
+            if value is _MISSING:
+                address.pop(key, None)
+            else:
+                address[key] = value
+        slot.logical_address = address
+        slot.save(update_fields=['logical_address'])
+
+    def qc_legs(self):
+        event = self.released_events()[0]
+        models = self.legs_by_id(event)
+        return event, models, [
+            leg for leg in event.payload['data']['legs'] if self.is_qc(models[leg['id']])
+        ]
+
+    def assert_released_without_vessel_slot(self, order):
+        release_order(order.pk)
+        order.refresh_from_db()
+        self.assertEqual(order.status, Order.RELEASED)
+        events = self.released_events()
+        self.assertEqual(len(events), 1)
+        event, models, qc = self.qc_legs()
+        self.assertEqual(len(qc), 1)
+        for leg in event.payload['data']['legs']:
+            self.assertNotIn('vessel_slot', leg)
+            self.assertEqual(set(leg), LEG_KEYS_BEFORE_S1)
+
+    def test_non_dict_logical_address_releases_without_vessel_slot(self):
+        for address in (['0330682'], '0330682', 330682):
+            with self.subTest(address=address):
+                reset_scenario(self.scenario)
+                with self.captureOnCommitCallbacks(execute=True):
+                    visit_in_operation()
+                order = self.set_address(address)
+                self.assert_released_without_vessel_slot(order)
+
+    def test_superscript_digit_bay_releases_without_vessel_slot(self):
+        order = Order.objects.get(status=Order.PLANNED)
+        self.set_slot(bay='²')
+        self.assert_released_without_vessel_slot(order)
+
+    def test_superscript_digit_tier_releases_without_vessel_slot(self):
+        order = Order.objects.get(status=Order.PLANNED)
+        self.set_slot(tier='²')
+        self.assert_released_without_vessel_slot(order)
+
+    def test_unicode_decimal_digit_row_is_omitted(self):
+        order = Order.objects.get(status=Order.PLANNED)
+        self.set_slot(row='０６')
+        self.assert_released_without_vessel_slot(order)
+
+    def test_superscript_digit_stow_is_omitted(self):
+        order = Order.objects.get(status=Order.PLANNED)
+        self.set_slot(stow='033068²')
+        self.assert_released_without_vessel_slot(order)
+
+    def test_negative_values_are_omitted(self):
+        for changes in ({'bay': -33}, {'row': -6}, {'tier': -82}, {'bay': '-33'}):
+            with self.subTest(changes=changes):
+                reset_scenario(self.scenario)
+                with self.captureOnCommitCallbacks(execute=True):
+                    visit_in_operation()
+                order = Order.objects.get(status=Order.PLANNED)
+                self.set_slot(**changes)
+                self.assert_released_without_vessel_slot(order)
+
+    def test_bool_values_are_omitted(self):
+        for changes in ({'bay': True}, {'row': False}, {'tier': True}):
+            with self.subTest(changes=changes):
+                reset_scenario(self.scenario)
+                with self.captureOnCommitCallbacks(execute=True):
+                    visit_in_operation()
+                order = Order.objects.get(status=Order.PLANNED)
+                self.set_slot(**changes)
+                self.assert_released_without_vessel_slot(order)
+
+    def test_seven_character_non_digit_stow_is_omitted(self):
+        order = Order.objects.get(status=Order.PLANNED)
+        self.set_slot(stow='033068A')
+        self.assert_released_without_vessel_slot(order)
+
+    def test_large_numeric_strings_are_published_as_integers(self):
+        self.set_slot(bay='100', stow='1000682')
+        self.release_all()
+        _, _, qc = self.qc_legs()
+        self.assertEqual(qc[0]['vessel_slot']['bay'], 100)
+        self.assertIsInstance(qc[0]['vessel_slot']['bay'], int)
+
+    def test_numeric_string_beyond_the_int_conversion_limit_releases_without_vessel_slot(self):
+        order = Order.objects.get(status=Order.PLANNED)
+        self.set_slot(bay='1' * 4301)
+        self.assert_released_without_vessel_slot(order)
+
+    def test_release_all_succeeds_when_one_slot_is_unreadable(self):
+        orders = list(Order.objects.filter(status=Order.PLANNED).order_by('pk'))
+        self.assertTrue(orders)
+        self.set_slot(bay='²')
+        self.release_all()
+        self.assertFalse(Order.objects.filter(status=Order.PLANNED).exists())
+        self.assertEqual(len(self.released_events()), len(orders))
+        for event in self.released_events():
+            for leg in event.payload['data']['legs']:
+                self.assertNotIn('vessel_slot', leg)
