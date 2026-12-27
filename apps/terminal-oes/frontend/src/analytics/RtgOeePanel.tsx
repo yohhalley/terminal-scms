@@ -235,17 +235,8 @@ export function RtgOeePanel({
   const hasMoves = Array.isArray(rtgMoves);
 
   if (!hasOee && !hasMoves) {
-    return (
-      <section className="an-card" aria-label="RTG OEE Performance" data-testid="rtg-oee-unavailable">
-        <div className="an-card-head">
-          <h2>RTG OEE Performance (P)</h2>
-          <span className="an-badge muted">Not in this payload</span>
-        </div>
-        <div className="muted" style={{ fontSize: 12 }}>
-          This KPI payload does not include RTG OEE yet. QC and TT figures above are unaffected.
-        </div>
-      </section>
-    );
+    // Older payloads without the RTG keys: render nothing, so the page looks as before.
+    return null;
   }
 
   const rtg: RtgOeeSummary = hasOee ? (rtgOee as RtgOeeSummary) : {};
@@ -311,10 +302,10 @@ export function RtgOeePanel({
               </div>
               <div className="an-kpi-sub" data-testid="rtg-wait-label">
                 {waitS !== null
-                  ? "RTG waiting for a truck (in T_actual)"
+                  ? "RTG waiting for truck (in T_actual)"
                   : str(rtg.wait_reason) === "wait_phases_not_recorded"
-                    ? "RTG waiting for a truck: wait phases not recorded"
-                    : "RTG waiting for a truck"}
+                    ? "RTG waiting for truck: wait phases not recorded"
+                    : "RTG waiting for truck"}
               </div>
               {waitS !== null && waitS > 0 && (
                 <div className="an-kpi-sub" data-testid="rtg-wait-causing">
@@ -401,8 +392,8 @@ export function RtgOeePanel({
         <div className="an-card-head">
           <h3>{`RTG Moves (${moves.length})`}</h3>
           <span className="muted" style={{ fontSize: 12 }}>
-            Wait for a truck and gantry-to-bay positioning are shown beside P for context; neither is subtracted from
-            T_actual on this page.
+            RTG waiting for truck and bay travel (positioning) are shown beside P for context. RTG T_actual starts at
+            the beginning of positioning, and bay travel is included in both actual and ideal (D-152).
           </span>
         </div>
         {moves.length === 0 ? (

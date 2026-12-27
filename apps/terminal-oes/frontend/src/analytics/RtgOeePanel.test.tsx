@@ -209,7 +209,7 @@ describe("RTG OEE panel — roll-up, by_crane and move list", () => {
 });
 
 describe("RTG OEE panel — wait for a truck and positioning beside P", () => {
-  it("shows roll-up wait_s beside P labelled as the RTG waiting for a truck, with the causing machine", () => {
+  it("shows roll-up wait_s beside P labelled RTG waiting for truck, with the causing machine", () => {
     const payload = basePayload();
     payload.rtg_oee = rtgOee({
       wait_s: 25.5,
@@ -222,7 +222,8 @@ describe("RTG OEE panel — wait for a truck and positioning beside P", () => {
     renderView(payload);
 
     expect(screen.getByTestId("rtg-wait-beside-p").textContent).toBe("25.5 s");
-    expect(screen.getByTestId("rtg-wait-label").textContent).toContain("RTG waiting for a truck");
+    expect(screen.getByTestId("rtg-wait-label").textContent).toContain("RTG waiting for truck")
+    expect(screen.getByTestId("rtg-wait-label").textContent).not.toContain("for a truck");
     expect(screen.getByTestId("rtg-wait-causing").textContent).toBe("Caused by: TT02");
     const causes = screen.getByTestId("rtg-wait-causes");
     expect(causes.textContent).toContain("TT02 · TT not arrived · 18.0 s (2 move(s))");
@@ -354,7 +355,8 @@ describe("RTG OEE panel — missing keys, empty and null values", () => {
     expect("rtg_oee" in payload).toBe(false);
     renderView(payload);
     expect(screen.getByTestId("qc-oee-p").textContent).toBe("80.0%");
-    expect(screen.getByTestId("rtg-oee-unavailable")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "RTG OEE Performance" })).toBeNull();
+    expect(screen.queryByText(/Not in this payload/)).toBeNull();
     expect(screen.queryByTestId("rtg-oee-panel")).toBeNull();
   });
 
@@ -364,7 +366,8 @@ describe("RTG OEE panel — missing keys, empty and null values", () => {
     payload.rtg_moves = null;
     renderView(payload);
     expect(screen.getByTestId("qc-oee-p").textContent).toBe("80.0%");
-    expect(screen.getByTestId("rtg-oee-unavailable")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "RTG OEE Performance" })).toBeNull();
+    expect(screen.queryByText(/Not in this payload/)).toBeNull();
   });
 
   it("handles a partial rtg_oee with missing arrays and null numbers", () => {
@@ -422,5 +425,25 @@ describe("RTG OEE panel — missing keys, empty and null values", () => {
     renderView(payload);
     expect(screen.getAllByTestId("rtg-move-row")).toHaveLength(1);
     expect(screen.getByText("No per-RTG breakdown for this visit.")).toBeTruthy();
+  });
+});
+
+describe("RTG OEE panel — D-152 wording", () => {
+  it("says bay travel is included in both actual and ideal", () => {
+    const payload = basePayload();
+    payload.rtg_oee = rtgOee();
+    payload.rtg_moves = [rtgMove()];
+    renderView(payload);
+    const panel = screen.getByTestId("rtg-oee-panel");
+    expect(panel.textContent).toContain("bay travel is included in both actual and ideal (D-152)");
+    expect(panel.textContent).not.toContain("neither is subtracted");
+  });
+
+  it("still renders the panel when only rtg_moves is present", () => {
+    const payload = basePayload();
+    payload.rtg_moves = [rtgMove()];
+    renderView(payload);
+    expect(screen.getByTestId("rtg-oee-panel")).toBeTruthy();
+    expect(screen.getByTestId("rtg-oee-rollup-missing")).toBeTruthy();
   });
 });
