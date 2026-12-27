@@ -4,6 +4,7 @@ from unittest import mock
 from django.test import TestCase
 
 from minitos_core.models import (
+    SiteConfigurationSnapshot,
     Che,
     EquipmentType,
     IntegrationOutbox,
@@ -43,7 +44,26 @@ class ExecutionContextEventTests(TestCase):
         self.assertIn("RTG01", speeds)
         self.assertEqual(speeds["RTG01"]["lift_empty_m_per_min"], 0.0)
         self.assertEqual(speeds["RTG01"]["lift_laden_m_per_min"], 0.0)
-        self.assertIsNone(data["vessel_profiles"])
+        # #216 seeds a real vessel_profiles section; the event carries it through.
+        snapshot = SiteConfigurationSnapshot.objects.get(revision=data["configuration_revision"])
+        self.assertEqual(data["vessel_profiles"], snapshot.payload["vessel_profiles"])
+        self.assertTrue(data["vessel_profiles"])
+
+    def test_seeded_import_v1_context_carries_the_real_snapshot_vessel_profiles(self):
+        reset_scenario("import_v1", containers=1, reset_epoch="20261227T210000Z-vp0001")
+        row = IntegrationOutbox.objects.get(schema=EXECUTION_CONTEXT_SCHEMA)
+        data = row.payload["data"]
+        snapshot = SiteConfigurationSnapshot.objects.get(
+            revision=data["configuration_revision"],
+            checksum=data["snapshot_checksum"],
+        )
+        real = snapshot.payload.get("vessel_profiles")
+        self.assertIsInstance(real, dict)
+        self.assertTrue(real, "seeded snapshot vessel_profiles should be non-empty")
+        self.assertTrue(real.get("vessels"))
+        self.assertTrue(real.get("visits"))
+        self.assertEqual(data["vessel_profiles"], real)
+        self.assertEqual(data["snapshot_checksum"], snapshot.checksum)
 
     def test_publish_records_configured_rtg_lift_speeds_and_carries_vessel_profiles_when_present(self):
         reset_scenario("import_v1", containers=1, reset_epoch="20261227T180500Z-test02")
