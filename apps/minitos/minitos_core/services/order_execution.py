@@ -182,6 +182,83 @@ def _position_coordinates(position):
     return position.latitude, position.longitude
 
 
+# S1 (spreader side-view plan §3.1, additive and optional): ISO 9711 tiers 80
+# and above are on deck; lower tiers are in the hold.
+DECK_TIER_MIN = 80
+
+
+def _ascii_digits(value):
+    """True only for a non-empty string of ASCII digits 0-9.
+
+    ``str.isdigit()`` also accepts superscripts such as "²" (which ``int()``
+    rejects) and other Unicode digits (which ``int()`` converts).
+    """
+    return (
+        isinstance(value, str)
+        and value != ''
+        and all(ch in '0123456789' for ch in value)
+    )
+
+
+def _slot_int(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if _ascii_digits(value):
+        try:
+            return int(value)
+        except ValueError:
+            # Longer than Python's integer string conversion limit.
+            return None
+    return None
+
+
+def _vessel_slot_doc(position):
+    """The §3.1 vessel_slot of a real vessel slot position, or None.
+
+    Planning's placeholder vessel slot (``stow: None``, no bay/row/tier) is not
+    a real slot, so it yields None and the leg carries no vessel_slot.
+    """
+    if position is None or position.position_kind != position.VESSEL_SLOT:
+        return None
+    address = position.logical_address
+    if address is None:
+        address = {}
+    if not isinstance(address, dict):
+        return None
+    bay = _slot_int(address.get('bay'))
+    row = _slot_int(address.get('row'))
+    tier = _slot_int(address.get('tier'))
+    stow = address.get('stow')
+    if bay is None or row is None or tier is None:
+        return None
+    if not _ascii_digits(stow) or len(stow) != 7:
+        return None
+    return {
+        'bay': bay,
+        'row': row,
+        'tier': tier,
+        'stow': stow,
+        'deck_or_hold': 'deck' if tier >= DECK_TIER_MIN else 'hold',
+    }
+
+
+def _qc_vessel_slot(leg):
+    """vessel_slot for the QC (STS) leg: the vessel end of the move.
+
+    Discharge: the leg starts at the vessel slot. Load (later): it ends there.
+    Any other leg, or a QC leg without a real vessel slot, yields None.
+    """
+    equipment_type = leg.equipment_type
+    if equipment_type is None or equipment_type.equipment_type != EquipmentType.STS:
+        return None
+    for position in (leg.start_position, leg.end_position):
+        if position is not None and position.position_kind == position.VESSEL_SLOT:
+            return _vessel_slot_doc(position)
+    return None
+
+
 def _queue_released_order(order):
     location = order.work_queue.location
     site, _ = ensure_site_for_location(location)
@@ -192,6 +269,7 @@ def _queue_released_order(order):
     for leg in _active_legs(order).select_related(
         'start_position__stack_position',
         'end_position__stack_position',
+        'equipment_type',
     ).prefetch_related('route_edges__route_edge'):
         source_latitude, source_longitude = _position_coordinates(leg.start_position)
         destination_latitude, destination_longitude = _position_coordinates(leg.end_position)
@@ -222,6 +300,9 @@ def _queue_released_order(order):
             'planned_start': leg.planned_start.isoformat() if leg.planned_start else None,
             'planned_end': leg.planned_end.isoformat() if leg.planned_end else None,
         })
+        vessel_slot = _qc_vessel_slot(leg)
+        if vessel_slot is not None:
+            legs[-1]['vessel_slot'] = vessel_slot
     payload = {
         'schema': 'scms.order.released.v1',
         'event_id': str(logical_event_id),
