@@ -429,16 +429,16 @@ describe("RTG OEE panel — missing keys, empty and null values", () => {
 });
 
 describe("RTG OEE panel — D-152 wording", () => {
-  it("says bay travel is included in both actual and ideal", () => {
+  it("says positioning is included in both actual and ideal", () => {
     const payload = basePayload();
     payload.rtg_oee = rtgOee();
     payload.rtg_moves = [rtgMove()];
     renderView(payload);
     const panel = screen.getByTestId("rtg-oee-panel");
-    expect(panel.textContent).toContain("bay travel is included in both actual and ideal.");
+    expect(panel.textContent).toContain("positioning is included in both actual and ideal.");
     const caption = screen.getByRole("region", { name: "RTG moves breakdown" }).querySelector(".an-card-head .muted");
     expect(caption?.textContent?.replace(/\s+/g, " ").trim()).toBe(
-      "RTG waiting for truck and positioning (bay travel and the empty trolley return) are shown beside P for context. RTG T_actual starts at the beginning of positioning, and bay travel is included in both actual and ideal.",
+      "RTG waiting for truck and positioning (bay travel and the empty trolley return) are shown beside P for context. RTG T_actual starts at the beginning of positioning, and positioning is included in both actual and ideal.",
     );
     expect(panel.textContent).not.toContain("bay travel (positioning)");
     expect(panel.textContent).not.toContain("(D-152)");
