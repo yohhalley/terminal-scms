@@ -10,6 +10,7 @@ from typing import Any
 import psycopg
 from django.conf import settings
 
+from .rtg_oee import compute_rtg_kpis
 from .oee_ideal_cycle import (
     ABOVE_STANDARD_WARNING,
     ACTUAL_BASIS,
@@ -1323,6 +1324,18 @@ def compute_visit_kpis(
         "tt_fuel_rates_realistic": dict(TT_FUEL_RATES_REALISTIC),
     }
 
+    rtg_oee, rtg_moves = compute_rtg_kpis(
+        events_by_leg=events_by_leg,
+        leg_meta_by_id=leg_meta_by_id,
+        orders_by_id=orders_by_id,
+        order_excluded_reason=order_excluded_reason,
+        excluded_events=EXCLUDED_EXECUTION_EVENTS,
+        excluded_reason_by_event=EXCLUDED_REASON_BY_EVENT,
+        state_spans=state_spans,
+        tt_spans_by_order=tt_spans_by_order,
+        is_fast=is_fast,
+    )
+
     payload: dict[str, Any] = {
         "meta": {
             "reset_epoch": epoch,
@@ -1338,6 +1351,8 @@ def compute_visit_kpis(
         },
         "qc_oee": qc_oee,
         "qc_moves": qc_moves,
+        "rtg_oee": rtg_oee,
+        "rtg_moves": rtg_moves,
         "tt_oee": tt_oee,
         "tt_buckets": tt_buckets,
         "tail_idle_s": tail_idle_total if has_tt_states else None,
