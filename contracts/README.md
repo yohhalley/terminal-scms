@@ -275,6 +275,42 @@ inbox row with no retry.
 SkippedStep)` for the documented session id in
 `contracts/sparkplug/tcl-002.5-skip.json`.
 
+## `scms.site.execution-context.v1` (D-152 / S1b)
+
+Compact, epoch-tied MiniTOS event carrying the layout and crane geometry needed
+by read-only Historian consumers (T-RTG KPI alignment and S7 QC OEE) without
+reading OES's live snapshot table. Additive; does not change
+`scms.site.configuration.published.v1` or `scms.site.execution-snapshot.v1`.
+
+- **Producer:** MiniTOS `publish_site_configuration` (`site_sync.py`), in the
+  same transaction as `scms.site.configuration.published.v1`, using the same
+  envelope builder (`reset_epoch` stamped when a fence is active).
+- **Topic and retention:** `scms/v2/{enterprise}/{site}/tos/execution-context`,
+  published with **`retain=True`** so a Historian that subscribes late still
+  receives the epoch's context immediately on subscribe (with its original
+  producer `occurred_at` and `reset_epoch`). `clear_retained_mqtt` clears all
+  retained `scms/#` topics before each scenario reset, and the new epoch's
+  configuration is published after that clear, so the retained copy present
+  after a reset belongs to the new epoch. The UNS retain policy classifies this
+  topic as retained, and the post-reset check requires the retained payload to
+  carry the current `reset_epoch`.
+- **Historian:** in `KNOWN_UNS_EVENT_SCHEMAS` (`apps/historian/historian/ingest.py`),
+  stored in both `uns_raw` and `uns_event`.
+- **Data fields:**
+  - `configuration_revision` (int), `snapshot_checksum` (string)
+  - `storage_grids`: `[{"code", "max_block_tier", "bay_naming", "initial_bay"}]`
+  - `rtg_lift_speeds`: `[{"che_id", "che_name", "lift_empty_m_per_min", "lift_laden_m_per_min"}]` (0.0 = default)
+  - `vessel_profiles`: carried through verbatim from the execution snapshot when present (`null` when absent)
+- **Consumer selection rule:** query by `reset_epoch`. Compare the context
+  event and the move on one clock: the Historian `received_at` of both, when
+  `uns_raw` has it for the move and for every context event in the epoch.
+  The move's `occurred_at` is stamped by OES from the sim clock and runs ahead
+  of wall time when the time scale is above 1, while the context `occurred_at`
+  is MiniTOS wall time. If `received_at` is missing, fall back to producer
+  `occurred_at`. Pick the latest event at or before the move; if none in the
+  epoch is earlier than the move, use the earliest event in that epoch. Runs
+  with no `reset_epoch` (`""`) do not load this event and keep the fallback behaviour.
+
 ## Versioning rule (D-056 CT-1)
 
 Enum widening and optional fields are allowed in v1 because the producer and

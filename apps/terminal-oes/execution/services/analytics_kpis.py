@@ -793,14 +793,41 @@ def compute_visit_kpis(
 
         order_ids = set(orders_by_id.keys())
 
+        execution_contexts: list[dict[str, Any]] = []
+        if epoch:
+            cur.execute(
+                """
+                SELECT e.occurred_at, e.event_id, e.payload, r.received_at
+                  FROM uns_event e
+                  LEFT JOIN uns_raw r
+                    ON r.reset_epoch = e.reset_epoch
+                   AND r.dedup_key = 'evt:' || e.event_id::text
+                 WHERE e.reset_epoch = %(reset_epoch)s
+                   AND e.schema = 'scms.site.execution-context.v1'
+                 ORDER BY e.occurred_at ASC, e.event_id ASC
+                """,
+                {"reset_epoch": epoch},
+            )
+            for occ, ev_id, payload, received in cur.fetchall():
+                pdict = _as_dict(payload)
+                execution_contexts.append({
+                    "occurred_at": occ,
+                    "received_at": received,
+                    "event_id": str(ev_id),
+                    "data": pdict.get("data") if isinstance(pdict.get("data"), dict) else {},
+                })
+
         exec_events: list[dict[str, Any]] = []
         if order_ids or box_ids:
             cur.execute(
                 """
-                SELECT order_id, leg_id, che_id, container_visit_id, event_name, sim_time_ms, occurred_at, payload
-                  FROM uns_event
-                 WHERE reset_epoch = %(reset_epoch)s
-                   AND schema = 'scms.execution.event.v1'
+                SELECT e.order_id, e.leg_id, e.che_id, e.container_visit_id, e.event_name, e.sim_time_ms, e.occurred_at, e.payload, r.received_at
+                  FROM uns_event e
+                  LEFT JOIN uns_raw r
+                    ON r.reset_epoch = e.reset_epoch
+                   AND r.dedup_key = 'evt:' || e.event_id::text
+                 WHERE e.reset_epoch = %(reset_epoch)s
+                   AND e.schema = 'scms.execution.event.v1'
                    AND (
                      order_id = ANY(%(order_ids)s)
                      OR container_visit_id = ANY(%(box_ids)s)
@@ -813,7 +840,7 @@ def compute_visit_kpis(
                     "box_ids": list(box_ids) or [-1],
                 },
             )
-            for oid, lid, cid, cvid, ev_name, sim_ms, occ, payload in cur.fetchall():
+            for oid, lid, cid, cvid, ev_name, sim_ms, occ, payload, received in cur.fetchall():
                 pdict = _as_dict(payload)
                 exec_events.append({
                     "order_id": int(oid) if oid is not None else None,
@@ -823,6 +850,7 @@ def compute_visit_kpis(
                     "event_name": ev_name,
                     "sim_time_ms": sim_ms,
                     "occurred_at": occ,
+                    "received_at": received,
                     "payload": pdict,
                     "che_name": _extract_che_name(pdict),
                 })
@@ -1334,6 +1362,7 @@ def compute_visit_kpis(
         state_spans=state_spans,
         tt_spans_by_order=tt_spans_by_order,
         is_fast=is_fast,
+        execution_contexts=execution_contexts,
     )
 
     payload: dict[str, Any] = {

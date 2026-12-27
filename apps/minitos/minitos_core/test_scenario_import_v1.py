@@ -388,8 +388,12 @@ class ImportV1SeedContentTests(TestCase):
                 f'scms/v2/terminal-velocity/test-terminal/tos/container-visits/{container_visit.pk}/status-changed',
             ),
             (PUBLISHED_SCHEMA, 'scms/v2/terminal-velocity/test-terminal/tos/configuration/published'),
+            ('scms.site.execution-context.v1', 'scms/v2/terminal-velocity/test-terminal/tos/execution-context'),
         ])
-        self.assertFalse(IntegrationOutbox.objects.filter(retain=True).exists())
+        self.assertEqual(
+            list(IntegrationOutbox.objects.filter(retain=True).values_list('schema', flat=True)),
+            ['scms.site.execution-context.v1'],
+        )
 
 
 class ImportV1PlanningAtInOperationTests(TestCase):

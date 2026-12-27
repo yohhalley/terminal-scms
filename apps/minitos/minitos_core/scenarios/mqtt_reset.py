@@ -1,8 +1,13 @@
 """Clear retained MQTT messages before a scenario reset (TCL-006).
 
-Today no scms/v2 business event is published retained (see the outbox
+Most scms/v2 business events are not retained (see the outbox
 ``retain`` flag), but Godot and future workers may retain state topics, and a
-stale retained message would leak the previous run into the next one. Clearing
+stale retained message would leak the previous run into the next one.
+The retained exception is scms.site.execution-context.v1 on
+.../tos/execution-context (D-152), kept so a Historian that subscribes late
+still receives the epoch's context. It is cleared here with the other retained
+scms/# topics before the MiniTOS reset seeds and publishes the new epoch.
+Clearing
 is done the MQTT way: publish an empty retained payload to every topic that
 currently holds a retained message.
 
