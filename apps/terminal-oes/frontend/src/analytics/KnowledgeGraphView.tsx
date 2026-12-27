@@ -263,7 +263,7 @@ export function KnowledgeGraphView({
                   {formatDurationMs(summary.total_real_delay_ms)}
                 </div>
                 <div className="an-kpi-sub">
-                  {`${summary.real_delay_count} real / ${summary.excluded_delay_count} excl. delays`}
+                  {`${summary.real_delay_count} real / ${summary.excluded_delay_count} excl. delays (truck waiting for crane)`}
                 </div>
               </div>
             </div>
@@ -307,6 +307,7 @@ export function KnowledgeGraphView({
           <section className="an-card" aria-label="Top delay causes in Knowledge Graph">
             <div className="an-card-head">
               <h3>Top Delay Causes</h3>
+              <span className="an-badge muted">Truck waiting for crane</span>
               <span className="an-badge muted">{`${summary.top_causes.length} causes`}</span>
             </div>
             {summary.top_causes.length === 0 ? (
@@ -726,6 +727,7 @@ export function KnowledgeGraphView({
               <section className="an-card" aria-label="Container delays">
                 <div className="an-card-head">
                   <h3>{`Container #${selectedContainerId} Delays`}</h3>
+                  <span className="an-badge muted">Truck waiting for crane</span>
                   {containerDelays && (
                     <span className="an-badge amber">
                       {`${formatDurationMs(containerDelays.total_delay_ms)} (${containerDelays.real_delay_count} real / ${containerDelays.excluded_count} excl.)`}
