@@ -300,11 +300,35 @@ describe("In progress badge — QC moves", () => {
     expect(screen.queryByText("In progress")).toBeNull();
   });
 
+  it("badges a QC move whose t_actual_s key is missing as 'In progress', the same as RTG", () => {
+    const payload = basePayload();
+    const move = qcMove({ p: null });
+    delete (move as { t_actual_s?: number | null }).t_actual_s;
+    payload.qc_moves = [move];
+    renderView(payload);
+    expect(status(qcRows()[0], "qc-move-status")).toEqual({ text: "In progress", cls: "an-badge blue" });
+  });
+
   it("keeps 'Scored' on a completed QC move with t_actual_s 0 and null p", () => {
     const payload = basePayload();
     payload.qc_moves = [qcMove({ t_actual_s: 0, p: null })];
     renderView(payload);
     expect(status(qcRows()[0], "qc-move-status").text).toBe("Scored");
+  });
+
+  it("missing ideal: keeps 'Scored' on completed RTG and QC moves with t_ideal_s null, t_actual_s present and p null", () => {
+    const payload = basePayload();
+    payload.qc_moves = [qcMove({ t_ideal_s: null, t_actual_s: 90.0, p: null })];
+    payload.rtg_oee = rtgOee();
+    payload.rtg_moves = [rtgMove({ t_ideal_s: null, t_actual_s: 60.0, p: null })];
+    renderView(payload);
+    const qc = qcRows();
+    expect(qc).toHaveLength(1);
+    expect(status(qc[0], "qc-move-status")).toEqual({ text: "Scored", cls: "an-badge green" });
+    const rtg = screen.getAllByTestId("rtg-move-row");
+    expect(rtg).toHaveLength(1);
+    expect(status(rtg[0], "rtg-move-status")).toEqual({ text: "Scored", cls: "an-badge green" });
+    expect(screen.queryByText("In progress")).toBeNull();
   });
 
   it("applies the same rule to RTG and QC rows in one payload", () => {

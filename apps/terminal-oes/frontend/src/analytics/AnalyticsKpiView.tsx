@@ -208,7 +208,7 @@ function QcMoveRow({
             <span className="an-badge muted" data-testid="qc-move-status">
               {`Excluded${move.excluded_reason ? `: ${move.excluded_reason}` : ""}`}
             </span>
-          ) : move.t_actual_s === null ? (
+          ) : move.t_actual_s == null ? (
             <span className="an-badge blue" data-testid="qc-move-status">In progress</span>
           ) : (
             <span className="an-badge green" data-testid="qc-move-status">Scored</span>
