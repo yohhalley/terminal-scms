@@ -242,7 +242,7 @@ describe("RTG OEE panel — wait for a truck and positioning beside P", () => {
     expect(within(row).getByTestId("rtg-move-p").textContent).toBe("37.0%");
     expect(within(row).getByTestId("rtg-move-wait").textContent).toContain("RTG waiting for truck: 12.0 s");
     expect(within(row).getByTestId("rtg-move-wait-cause").textContent).toBe("Caused by: TT03 · TT not ready");
-    expect(within(row).getByTestId("rtg-move-positioning").textContent).toContain("Positioning (gantry to bay): 30.0 s");
+    expect(within(row).getByTestId("rtg-move-positioning").textContent).toBe("Positioning (gantry to bay and empty trolley return): 30.0 s");
   });
 
   it("shows a zero wait without inventing a causing machine, and marks unattributed waits", () => {
@@ -271,7 +271,7 @@ describe("RTG OEE panel — wait for a truck and positioning beside P", () => {
     expect(screen.queryByTestId("rtg-wait-causing")).toBeNull();
     const row = screen.getByTestId("rtg-move-row");
     expect(within(row).getByTestId("rtg-move-wait").textContent).toContain("RTG waiting for truck: —");
-    expect(within(row).getByTestId("rtg-move-positioning").textContent).toContain("Positioning (gantry to bay): —");
+    expect(within(row).getByTestId("rtg-move-positioning").textContent).toBe("Positioning (gantry to bay and empty trolley return): —");
   });
 
   it("renders payload P as-is and does not derive it from ideal, actual or positioning", () => {
@@ -436,6 +436,11 @@ describe("RTG OEE panel — D-152 wording", () => {
     renderView(payload);
     const panel = screen.getByTestId("rtg-oee-panel");
     expect(panel.textContent).toContain("bay travel is included in both actual and ideal.");
+    const caption = screen.getByRole("region", { name: "RTG moves breakdown" }).querySelector(".an-card-head .muted");
+    expect(caption?.textContent?.replace(/\s+/g, " ").trim()).toBe(
+      "RTG waiting for truck and positioning (bay travel and the empty trolley return) are shown beside P for context. RTG T_actual starts at the beginning of positioning, and bay travel is included in both actual and ideal.",
+    );
+    expect(panel.textContent).not.toContain("bay travel (positioning)");
     expect(panel.textContent).not.toContain("(D-152)");
     expect(panel.textContent).not.toContain("neither is subtracted");
   });
