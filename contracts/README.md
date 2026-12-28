@@ -308,8 +308,8 @@ reading OES's live snapshot table. Additive; does not change
   of wall time when the time scale is above 1, while the context `occurred_at`
   is MiniTOS wall time. If `received_at` is missing, fall back to producer
   `occurred_at`. Pick the latest event at or before the move; if none in the
-  epoch is earlier than the move, use the earliest event in that epoch. Runs
-  with no `reset_epoch` (`""`) do not load this event and keep the fallback behaviour.
+  epoch is earlier than the move, use the earliest event in that epoch. A run
+  with no `reset_epoch` (`""`) returns no KPI payload.
 
 ## Versioning rule (D-056 CT-1)
 
