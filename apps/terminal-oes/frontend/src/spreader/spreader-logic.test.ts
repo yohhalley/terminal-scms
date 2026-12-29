@@ -1,18 +1,18 @@
 import { describe, expect, it } from "vitest";
 import { applyPayload, isReset, prune, sinceOf } from "./buffer";
 import { caveatFor, headerChips, waitChipText } from "./chips";
-import { computeRanges, deckMode, growRanges, guidesFor, makePlot, SVG_H, SVG_W } from "./geometry";
+import { computeRanges, deckMode, growRanges, truckShapes, guidesFor, makePlot, SVG_H, SVG_W } from "./geometry";
 import { displayTime, isJump, positionAt, steppedPosition, timeScaleOf, toPoints, trailOpacity, trailSegments, unmovedForCadence } from "./motion";
 import { isSpreaderPayload, isSpreaderType, type SpreaderPayload, type SpreaderReference, type SpreaderSample } from "./types";
 
 export const QC_REF = {
-  quay_datum_m: 0.0, tt_chassis_top_m: 4.1, container_height_m: 2.59, hatch_coaming_top_m: 16.0,
+  quay_datum_m: 0.0, tt_chassis_deck_m: 1.51, tt_laden_top_m: 4.1, container_height_m: 2.59, hatch_coaming_top_m: 16.0,
   deck_top_m: 15.51, deck_tier1_top_m: 18.1, h_clear_baseline_m: 17.5, h_top_baseline_m: 19.5,
   h_clear_deck_m: 19.6, h_top_deck_m: 21.6, trolley_home_m: 0.0, trolley_home_label: "quay lane",
   trolley_default_m: 45.0, trolley_far_label: "seaside",
 };
 export const RTG_REF = {
-  yard_ground_m: 0.0, tt_chassis_top_m: 4.1, container_height_m: 2.59, tier_tops_m: [2.59, 5.18, 7.77],
+  yard_ground_m: 0.0, tt_chassis_deck_m: 1.51, tt_laden_top_m: 4.1, container_height_m: 2.59, tier_tops_m: [2.59, 5.18, 7.77],
   max_tier_height_m: 7.77, row_offsets_m: [4.0, 6.8, 9.6, 12.4], h_clear_m: 8.77, h_top_m: 10.27,
   trolley_home_m: 0.0, trolley_home_label: "truck lane", trolley_max_m: 12.4, trolley_far_label: "rows 1..4",
 };
@@ -87,10 +87,12 @@ describe("coordinate mapping", () => {
   it("draws no guide and no range when the reference lacks it (no FE fallback constants)", () => {
     const ref: SpreaderReference = { ...QC_REF };
     delete ref.h_clear_deck_m;
-    delete ref.tt_chassis_top_m;
+    delete ref.tt_chassis_deck_m;
+    delete ref.tt_laden_top_m;
     const guides = guidesFor("QC", ref, "above");
     expect(guides.find((g) => g.key === "h_clear_deck_m")).toBeUndefined();
-    expect(guides.find((g) => g.key === "tt_chassis_top_m")).toBeUndefined();
+    expect(guides.find((g) => g.key === "tt_chassis_deck_m")).toBeUndefined();
+    expect(guides.find((g) => g.key === "tt_laden_top_m")).toBeUndefined();
     expect(computeRanges("QC", { trolley_home_m: 0 }, [])).toBeNull();
   });
 });
@@ -98,12 +100,12 @@ describe("coordinate mapping", () => {
 describe("QC guide labels (SME §3)", () => {
   const labels = (mode: "below" | "above") => guidesFor("QC", QC_REF, mode).filter((g) => g.label).map((g) => g.label);
   it("below-deck move labels only Quay, TT, Coaming and 17.5 / 19.5", () => {
-    expect(labels("below").sort()).toEqual(["17.5 / 19.5 m", "Coaming 16 m", "Quay 0 m", "TT 4.1 m"].sort());
+    expect(labels("below").sort()).toEqual(["17.5 / 19.5 m", "Coaming 16 m", "Quay 0 m", "TT 1.5 m"].sort());
     const subtle = guidesFor("QC", QC_REF, "below").filter((g) => g.subtle).map((g) => g.key);
     expect(subtle).toEqual(expect.arrayContaining(["deck_top_m", "deck_tier1_top_m", "h_clear_deck_m", "h_top_deck_m"]));
   });
   it("above-deck move labels only Quay, TT, Coaming and 19.6 / 21.6", () => {
-    expect(labels("above").sort()).toEqual(["19.6 / 21.6 m", "Coaming 16 m", "Quay 0 m", "TT 4.1 m"].sort());
+    expect(labels("above").sort()).toEqual(["19.6 / 21.6 m", "Coaming 16 m", "Quay 0 m", "TT 1.5 m"].sort());
   });
   it("detects the current move: below coaming or negative since last idle; no samples = above", () => {
     expect(deckMode([], QC_REF)).toBe("above");
@@ -117,7 +119,7 @@ describe("QC guide labels (SME §3)", () => {
     const g = guidesFor("RTG", RTG_REF, "above");
     const hs = g.filter((x) => x.axis === "h");
     expect(hs.every((x) => x.label)).toBe(true);
-    expect(hs.map((x) => x.value).sort((a, b) => a - b)).toEqual([0, 2.59, 4.1, 5.18, 7.77, 8.77, 10.27]);
+    expect(hs.map((x) => x.value).sort((a, b) => a - b)).toEqual([0, 1.51, 2.59, 4.1, 5.18, 7.77, 8.77, 10.27]);
     expect(g.filter((x) => x.axis === "v").map((x) => x.value)).toEqual([0, 4, 6.8, 9.6, 12.4]);
   });
 });
@@ -308,5 +310,50 @@ describe("QA #197 n-1 mutation gaps (logic)", () => {
       expect(plot.y(r.hMin + 1)).toBeLessThan(plot.y(r.hMin));
       expect(plot.x(r.xMin + 1) - plot.x(r.xMin)).toBeCloseTo(plot.y(r.hMin) - plot.y(r.hMin + 1), 6);
     }
+  });
+});
+
+describe("truck deck and laden heights", () => {
+  it.each([["QC", QC_REF], ["RTG", RTG_REF]] as const)("%s draws chassis up to the deck and the box from deck to laden top", (kind, ref) => {
+    const ranges = computeRanges(kind, ref, [])!;
+    const plot = makePlot(ranges);
+    const svg = truckShapes(kind, ref, plot);
+    const doc = new DOMParser().parseFromString('<svg xmlns="http://www.w3.org/2000/svg">' + svg + "</svg>", "image/svg+xml");
+    const chassis = doc.querySelector("[data-role='tt-chassis']")!;
+    const box = doc.querySelector("[data-role='tt-box']")!;
+    expect(chassis).not.toBeNull();
+    expect(box).not.toBeNull();
+    const extent = (el: Element) => {
+      const top = Number(el.getAttribute("y"));
+      return [top, top + Number(el.getAttribute("height"))];
+    };
+    const [chassisTop, chassisBottom] = extent(chassis);
+    const [boxTop, boxBottom] = extent(box);
+    expect(Math.abs(chassisBottom - plot.y(0))).toBeLessThanOrEqual(0.11);
+    expect(Math.abs(chassisTop - plot.y(1.51))).toBeLessThanOrEqual(0.11);
+    expect(Math.abs(boxBottom - plot.y(1.51))).toBeLessThanOrEqual(0.11);
+    expect(Math.abs(boxTop - plot.y(4.1))).toBeLessThanOrEqual(0.11);
+
+    const guides = guidesFor(kind, ref, "above");
+    expect(guides.find((g) => g.key === "tt_chassis_deck_m")?.value).toBe(1.51);
+    expect(guides.find((g) => g.key === "tt_laden_top_m")?.value).toBe(4.1);
+  });
+
+  it("uses the API baseline and omits shapes whose heights are missing", () => {
+    const ref: SpreaderReference = { ...RTG_REF, yard_ground_m: 0.5, tt_chassis_deck_m: 1.8, tt_laden_top_m: 4.39 };
+    const plot = makePlot(computeRanges("RTG", RTG_REF, [])!);
+    const doc = new DOMParser().parseFromString('<svg xmlns="http://www.w3.org/2000/svg">' + truckShapes("RTG", ref, plot) + "</svg>", "image/svg+xml");
+    const chassis = doc.querySelector("[data-role='tt-chassis']")!;
+    const box = doc.querySelector("[data-role='tt-box']")!;
+    expect(Math.abs(Number(chassis.getAttribute("y")) + Number(chassis.getAttribute("height")) - plot.y(0.5))).toBeLessThanOrEqual(0.11);
+    expect(Math.abs(Number(box.getAttribute("y")) - plot.y(4.39))).toBeLessThanOrEqual(0.11);
+
+    const noTop: SpreaderReference = { ...RTG_REF };
+    delete noTop.tt_laden_top_m;
+    expect(truckShapes("RTG", noTop, plot)).toContain('data-role="tt-chassis"');
+    expect(truckShapes("RTG", noTop, plot)).not.toContain('data-role="tt-box"');
+    const noDeck: SpreaderReference = { ...RTG_REF };
+    delete noDeck.tt_chassis_deck_m;
+    expect(truckShapes("RTG", noDeck, plot)).toBe("");
   });
 });

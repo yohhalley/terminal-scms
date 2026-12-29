@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mount, type SpikeApi } from "../main";
 import { che, detailFor, ok, status, type FakeResponse } from "../test/fixtures";
 import type { DetailPayload, LiveEquipment } from "../types";
-import { payload, sample, RTG_REF } from "./spreader-logic.test";
+import { payload, sample, QC_REF, RTG_REF } from "./spreader-logic.test";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -350,6 +350,19 @@ describe("polling", () => {
 });
 
 describe("rendering", () => {
+  it.each([["QC", QC_REF], ["RTG", RTG_REF]] as const)("%s renders the truck chassis and the box above it", async (kind, ref) => {
+    addMachine(7, kind);
+    spreader = () => ok(payload({ kind, code: kind + "01", reference: { ...ref } }));
+    await start();
+    await select(7);
+    const chassis = section()!.querySelector("[data-role='tt-chassis']");
+    const box = section()!.querySelector("[data-role='tt-box']");
+    expect(chassis).not.toBeNull();
+    expect(box).not.toBeNull();
+    expect(Math.abs(Number(box!.getAttribute("y")) + Number(box!.getAttribute("height")) - Number(chassis!.getAttribute("y")))).toBeLessThanOrEqual(0.11);
+  });
+
+
   it("QC above-deck labels, tooltips on subtle guides, laden/empty legend, chips", async () => {
     addMachine(7, "QC");
     spreader = () => ok(payload({ samples: [sample(8000, 18, 4), sample(10000, 19, 5, { twistlock_locked: true })], latest: { ...payload().latest!, twistlock_locked: true, hoist_height_m: 19 } }));
@@ -357,7 +370,7 @@ describe("rendering", () => {
     await select(7);
     const sec = section()!;
     const labels = [...sec.querySelectorAll("text[data-label]")].map((n) => n.textContent).sort();
-    expect(labels).toEqual(["19.6 / 21.6 m", "Coaming 16 m", "Quay 0 m", "TT 4.1 m"].sort());
+    expect(labels).toEqual(["19.6 / 21.6 m", "Coaming 16 m", "Quay 0 m", "TT 1.5 m"].sort());
     expect(sec.querySelector("[data-guide='deck_top_m'] title")!.textContent).toContain("Deck top");
     expect(sec.querySelector("svg")!.getAttribute("data-deck")).toBe("above");
     expect(sec.querySelector("[data-leg='laden']")).not.toBeNull();
@@ -375,7 +388,7 @@ describe("rendering", () => {
     await select(7);
     const sec = section()!;
     const labels = [...sec.querySelectorAll("text[data-label]")].map((n) => n.textContent).sort();
-    expect(labels).toEqual(["17.5 / 19.5 m", "Coaming 16 m", "Quay 0 m", "TT 4.1 m"].sort());
+    expect(labels).toEqual(["17.5 / 19.5 m", "Coaming 16 m", "Quay 0 m", "TT 1.5 m"].sort());
     expect(sec.textContent).toContain("below deck (hold)");
   });
 
