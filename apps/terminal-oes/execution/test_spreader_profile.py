@@ -142,7 +142,7 @@ class SpreaderEndpointTests(SpreaderTestBase):
                 self.assertEqual(body["contract_version"], "tcl-002.7")
                 self.assertEqual(set(body), {
                     "equipment_id", "code", "kind", "contract_version", "latest",
-                    "samples", "chips", "reference", "cadence",
+                    "samples", "chips", "reference", "context", "cadence",
                 })
                 self.assertIsNone(body["latest"])
                 self.assertEqual(body["samples"], [])
@@ -475,6 +475,11 @@ class SpreaderChipsTests(SpreaderTestBase):
             la = p.get("logical_address") or {}
             if p.get("position_kind") == "yard_slot" and la.get("bay") is not None:
                 la["bay"] = f"{int(la['bay']):02d}"
+                parts = p["code"].split(".")
+                parts[1] = la["bay"]
+                p["code"] = ".".join(parts)
+        for pile in self.snapshot["layout"].get("piles") or []:
+            pile["bay_name"] = f"{int(pile['bay_name']):02d}"
         for e in self.snapshot["layout"].get("even_bays") or []:
             e["bay_name"] = f"{int(e['bay_name']):02d}"
         self.site.snapshot_payload = self.snapshot
@@ -749,7 +754,7 @@ class SpreaderSampleHardeningTests(SpreaderTestBase):
                 self.assertIsNone(body["latest"])
                 self.assertEqual(set(body), {
                     "equipment_id", "code", "kind", "contract_version", "latest",
-                    "samples", "chips", "reference", "cadence",
+                    "samples", "chips", "reference", "context", "cadence",
                 })
 
     def test_latest_returns_after_new_run_reports(self):

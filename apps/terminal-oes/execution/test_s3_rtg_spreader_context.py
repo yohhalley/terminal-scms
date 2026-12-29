@@ -217,6 +217,8 @@ class BayLabelTests(RtgContextBase):
                 parts[1] = f"{int(parts[1]):02d}"
                 p["code"] = ".".join(parts)
                 p["logical_address"]["bay"] = parts[1]
+        for pile in self.layout["piles"]:
+            pile["bay_name"] = f"{int(pile['bay_name']):02d}"
         self.save()
         self.stand("05")
         self.assertEqual(self.body()["chips"]["bay"], "05")
@@ -233,6 +235,8 @@ class BayLabelTests(RtgContextBase):
                 parts[1] = mapping[parts[1]]
                 p["code"] = ".".join(parts)
                 p["logical_address"]["bay"] = parts[1]
+        for pile in self.layout["piles"]:
+            pile["bay_name"] = mapping[pile["bay_name"]]
         self.layout["even_bays"] = []
         self.grid["bay_naming"] = "A,B,C..."
         self.save()
@@ -430,6 +434,31 @@ class RtgContextTests(RtgContextBase):
         self.save()
         self.assertEqual(self.context()["target_slot"]["code"], "BLOCK01.5.4.03")
 
+    def test_bay_outside_the_grid_is_unreadable_with_or_without_piles(self):
+        self.stand("3")
+        self.assign_leg("BLOCK01.5.1.01")
+        p = self.slot("BLOCK01.5.1.01")
+        # The block has bays 1..19. Bay 21 is the first one past its end.
+        for with_piles in (True, False):
+            if not with_piles:
+                self.layout.pop("piles")
+            for bay in ("21", "99", "0", "Z"):
+                with self.subTest(with_piles=with_piles, bay=bay):
+                    p["code"] = f"BLOCK01.{bay}.1.01"
+                    self.save()
+                    body = self.body()
+                    self.assertIsNone(body["context"]["target_slot"])
+                    self.assertEqual(body["context"]["missing"], ["target_slot_unreadable"])
+                    self.assertEqual(body["chips"]["bay"], "3")
+                    self.assertEqual(body["context"]["bay_label_source"], "standing_position")
+            for bay in ("19", "18"):
+                with self.subTest(with_piles=with_piles, valid_bay=bay):
+                    p["code"] = f"BLOCK01.{bay}.1.01"
+                    self.save()
+                    ctx = self.context()
+                    self.assertEqual(ctx["target_slot"]["bay_label"], bay)
+                    self.assertEqual(ctx["bay_label"], bay)
+
     def test_active_leg_without_yard_slot_in_block(self):
         self.stand("3")
         self.assign_leg()
@@ -561,6 +590,9 @@ class TruckPresentTests(RtgContextBase):
 
 class BlockMaxTierTests(RtgContextBase):
     def issue(self, che, operation):
+        # Dispatch loads the order afresh; the test's order still caches the
+        # site as it was before the fixture saved its snapshot.
+        self.order = type(self.order).objects.get(pk=self.order.pk)
         assignment = DispatchAssignment.objects.filter(operation=operation).first()
         if assignment is None:
             assignment = DispatchAssignment.objects.create(
