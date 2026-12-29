@@ -69,15 +69,16 @@ import { rtgContextOf } from "./rtgContext";
 import { isSpreaderPayload, type SpreaderPayload } from "./types";
 import { SVG_H, SVG_W } from "./geometry";
 
-// Six synthetic OES responses captured from S3 (vault a389256 and fe288e5), kept verbatim.
+// Eight synthetic OES responses captured from S3 (vault a389256, fe288e5 and 6a89fca), kept verbatim.
 type Sample = Omit<SpreaderPayload, "context"> & {
   context: null | {
     bay_label: string | null;
+    bay_span_labels: string[]; max_rows: number; max_tier: number;
     bay_label_source: string | null;
     rows: { label: string; offset_m: number }[];
     tiers: { tier: number; top_m: number }[];
     truck_lane: { offset_m: number };
-    target_slot: null | { code: string; row_label: string; tier: number; row_offset_m: number; top_m: number; role: string };
+    target_slot: null | { code: string; bay_label: string; row_label: string; tier: number; row_offset_m: number; top_m: number; role: string };
     truck: { present: boolean | null; che: string | null; laden: boolean | null };
     missing: string[];
   };
@@ -90,11 +91,13 @@ const truckStates = [
   null,
   [true, false, false],
   [true, true, false],
+  [true, true, false],
+  [true, false, false],
 ] as const;
 
 describe("RTG bay view with S3 sample payloads", () => {
-  it("contains all six responses", () => {
-    expect(samples.length).toBe(6);
+  it("contains all eight responses", () => {
+    expect(samples.length).toBe(8);
   });
 
   samples.forEach((p, i) => {
@@ -208,6 +211,107 @@ describe("RTG bay view with S3 sample payloads", () => {
     expect(num(box, "height")).toBeGreaterThan(0);
     expect(truck.querySelector("[data-role='rtg-truck-label']")!.textContent).toBe(c.truck.che);
     expect(truck.querySelector("title")!.textContent).toBe(`Truck ${c.truck.che}, laden in the truck lane`);
+  });
+
+  it("sample 7: draws all 6 rows and 5 tiers inside the plot with the served row labels", async () => {
+    const p = structuredClone(samples[6]);
+    const c = p.context!;
+    const parsed = rtgContextOf(p as unknown as SpreaderPayload)!;
+    expect([parsed.max_rows, parsed.max_tier]).toEqual([6, 5]);
+    expect(parsed.rows).toEqual(c.rows);
+    expect(parsed.tiers).toEqual(c.tiers);
+
+    spreaderBody = structuredClone(p);
+    await show(p.equipment_id, "RTG");
+    const grid = q("[data-role='rtg-slot-grid']")!;
+    expect(grid.getAttribute("data-rows")).toBe("6");
+    expect(grid.getAttribute("data-tiers")).toBe("5");
+    const rows = qa("[data-role='rtg-row-label']");
+    expect(rows.map((r) => r.textContent)).toEqual(["1", "2", "3", "4", "5", "6"]);
+    const slots = qa("[data-role='rtg-slot']");
+    expect(slots.length).toBe(30);
+
+    const ground = q("[data-guide='yard_ground_m'] line")!;
+    const left = num(ground, "x1");
+    const right = num(ground, "x2");
+    const top = num(q("[data-guide='h_top_m'] line")!, "y1");
+    const bottom = num(ground, "y1");
+    for (let ri = 0; ri < c.rows.length; ri += 1) {
+      const column = qa(`[data-role='rtg-slot'][data-row='${c.rows[ri].label}']`);
+      expect(column.map((e) => e.getAttribute("data-tier"))).toEqual(["1", "2", "3", "4", "5"]);
+      for (let ti = 0; ti < column.length; ti += 1) {
+        const e = column[ti];
+        expect(Math.abs(num(e, "x") + num(e, "width") / 2 - num(rows[ri], "x"))).toBeLessThanOrEqual(0.2);
+        expect(num(e, "x")).toBeGreaterThanOrEqual(left - 0.2);
+        expect(num(e, "x") + num(e, "width")).toBeLessThanOrEqual(right + 0.2);
+        expect(num(e, "y")).toBeGreaterThanOrEqual(top - 0.2);
+        expect(num(e, "y") + num(e, "height")).toBeLessThanOrEqual(bottom + 0.2);
+        if (ti > 0) expect(num(e, "y")).toBeLessThan(num(column[ti - 1], "y"));
+      }
+    }
+    expect(left).toBeGreaterThanOrEqual(0);
+    expect(top).toBeGreaterThanOrEqual(0);
+    expect(right).toBeLessThan(num(q("[data-label='tier_5']")!, "x"));
+    for (const label of qa("[data-label]")) {
+      const y = num(label, "y");
+      expect(y).toBeGreaterThanOrEqual(8);
+      expect(y).toBeLessThanOrEqual(SVG_H);
+    }
+    expect(qa("[data-role='rtg-row-label']").every((r) => num(r, "x") >= left && num(r, "x") <= right)).toBe(true);
+    const targets = qa("[data-target='true']");
+    expect(targets.map((t) => [t.getAttribute("data-row"), t.getAttribute("data-tier")])).toEqual([["6", "5"]]);
+  });
+
+  it("sample 8: draws the reversed block in the served lane-side order with the served bay label", async () => {
+    const p = structuredClone(samples[7]);
+    const c = p.context!;
+    const parsed = rtgContextOf(p as unknown as SpreaderPayload)!;
+    expect(parsed.rows).toEqual(c.rows);
+    expect(parsed.bay_label).toBe(c.bay_label);
+    expect(parsed.bay_span_labels).toEqual(c.bay_span_labels);
+
+    spreaderBody = structuredClone(p);
+    await show(p.equipment_id, "RTG");
+    const lane = q("[data-role='rtg-truck-lane']")!;
+    const laneCx = num(lane, "x") + num(lane, "width") / 2;
+    const rows = qa("[data-role='rtg-row-label']").sort((a, b) => num(a, "x") - num(b, "x"));
+    expect(rows.map((r) => r.textContent)).toEqual(c.rows.map((r) => r.label));
+    expect(rows.map((r) => r.textContent)).toEqual(["1", "2", "3", "4"]);
+    expect(rows.every((r) => num(r, "x") > laneCx)).toBe(true);
+    const columns = ["1", "2", "3", "4"].map((label) => num(q(`[data-role='rtg-slot'][data-row='${label}'][data-tier='1']`)!, "x"));
+    expect([...columns].sort((a, b) => a - b)).toEqual(columns);
+    expect(q("[data-role='rtg-bay-caption']")!.childNodes[0].textContent).toBe(`Bay ${c.bay_label}`);
+    expect(q("[data-chip='gantry']")!.textContent).toBe(`Block ${p.chips.block} · Bay ${p.chips.bay}`);
+    const targets = qa("[data-target='true']");
+    expect(targets.length).toBe(1);
+    expect(Math.abs(num(targets[0], "x") + num(targets[0], "width") / 2 - num(rows[0], "x"))).toBeLessThanOrEqual(0.2);
+    expect(targets[0].getAttribute("data-tier")).toBe("2");
+  });
+
+  it("sample 8 variant: never re-sorts served row labels and keeps served even-bay span labels", async () => {
+    // Derived from sample 8 to prove the frontend does not sort labels itself.
+    const p = structuredClone(samples[7]);
+    const c = p.context!;
+    const labels = ["04", "03", "02", "01"];
+    c.rows = c.rows.map((r, i) => ({ ...r, label: labels[i] }));
+    c.bay_label = "06";
+    c.bay_span_labels = ["07", "05"];
+    p.chips.bay = "06";
+    c.target_slot = { ...c.target_slot!, bay_label: "06", row_label: "03", row_offset_m: c.rows[1].offset_m };
+    const parsed = rtgContextOf(p as unknown as SpreaderPayload)!;
+    expect(parsed.rows.map((r) => r.label)).toEqual(labels);
+    expect(parsed.bay_span_labels).toEqual(["07", "05"]);
+
+    spreaderBody = structuredClone(p);
+    await show(p.equipment_id, "RTG");
+    const rows = qa("[data-role='rtg-row-label']").sort((a, b) => num(a, "x") - num(b, "x"));
+    expect(rows.map((r) => r.textContent)).toEqual(labels);
+    expect(qa("[data-role='rtg-slot-grid']").length).toBe(1);
+    expect(qa("[data-role='rtg-slot']").length).toBe(12);
+    const caption = q("[data-role='rtg-bay-caption']")!;
+    expect(caption.childNodes[0].textContent).toBe("Bay 06 (40 ft: 07 + 05)");
+    expect(caption.querySelector("title")!.textContent).toBe("One 40 ft bay covering 20 ft cells 07 and 05");
+    expect(qa("[data-target='true']").map((t) => t.getAttribute("data-row"))).toEqual(["03"]);
   });
 
   it("switches between a context view and the original fallback guides without keeping the extra padding", async () => {
