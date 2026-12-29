@@ -6,7 +6,7 @@ import { useEnv } from "../env";
 import { createPoller } from "../poller";
 import { applyPayload, isReset, sinceOf, type SpreaderBuffer } from "./buffer";
 import { caveatFor, headerChips, phaseLabel } from "./chips";
-import { computeRanges, deckMode, fmt, growRanges, guidesFor, makePlot, refNum, SVG_H, SVG_W, type Ranges } from "./geometry";
+import { computeRanges, deckMode, truckShapes, fmt, growRanges, guidesFor, makePlot, refNum, SVG_H, SVG_W, type Ranges } from "./geometry";
 import { directions, displayTime, positionAt, steppedPosition, toPoints, trailSegments, unmovedForCadence, type Anchor } from "./motion";
 import { isSpreaderPayload, type SpreaderPayload } from "./types";
 
@@ -181,6 +181,7 @@ export function SpreaderSideProfile({ equipmentId, detailUrl }: { equipmentId: n
     if (below && datum !== null) {
       parts.push(tag("rect", ["class", "sp-below", "x", plot.x0, "y", plot.y(datum), "width", plot.plotW, "height", Math.max(0, bottom - plot.y(datum))]));
     }
+    parts.push(truckShapes(payload.kind, payload.reference, plot));
     for (const g of guidesFor(payload.kind, payload.reference, mode)) {
       const tip = tag("title", [], esc(g.title));
       let inner: string;
