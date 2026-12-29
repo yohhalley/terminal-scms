@@ -379,6 +379,27 @@ class RtgOeeKpiTests(TestCase):
         self.assertEqual(p["rtg_oee"]["reason"], "fast_profile_not_representative")
         self.assertIsNone(p["rtg_moves"][0]["p"])
 
+    def test_fast_profile_ignores_configured_lift_speeds(self):
+        # QA #220 n-4 (M17): configured lift speeds apply on the realistic profile only.
+        speeds = [{"che_id": RTG1_ID, "che_name": "RTG01", "lift_empty_m_per_min": 90.0, "lift_laden_m_per_min": 45.0}]
+        grids = [{"code": "BLOCK01", "max_block_tier": 3, "bay_naming": "1,3,5...", "initial_bay": "1"}]
+        with connection.cursor() as cur:
+            self._visit(cur, profile="fast")
+            self._insert_exec_context(cur, storage_grids=grids, rtg_lift_speeds=speeds, sec=1)
+            self._order(cur, order_id=1, cvid=101, rtg_leg_id=3, dest_code="BLOCK01.5.1.01", start=100000, sec=10)
+        p = self._kpis()
+        m = p["rtg_moves"][0]
+        self.assertEqual(p["rtg_oee"]["reason"], "fast_profile_not_representative")
+        segs = {s["name"]: s["seconds"] for s in m["segments"]}
+        # Default hoist 1.1 m/s, not 90/45 m/min (which would give approach 4.2, clear_up 6.3,
+        # traverse 4.0, lower 8.3, hoist_clear 5.2 and 35.0 s in total).
+        self.assertEqual(segs["approach"], 5.7)
+        self.assertEqual(segs["clear_up"], 4.3)
+        self.assertEqual(segs["traverse"], 3.2)
+        self.assertEqual(segs["lower"], 5.7)
+        self.assertEqual(segs["hoist_clear"], 7.0)
+        self.assertAlmostEqual(m["t_ideal_s"], 32.9, places=1)
+
     def test_actual_boundary_is_isolated_and_coupled_to_ideal_gantry(self):
         from execution.services import rtg_oee
 
@@ -605,6 +626,29 @@ class RtgOeeKpiTests(TestCase):
         self.assertLess(m["t_ideal_s"], 25.0)
         self.assertIn("obstacle_estimated", m["assumption_flags"])
 
+    def test_run_with_empty_reset_epoch_returns_no_kpi_payload(self):
+        # QA #220 n-3: a run whose resolved reset_epoch is "" returns no KPI payload,
+        # even when an execution-context event is stored with reset_epoch "".
+        with connection.cursor() as cur:
+            self._visit(cur)
+            self._insert_exec_context(
+                cur,
+                storage_grids=[{"code": "BLOCK01", "max_block_tier": 3, "bay_naming": "1,3,5...", "initial_bay": "1"}],
+                sec=1,
+            )
+            self._order(cur, order_id=1, cvid=101, rtg_leg_id=3, dest_code="BLOCK01.5.1.01", start=100000, sec=10)
+            for table in ("uns_raw", "uns_event", "che_state_transition"):
+                cur.execute(f'UPDATE "{table}" SET reset_epoch = %s', [""])
+            cur.execute("SELECT count(*) FROM uns_event WHERE reset_epoch <> ''")
+            self.assertEqual(cur.fetchone()[0], 0)
+            cur.execute(
+                "SELECT count(*) FROM uns_event WHERE reset_epoch = '' AND schema = 'scms.site.execution-context.v1'"
+            )
+            self.assertEqual(cur.fetchone()[0], 1)
+        # compute_visit_kpis returns None when the resolved epoch is "" (D-134,
+        # before the execution-context load), so no context can reach the RTG ideal.
+        self.assertIsNone(compute_visit_kpis(connection, 1))
+
     def test_approach_distance_follows_previous_set_down_and_reset_rules(self):
         with connection.cursor() as cur:
             self._visit(cur)
@@ -666,6 +710,32 @@ class RtgOeeKpiTests(TestCase):
         self.assertNotIn("spreader_start_assumed", moves[3]["assumption_flags"])
         # 32.9 + 7.6 return from row 3 = 40.5 s.
         self.assertAlmostEqual(moves[3]["t_ideal_s"], 40.5, places=1)
+
+    def test_unfinished_positioning_skip_leaves_stored_spreader_position_unchanged(self):
+        # QA #220 n-5 (M15): a positioning skip that has not ended has not set down,
+        # so the next scored move starts from the earlier set-down offset.
+        with connection.cursor() as cur:
+            self._visit(cur)
+            self._insert_exec_context(
+                cur,
+                storage_grids=[{"code": "BLOCK01", "max_block_tier": 3, "bay_naming": "1,3,5...", "initial_bay": "1"}],
+                sec=1,
+            )
+            # Move 1: bay 5, row 4 set-down. Stored trolley offset 12.4 m.
+            self._order(cur, order_id=1, cvid=101, rtg_leg_id=3, dest_code="BLOCK01.5.4.01", start=100000, sec=10)
+            # Move 2: positioning skip at bay 7 row 3 that has not ended (no drop, no leg_completed).
+            self._order(cur, order_id=2, cvid=102, rtg_leg_id=6, dest_code="BLOCK01.7.3.01", start=200000, complete=False, sec=20)
+            _exec(cur, order_id=2, leg_id=6, che_id=RTG1_ID, che_name="RTG01", event="step_skipped", sim=210000, cvid=102,
+                  extra={"skipped_step": "rtg_positioning"}, sec=21)
+            # Move 3: bay 5 row 1 -> bay restored to Move 1 (0 steps), trolley still Move 1's row 4 (9.8 s return).
+            self._order(cur, order_id=3, cvid=103, rtg_leg_id=9, dest_code="BLOCK01.5.1.01", start=300000, sec=30)
+        moves = {m["order_id"]: m for m in self._kpis()["rtg_moves"]}
+        self.assertTrue(moves[2]["excluded"])
+        segs3 = {s["name"]: s["seconds"] for s in moves[3]["segments"]}
+        self.assertEqual(segs3["gantry"], 0.0)
+        self.assertNotIn("spreader_start_assumed", moves[3]["assumption_flags"])
+        # 32.9 + 9.8 s return from row 4 = 42.7 s. Parked at the lane it would be 32.9 s.
+        self.assertAlmostEqual(moves[3]["t_ideal_s"], 42.7, places=1)
 
     def test_no_show_leaves_stored_spreader_position_unchanged(self):
         with connection.cursor() as cur:
