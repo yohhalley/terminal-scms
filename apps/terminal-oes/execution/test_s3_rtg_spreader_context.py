@@ -1,0 +1,681 @@
+"""S3 RTG spreader context, finding 9 bay labels and OES S4 Command/BlockMaxTier.
+
+Contract: vault Design/BE-rtg-spreader-context-contract-2026-12-27.md.
+"""
+
+import copy
+import uuid
+
+from django.db.models import Q
+
+from .models import DispatchAssignment, EquipmentState, Handoff, OutboxEvent
+from .services import dispatch
+from .services import spreader_profile as sp
+from .sparkplug import decode_payload
+from .test_spreader_profile import SpreaderTestBase
+
+
+class RtgContextBase(SpreaderTestBase):
+    def setUp(self):
+        super().setUp()
+        self.leg = self.order.operations.get(sequence=3)
+        self.tt_leg = self.order.operations.get(sequence=2)
+        self.tt = self.tts[0]
+
+    @property
+    def layout(self):
+        return self.snapshot["layout"]
+
+    @property
+    def grid(self):
+        return self.layout["storage_grids"][0]
+
+    def save(self):
+        self.site.snapshot_payload = self.snapshot
+        self.site.save(update_fields=["snapshot_payload"])
+
+    def slot(self, code):
+        for p in self.layout["operational_positions"]:
+            if p.get("code") == code:
+                return p
+        raise AssertionError(code)
+
+    def anchor(self, label):
+        pts = [
+            p for p in self.layout["operational_positions"]
+            if p.get("position_kind") == "yard_slot"
+            and str(p.get("code", "")).split(".")[0] == "BLOCK01"
+            and str(p.get("code", "")).split(".")[1:2] == [label]
+        ]
+        if not pts:
+            pts = [e for e in self.layout["even_bays"] if e["bay_name"] == label]
+        return (
+            sum(p["latitude"] for p in pts) / len(pts),
+            sum(p["longitude"] for p in pts) / len(pts),
+        )
+
+    def stand(self, label=None, *, latlon=None):
+        if latlon is None:
+            latlon = self.anchor(label) if label is not None else (None, None)
+        EquipmentState.objects.filter(pk=self.rtg.pk).update(
+            latitude=latlon[0], longitude=latlon[1],
+        )
+
+    def assign_leg(self, code="BLOCK01.5.1.01", *, pick=False):
+        position = self.slot(code)
+        if pick:
+            self.leg.source_position_id = position["id"]
+            self.leg.destination_position_id = 121
+        else:
+            self.leg.source_position_id = 121
+            self.leg.destination_position_id = position["id"]
+        payload = dict(self.leg.source_payload or {})
+        if pick:
+            payload.pop("destination_position_code", None)
+        else:
+            payload["destination_position_code"] = code
+        self.leg.source_payload = payload
+        self.leg.save()
+        assignment = DispatchAssignment.objects.filter(operation=self.leg).first()
+        if assignment is None:
+            assignment = DispatchAssignment.objects.create(
+                equipment=self.rtg, operation=self.leg,
+                status=DispatchAssignment.EXECUTING,
+            )
+        return assignment
+
+    def handoff(self, *, status=Handoff.PENDING, state="at_destination_waiting", receiver=False):
+        EquipmentState.objects.filter(pk=self.tt.pk).update(work_state=state)
+        if receiver:
+            giver, receiver_eq = self.rtg, self.tt
+            giver_op, receiver_op = self.leg, self.tt_leg
+        else:
+            giver, receiver_eq = self.tt, self.rtg
+            giver_op, receiver_op = self.tt_leg, self.leg
+        Handoff.objects.filter(order=self.order).filter(
+            Q(giver_operation=self.leg) | Q(receiver_operation=self.leg)
+        ).delete()
+        return Handoff.objects.create(
+            handoff_id=uuid.uuid4(), simulation_session=self.session, order=self.order,
+            giver_operation=giver_op, receiver_operation=receiver_op,
+            giver_equipment=giver, receiver_equipment=receiver_eq, status=status,
+        )
+
+    def body(self, che=None, query=""):
+        response, body = self.get_json(che or self.rtg, query)
+        self.assertEqual(response.status_code, 200)
+        return body
+
+    def context(self):
+        body = self.body()
+        self.assertIn("context", body)
+        return body["context"]
+
+    def resize(self, bays=10, rows=6, tiers=5, *, reverse=False, letters=False):
+        """Build a single-block layout from the fixture's pattern."""
+        layout = self.layout
+        template_slot = copy.deepcopy(self.slot("BLOCK01.1.1.01"))
+        template_pile = copy.deepcopy(layout["piles"][0])
+        template_even = copy.deepcopy(layout["even_bays"][0])
+        grid = self.grid
+        grid.update(
+            max_bays=bays, max_rows=rows, max_tier=tiers,
+            row_order="reverse" if reverse else "forward",
+            row_naming="A,B,C..." if letters else "1,2,3...",
+        )
+        others = [p for p in layout["operational_positions"] if p["position_kind"] != "yard_slot"]
+        slots, piles, evens = [], [], []
+        next_id = 1000
+        for b in range(1, bays + 1):
+            for r in range(1, rows + 1):
+                logical = rows - r + 1 if reverse else r
+                row_label = chr(64 + logical) if letters else str(logical)
+                bay_label = str(2 * b - 1)
+                lat = 17.969656102210525 + (logical - 1) * 0.000025
+                lon = -102.166755421 + (b - 1) * 0.000061
+                next_id += 1
+                pile = copy.deepcopy(template_pile)
+                pile.update(id=next_id, bay=b, bay_name=bay_label, row=r, row_name=row_label,
+                            latitude=lat, longitude=lon, tiers=tiers)
+                piles.append(pile)
+                for t in range(1, tiers + 1):
+                    next_id += 1
+                    p = copy.deepcopy(template_slot)
+                    code = f"BLOCK01.{bay_label}.{row_label}.{t:02d}"
+                    p.update(id=next_id, code=code, name=code, latitude=lat, longitude=lon,
+                             logical_address={"block": "BLOCK01", "bay": bay_label,
+                                              "row": row_label, "tier": t})
+                    slots.append(p)
+                if b < bays:
+                    e = copy.deepcopy(template_even)
+                    even = str(2 * b)
+                    e.update(bay_name=even, label=even, row=r, row_name=row_label,
+                             latitude=lat, longitude=lon + 0.0000305,
+                             spans=[bay_label, str(2 * b + 1)])
+                    evens.append(e)
+        # Store in reverse order so the payload order cannot come from storage order.
+        layout["operational_positions"] = list(reversed(slots)) + others
+        layout["piles"] = list(reversed(piles))
+        layout["even_bays"] = list(reversed(evens))
+        self.save()
+
+
+class BayLabelTests(RtgContextBase):
+    def test_finding9_active_leg_shows_slot_bay_label(self):
+        # Live walkthrough: RTG01 stood over bay label 3 while working BLOCK01.5.1.01.
+        EquipmentState.objects.filter(pk=self.rtg.pk).update(
+            latitude=17.96973498327562, longitude=-102.16668958887512,
+        )
+        self.assign_leg("BLOCK01.5.1.01")
+        body = self.body()
+        self.assertEqual(body["chips"]["block"], "BLOCK01")
+        self.assertEqual(body["chips"]["bay"], "5")
+        self.assertEqual(body["context"]["bay_label"], "5")
+        self.assertEqual(body["context"]["bay_label_source"], "active_leg")
+
+    def test_gantrying_shows_the_legs_bay(self):
+        self.stand(latlon=(17.96969, -102.1667249))
+        self.assign_leg("BLOCK01.9.2.02")
+        EquipmentState.objects.filter(pk=self.rtg.pk).update(speed_mps=1.2)
+        body = self.body()
+        self.assertTrue(body["chips"]["gantrying"])
+        self.assertEqual(body["chips"]["bay"], "9")
+        self.assertEqual(body["context"]["bay_label"], "9")
+
+    def test_finished_leg_returns_to_standing_bay(self):
+        self.stand("3")
+        assignment = self.assign_leg("BLOCK01.5.1.01")
+        self.assertEqual(self.body()["chips"]["bay"], "5")
+        assignment.status = DispatchAssignment.COMPLETE
+        assignment.save(update_fields=["status"])
+        body = self.body()
+        self.assertEqual(body["chips"]["bay"], "3")
+        self.assertEqual(body["context"]["bay_label"], "3")
+        self.assertEqual(body["context"]["bay_label_source"], "standing_position")
+
+    def test_odd_and_even_anchors_use_slot_code_labels(self):
+        # A snapshot that stores the physical index in logical_address.bay must
+        # not mix that index with the even labels.
+        piles = {p["id"]: p for p in self.layout["piles"]}
+        positions = {p["id"]: p for p in self.layout["positions"]}
+        for p in self.layout["operational_positions"]:
+            if p["position_kind"] == "yard_slot":
+                pile = piles[positions[p["stack_position_id"]]["pile_id"]]
+                p["logical_address"]["bay"] = pile["bay"]
+        self.save()
+        anchors = [label for label, _, _ in sp._bay_anchors(self.snapshot, "BLOCK01")]
+        self.assertEqual(sorted(anchors, key=int), [str(n) for n in range(1, 20)])
+        for label in ("1", "2", "3", "4", "5", "6", "18", "19"):
+            with self.subTest(label=label):
+                self.stand(label)
+                self.assertEqual(self.body()["chips"]["bay"], label)
+
+    def test_padded_labels_are_kept_for_idle_and_active(self):
+        for p in self.layout["operational_positions"]:
+            if p["position_kind"] == "yard_slot":
+                parts = p["code"].split(".")
+                parts[1] = f"{int(parts[1]):02d}"
+                p["code"] = ".".join(parts)
+                p["logical_address"]["bay"] = parts[1]
+        self.save()
+        self.stand("05")
+        self.assertEqual(self.body()["chips"]["bay"], "05")
+        self.assign_leg("BLOCK01.07.1.01")
+        body = self.body()
+        self.assertEqual(body["chips"]["bay"], "07")
+        self.assertEqual(body["context"]["bay_label"], "07")
+
+    def test_letter_bay_labels_are_kept(self):
+        mapping = {str(2 * n - 1): chr(64 + n) for n in range(1, 11)}
+        for p in self.layout["operational_positions"]:
+            if p["position_kind"] == "yard_slot":
+                parts = p["code"].split(".")
+                parts[1] = mapping[parts[1]]
+                p["code"] = ".".join(parts)
+                p["logical_address"]["bay"] = parts[1]
+        self.layout["even_bays"] = []
+        self.grid["bay_naming"] = "A,B,C..."
+        self.save()
+        self.stand("C")
+        self.assertEqual(self.body()["chips"]["bay"], "C")
+        self.assign_leg("BLOCK01.E.1.01")
+        self.assertEqual(self.body()["chips"]["bay"], "E")
+
+    def test_even_bay_is_one_bay_under_its_even_label(self):
+        lat5, lon5 = self.anchor("5")
+        lat7, lon7 = self.anchor("7")
+        self.stand(latlon=(lat5 + 0.6 * (lat7 - lat5), lon5 + 0.6 * (lon7 - lon5)))
+        ctx = self.context()
+        self.assertEqual(ctx["bay_label"], "6")
+        self.assertEqual(ctx["bay_span_labels"], ["5", "7"])
+        self.stand("5")
+        self.assertEqual(self.context()["bay_span_labels"], ["5"])
+
+    def test_no_bay_at_all(self):
+        self.stand(None)
+        body = self.body()
+        self.assertIsNone(body["chips"]["bay"])
+        ctx = body["context"]
+        self.assertIsNone(ctx["bay_label"])
+        self.assertIsNone(ctx["bay_label_source"])
+        self.assertEqual(ctx["bay_span_labels"], [])
+        self.assertEqual(ctx["missing"], ["no_bay", "no_active_leg"])
+
+    def test_qc_has_null_context_and_no_bay(self):
+        body = self.body(self.qc)
+        self.assertIn("context", body)
+        self.assertIsNone(body["context"])
+        self.assertIsNone(body["chips"]["bay"])
+        self.assertIsNone(body["chips"]["block"])
+        self.assertEqual(body["reference"], sp.reference_for("QC"))
+
+
+class RtgContextTests(RtgContextBase):
+    def test_full_context_for_set_down_with_truck(self):
+        self.stand("3")
+        self.assign_leg("BLOCK01.5.2.02")
+        self.handoff()
+        body = self.body()
+        self.assertEqual(body["contract_version"], "tcl-002.7")
+        self.assertEqual(body["context"], {
+            "kind": "rtg",
+            "block": "BLOCK01",
+            "bay_label": "5",
+            "bay_label_source": "active_leg",
+            "bay_span_labels": ["5"],
+            "max_rows": 4,
+            "max_tier": 3,
+            "rows": [
+                {"label": "1", "offset_m": 4.0},
+                {"label": "2", "offset_m": 6.8},
+                {"label": "3", "offset_m": 9.6},
+                {"label": "4", "offset_m": 12.4},
+            ],
+            "tiers": [
+                {"tier": 1, "top_m": 2.59},
+                {"tier": 2, "top_m": 5.18},
+                {"tier": 3, "top_m": 7.77},
+            ],
+            "h_clear_m": 8.77,
+            "h_top_m": 10.27,
+            "truck_lane": {"offset_m": 0.0, "side": "left", "label": "truck lane"},
+            "target_slot": {
+                "code": "BLOCK01.5.2.02",
+                "bay_label": "5",
+                "row_label": "2",
+                "tier": 2,
+                "row_offset_m": 6.8,
+                "top_m": 5.18,
+                "role": "set_down",
+            },
+            "truck": {"present": True, "che": self.tt.name, "laden": True},
+            "missing": [],
+        })
+        self.assertEqual(body["reference"], {
+            "yard_ground_m": 0.0, "tt_chassis_top_m": 4.1, "container_height_m": 2.59,
+            "tier_tops_m": [2.59, 5.18, 7.77], "max_tier_height_m": 7.77,
+            "row_offsets_m": [4.0, 6.8, 9.6, 12.4],
+            "h_clear_m": 8.77, "h_top_m": 10.27,
+            "trolley_home_m": 0.0, "trolley_home_label": "truck lane",
+            "trolley_max_m": 12.4, "trolley_far_label": "rows 1..4",
+        })
+
+    def test_pick_from_yard_slot(self):
+        self.assign_leg("BLOCK01.7.4.03", pick=True)
+        ctx = self.context()
+        self.assertEqual(ctx["target_slot"]["role"], "pick")
+        self.assertEqual(ctx["target_slot"]["code"], "BLOCK01.7.4.03")
+        self.assertEqual(ctx["bay_label"], "7")
+
+    def test_idle_context(self):
+        self.stand("3")
+        ctx = self.context()
+        self.assertEqual(ctx["bay_label"], "3")
+        self.assertIsNone(ctx["target_slot"])
+        self.assertEqual(ctx["truck"], {"present": False, "che": None, "laden": None})
+        self.assertEqual(ctx["missing"], ["no_active_leg"])
+
+    def test_six_rows_five_tiers(self):
+        self.resize(rows=6, tiers=5)
+        self.assign_leg("BLOCK01.5.6.05")
+        body = self.body()
+        ctx = body["context"]
+        self.assertEqual((ctx["max_rows"], ctx["max_tier"]), (6, 5))
+        self.assertEqual([r["label"] for r in ctx["rows"]], ["1", "2", "3", "4", "5", "6"])
+        self.assertEqual([r["offset_m"] for r in ctx["rows"]], [4.0, 6.8, 9.6, 12.4, 15.2, 18.0])
+        self.assertEqual([t["tier"] for t in ctx["tiers"]], [1, 2, 3, 4, 5])
+        self.assertEqual(ctx["tiers"][-1]["top_m"], 12.95)
+        self.assertEqual((ctx["h_clear_m"], ctx["h_top_m"]), (13.95, 15.45))
+        self.assertEqual(ctx["target_slot"]["row_offset_m"], 18.0)
+        self.assertEqual(ctx["target_slot"]["top_m"], 12.95)
+        ref = body["reference"]
+        self.assertEqual(ref["tier_tops_m"], [2.59, 5.18, 7.77, 10.36, 12.95])
+        self.assertEqual(ref["max_tier_height_m"], 12.95)
+        self.assertEqual(ref["row_offsets_m"], [4.0, 6.8, 9.6, 12.4, 15.2, 18.0])
+        self.assertEqual((ref["h_clear_m"], ref["h_top_m"]), (13.95, 15.45))
+        self.assertEqual(ref["trolley_max_m"], 18.0)
+        self.assertEqual(ref["trolley_far_label"], "rows 1..6")
+
+    def test_reversed_rows_are_in_ascending_numeric_label_order(self):
+        self.resize(bays=2, rows=11, tiers=3, reverse=True)
+        self.assign_leg("BLOCK01.1.1.01")
+        ctx = self.context()
+        self.assertEqual([r["label"] for r in ctx["rows"]], [str(n) for n in range(1, 12)])
+        self.assertEqual(ctx["rows"][0]["offset_m"], 4.0)
+        self.assertEqual(ctx["target_slot"]["row_offset_m"], 4.0)
+
+    def test_rows_without_piles_come_from_slot_codes(self):
+        self.layout.pop("piles")
+        self.save()
+        self.assertEqual([r["label"] for r in self.context()["rows"]], ["1", "2", "3", "4"])
+
+    def test_letter_rows_give_null_context(self):
+        self.resize(rows=4, tiers=5, letters=True)
+        self.assign_leg("BLOCK01.5.A.01")
+        body = self.body()
+        self.assertIn("context", body)
+        self.assertIsNone(body["context"])
+        self.assertEqual(body["reference"], sp.reference_for("RTG"))
+
+    def test_missing_grid_gives_null_context_and_default_reference(self):
+        self.grid["max_tier"] = 5
+        self.save()
+        self.assertEqual(self.body()["reference"]["h_clear_m"], 13.95)
+        self.layout["storage_grids"] = []
+        self.save()
+        body = self.body()
+        self.assertIn("context", body)
+        self.assertIsNone(body["context"])
+        self.assertEqual(body["reference"], sp.reference_for("RTG"))
+        self.assertEqual(body["reference"]["h_clear_m"], 8.77)
+
+    def test_unknown_block_gives_null_context(self):
+        self.site.snapshot_payload = {}
+        self.site.save(update_fields=["snapshot_payload"])
+        body = self.body()
+        self.assertIn("context", body)
+        self.assertIsNone(body["context"])
+
+    def test_malformed_or_outside_target_is_unreadable(self):
+        self.stand("3")
+        self.assign_leg("BLOCK01.5.1.01")
+        p = self.slot("BLOCK01.5.1.01")
+        cases = [
+            ("BLOCK01.5.1", "5"),
+            ("BLOCK01.5.1.01.02", "5"),
+            ("BLOCK01.5.A.01", "5"),
+            ("BLOCK01.5.1.B", "5"),
+            ("BLOCK01.5.0.01", "5"),
+            ("BLOCK01.5.1.00", "5"),
+            ("BLOCK01.5.5.01", "5"),
+            ("BLOCK01.5.1.04", "5"),
+            ("BLOCK01.5.-1.01", "5"),
+            ("BLOCK01-TL.5.1.01", "5"),
+            ("BLOCK01-DUMMY-03.5.1.01", "5"),
+            ("BLOCK01.99.1.01", "3"),
+            ("", "3"),
+            (None, "3"),
+        ]
+        for code, expected_bay in cases:
+            with self.subTest(code=code):
+                p["code"] = code
+                self.save()
+                body = self.body()
+                ctx = body["context"]
+                self.assertIsNone(ctx["target_slot"])
+                self.assertIn("target_slot_unreadable", ctx["missing"])
+                self.assertEqual(body["chips"]["bay"], expected_bay)
+                self.assertEqual(ctx["bay_label"], expected_bay)
+        p["code"] = "BLOCK01.5.4.03"
+        self.save()
+        self.assertEqual(self.context()["target_slot"]["code"], "BLOCK01.5.4.03")
+
+    def test_active_leg_without_yard_slot_in_block(self):
+        self.stand("3")
+        self.assign_leg()
+        self.leg.destination_position_id = 121
+        self.leg.source_payload = {"destination_position_code": "BLOCK01.5.1.01"}
+        self.leg.save()
+        ctx = self.context()
+        self.assertIsNone(ctx["target_slot"])
+        self.assertEqual(ctx["missing"], ["target_slot_unreadable"])
+        self.assertEqual(ctx["bay_label"], "3")
+        self.assertEqual(ctx["bay_label_source"], "standing_position")
+
+    def test_missing_lane_side(self):
+        self.stand("3")
+        self.layout["transfer_interfaces"] = [
+            t for t in self.layout["transfer_interfaces"] if t["code"] != "BLOCK01-TL"
+        ]
+        self.save()
+        ctx = self.context()
+        self.assertEqual(ctx["truck_lane"], {"offset_m": 0.0, "side": None, "label": "truck lane"})
+        self.assertEqual(ctx["missing"], ["no_active_leg", "lane_side_unknown"])
+
+    def test_right_lane_side_is_passed_through(self):
+        for t in self.layout["transfer_interfaces"]:
+            if t["code"] == "BLOCK01-TL":
+                t["side"] = "right"
+        self.save()
+        self.assertEqual(self.context()["truck_lane"]["side"], "right")
+
+    def test_context_ignores_since_and_changes_etag(self):
+        self.assign_leg()
+        self.handoff(state="driving_to_destination")
+        first = self.client.get(f"/equipment/{self.rtg.pk}/spreader.json")
+        full = first.json()
+        incremental = self.body(query="?since_sim_ms=5000")
+        self.assertIsNotNone(full.get("context"))
+        self.assertEqual(incremental["context"], full["context"])
+        EquipmentState.objects.filter(pk=self.tt.pk).update(work_state="at_destination_waiting")
+        second = self.client.get(
+            f"/equipment/{self.rtg.pk}/spreader.json", HTTP_IF_NONE_MATCH=first["ETag"],
+        )
+        self.assertEqual(second.status_code, 200)
+        self.assertTrue(second.json()["context"]["truck"]["present"])
+
+
+class TruckPresentTests(RtgContextBase):
+    def setUp(self):
+        super().setUp()
+        self.assign_leg()
+
+    def truck(self):
+        ctx = self.context()
+        return ctx["truck"], ctx["missing"]
+
+    def test_giver_pending_states(self):
+        for state, present in [
+            ("at_destination_waiting", True),
+            ("driving_to_source", False),
+            ("at_source_waiting", False),
+            ("driving_to_destination", False),
+            ("idle", False),
+        ]:
+            with self.subTest(state=state):
+                self.handoff(state=state)
+                truck, missing = self.truck()
+                self.assertEqual(truck, {
+                    "present": present, "che": self.tt.name,
+                    "laden": True if present else None,
+                })
+                self.assertEqual(missing, [])
+
+    def test_receiver_is_present_only_at_its_pickup_point(self):
+        for status in (Handoff.PENDING, Handoff.TRANSFERRED):
+            for state, present in [
+                ("at_source_waiting", True),
+                ("at_destination_waiting", False),
+                ("driving_to_destination", False),
+                ("driving_to_source", False),
+                ("idle", False),
+            ]:
+                with self.subTest(status=status, state=state):
+                    self.handoff(status=status, state=state, receiver=True)
+                    truck, missing = self.truck()
+                    expected_laden = False if present and status == Handoff.PENDING else None
+                    self.assertEqual(truck, {
+                        "present": present, "che": self.tt.name, "laden": expected_laden,
+                    })
+                    self.assertEqual(missing, [])
+
+    def test_closed_handoffs(self):
+        for receiver in (False, True):
+            for status in (Handoff.TRANSFERRED, Handoff.CANCELLED, Handoff.EXCEPTION):
+                if receiver and status == Handoff.TRANSFERRED:
+                    continue
+                with self.subTest(receiver=receiver, status=status):
+                    self.handoff(
+                        status=status, receiver=receiver,
+                        state="at_source_waiting" if receiver else "at_destination_waiting",
+                    )
+                    truck, missing = self.truck()
+                    self.assertIs(truck["present"], False)
+                    self.assertIsNone(truck["laden"])
+                    self.assertEqual(missing, [])
+
+    def test_unknown_truck_state(self):
+        for state in ("", "something_else", "waiting_for_handoff"):
+            with self.subTest(state=state):
+                self.handoff(state=state)
+                truck, missing = self.truck()
+                self.assertIsNone(truck["present"])
+                self.assertIsNone(truck["laden"])
+                self.assertEqual(missing, ["truck_state_unknown"])
+
+    def test_no_handoff(self):
+        truck, missing = self.truck()
+        self.assertEqual(truck, {"present": False, "che": None, "laden": None})
+        self.assertEqual(missing, [])
+
+    def test_crane_handoff_partner_is_not_a_truck(self):
+        qc_leg = self.order.operations.get(sequence=1)
+        Handoff.objects.create(
+            handoff_id=uuid.uuid4(), simulation_session=self.session, order=self.order,
+            giver_operation=qc_leg, receiver_operation=self.leg,
+            giver_equipment=self.qc, receiver_equipment=self.rtg,
+        )
+        truck, _ = self.truck()
+        self.assertEqual(truck, {"present": False, "che": None, "laden": None})
+
+
+class BlockMaxTierTests(RtgContextBase):
+    def issue(self, che, operation):
+        assignment = DispatchAssignment.objects.filter(operation=operation).first()
+        if assignment is None:
+            assignment = DispatchAssignment.objects.create(
+                equipment=che, operation=operation, status=DispatchAssignment.ASSIGNED,
+            )
+        return dispatch._issue_leg_command(self.session, self.order, operation, che, assignment)
+
+    def metric(self, command):
+        event = OutboxEvent.objects.get(event_id=command.command_id)
+        return [
+            (m["type"], m["value"])
+            for m in decode_payload(bytes(event.payload_bytes))["metrics"]
+            if m.get("name") == "Command/BlockMaxTier"
+        ]
+
+    def rtg_metric(self):
+        return self.metric(self.issue_or_reissue())
+
+    def issue_or_reissue(self):
+        # Each call creates another command; only the returned one is read.
+        return self.issue(self.rtg, self.leg)
+
+    def test_rtg_command_sends_the_blocks_max_tier(self):
+        self.assign_leg()
+        self.assertEqual(self.rtg_metric(), [("Int64", 3)])
+        self.grid["max_tier"] = 5
+        self.save()
+        self.assertEqual(self.rtg_metric(), [("Int64", 5)])
+
+    def test_pickup_from_yard_uses_source_block(self):
+        self.grid["max_tier"] = 5
+        self.save()
+        self.assign_leg("BLOCK01.7.1.01", pick=True)
+        self.assertEqual(self.rtg_metric(), [("Int64", 5)])
+
+    def test_grid_found_by_layout_asset_code(self):
+        self.grid.update(name="Renamed grid", max_tier=4)
+        self.save()
+        self.assign_leg()
+        self.assertEqual(self.rtg_metric(), [("Int64", 4)])
+
+    def test_leg_block_wins_over_rtg_block(self):
+        asset = copy.deepcopy(next(a for a in self.layout["assets"] if a.get("code") == "BLOCK01"))
+        asset.update(id=900, code="BLOCK02", name="Yard block BLOCK02")
+        grid = copy.deepcopy(self.grid)
+        grid.update(id=901, name="BLOCK02", layout_asset_id=900, max_tier=5)
+        self.layout["assets"].append(asset)
+        self.layout["storage_grids"].append(grid)
+        p = copy.deepcopy(self.slot("BLOCK01.5.1.01"))
+        p.update(id=902, code="BLOCK02.5.1.01", asset_id=900,
+                 logical_address={"block": "BLOCK02", "bay": "5", "row": "1", "tier": 1})
+        self.layout["operational_positions"].append(p)
+        self.save()
+        self.assign_leg()
+        self.leg.destination_position_id = 902
+        self.leg.source_payload = {"destination_position_code": "BLOCK02.5.1.01"}
+        self.leg.save()
+        self.assertEqual(self.rtg_metric(), [("Int64", 5)])
+
+        # No yard slot on the leg: use the RTG's own block.
+        self.leg.destination_position_id = 121
+        self.leg.source_payload = {}
+        self.leg.save()
+        self.assertEqual(self.rtg_metric(), [("Int64", 3)])
+
+    def test_omitted_when_unknown_or_invalid(self):
+        self.assign_leg()
+        for value in (None, 0, -1):
+            with self.subTest(value=value):
+                self.grid["max_tier"] = value
+                self.save()
+                self.assertEqual(self.rtg_metric(), [])
+        self.grid.pop("max_tier")
+        self.save()
+        self.assertEqual(self.rtg_metric(), [])
+        self.layout["storage_grids"] = []
+        self.save()
+        self.assertEqual(self.rtg_metric(), [])
+
+    def test_not_sent_on_cancel(self):
+        self.assign_leg()
+        command = self.issue(self.rtg, self.leg)
+        self.assertEqual(self.metric(command), [("Int64", 3)])
+        cancel = dispatch.queue_cancel_dcmd(command, reason="test")
+        self.assertEqual(self.metric(cancel), [])
+
+    def test_send_only_on_execute_order_leg(self):
+        qc_leg = self.order.operations.get(sequence=1)
+        self.assign_leg()
+        qc = self.issue(self.qc, qc_leg)
+        tt = self.issue(self.tt, self.tt_leg)
+        self.assertEqual(qc.command_type, "execute_order_leg")
+        self.assertEqual(self.metric(qc), [])
+        self.assertEqual(self.metric(tt), [])
+        h = self.handoff()
+        self.tt_leg.refresh_from_db()
+        assign = dispatch._issue_assign_handoff(self.session, self.order, self.tt_leg, h, self.rtg)
+        self.assertEqual(self.metric(assign), [])
+
+
+class RealDispatchBlockMaxTierTests(RtgContextBase):
+    def test_normal_dispatch_of_h2(self):
+        p = self.slot("BLOCK01.5.1.01")
+        self.grid["max_tier"] = 5
+        self.save()
+        self.leg.destination_position_id = p["id"]
+        payload = dict(self.leg.source_payload or {})
+        payload["destination_position_code"] = p["code"]
+        self.leg.source_payload = payload
+        self.leg.save()
+        _, _, h2_cmd, rtg_cmd = self.run_h2()
+        self.assertIsNotNone(rtg_cmd)
+        self.assertEqual(self.dcmd_metrics(rtg_cmd).get("Command/BlockMaxTier"), 5)
+        self.assertNotIn("Command/BlockMaxTier", self.dcmd_metrics(h2_cmd))
+        for che in (self.qc, *self.tts):
+            cmd = self.command_for(che)
+            if cmd is not None:
+                self.assertNotIn("Command/BlockMaxTier", self.dcmd_metrics(cmd))
