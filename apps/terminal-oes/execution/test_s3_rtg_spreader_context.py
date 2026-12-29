@@ -937,9 +937,11 @@ class BlockMaxTierTests(RtgContextBase):
                 self.leg.source_position_id = 121
                 self.leg.save()
                 self.freeze(frozen)
-                command = self.issue(self.rtg, self.leg)
+                with self.assertLogs(sp.logger, level="WARNING") as logs:
+                    command = self.issue(self.rtg, self.leg)
                 self.assertEqual(command.command_type, "execute_order_leg")
                 self.assertEqual(self.metric(command), [])
+                self.assertMalformedWarning(logs)
 
         # The same malformed data on the live fallback is also omitted.
         self.session.bootstrap_payload = {}
@@ -948,7 +950,88 @@ class BlockMaxTierTests(RtgContextBase):
         self.site.save(update_fields=["snapshot_payload"])
         self.leg.destination_position_id = None
         self.leg.save()
-        self.assertEqual(self.rtg_metric(), [])
+        with self.assertLogs(sp.logger, level="WARNING") as logs:
+            self.assertEqual(self.rtg_metric(), [])
+        self.assertMalformedWarning(logs)
+
+    def assertMalformedWarning(self, logs):
+        self.assertEqual(
+            [(r.levelname, r.getMessage()) for r in logs.records],
+            [("WARNING", f"Omitting Command/BlockMaxTier: malformed site snapshot for RTG {self.rtg.name}")],
+        )
+
+    def test_non_object_snapshot_or_layout_warns_and_still_sends_command(self):
+        self.assign_leg()
+        for bad in (["malformed"], "malformed", 5, True):
+            with self.subTest(frozen_layout=bad):
+                frozen = copy.deepcopy(self.snapshot)
+                frozen["layout"] = bad
+                self.freeze(frozen)
+                with self.assertLogs(sp.logger, level="WARNING") as logs:
+                    command = self.issue(self.rtg, self.leg)
+                self.assertEqual(command.command_type, "execute_order_leg")
+                self.assertEqual(self.metric(command), [])
+                self.assertMalformedWarning(logs)
+
+        self.session.bootstrap_payload = {}
+        self.session.save(update_fields=["bootstrap_payload"])
+        live_cases = [("snapshot", bad) for bad in (["malformed"], [], "malformed", 5)]
+        for bad in (["malformed"], "malformed"):
+            live = copy.deepcopy(self.snapshot)
+            live["layout"] = bad
+            live_cases.append(("layout", live))
+        for kind, live in live_cases:
+            with self.subTest(live=kind, value=type(live).__name__):
+                self.site.snapshot_payload = live
+                self.site.save(update_fields=["snapshot_payload"])
+                with self.assertLogs(sp.logger, level="WARNING") as logs:
+                    command = self.issue(self.rtg, self.leg)
+                self.assertEqual(command.command_type, "execute_order_leg")
+                self.assertEqual(self.metric(command), [])
+                self.assertMalformedWarning(logs)
+
+    def test_cached_non_object_live_snapshot_warns_without_reloading(self):
+        self.assign_leg()
+        self.site.snapshot_payload = ["malformed"]
+        self.site.save(update_fields=["snapshot_payload"])
+        order = type(self.order).objects.get(pk=self.order.pk)
+        sweep = dispatch.SweepContext()
+        self.assertEqual(dispatch._session_site_snapshot(self.session, order.site, sweep_context=sweep), {})
+        with self.assertNumQueries(0):
+            for _ in range(2):
+                with self.assertLogs(sp.logger, level="WARNING") as logs:
+                    value = sp.command_block_max_tier(
+                        self.session, order, self.leg, self.rtg, sweep_context=sweep,
+                    )
+                self.assertIsNone(value)
+                self.assertMalformedWarning(logs)
+
+        # A valid frozen snapshot still takes precedence over the live site.
+        self.freeze()
+        with self.assertNoLogs(sp.logger, level="WARNING"):
+            value = sp.command_block_max_tier(
+                self.session, order, self.leg, self.rtg, sweep_context=dispatch.SweepContext(),
+            )
+        self.assertEqual(value, self.grid["max_tier"])
+
+    def test_unknown_or_boolean_max_tier_is_quietly_omitted(self):
+        self.assign_leg()
+        for value in (True, False):
+            with self.subTest(max_tier=value):
+                self.grid["max_tier"] = value
+                self.save()
+                with self.assertNoLogs(sp.logger, level="WARNING"):
+                    self.assertEqual(self.rtg_metric(), [])
+                self.assertIsNone(self.context())
+        self.grid["max_tier"] = 3
+        self.layout["storage_grids"] = []
+        self.save()
+        with self.assertNoLogs(sp.logger, level="WARNING"):
+            self.assertEqual(self.rtg_metric(), [])
+        self.site.snapshot_payload = {}
+        self.site.save(update_fields=["snapshot_payload"])
+        with self.assertNoLogs(sp.logger, level="WARNING"):
+            self.assertEqual(self.rtg_metric(), [])
 
     def test_not_sent_on_cancel(self):
         self.assign_leg()
@@ -1138,3 +1221,92 @@ class TruckWaitStateTests(RtgContextBase):
         h = Handoff.objects.get(receiver_operation=self.leg)
         tt = EquipmentState.objects.get(pk=self.tt.pk)
         self.assertEqual(sp._truck_wait_state(equipment, h, tt, True), "waiting_for_crane")
+
+
+class SlotReadingRegressionTests(RtgContextBase):
+    def setUp(self):
+        super().setUp()
+        self.stand("3")
+        self.assign_leg("BLOCK01.5.1.01")
+
+    def test_lane_or_dummy_destination_uses_real_source_slot(self):
+        destination = self.slot("BLOCK01.5.1.01")
+        source = self.slot("BLOCK01.7.2.02")
+        for code in (
+            "BLOCK01-DUMMY-03", "BLOCK01-DUMMY-03.5.1.01",
+            "BLOCK01-TL.01", "BLOCK01-TL.5.1.01",
+        ):
+            with self.subTest(destination=code):
+                destination["code"] = code
+                self.save()
+                self.leg.destination_position_id = destination["id"]
+                self.leg.source_position_id = source["id"]
+                self.leg.source_payload = {}
+                self.leg.save()
+                body = self.body()
+                target = body["context"]["target_slot"]
+                self.assertIsNotNone(target)
+                self.assertEqual((target["code"], target["role"]), ("BLOCK01.7.2.02", "pick"))
+                self.assertEqual(body["chips"]["bay"], "7")
+                self.assertEqual(body["context"]["bay_label"], "7")
+                self.assertEqual(body["context"]["missing"], [])
+
+    def test_target_row_must_match_stored_padding(self):
+        p = self.slot("BLOCK01.5.1.01")
+        p["code"] = "BLOCK01.5.01.01"
+        self.save()
+        ctx = self.context()
+        self.assertIsNone(ctx["target_slot"])
+        self.assertEqual(ctx["missing"], ["target_slot_unreadable"])
+
+        for pile in self.layout["piles"]:
+            if pile["row_name"] == "1":
+                pile["row_name"] = "01"
+        self.save()
+        ctx = self.context()
+        self.assertEqual(ctx["target_slot"]["row_label"], "01")
+
+        p["code"] = "BLOCK01.5.1.01"
+        self.save()
+        ctx = self.context()
+        self.assertIsNone(ctx["target_slot"])
+        self.assertEqual(ctx["missing"], ["target_slot_unreadable"])
+
+    def test_absurdly_long_tier_is_unreadable(self):
+        p = self.slot("BLOCK01.5.1.01")
+        for pick in (False, True):
+            for tier in ("1" * 4301, "1" * 5000, "1234567890"):
+                with self.subTest(pick=pick, digits=len(tier)):
+                    code = f"BLOCK01.5.1.{tier}"
+                    p["code"] = code
+                    self.save()
+                    if pick:
+                        self.leg.source_position_id = p["id"]
+                        self.leg.destination_position_id = 121
+                        self.leg.source_payload = {}
+                    else:
+                        self.leg.source_position_id = 121
+                        self.leg.destination_position_id = p["id"]
+                        self.leg.source_payload = {"destination_position_code": code}
+                    self.leg.save()
+                    body = self.body()
+                    self.assertIsNone(body["context"]["target_slot"])
+                    self.assertEqual(body["context"]["missing"], ["target_slot_unreadable"])
+
+    def test_target_slot_itself_rejects_lane_and_dummy_codes(self):
+        # Direct call: other endpoint paths also filter these codes.
+        for block in ("BLOCK01", "BLOCK01-TL", "BLOCK01-DUMMY-01"):
+            with self.subTest(block=block):
+                snapshot = {"layout": {
+                    "storage_grids": [{"id": 1, "name": block}],
+                    "piles": [{"storage_grid_id": 1, "bay_name": "5", "row_name": "1"}],
+                }}
+                rows = [{"label": "1", "offset_m": 2.0}]
+                result = sp._target_slot(
+                    {"code": f"{block}.5.1.01"}, "set_down", snapshot, block, 3, rows,
+                )
+                if block == "BLOCK01":
+                    self.assertIsNotNone(result)
+                    self.assertEqual(result["tier"], 1)
+                else:
+                    self.assertIsNone(result)
