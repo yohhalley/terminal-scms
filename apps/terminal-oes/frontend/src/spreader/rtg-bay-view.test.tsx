@@ -4,7 +4,10 @@ import { mount, type SpikeApi } from "../main";
 import { che, detailFor, ok, type FakeResponse } from "../test/fixtures";
 import type { DetailPayload, LiveEquipment } from "../types";
 import { rtgContext, rtgPayload } from "./rtg-context.test";
-import { payload, QC_REF } from "./spreader-logic.test";
+import { payload, RTG_REF, QC_REF } from "./spreader-logic.test";
+import { computeRanges, guidesFor, makePlot, rtgTruckHeights } from "./geometry";
+import type { SpreaderReference } from "./types";
+
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -195,5 +198,208 @@ describe("RTG bay view fallback", () => {
     await show(7, "QC");
     expect(q("[data-role='rtg-bay-view']")).toBeNull();
     expect(q("[data-guide='quay_datum_m']")).not.toBeNull();
+  });
+});
+
+const { tt_chassis_deck_m: _deck, tt_laden_top_m: _top, ...rest } = RTG_REF;
+const legacy: SpreaderReference = { ...rest, tt_chassis_top_m: 4.1 };
+
+function truckBody(reference: SpreaderReference, extra: Record<string, unknown> = {}) {
+  return rtgPayload(rtgContext({ truck: { present: true, che: "TT01", laden: true, ...extra } }), { reference });
+}
+
+function expectCorrectHeights() {
+  const ground = num(q("[data-guide='yard_ground_m'] line")!, "y1");
+  const tier1 = num(q("[data-guide='tier_1'] line")!, "y1");
+  const scale = (ground - tier1) / 2.59;
+  const chassis = q("[data-role='rtg-truck-chassis']")!;
+  const box = q("[data-role='rtg-truck-box']")!;
+  const guide = q("[data-guide='tt_laden_top_m']")!;
+  const height = (y: number) => (ground - y) / scale;
+  expect(Math.abs(height(num(chassis, "y")) - 1.51)).toBeLessThan(0.03);
+  expect(Math.abs(height(num(chassis, "y") + num(chassis, "height")))).toBeLessThan(0.03);
+  expect(Math.abs(height(num(box, "y") + num(box, "height")) - 1.51)).toBeLessThan(0.03);
+  expect(Math.abs(height(num(box, "y")) - 4.10)).toBeLessThan(0.03);
+  expect(Math.abs(num(q("[data-role='rtg-truck-lane']")!, "y") - num(chassis, "y"))).toBeLessThanOrEqual(0.1);
+  expect(Math.abs(num(guide.querySelector("line")!, "y1") - num(box, "y"))).toBeLessThanOrEqual(0.1);
+  expect(guide.querySelector("text")!.textContent).toBe("TT box top 4.1 m");
+  expect(guide.querySelector("title")!.textContent).toBe("TT box top 4.1 m");
+}
+
+describe("RTG truck heights after SME pre-merge review", () => {
+  it("draws the chassis to the deck and the laden box from the deck to the laden top", async () => {
+    spreaderBody = truckBody(RTG_REF);
+    await show(6, "RTG");
+    expectCorrectHeights();
+  });
+
+  it("uses the served deck and laden top rather than deriving the box from container height", async () => {
+    spreaderBody = truckBody({ ...RTG_REF, tt_chassis_deck_m: 1.2, tt_laden_top_m: 3.6, container_height_m: 2.0 });
+    await show(6, "RTG");
+    const ground = num(q("[data-guide='yard_ground_m'] line")!, "y1");
+    const scale = (ground - num(q("[data-guide='tier_1'] line")!, "y1")) / 2.59;
+    expect(Math.abs((ground - num(q("[data-role='rtg-truck-chassis']")!, "y")) / scale - 1.2)).toBeLessThan(0.03);
+    expect(Math.abs((ground - num(q("[data-role='rtg-truck-box']")!, "y")) / scale - 3.6)).toBeLessThan(0.03);
+    expect(q("[data-label='tt_laden_top_m']")!.textContent).toBe("TT box top 3.6 m");
+  });
+
+  it("treats an old payload's tt_chassis_top_m as the laden box top", async () => {
+    spreaderBody = truckBody(legacy);
+    await show(6, "RTG");
+    expectCorrectHeights();
+  });
+
+  it("prefers the new heights when both old and new fields are served", () => {
+    expect(rtgTruckHeights({ ...RTG_REF, tt_chassis_top_m: 6.69 })).toEqual({ deck: 1.51, top: 4.1 });
+    expect(rtgTruckHeights({ ...RTG_REF, tt_chassis_deck_m: null, tt_laden_top_m: null, tt_chassis_top_m: 4.1 }))
+      .toEqual({ deck: null, top: null });
+  });
+
+  for (const [name, value] of [["missing", undefined], ["zero", 0], ["negative", -1], ["too large", 5]] as const) {
+    it("does not draw an old payload's truck when its container height is " + name, async () => {
+      const reference: SpreaderReference = { ...legacy };
+      if (value === undefined) delete reference.container_height_m;
+      else reference.container_height_m = value;
+      spreaderBody = truckBody(reference);
+      await show(6, "RTG");
+      expect(q("[data-role='rtg-truck']")).toBeNull();
+      expect(q("[data-role='rtg-truck-lane']")).not.toBeNull();
+      expect(q("[data-label='tt_laden_top_m']")!.textContent).toBe("TT box top 4.1 m");
+    });
+  }
+
+  it("omits the box when the laden top is missing", async () => {
+    spreaderBody = truckBody({ ...rest, tt_chassis_deck_m: 1.51 });
+    await show(6, "RTG");
+    expect(q("[data-role='rtg-truck-chassis']")).not.toBeNull();
+    expect(q("[data-role='rtg-truck-box']")).toBeNull();
+    expect(q("[data-guide='tt_laden_top_m']")).toBeNull();
+  });
+
+  it("does not draw a truck when heights are inverted", () => {
+    expect(rtgTruckHeights({ ...RTG_REF, tt_chassis_deck_m: 4.1, tt_laden_top_m: 1.51 }).deck).toBeNull();
+  });
+
+  for (const [name, reference] of [["new", RTG_REF], ["old", legacy]] as const) {
+    it("labels the RTG fallback guide at the laden top for a " + name + " payload", async () => {
+      spreaderBody = rtgPayload(null, { reference });
+      await show(6, "RTG");
+      const guide = q("[data-guide='tt_laden_top_m']")!;
+      expect(guide.querySelector("text")!.textContent).toBe("TT box top 4.1 m");
+      expect(guide.querySelector("title")!.textContent).toBe("TT box top 4.1 m");
+      const p = rtgPayload(null, { reference });
+      const plot = makePlot(computeRanges("RTG", reference, p.samples)!);
+      expect(Math.abs(num(guide.querySelector("line")!, "y1") - plot.y(4.1))).toBeLessThanOrEqual(0.1);
+      expect(q("[data-guide='tt_chassis_top_m']")).toBeNull();
+    });
+  }
+});
+
+describe("RTG wait labels after SME pre-merge review", () => {
+  const texts = () => qa(".sp-chips .sp-chip").map((c) => c.textContent);
+
+  it("shows RTG waiting for truck only from the RTG's waiting_for TT chip", async () => {
+    const p = truckBody(RTG_REF);
+    p.chips = { ...p.chips, waiting_for: "TT", wait_cause_che: "TT01" };
+    spreaderBody = p;
+    await show(6, "RTG");
+    expect(q("[data-chip='wait']")!.textContent).toBe("RTG waiting for truck (TT01)");
+    expect(q("[data-chip='truck-wait']")).toBeNull();
+  });
+
+  it("shows RTG waiting for truck without a name, also in the fallback view", async () => {
+    const p = rtgPayload(null);
+    p.chips = { ...p.chips, waiting_for: "TT", wait_cause_che: null };
+    spreaderBody = p;
+    await show(6, "RTG");
+    expect(q("[data-role='rtg-bay-view']")).toBeNull();
+    expect(q("[data-chip='wait']")!.textContent).toBe("RTG waiting for truck");
+  });
+
+  it("leaves other RTG wait causes as they were", async () => {
+    const p = truckBody(RTG_REF);
+    p.chips = { ...p.chips, waiting_for: "dispatch", wait_cause_che: null };
+    spreaderBody = p;
+    await show(6, "RTG");
+    expect(q("[data-chip='wait']")!.textContent).toBe("Waiting for dispatch");
+    expect(texts()).not.toContain("RTG waiting for truck");
+  });
+
+  it("shows Truck waiting for RTG from the served wait_state", async () => {
+    spreaderBody = truckBody(RTG_REF, { wait_state: "waiting_for_crane" });
+    await show(6, "RTG");
+    expect(q("[data-chip='truck-wait']")!.textContent).toBe("Truck waiting for RTG (TT01)");
+    expect(q("[data-chip='wait']")?.textContent ?? "").not.toContain("RTG waiting for truck");
+  });
+
+  it("shows Truck waiting for RTG without a name when che is null", async () => {
+    spreaderBody = truckBody(RTG_REF, { che: null, wait_state: "waiting_for_crane" });
+    await show(6, "RTG");
+    expect(q("[data-chip='truck-wait']")!.textContent).toBe("Truck waiting for RTG");
+  });
+
+  it("keeps the two wait directions as separate chips", async () => {
+    const p = truckBody(RTG_REF, { che: "TT02", wait_state: "waiting_for_crane" });
+    p.chips = { ...p.chips, waiting_for: "TT", wait_cause_che: "TT01" };
+    spreaderBody = p;
+    await show(6, "RTG");
+    expect(q("[data-chip='wait']")!.textContent).toBe("RTG waiting for truck (TT01)");
+    expect(q("[data-chip='truck-wait']")!.textContent).toBe("Truck waiting for RTG (TT02)");
+  });
+
+  for (const laden of [true, false, null]) {
+    it("present truck alone never shows Truck waiting for RTG (laden " + String(laden) + ")", async () => {
+      spreaderBody = truckBody(RTG_REF, { present: true, laden });
+      await show(6, "RTG");
+      expect(q("[data-role='rtg-truck']")).not.toBeNull();
+      expect(q("[data-chip='truck-wait']")).toBeNull();
+      expect(section().textContent).not.toContain("Truck waiting for RTG");
+    });
+  }
+
+  for (const wait_state of [null, "", "waiting_for_rtg", "waiting_for_tt", true]) {
+    it("ignores truck wait_state " + JSON.stringify(wait_state), async () => {
+      spreaderBody = truckBody(RTG_REF, { present: true, laden: false, wait_state });
+      await show(6, "RTG");
+      expect(q("[data-chip='truck-wait']")).toBeNull();
+      expect(section().textContent).not.toContain("Truck waiting for RTG");
+    });
+  }
+
+  it("shows the truck wait label and removes it on later polls", async () => {
+    const p = truckBody(RTG_REF, { wait_state: "waiting_for_crane" });
+    spreaderBody = p;
+    await show(6, "RTG");
+    expect(q("[data-chip='truck-wait']")).not.toBeNull();
+    spreaderBody = truckBody(RTG_REF, { wait_state: null });
+    await tick(30000);
+    expect(q("[data-chip='truck-wait']")).toBeNull();
+  });
+
+  it("uses the served wait_state independently of present", async () => {
+    spreaderBody = truckBody(RTG_REF, { present: false, laden: null, wait_state: "waiting_for_crane" });
+    await show(6, "RTG");
+    expect(q("[data-chip='truck-wait']")!.textContent).toBe("Truck waiting for RTG (TT01)");
+    expect(q("[data-role='rtg-truck']")).toBeNull();
+  });
+
+  it("leaves QC guides and wait chips unchanged", async () => {
+    const p = payload({ reference: QC_REF });
+    p.chips = { ...p.chips, waiting_for: "TT", wait_cause_che: "TT01" };
+    spreaderBody = { ...p, context: rtgContext({ truck: { present: true, che: "TT01", laden: true, wait_state: "waiting_for_crane" } }) };
+    await show(7, "QC");
+    expect(q("[data-label='tt_chassis_top_m']")!.textContent).toBe("TT 4.1 m");
+    expect(q("[data-guide='tt_chassis_top_m'] title")!.textContent).toBe("TT chassis top 4.1 m");
+    expect(q("[data-chip='wait']")!.textContent).toBe("Waiting for TT01");
+    expect(q("[data-chip='truck-wait']")).toBeNull();
+  });
+
+  it("keeps the existing QC truck guide when the backend sends the new height fields", () => {
+    const { tt_chassis_top_m: _old, ...newRef } = QC_REF;
+    const current = guidesFor("QC", { ...newRef, tt_chassis_deck_m: 1.51, tt_laden_top_m: 4.1 }, "above");
+    expect(current).toEqual(guidesFor("QC", QC_REF, "above"));
+    expect(current.find((x) => x.key === "tt_chassis_top_m")?.label).toBe("TT 4.1 m");
+    const missing = guidesFor("QC", { ...QC_REF, tt_laden_top_m: null }, "above");
+    expect(missing.find((x) => x.key === "tt_chassis_top_m")).toBeUndefined();
   });
 });

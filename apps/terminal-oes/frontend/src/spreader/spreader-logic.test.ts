@@ -12,7 +12,7 @@ export const QC_REF = {
   trolley_default_m: 45.0, trolley_far_label: "seaside",
 };
 export const RTG_REF = {
-  yard_ground_m: 0.0, tt_chassis_top_m: 4.1, container_height_m: 2.59, tier_tops_m: [2.59, 5.18, 7.77],
+  yard_ground_m: 0.0, tt_chassis_deck_m: 1.51, tt_laden_top_m: 4.1, container_height_m: 2.59, tier_tops_m: [2.59, 5.18, 7.77],
   max_tier_height_m: 7.77, row_offsets_m: [4.0, 6.8, 9.6, 12.4], h_clear_m: 8.77, h_top_m: 10.27,
   trolley_home_m: 0.0, trolley_home_label: "truck lane", trolley_max_m: 12.4, trolley_far_label: "rows 1..4",
 };

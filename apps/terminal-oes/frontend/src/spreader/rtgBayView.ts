@@ -2,7 +2,7 @@
 // Slot grid from context.rows x context.tiers, target_slot highlighted, truck lane and truck.
 // No occupancy is drawn (D-153 Q3 A). Inline styles keep the template CSS unchanged.
 import type { Plot } from "./geometry";
-import { fmt, refNum } from "./geometry";
+import { fmt, refNum, rtgTruckHeights } from "./geometry";
 import { isEvenBay, rowPitch, tierBottom, type RtgContext } from "./rtgContext";
 import type { SpreaderReference } from "./types";
 
@@ -43,9 +43,9 @@ export function rtgBayView(ctx: RtgContext, plot: Plot, ref: SpreaderReference, 
   const yGround = plot.y(ground);
   const target = ctx.target_slot;
 
-  // Truck lane: a band around the lane offset, from the ground up to the chassis top when known.
+  // Truck lane: a band around the lane offset, from the ground up to the chassis deck when known.
   const laneX = plot.x(ctx.lane_offset_m);
-  const chassis = refNum(ref, "tt_chassis_top_m");
+  const { deck: chassis, top: ladenTop } = rtgTruckHeights(ref);
   const laneTop = chassis !== null ? plot.y(chassis) : plot.y(ground + pitch);
   parts.push(tag("rect", ["data-role", "rtg-truck-lane", "x", laneX - halfW, "y", laneTop, "width", halfW * 2,
     "height", Math.max(0, yGround - laneTop), "fill", "#8a9491", "fill-opacity", 0.14],
@@ -81,11 +81,11 @@ export function rtgBayView(ctx: RtgContext, plot: Plot, ref: SpreaderReference, 
     const y = plot.y(h);
     lines.push(tag("g", ["data-guide", key],
       tag("line", ["x1", plot.x0, "x2", right, "y1", y, "y2", y, "stroke", solid ? "#5d6a67" : "#9aa5a2",
-        "stroke-width", solid ? 1.2 : 0.7, "stroke-dasharray", solid ? null : "3 3"], title(`${label.split(" ")[0]} ${fmt(h)} m`))
+        "stroke-width", solid ? 1.2 : 0.7, "stroke-dasharray", solid ? null : "3 3"], title(key === "tt_laden_top_m" ? label : `${label.split(" ")[0]} ${fmt(h)} m`))
       + tag("text", ["class", "sp-label", "data-label", key, "x", right + 4, "y", y + 3], esc(label))));
   };
   hline("yard_ground_m", ground, `Ground ${fmt(ground)} m`, true);
-  if (chassis !== null) hline("tt_chassis_top_m", chassis, `TT ${fmt(chassis)} m`);
+  if (ladenTop !== null) hline("tt_laden_top_m", ladenTop, `TT box top ${fmt(ladenTop)} m`);
   ctx.tiers.forEach((t) => hline(`tier_${t.tier}`, t.top_m, `Tier ${t.tier} ${fmt(t.top_m)} m`));
   if (ctx.h_clear_m !== null) hline("h_clear_m", ctx.h_clear_m, `Clear ${fmt(ctx.h_clear_m)} m`);
   if (ctx.h_top_m !== null) hline("h_top_m", ctx.h_top_m, `Top ${fmt(ctx.h_top_m)} m`);
@@ -93,13 +93,12 @@ export function rtgBayView(ctx: RtgContext, plot: Plot, ref: SpreaderReference, 
 
   // Truck in the lane.
   if (ctx.truck.present === true && chassis !== null) {
-    const boxH = refNum(ref, "container_height_m");
     const yChassis = plot.y(chassis);
     let inner = tag("rect", ["data-role", "rtg-truck-chassis", "x", laneX - halfW + 1, "y", yChassis, "width", Math.max(1, halfW * 2 - 2),
       "height", Math.max(1, yGround - yChassis), "fill", "#dfe3e2", "stroke", "#5d6a67", "stroke-width", 0.8]);
-    if (ctx.truck.laden === true && boxH !== null) {
-      inner += tag("rect", ["data-role", "rtg-truck-box", "x", laneX - halfW + 2, "y", plot.y(chassis + boxH), "width", Math.max(1, halfW * 2 - 4),
-        "height", Math.max(1, yChassis - plot.y(chassis + boxH)), "fill", "#d9e6f2", "stroke", "#1f6fb2", "stroke-width", 0.8]);
+    if (ctx.truck.laden === true && ladenTop !== null) {
+      inner += tag("rect", ["data-role", "rtg-truck-box", "x", laneX - halfW + 2, "y", plot.y(ladenTop), "width", Math.max(1, halfW * 2 - 4),
+        "height", Math.max(1, yChassis - plot.y(ladenTop)), "fill", "#d9e6f2", "stroke", "#1f6fb2", "stroke-width", 0.8]);
     }
     const who = ctx.truck.che ? `Truck ${ctx.truck.che}` : "Truck";
     const load = ctx.truck.laden === true ? ", laden" : ctx.truck.laden === false ? ", empty chassis" : "";

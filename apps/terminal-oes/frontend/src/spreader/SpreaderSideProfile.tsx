@@ -192,7 +192,7 @@ export function SpreaderSideProfile({ equipmentId, detailUrl }: { equipmentId: n
     }
   }
   const pausedUnmoved = unmovedForCadence(points, latestSim, workingMs);
-  const chipsList = headerChips(payload.kind, payload.chips, latest, pausedUnmoved);
+  const chipsList = headerChips(payload.kind, payload.chips, latest, pausedUnmoved, bayContext?.truck);
   const caveat = caveatFor(payload.chips.representative);
   const dirs = directions(points);
   const laden = !!latest && latest.twistlock_locked === true;

@@ -20,6 +20,8 @@ export interface RtgTruck {
   present: boolean | null;
   che: string | null;
   laden: boolean | null;
+  /** Served by the backend; never derived from present or laden. */
+  wait_state: "waiting_for_crane" | null;
 }
 
 export interface RtgContext {
@@ -90,7 +92,10 @@ export function rtgContextOf(payload: { kind: string; context?: unknown }): RtgC
     lane_offset_m: fin(lane.offset_m) ? lane.offset_m : 0,
     lane_label: str(lane.label) && lane.label ? lane.label : "truck lane",
     target_slot: target,
-    truck: { present: boolOrNull(truck.present), che: strOrNull(truck.che), laden: boolOrNull(truck.laden) },
+    truck: {
+      present: boolOrNull(truck.present), che: strOrNull(truck.che), laden: boolOrNull(truck.laden),
+      wait_state: truck.wait_state === "waiting_for_crane" ? "waiting_for_crane" : null,
+    },
     missing: Array.isArray(c.missing) ? c.missing.filter(str) : [],
   };
 }

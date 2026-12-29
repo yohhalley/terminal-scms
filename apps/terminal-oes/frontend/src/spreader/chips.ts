@@ -1,5 +1,11 @@
 // Header chips, wait chip (D-140 1B), RTG gantry chip and the fast-profile caveat (spec §6).
 import type { SpreaderChips, SpreaderKind, SpreaderLatest } from "./types";
+import type { RtgTruck } from "./rtgContext";
+
+const named = (label: string, name: string | null | undefined): string => {
+  const n = typeof name === "string" ? name.trim() : "";
+  return n ? label + " (" + n + ")" : label;
+};
 
 export interface Chip { key: string; text: string; title?: string; tone?: string }
 
@@ -21,7 +27,7 @@ export function waitChipText(chips: SpreaderChips, latest: SpreaderLatest | null
   return null;
 }
 
-export function headerChips(kind: SpreaderKind, chips: SpreaderChips, latest: SpreaderLatest | null, pausedUnmoved: boolean): Chip[] {
+export function headerChips(kind: SpreaderKind, chips: SpreaderChips, latest: SpreaderLatest | null, pausedUnmoved: boolean, truck?: RtgTruck | null): Chip[] {
   const locked = latest ? latest.twistlock_locked : null;
   const size = chips.spreader_size_ft;
   const f = chips.freshness || { stale: false, connected: true };
@@ -33,8 +39,13 @@ export function headerChips(kind: SpreaderKind, chips: SpreaderChips, latest: Sp
   if (chips.container_number) out.push({ key: "container", text: chips.container_number });
   out.push({ key: "freshness", text: fresh, tone: fresh === "Live" ? undefined : "stale", title: chips.freshness?.last_seen ? `Last seen ${chips.freshness.last_seen}` : undefined });
   if (chips.energy_source) out.push({ key: "energy", text: chips.energy_source });
-  const wait = waitChipText(chips, latest, pausedUnmoved);
+  const wait = kind === "RTG" && chips.waiting_for === "TT"
+    ? named("RTG waiting for truck", typeof chips.wait_cause_che === "string" ? chips.wait_cause_che : null)
+    : waitChipText(chips, latest, pausedUnmoved);
   if (wait) out.push({ key: "wait", text: wait, tone: "wait" });
+  if (kind === "RTG" && truck?.wait_state === "waiting_for_crane") {
+    out.push({ key: "truck-wait", text: named("Truck waiting for RTG", truck.che), tone: "wait" });
+  }
   if (kind === "RTG") {
     const dash = (v: unknown) => (v === null || v === undefined || v === "" ? "—" : String(v));
     out.push({ key: "gantry", text: `Block ${dash(chips.block)} · Bay ${dash(chips.bay)}${chips.gantrying === true ? " · gantrying" : ""}` });

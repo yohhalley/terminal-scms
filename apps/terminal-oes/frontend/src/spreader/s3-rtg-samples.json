@@ -6,7 +6,7 @@
     "contract_version": "tcl-002.7",
     "latest": {
       "sim_time_ms": 1000,
-      "received_at": "2026-12-29T08:19:51.806922Z",
+      "received_at": "2026-12-29T11:07:02.894700Z",
       "hoist_height_m": 5.5,
       "trolley_offset_m": 0.0,
       "hoist_speed_mps": 0.0,
@@ -39,14 +39,15 @@
       "freshness": {
         "stale": false,
         "connected": true,
-        "last_seen": "2026-12-29T08:19:51.806922Z"
+        "last_seen": "2026-12-29T11:07:02.894700Z"
       },
       "energy_source": "Electric",
       "representative": null
     },
     "reference": {
       "yard_ground_m": 0.0,
-      "tt_chassis_top_m": 4.1,
+      "tt_chassis_deck_m": 1.51,
+      "tt_laden_top_m": 4.1,
       "container_height_m": 2.59,
       "tier_tops_m": [
         2.59,
@@ -128,7 +129,8 @@
       "truck": {
         "present": true,
         "che": "TT01",
-        "laden": true
+        "laden": true,
+        "wait_state": null
       },
       "missing": []
     },
@@ -146,7 +148,7 @@
     "contract_version": "tcl-002.7",
     "latest": {
       "sim_time_ms": 3000,
-      "received_at": "2026-12-29T08:19:51.829687Z",
+      "received_at": "2026-12-29T11:07:02.914282Z",
       "hoist_height_m": 6.5,
       "trolley_offset_m": 6.8,
       "hoist_speed_mps": 0.0,
@@ -187,14 +189,15 @@
       "freshness": {
         "stale": false,
         "connected": true,
-        "last_seen": "2026-12-29T08:19:51.829687Z"
+        "last_seen": "2026-12-29T11:07:02.914282Z"
       },
       "energy_source": "Electric",
       "representative": null
     },
     "reference": {
       "yard_ground_m": 0.0,
-      "tt_chassis_top_m": 4.1,
+      "tt_chassis_deck_m": 1.51,
+      "tt_laden_top_m": 4.1,
       "container_height_m": 2.59,
       "tier_tops_m": [
         2.59,
@@ -276,7 +279,8 @@
       "truck": {
         "present": false,
         "che": "TT01",
-        "laden": null
+        "laden": null,
+        "wait_state": null
       },
       "missing": []
     },
@@ -294,7 +298,7 @@
     "contract_version": "tcl-002.7",
     "latest": {
       "sim_time_ms": 5000,
-      "received_at": "2026-12-29T08:19:51.843703Z",
+      "received_at": "2026-12-29T11:07:02.932613Z",
       "hoist_height_m": 10.27,
       "trolley_offset_m": 0.0,
       "hoist_speed_mps": 0.0,
@@ -343,14 +347,15 @@
       "freshness": {
         "stale": false,
         "connected": true,
-        "last_seen": "2026-12-29T08:19:51.843703Z"
+        "last_seen": "2026-12-29T11:07:02.932613Z"
       },
       "energy_source": "Electric",
       "representative": null
     },
     "reference": {
       "yard_ground_m": 0.0,
-      "tt_chassis_top_m": 4.1,
+      "tt_chassis_deck_m": 1.51,
+      "tt_laden_top_m": 4.1,
       "container_height_m": 2.59,
       "tier_tops_m": [
         2.59,
@@ -424,7 +429,8 @@
       "truck": {
         "present": false,
         "che": null,
-        "laden": null
+        "laden": null,
+        "wait_state": null
       },
       "missing": [
         "no_active_leg"
@@ -444,7 +450,7 @@
     "contract_version": "tcl-002.7",
     "latest": {
       "sim_time_ms": 7000,
-      "received_at": "2026-12-29T08:19:51.857338Z",
+      "received_at": "2026-12-29T11:07:03.142195Z",
       "hoist_height_m": 8.77,
       "trolley_offset_m": 12.4,
       "hoist_speed_mps": 0.0,
@@ -501,14 +507,15 @@
       "freshness": {
         "stale": false,
         "connected": true,
-        "last_seen": "2026-12-29T08:19:51.857338Z"
+        "last_seen": "2026-12-29T11:07:03.142195Z"
       },
       "energy_source": "Electric",
       "representative": null
     },
     "reference": {
       "yard_ground_m": 0.0,
-      "tt_chassis_top_m": 4.1,
+      "tt_chassis_deck_m": 1.51,
+      "tt_laden_top_m": 4.1,
       "container_height_m": 2.59,
       "tier_tops_m": [
         2.59,
@@ -544,7 +551,7 @@
     "contract_version": "tcl-002.7",
     "latest": {
       "sim_time_ms": 7000,
-      "received_at": "2026-12-29T08:19:51.857338Z",
+      "received_at": "2026-12-29T11:07:03.142195Z",
       "hoist_height_m": 8.77,
       "trolley_offset_m": 12.4,
       "hoist_speed_mps": 0.0,
@@ -601,14 +608,15 @@
       "freshness": {
         "stale": false,
         "connected": true,
-        "last_seen": "2026-12-29T08:19:51.857338Z"
+        "last_seen": "2026-12-29T11:07:03.142195Z"
       },
       "energy_source": "Electric",
       "representative": null
     },
     "reference": {
       "yard_ground_m": 0.0,
-      "tt_chassis_top_m": 4.1,
+      "tt_chassis_deck_m": 1.51,
+      "tt_laden_top_m": 4.1,
       "container_height_m": 2.59,
       "tier_tops_m": [
         2.59,
@@ -690,7 +698,8 @@
       "truck": {
         "present": true,
         "che": "TT01",
-        "laden": false
+        "laden": false,
+        "wait_state": "waiting_for_crane"
       },
       "missing": []
     },
@@ -708,11 +717,11 @@
     "contract_version": "tcl-002.7",
     "latest": {
       "sim_time_ms": 9000,
-      "received_at": "2026-12-29T08:28:07.999575Z",
-      "hoist_height_m": 6,
-      "trolley_offset_m": 0,
-      "hoist_speed_mps": 0,
-      "trolley_speed_mps": 0,
+      "received_at": "2026-12-29T11:07:03.208768Z",
+      "hoist_height_m": 6.0,
+      "trolley_offset_m": 0.0,
+      "hoist_speed_mps": 0.0,
+      "trolley_speed_mps": 0.0,
       "twistlock_locked": false,
       "phase": "unlocking",
       "working": true,
@@ -724,7 +733,7 @@
       {
         "sim_time_ms": 1000,
         "hoist_height_m": 5.5,
-        "trolley_offset_m": 0,
+        "trolley_offset_m": 0.0,
         "twistlock_locked": false,
         "phase": "hoist_down_source",
         "edge": true
@@ -740,7 +749,7 @@
       {
         "sim_time_ms": 5000,
         "hoist_height_m": 10.27,
-        "trolley_offset_m": 0,
+        "trolley_offset_m": 0.0,
         "twistlock_locked": false,
         "phase": "idle",
         "edge": true
@@ -755,8 +764,8 @@
       },
       {
         "sim_time_ms": 9000,
-        "hoist_height_m": 6,
-        "trolley_offset_m": 0,
+        "hoist_height_m": 6.0,
+        "trolley_offset_m": 0.0,
         "twistlock_locked": false,
         "phase": "unlocking",
         "edge": true
@@ -773,14 +782,15 @@
       "freshness": {
         "stale": false,
         "connected": true,
-        "last_seen": "2026-12-29T08:28:07.999575Z"
+        "last_seen": "2026-12-29T11:07:03.208768Z"
       },
       "energy_source": "Electric",
       "representative": null
     },
     "reference": {
-      "yard_ground_m": 0,
-      "tt_chassis_top_m": 4.1,
+      "yard_ground_m": 0.0,
+      "tt_chassis_deck_m": 1.51,
+      "tt_laden_top_m": 4.1,
       "container_height_m": 2.59,
       "tier_tops_m": [
         2.59,
@@ -789,14 +799,14 @@
       ],
       "max_tier_height_m": 7.77,
       "row_offsets_m": [
-        4,
+        4.0,
         6.8,
         9.6,
         12.4
       ],
       "h_clear_m": 8.77,
       "h_top_m": 10.27,
-      "trolley_home_m": 0,
+      "trolley_home_m": 0.0,
       "trolley_home_label": "truck lane",
       "trolley_max_m": 12.4,
       "trolley_far_label": "rows 1..4"
@@ -814,7 +824,7 @@
       "rows": [
         {
           "label": "1",
-          "offset_m": 4
+          "offset_m": 4.0
         },
         {
           "label": "2",
@@ -846,7 +856,7 @@
       "h_clear_m": 8.77,
       "h_top_m": 10.27,
       "truck_lane": {
-        "offset_m": 0,
+        "offset_m": 0.0,
         "side": "left",
         "label": "truck lane"
       },
@@ -862,7 +872,8 @@
       "truck": {
         "present": true,
         "che": "TT01",
-        "laden": true
+        "laden": true,
+        "wait_state": null
       },
       "missing": []
     },
@@ -870,7 +881,7 @@
       "working_ms": 2000,
       "idle_ms": 20000,
       "edge_publish": true,
-      "time_scale": 1
+      "time_scale": 1.0
     }
   },
   {
@@ -891,14 +902,15 @@
       "freshness": {
         "stale": false,
         "connected": true,
-        "last_seen": "2026-12-29T08:49:37.830972Z"
+        "last_seen": "2026-12-29T11:07:03.221131Z"
       },
       "energy_source": null,
       "representative": null
     },
     "reference": {
       "yard_ground_m": 0.0,
-      "tt_chassis_top_m": 4.1,
+      "tt_chassis_deck_m": 1.51,
+      "tt_laden_top_m": 4.1,
       "container_height_m": 2.59,
       "tier_tops_m": [
         2.59,
@@ -1000,7 +1012,8 @@
       "truck": {
         "present": true,
         "che": "TT01",
-        "laden": true
+        "laden": true,
+        "wait_state": "waiting_for_crane"
       },
       "missing": []
     },
@@ -1029,14 +1042,15 @@
       "freshness": {
         "stale": false,
         "connected": true,
-        "last_seen": "2026-12-29T08:49:37.613759Z"
+        "last_seen": "2026-12-29T11:07:03.421138Z"
       },
       "energy_source": null,
       "representative": null
     },
     "reference": {
       "yard_ground_m": 0.0,
-      "tt_chassis_top_m": 4.1,
+      "tt_chassis_deck_m": 1.51,
+      "tt_laden_top_m": 4.1,
       "container_height_m": 2.59,
       "tier_tops_m": [
         2.59,
@@ -1118,7 +1132,8 @@
       "truck": {
         "present": true,
         "che": "TT01",
-        "laden": false
+        "laden": false,
+        "wait_state": "waiting_for_crane"
       },
       "missing": []
     },

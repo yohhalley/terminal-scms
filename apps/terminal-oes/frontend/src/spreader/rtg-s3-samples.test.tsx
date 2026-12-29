@@ -69,7 +69,7 @@ import { rtgContextOf } from "./rtgContext";
 import { isSpreaderPayload, type SpreaderPayload } from "./types";
 import { SVG_H, SVG_W } from "./geometry";
 
-// Eight synthetic OES responses captured from S3 (vault a389256, fe288e5 and 6a89fca), kept verbatim.
+// Eight synthetic OES responses captured from S3 (vault a389256, fe288e5 and 6a89fca; refreshed from vault 38badc8), kept verbatim.
 type Sample = Omit<SpreaderPayload, "context"> & {
   context: null | {
     bay_label: string | null;
@@ -79,7 +79,7 @@ type Sample = Omit<SpreaderPayload, "context"> & {
     tiers: { tier: number; top_m: number }[];
     truck_lane: { offset_m: number };
     target_slot: null | { code: string; bay_label: string; row_label: string; tier: number; row_offset_m: number; top_m: number; role: string };
-    truck: { present: boolean | null; che: string | null; laden: boolean | null };
+    truck: { present: boolean | null; che: string | null; laden: boolean | null; wait_state?: string | null };
     missing: string[];
   };
 };
@@ -105,6 +105,8 @@ describe("RTG bay view with S3 sample payloads", () => {
       spreaderBody = structuredClone(p);
       expect(isSpreaderPayload(p)).toBe(true);
       await show(p.equipment_id, "RTG");
+      const truckWait = q("[data-chip='truck-wait']")?.textContent ?? null;
+      expect(truckWait).toBe([5, 7, 8].includes(i + 1) ? "Truck waiting for RTG (TT01)" : null);
       const c = p.context;
       const parsed = rtgContextOf(structuredClone(p) as unknown as SpreaderPayload);
       expect(q("[data-chip='gantry']")!.textContent).toBe(`Block ${p.chips.block} · Bay ${p.chips.bay}`);
@@ -120,7 +122,7 @@ describe("RTG bay view with S3 sample payloads", () => {
       expect(parsed).not.toBeNull();
       expect(parsed!.bay_label).toBe(c.bay_label);
       expect(parsed!.target_slot?.code ?? null).toBe(c.target_slot?.code ?? null);
-      expect(parsed!.truck).toEqual(c.truck);
+      expect(parsed!.truck).toEqual({ ...c.truck, wait_state: c.truck.wait_state ?? null });
       const rows = qa("[data-role='rtg-row-label']");
       expect(rows.map((r) => r.textContent)).toEqual(c.rows.map((r) => r.label));
       for (let j = 1; j < rows.length; j += 1) expect(num(rows[j], "x")).toBeGreaterThan(num(rows[j - 1], "x"));
@@ -163,6 +165,17 @@ describe("RTG bay view with S3 sample payloads", () => {
         expect(targets.length).toBe(0);
       }
 
+      expect(q("[data-label='tt_laden_top_m']")!.textContent).toBe("TT box top 4.1 m");
+      if (c.truck.present === true) {
+        const chassis = q("[data-role='rtg-truck-chassis']")!;
+        expect(Math.abs((num(ground, "y1") - num(chassis, "y")) / scale - 1.51)).toBeLessThan(0.03);
+        const box = q("[data-role='rtg-truck-box']");
+        if (c.truck.laden === true) {
+          expect(Math.abs((num(ground, "y1") - num(box!, "y")) / scale - 4.10)).toBeLessThan(0.03);
+          expect(Math.abs(num(box!, "y") + num(box!, "height") - num(chassis, "y"))).toBeLessThanOrEqual(0.2);
+        }
+      }
+
       const state = truckStates[i]!;
       expect(c.truck.present).toBe(state[0]);
       if (state[0]) {
@@ -191,7 +204,7 @@ describe("RTG bay view with S3 sample payloads", () => {
     expect(c.target_slot!.role).toBe("pick");
     expect(c.truck.present).toBe(true);
     expect(c.truck.laden).toBe(true);
-    expect(rtgContextOf(p as unknown as SpreaderPayload)!.truck).toEqual(c.truck);
+    expect(rtgContextOf(p as unknown as SpreaderPayload)!.truck).toEqual({ ...c.truck, wait_state: c.truck.wait_state ?? null });
 
     spreaderBody = structuredClone(p);
     await show(p.equipment_id, "RTG");

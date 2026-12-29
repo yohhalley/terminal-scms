@@ -136,6 +136,30 @@ export const fmt = (n: number): string => String(Math.round(n * 10) / 10);
 
 type Row = [key: string, name: string, label: string | null, flags?: number];
 
+/**
+ * RTG truck heights. The old reference.tt_chassis_top_m was the top of the laden box,
+ * never the chassis: use it only when neither new field is served, and subtract the
+ * served container height to get the deck.
+ */
+export function rtgTruckHeights(ref: SpreaderReference): { deck: number | null; top: number | null } {
+  const served = Object.prototype.hasOwnProperty.call(ref, "tt_chassis_deck_m")
+    || Object.prototype.hasOwnProperty.call(ref, "tt_laden_top_m");
+  const ground = refNum(ref, "yard_ground_m") ?? 0;
+  let deck: number | null;
+  let top: number | null;
+  if (served) {
+    deck = refNum(ref, "tt_chassis_deck_m");
+    top = refNum(ref, "tt_laden_top_m");
+  } else {
+    top = refNum(ref, "tt_chassis_top_m");
+    const box = refNum(ref, "container_height_m");
+    deck = top !== null && box !== null && box > 0 ? top - box : null;
+  }
+  if (top !== null && top <= ground) top = null;
+  if (deck !== null && (deck <= ground || (top !== null && deck >= top))) deck = null;
+  return { deck, top };
+}
+
 export function guidesFor(kind: SpreaderKind, ref: SpreaderReference, mode: DeckMode): Guide[] {
   const out: Guide[] = [];
   const add = (axis: "h" | "v", key: string, value: number | null, name: string, label: string | null, flags = 0) => {
@@ -153,7 +177,9 @@ export function guidesFor(kind: SpreaderKind, ref: SpreaderReference, mode: Deck
       ["h_clear_deck_m", "Above-deck clearance", null, below ? 2 : 0], ["h_top_deck_m", "Above-deck travel", null, below ? 2 : 0],
     ];
     for (const [key, name, label, flags] of rows) {
-      const v = refNum(ref, key);
+      // Keep the existing QC truck guide with both the new and the old reference field.
+      const v = key === "tt_chassis_top_m" && Object.prototype.hasOwnProperty.call(ref, "tt_laden_top_m")
+        ? refNum(ref, "tt_laden_top_m") : refNum(ref, key);
       add("h", key, v, name, label && v !== null ? `${label} ${fmt(v)} m` : null, flags);
     }
     // Current move's clearance/travel pair gets one combined label (SME §3).
@@ -167,11 +193,11 @@ export function guidesFor(kind: SpreaderKind, ref: SpreaderReference, mode: Deck
     add("v", "trolley_default_m", refNum(ref, "trolley_default_m"), refText(ref, "trolley_far_label") || "far", null);
   } else {
     const rows: Row[] = [
-      ["yard_ground_m", "Yard ground", "Ground", 1], ["tt_chassis_top_m", "TT chassis top", "TT"],
+      ["yard_ground_m", "Yard ground", "Ground", 1], ["tt_laden_top_m", "TT box top", "TT box top"],
       ["h_clear_m", "Clearance", "Clear"], ["h_top_m", "Travel / parked", "Top"],
     ];
     for (const [key, name, label, flags] of rows) {
-      const v = refNum(ref, key);
+      const v = key === "tt_laden_top_m" ? rtgTruckHeights(ref).top : refNum(ref, key);
       add("h", key, v, name, v !== null ? `${label} ${fmt(v)} m` : null, flags);
     }
     refList(ref, "tier_tops_m").forEach((v, i) => add("h", `tier_${i + 1}`, v, `Tier ${i + 1} top`, `Tier ${i + 1} ${fmt(v)} m`));

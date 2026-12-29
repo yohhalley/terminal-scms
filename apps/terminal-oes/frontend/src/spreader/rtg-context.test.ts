@@ -36,7 +36,7 @@ export function rtgContext(overrides: Record<string, unknown> = {}) {
       top_m: 2.59,
       role: "set_down",
     },
-    truck: { present: true, che: "TT04", laden: true },
+    truck: { present: true, che: "TT04", laden: true, wait_state: null },
     missing: [],
     ...overrides,
   };
@@ -58,7 +58,7 @@ describe("rtgContextOf", () => {
     expect(c.rows.map((r) => r.label)).toEqual(["1", "2", "3", "4"]);
     expect(c.tiers.map((t) => t.top_m)).toEqual([2.59, 5.18, 7.77]);
     expect(c.target_slot?.row_label).toBe("1");
-    expect(c.truck).toEqual({ present: true, che: "TT04", laden: true });
+    expect(c.truck).toEqual({ present: true, che: "TT04", laden: true, wait_state: null });
     expect(isEvenBay(c)).toBe(false);
     expect(rowPitch(c)).toBeCloseTo(2.8);
   });
