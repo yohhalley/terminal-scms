@@ -7,6 +7,7 @@ const SimClock = preload("res://source/headless/SimClock.gd")
 const SimRandom = preload("res://source/headless/SimRandom.gd")
 const QcDischarge = preload("res://source/headless/QcDischarge.gd")
 const RtgStack = preload("res://source/headless/RtgStack.gd")
+const RtgLayout = preload("res://source/headless/RtgLayout.gd")
 const SpreaderModel = preload("res://source/headless/SpreaderModel.gd")
 const SimTiming = preload("res://source/headless/SimTiming.gd")
 const FaultInject = preload("res://source/headless/FaultInject.gd")
@@ -167,6 +168,9 @@ var _sparkplug_group_id := ""
 var _sparkplug_node_id := ""
 var _mqtt_connected := false
 var _configuration_loaded := false
+## D-152 n-3: false only between _configure_simulation() and bootstrap, while
+## the RTG bounds are still the missing-layout fallback.
+var _rtg_layout_known := true
 var _bootstrap_retry_pending := false
 var _mqtt_retry_pending := false
 var _ches := {}
@@ -214,12 +218,18 @@ var _timing_profile := SimTiming.DEFAULT_PROFILE
 var _qc_wait_s := {
 	"hold": SimTiming.hold_range(SimTiming.DEFAULT_PROFILE, "qc"),
 }
+## D-152 / T-RTG (option 1): Sim/Timing/RtgHold{Min,Max}S carry the shortest and
+## longest RTG spreader path (pick to end of hoist_up_clear, incl. landing dwell),
+## computed from the bootstrap layout and effective lift speed (or missing-layout
+## fallback before bootstrap). No fixed RTG hold is added at pick.
 var _rtg_wait_s := {
-	"hold": SimTiming.hold_range(SimTiming.DEFAULT_PROFILE, "rtg"),
+	"hold": SimTiming.missing_layout_rtg_bounds(SimTiming.DEFAULT_PROFILE).path_range,
 }
-## D-058: whole seconds an RTG positions (gantry_to_bay) before it is ready to
-## pick; from the profile (realistic 30 s, fast 0 s). Sim/Timing/RtgPositioningS.
+## D-152 / T-RTG: worst-case RTG positioning bound (worst gantry + worst empty
+## trolley return, whole seconds rounded up). Sim/Timing/RtgPositioningS.
 var _rtg_positioning_s := SimTiming.rtg_positioning_s(SimTiming.DEFAULT_PROFILE)
+## D-152 / T-RTG: parsed bootstrap projection.layout (storage_grids, piles, even_bays).
+var _rtg_layout := {"blocks": {}}
 ## Whole seconds of sim time before handoff_timed_out, per ABSENT CHE type:
 ## TT absent: QC at H1 (W1) and RTG at H2 (W4); QC absent: TT at H1 (W2);
 ## RTG absent: TT at H2 (W3).
@@ -290,6 +300,7 @@ func _ready():
 
 
 func _configure_simulation():
+	_rtg_layout_known = false
 	var seed_text = _env_any(["SIMULATOR_SEED", "SIM_SEED"], str(SimRandom.DEFAULT_SEED))
 	var run_seed = SimRandom.parse_seed(seed_text, SimRandom.DEFAULT_SEED)
 	if str(run_seed) != seed_text.strip_edges():
@@ -322,13 +333,16 @@ func _configure_timing():
 		_env_any(["SIMULATOR_QC_HOLD_WAIT_MIN_S", "SIM_QC_HOLD_WAIT_MIN_S"], qc_min),
 		_env_any(["SIMULATOR_QC_HOLD_WAIT_MAX_S", "SIM_QC_HOLD_WAIT_MAX_S"], qc_max)
 	)
-	var rtg_min = _env_any(["SIMULATOR_RTG_WAIT_MIN_S", "SIM_RTG_WAIT_MIN_S"], str(_rtg_wait_s.hold[0]))
-	var rtg_max = _env_any(["SIMULATOR_RTG_WAIT_MAX_S", "SIM_RTG_WAIT_MAX_S"], str(_rtg_wait_s.hold[1]))
-	configure_rtg_wait(
-		"hold",
-		_env_any(["SIMULATOR_RTG_HOLD_WAIT_MIN_S", "SIM_RTG_HOLD_WAIT_MIN_S"], rtg_min),
-		_env_any(["SIMULATOR_RTG_HOLD_WAIT_MAX_S", "SIM_RTG_HOLD_WAIT_MAX_S"], rtg_max)
-	)
+	# D-152 (answer 9): RTG fixed holds are dropped; keep keys recognised so
+	# existing configs still start, but ignore them for the RTG with a warning.
+	for rtg_key in [
+		"SIMULATOR_RTG_WAIT_MIN_S", "SIM_RTG_WAIT_MIN_S",
+		"SIMULATOR_RTG_WAIT_MAX_S", "SIM_RTG_WAIT_MAX_S",
+		"SIMULATOR_RTG_HOLD_WAIT_MIN_S", "SIM_RTG_HOLD_WAIT_MIN_S",
+		"SIMULATOR_RTG_HOLD_WAIT_MAX_S", "SIM_RTG_HOLD_WAIT_MAX_S",
+	]:
+		if OS.has_environment(rtg_key) and not OS.get_environment(rtg_key).strip_edges().is_empty():
+			push_warning("IGNORED %s: D-152 dropped fixed RTG holds; RTG cycle follows position-based gantry, empty return and spreader path" % rtg_key)
 	configure_tt_no_show_timeout(
 		_env_any(["SIMULATOR_TT_NO_SHOW_TIMEOUT_S", "SIM_TT_NO_SHOW_TIMEOUT_S"], str(DEFAULT_TT_NO_SHOW_TIMEOUT_S))
 	)
@@ -365,8 +379,7 @@ func configure_timing_profile(text: String) -> bool:
 		return false
 	_timing_profile = name
 	_qc_wait_s["hold"] = SimTiming.hold_range(name, "qc")
-	_rtg_wait_s["hold"] = SimTiming.hold_range(name, "rtg")
-	_rtg_positioning_s = SimTiming.rtg_positioning_s(name)
+	_recompute_rtg_timing_bounds()
 	return true
 
 
@@ -415,10 +428,13 @@ func _fault_frozen(che_id) -> bool:
 
 ## Margin rule of TCL-011 §8(g) for the current values ([] = ok).
 func timing_margin_violations() -> Array:
+	# D-152 n-3: before bootstrap the layout is unknown and the RTG bounds are
+	# the missing-layout fallback, so the RTG-dependent checks wait until the
+	# layout is known (post-bootstrap check, after checkpoint restore).
 	return SimTiming.margin_violations(_qc_wait_s.hold, _rtg_wait_s.hold, _default_speed_mps, {
 		"tt": _tt_no_show_timeout_s, "qc": _qc_no_show_timeout_s,
 		"rtg": _rtg_no_show_timeout_s, "leg_stall": _leg_stall_timeout_s,
-	}, _no_show_timeout_enabled, _rtg_positioning_s)
+	}, _no_show_timeout_enabled, _rtg_positioning_s, _rtg_layout_known)
 
 
 static func _positive_s(text: String) -> int:
@@ -534,22 +550,67 @@ func configure_qc_wait(step_name: String, min_text: String, max_text: String) ->
 	return false
 
 
-## Sets the inclusive whole-second range of one RTG wait step (same rules as
-## configure_qc_wait). Returns true when the given range was applied.
+## D-152 (answer 9): RTG fixed holds are dropped; ignore overrides with a
+## warning so no configuration brings back a fixed RTG hold.
 func configure_rtg_wait(step_name: String, min_text: String, max_text: String) -> bool:
-	if not _rtg_wait_s.has(step_name):
-		push_warning("Unknown RTG wait step %s" % step_name)
-		return false
-	var low_text = min_text.strip_edges()
-	var high_text = max_text.strip_edges()
-	if low_text.is_valid_int() and high_text.is_valid_int():
-		var low = int(low_text)
-		var high = int(high_text)
-		if low >= 0 and high >= low:
-			_rtg_wait_s[step_name] = [low, high]
-			return true
-	push_warning("Invalid RTG %s wait range %s..%s; keeping %s" % [step_name, min_text, max_text, _rtg_wait_s[step_name]])
+	push_warning("Ignoring RTG %s wait override %s..%s: D-152 dropped fixed RTG holds" % [step_name, min_text, max_text])
 	return false
+
+
+## Recomputes _rtg_positioning_s and _rtg_wait_s["hold"] (spreader path range,
+## option 1) from _rtg_layout and the loaded RTGs' effective lift speeds, or
+## falls back to SimTiming.missing_layout_rtg_bounds when no layout is loaded.
+func _recompute_rtg_timing_bounds():
+	var blocks: Dictionary = _rtg_layout.get("blocks", {})
+	var lifts_by_block := {}
+	var min_lift_mps := SimTiming.DEFAULT_RTG_HOIST_MPS
+	for che in _ches.values():
+		if not che is Dictionary or not _is_rtg_che(che):
+			continue
+		var eq: Dictionary = che.get("equipment_type_details", {})
+		var le = float(eq.get("lifting_speed_empty_m_per_min", 0.0))
+		var ll = float(eq.get("lifting_speed_full_load_m_per_min", 0.0))
+		if le > 0.0:
+			min_lift_mps = minf(min_lift_mps, le / 60.0)
+		if ll > 0.0:
+			min_lift_mps = minf(min_lift_mps, ll / 60.0)
+		var bcode = _rtg_block_code(che)
+		if not bcode.is_empty():
+			if not lifts_by_block.has(bcode):
+				lifts_by_block[bcode] = []
+			(lifts_by_block[bcode] as Array).append([le, ll])
+
+	if blocks.is_empty():
+		var fb = SimTiming.missing_layout_rtg_bounds(_timing_profile, min_lift_mps)
+		_rtg_positioning_s = int(fb.positioning_s)
+		_rtg_wait_s["hold"] = (fb.path_range as Array).duplicate()
+		return
+
+	var worst_pos_ms := 0
+	var min_path_ms := 2147483647
+	var max_path_ms := 0
+	for bcode in blocks.keys():
+		var block: Dictionary = blocks[bcode]
+		var max_bays = maxi(1, int(block.get("max_bays", 1)))
+		var max_rows = maxi(1, int(block.get("max_rows", 1)))
+		var max_tier = maxi(1, int(block.get("max_tier", SpreaderModel.RTG_MAX_BLOCK_TIERS)))
+		var gantry_ms = SpreaderModel.rtg_gantry_ms(float(max_bays - 1), _timing_profile)
+		var return_ms = SpreaderModel.rtg_empty_trolley_ms(SpreaderModel.rtg_row_offset_m(max_rows), 0.0, _timing_profile)
+		worst_pos_ms = maxi(worst_pos_ms, gantry_ms + return_ms)
+		var speed_pairs: Array = lifts_by_block.get(bcode, [[0.0, 0.0]])
+		for pair in speed_pairs:
+			var le = float(pair[0])
+			var ll = float(pair[1])
+			for row in range(1, max_rows + 1):
+				for tier in range(1, max_tier + 1):
+					var path_ms = SpreaderModel.rtg_spreader_path_ms(_timing_profile, row, tier, max_tier, le, ll)
+					min_path_ms = mini(min_path_ms, path_ms)
+					max_path_ms = maxi(max_path_ms, path_ms)
+
+	if min_path_ms == 2147483647:
+		min_path_ms = 0
+	_rtg_positioning_s = int((worst_pos_ms + 999) / 1000)
+	_rtg_wait_s["hold"] = [int((min_path_ms + 999) / 1000), int((max_path_ms + 999) / 1000)]
 
 
 func _process(delta: float):
@@ -633,6 +694,10 @@ func _on_bootstrap_loaded(ok: bool, document: Dictionary, message: String):
 		_random.run_seed = SimRandom.parse_seed(str(session.get("seed")), _random.run_seed)
 	_load_equipment(document)
 	_restore_runtime_state()
+	_rtg_layout_known = true
+	_recompute_rtg_timing_bounds()
+	for violation in timing_margin_violations():
+		push_warning("Timing margin (TCL-011 §8 g, post-bootstrap): %s" % violation)
 	if _start_epoch_ms <= 0:
 		# Wall clock only anchors Event/TimeMs; it never enters simulated state.
 		_start_epoch_ms = int(Time.get_unix_time_from_system() * 1000.0)
@@ -682,6 +747,7 @@ func _fail_bootstrap(message: String):
 func _load_equipment(document: Dictionary):
 	_ches.clear()
 	var projection: Dictionary = document.get("projection", {})
+	_rtg_layout = RtgLayout.from_projection(projection)
 	var equipment: Dictionary = projection.get("equipment", {})
 	var type_by_id := {}
 	for item in equipment.get("types", []):
@@ -718,6 +784,17 @@ func _load_equipment(document: Dictionary):
 			for key in parked.keys():
 				if not che.has(key):
 					che[key] = parked[key]
+		if _is_rtg_che(che):
+			if not che.has("bootstrap_latitude"):
+				che["bootstrap_latitude"] = float(che.get("latitude", 0.0))
+			if not che.has("bootstrap_longitude"):
+				che["bootstrap_longitude"] = float(che.get("longitude", 0.0))
+			if not che.has("spreader_offset_m"):
+				che["spreader_offset_m"] = 0.0
+			if not che.has("spreader_offset_known"):
+				che["spreader_offset_known"] = false
+			if not che.has("spreader_park_height_m"):
+				che["spreader_park_height_m"] = SpreaderModel.RTG_TOP_HEIGHT_M
 		_ches[che_id] = che
 
 
@@ -881,7 +958,6 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 		_publish_events(che_id, command, events)
 	elif rtg_leg:
 		var rtg_key = _command_seed_key(command)
-		var rtg_hold_s = _draw_rtg_wait_s(che, rtg_key, 0, "hold")
 		var rtg_slot = _rtg_slot(che, command, rtg_key)
 		if bool(rtg_slot.get("refused", false)):
 			# Unreachable after _rtg_leg_rejection (D-128 C); kept fail closed.
@@ -893,17 +969,55 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 			_active_commands.erase(che_id)
 			_fail(che_id, command_id, str(rtg_slot.reason), str(rtg_slot.detail))
 			return
+		var slot_code = str(rtg_slot.get("position_code", ""))
+		var parsed_slot = RtgLayout.parse_yard_slot_code(slot_code)
+		var had_prev_bay = che.has("prev_bay") and che["prev_bay"] is Dictionary and not (che["prev_bay"] as Dictionary).is_empty()
+		command["had_prev_bay_before"] = had_prev_bay
+		command["prev_bay_before"] = (che["prev_bay"] as Dictionary).duplicate(true) if had_prev_bay else {}
+		command["was_skipped"] = false
+		var gantry_ms := 0
+		command["has_gantry_target"] = false
+		if not parsed_slot.is_empty():
+			var block_name = str(parsed_slot.block)
+			var bay_label = str(parsed_slot.bay_label)
+			var grid: Dictionary = _rtg_layout.get("blocks", {}).get(block_name, {})
+			if had_prev_bay and str(che["prev_bay"].get("block", "")) == block_name:
+				var steps = RtgLayout.bay_steps(str(che["prev_bay"].get("bay_label", "")), bay_label, grid)
+				if steps > 0.0:
+					gantry_ms = SpreaderModel.rtg_gantry_ms(steps, _timing_profile)
+			che["prev_bay"] = {"block": block_name, "bay_label": bay_label}
+			var anchor_lat = float(che.get("bootstrap_latitude", che.get("latitude", 0.0)))
+			var anchor_lon = float(che.get("bootstrap_longitude", che.get("longitude", 0.0)))
+			var target_pos = RtgLayout.bay_target_lat_lon(_rtg_layout, block_name, bay_label, anchor_lat, anchor_lon)
+			if not target_pos.is_empty():
+				command["gantry_start_lat"] = float(che.get("latitude", anchor_lat))
+				command["gantry_start_lon"] = float(che.get("longitude", anchor_lon))
+				command["gantry_target_lat"] = float(target_pos.latitude)
+				command["gantry_target_lon"] = float(target_pos.longitude)
+				command["has_gantry_target"] = true
+				if gantry_ms == 0:
+					che["latitude"] = float(target_pos.latitude)
+					che["longitude"] = float(target_pos.longitude)
+		var from_offset_m = float(che.get("spreader_offset_m", 0.0)) if bool(che.get("spreader_offset_known", false)) else 0.0
+		var empty_return_ms = SpreaderModel.rtg_empty_trolley_ms(from_offset_m, 0.0, _timing_profile)
 		var rtg_eq: Dictionary = che.get("equipment_type_details", {})
+		var block_max_tier = int(command.get("block_max_tier", SpreaderModel.RTG_MAX_BLOCK_TIERS))
 		var rtg_events = RtgStack.start(
-			command, rtg_hold_s * 1000, rtg_slot, rtg_no_show_timeout_ms(),
-			_rtg_positioning_s * 1000, _clock.now_ms, _timing_profile,
+			command, 0, rtg_slot, rtg_no_show_timeout_ms(),
+			gantry_ms, _clock.now_ms, _timing_profile,
 			float(rtg_eq.get("lifting_speed_empty_m_per_min", 0.0)),
-			float(rtg_eq.get("lifting_speed_full_load_m_per_min", 0.0))
+			float(rtg_eq.get("lifting_speed_full_load_m_per_min", 0.0)),
+			block_max_tier,
+			from_offset_m,
+			empty_return_ms
 		)
 		if _resume_rtg_from_clear(command, pending_return, float(rtg_eq.get("lifting_speed_empty_m_per_min", 0.0))):
 			SpreaderModel.apply_state_to_che(che, command.get("spreader", {}))
+		elif not (command.get("spreader", {}) as Dictionary).is_empty():
+			SpreaderModel.apply_state_to_che(che, command.get("spreader", {}))
 		else:
-			SpreaderModel.reset_che_to_parked(che)
+			var park_h = float(che.get("spreader_park_height_m", float(command.get("empty_return_h_top", SpreaderModel.RTG_TOP_HEIGHT_M))))
+			SpreaderModel.reset_che_to_parked(che, from_offset_m, park_h)
 		_ches[che_id] = che
 		_active_commands[che_id] = command
 		_mark_checkpoint_dirty()
@@ -956,6 +1070,10 @@ func _handle_cancel(che_id: int, cancel_id: String, metrics: Dictionary):
 		events = [{"event": "cancelled", "position_id": 0, "counterpart_che_id": 0, "work_state": "idle"}]
 	var che: Dictionary = _ches[che_id]
 	che.erase("spreader_return")
+	if _is_rtg_command(command):
+		_restore_rtg_prev_bay(che, command)
+		che["spreader_offset_m"] = 0.0
+		che["spreader_offset_known"] = true
 	_mark_che_idle(che)
 	_ches[che_id] = che
 	_active_commands.erase(che_id)
@@ -1005,6 +1123,11 @@ func _build_command(command_type: String, command_id: String, metrics: Dictionar
 		# the QC transfer point (TT lane) where the TT receives.
 		var transfer_id = int(command.destination_inventory_position_id)
 		command["transfer_position_id"] = transfer_id if transfer_id > 0 else int(command.destination_position_id)
+	if _is_rtg_che(che):
+		var tier_res = RtgLayout.parse_block_max_tier(metrics.has("Command/BlockMaxTier"), metrics.get("Command/BlockMaxTier", null))
+		if not bool(tier_res.ok):
+			push_warning("Invalid Command/BlockMaxTier %s on %s; falling back to %d" % [str(metrics.get("Command/BlockMaxTier")), command_id, SpreaderModel.RTG_MAX_BLOCK_TIERS])
+		command["block_max_tier"] = int(tier_res.value)
 	return command
 
 
@@ -1332,27 +1455,74 @@ func _complete_tt_handoff(tt_id: int, qc_id: int):
 	])
 
 
+func _restore_rtg_prev_bay(che: Dictionary, command: Dictionary):
+	if bool(command.get("had_prev_bay_before", false)):
+		che["prev_bay"] = (command.get("prev_bay_before", {}) as Dictionary).duplicate(true)
+	else:
+		che.erase("prev_bay")
+
+
+func _update_rtg_reported_position(che: Dictionary, command: Dictionary, gantry_held: bool):
+	if not bool(command.get("has_gantry_target", false)):
+		return
+	var target_lat = float(command.get("gantry_target_lat", che.get("latitude", 0.0)))
+	var target_lon = float(command.get("gantry_target_lon", che.get("longitude", 0.0)))
+	var start_ms = int(command.get("gantry_start_ms", _clock.now_ms))
+	var end_ms = int(command.get("gantry_end_ms", command.get("positioned_at_ms", _clock.now_ms)))
+	if end_ms <= start_ms or _clock.now_ms >= end_ms:
+		che["latitude"] = target_lat
+		che["longitude"] = target_lon
+		return
+	if gantry_held:
+		return
+	var start_lat = float(command.get("gantry_start_lat", che.get("latitude", 0.0)))
+	var start_lon = float(command.get("gantry_start_lon", che.get("longitude", 0.0)))
+	var u = clampf(float(_clock.now_ms - start_ms) / float(end_ms - start_ms), 0.0, 1.0)
+	che["latitude"] = lerpf(start_lat, target_lat, u)
+	che["longitude"] = lerpf(start_lon, target_lon, u)
+
+
 func _step_rtg(che_id: int, che: Dictionary, command: Dictionary):
 	var ready_id = _ready_tt_for_rtg(che_id, command)
-	_step_rtg_resume_before_pick(command, _clock.step_seconds())
+	var gantry_held_this_step = _step_rtg_resume_before_pick(command, _clock.step_seconds())
 	var events = RtgStack.step(command, _clock.now_ms, ready_id, false)
 	var finished = RtgStack.is_finished(command)
 	var spreader_changed = false
 	if finished:
-		spreader_changed = SpreaderModel.reset_che_to_parked(che)
+		var skip_parked = bool(command.get("skip_parked", false))
+		if skip_parked or bool(command.get("was_skipped", false)):
+			_restore_rtg_prev_bay(che, command)
+		if skip_parked:
+			che["spreader_offset_m"] = 0.0
+			che["spreader_offset_known"] = true
+			spreader_changed = SpreaderModel.reset_che_to_parked(che, 0.0)
+		else:
+			var final_x = float(command.get("final_trolley_offset_m", 0.0))
+			var final_h = float(command.get("final_park_height_m", SpreaderModel.RTG_TOP_HEIGHT_M))
+			che["spreader_offset_m"] = final_x
+			che["spreader_offset_known"] = true
+			che["spreader_park_height_m"] = final_h
+			spreader_changed = SpreaderModel.reset_che_to_parked(che, final_x, final_h)
 		che["speed_mps"] = 0.0
 	else:
+		_update_rtg_reported_position(che, command, gantry_held_this_step)
 		var sp: Dictionary = command.get("spreader", {})
-		var is_gantry = (str(command.get("work_state", "")) == RtgStack.GANTRY_TO_BAY and _clock.now_ms < int(command.get("positioned_at_ms", 0)))
+		var gantry_end = int(command.get("gantry_end_ms", command.get("positioned_at_ms", 0)))
+		var is_gantry = (str(command.get("work_state", "")) == RtgStack.GANTRY_TO_BAY and _clock.now_ms < gantry_end)
 		# #198 F-1: while the gantry positioning clock is held because a resumed
 		# spreader is still below this move's h_clear, the RTG stands and hoists:
 		# report driving speed 0 and the hoist/motion rate, not the gantry ones.
 		# Telemetry only; the hold itself and all timing are unchanged.
-		if is_gantry and _rtg_gantry_held_below_clear(command):
+		# #200 n-1: use this step's own hold decision (taken on the pre-step
+		# height), so the step on which the spreader crosses h_clear, which is
+		# still held, also reports the held telemetry.
+		if gantry_held_this_step:
 			is_gantry = false
 		che["speed_mps"] = SpreaderModel.g_mps(_timing_profile) if is_gantry else 0.0
 		if sp.is_empty():
-			spreader_changed = SpreaderModel.reset_che_to_parked(che)
+			var idle_x = float(command.get("empty_return_from_offset_m", 0.0)) if is_gantry else 0.0
+			var idle_h = float(command.get("empty_return_h_top", float(che.get("spreader_park_height_m", SpreaderModel.RTG_TOP_HEIGHT_M))))
+			spreader_changed = SpreaderModel.reset_che_to_parked(che, idle_x, idle_h)
 			_consume_crane_resources(che, SpreaderModel.PHASE_IDLE, false, is_gantry, _clock.step_seconds())
 		else:
 			spreader_changed = SpreaderModel.apply_state_to_che(che, sp)
@@ -1366,7 +1536,9 @@ func _step_rtg(che_id: int, che: Dictionary, command: Dictionary):
 			_publish_when_due(che)
 		return
 	if finished:
-		_mark_che_idle(che)
+		var final_offset = 0.0 if bool(command.get("skip_parked", false)) else float(command.get("final_trolley_offset_m", 0.0))
+		var final_height = -1.0 if bool(command.get("skip_parked", false)) else float(command.get("final_park_height_m", SpreaderModel.RTG_TOP_HEIGHT_M))
+		_mark_che_idle(che, final_offset, final_height)
 		_begin_spreader_return(che, command)
 		_ches[che_id] = che
 		_active_commands.erase(che_id)
@@ -1785,7 +1957,7 @@ func _try_apply_wait_skip(handoff_id: String, waiter_id: int, switch_off: bool) 
 		_step_qc(absent_id, _ches[absent_id], _active_commands[absent_id])
 		giver_id = absent_id
 	elif wait == SKIP_WAIT_W3:
-		_active_commands[absent_id]["positioned_at_ms"] = _clock.now_ms
+		_end_rtg_positioning_for_skip(_active_commands[absent_id])
 		_step_rtg(absent_id, _ches[absent_id], _active_commands[absent_id])
 		giver_id = waiter_id
 	elif wait == SKIP_WAIT_W4:
@@ -2163,7 +2335,7 @@ func _stall_skipped_step(command: Dictionary) -> String:
 		var work_state = str(command.get("work_state", ""))
 		if work_state == RtgStack.GANTRY_TO_BAY and _clock.now_ms < int(command.get("positioned_at_ms", 0)):
 			return SKIPPED_STEP_RTG_POSITIONING
-		if work_state == RtgStack.HOLDING:
+		if work_state == RtgStack.HOLDING or work_state == RtgStack.DEPOSITING_TO_STACK:
 			return SKIPPED_STEP_RTG_DROP
 		return ""
 	var phase = str(command.get("tt_phase", ""))
@@ -2272,13 +2444,14 @@ func _try_apply_stall_skip(che_id: int, skipped: Dictionary) -> bool:
 		command["wait_until_ms"] = _clock.now_ms
 		_step_qc(che_id, che, command)
 	elif step == SKIPPED_STEP_RTG_POSITIONING:
-		command["positioned_at_ms"] = _clock.now_ms
+		_end_rtg_positioning_for_skip(command)
 		_step_rtg(che_id, che, command)
 	elif step == SKIPPED_STEP_TT_DRIVE_TO_DESTINATION:
 		_snap_tt_to_destination(che_id)
 		if counterpart_id > 0 and _work_state_of(counterpart_id) == RtgStack.WAITING_FOR_TT:
 			_step_rtg(counterpart_id, _ches[counterpart_id], _active_commands[counterpart_id])
 	elif step == SKIPPED_STEP_RTG_DROP:
+		command["was_skipped"] = true
 		command["skip_force_deposit"] = true
 		command["wait_until_ms"] = _clock.now_ms
 		_step_rtg(che_id, che, command)
@@ -2301,10 +2474,24 @@ func _work_state_of(che_id: int) -> String:
 ## continues (D-017). D-056: only the §2.5 fallback now: a switch-off wait
 ## whose skip does not apply (Pass 1), and a motion/work stall whose skip does
 ## not apply (Pass 2, GD-2). OT-4: Carrying/ContainerVisitId 0, no internal keep.
+func _end_rtg_positioning_for_skip(command: Dictionary):
+	command["was_skipped"] = true
+	command["gantry_end_ms"] = _clock.now_ms
+	command["positioned_at_ms"] = _clock.now_ms
+	command["empty_return_ms"] = 0
+	var sp: Dictionary = command.get("spreader", {})
+	if bool(sp.get("empty_return_only", false)):
+		command["spreader"] = {}
+
+
 func _fail_stalled_leg(che_id: int, command: Dictionary):
 	var che: Dictionary = _ches[che_id]
 	var che_name = str(che.get("name", che_id))
 	var handoff_id = str(command.get("handoff_id", ""))
+	if _is_rtg_command(command):
+		_restore_rtg_prev_bay(che, command)
+		che["spreader_offset_m"] = 0.0
+		che["spreader_offset_known"] = true
 	_mark_che_idle(che)
 	_ches[che_id] = che
 	_active_commands.erase(che_id)
@@ -2348,7 +2535,8 @@ func _resume_rtg_from_clear(command: Dictionary, pending_return: Dictionary, lif
 		_clock.now_ms,
 		str(command.get("slot_position_code", "")),
 		lift_empty_m_per_min,
-		float(command.get("spreader_lift_laden_m_per_min", 0.0))
+		float(command.get("spreader_lift_laden_m_per_min", 0.0)),
+		int(command.get("block_max_tier", SpreaderModel.RTG_MAX_BLOCK_TIERS))
 	)
 	var resumed = SpreaderModel.resume_from_post_release(
 		fresh, float(pos.hoist_height_m), float(pos.trolley_offset_m), _clock.now_ms, lift_empty_m_per_min
@@ -2356,6 +2544,8 @@ func _resume_rtg_from_clear(command: Dictionary, pending_return: Dictionary, lif
 	if not bool(resumed.get("resume_clear", false)):
 		return false
 	command["spreader"] = resumed
+	command["empty_return_ms"] = 0
+	command["positioned_at_ms"] = int(command.get("gantry_end_ms", _clock.now_ms))
 	return true
 
 
@@ -2372,36 +2562,29 @@ func _pending_clear_position(pending_return: Dictionary) -> Dictionary:
 ## clearing and returning to the truck lane. While it is still below this
 ## move's h_clear the gantry positioning clock is held (the RTG does not gantry
 ## out of the bay with the spreader under the stack clearance height).
-func _step_rtg_resume_before_pick(command: Dictionary, step_s: float):
-	var sp: Dictionary = command.get("spreader", {})
-	if sp.is_empty() or not bool(sp.get("resume_clear", false)):
-		return
-	var ws = str(command.get("work_state", ""))
-	if ws != RtgStack.GANTRY_TO_BAY and ws != RtgStack.WAITING_FOR_TT:
-		return
-	var step_ms = int(round(step_s * 1000.0))
-	if (
-		ws == RtgStack.GANTRY_TO_BAY
-		and SpreaderModel.resume_in_progress(sp)
-		and float(sp.get("hoist_height_m", 0.0)) < float(sp.get("h_clear", SpreaderModel.RTG_CLEAR_HEIGHT_M)) - 0.001
-	):
-		command["positioned_at_ms"] = int(command.get("positioned_at_ms", 0)) + step_ms
-	if str(sp.get("resume_stage", "")) != SpreaderModel.RESUME_HOLD:
-		SpreaderModel.step(sp, _clock.now_ms, true)
-		command["spreader"] = sp
-
-
-## #198 F-1: true while _step_rtg_resume_before_pick holds the gantry
-## positioning clock because the resumed RTG spreader is still below h_clear.
-func _rtg_gantry_held_below_clear(command: Dictionary) -> bool:
+## Returns true when this step held the gantry positioning clock (#200 n-1:
+## the decision is taken on the pre-step height and reused for telemetry).
+func _step_rtg_resume_before_pick(command: Dictionary, step_s: float) -> bool:
 	var sp: Dictionary = command.get("spreader", {})
 	if sp.is_empty() or not bool(sp.get("resume_clear", false)):
 		return false
-	return (
-		str(command.get("work_state", "")) == RtgStack.GANTRY_TO_BAY
+	var ws = str(command.get("work_state", ""))
+	if ws != RtgStack.GANTRY_TO_BAY and ws != RtgStack.WAITING_FOR_TT:
+		return false
+	var step_ms = int(round(step_s * 1000.0))
+	var held = (
+		ws == RtgStack.GANTRY_TO_BAY
 		and SpreaderModel.resume_in_progress(sp)
 		and float(sp.get("hoist_height_m", 0.0)) < float(sp.get("h_clear", SpreaderModel.RTG_CLEAR_HEIGHT_M)) - 0.001
 	)
+	if held:
+		command["positioned_at_ms"] = int(command.get("positioned_at_ms", 0)) + step_ms
+		if command.has("gantry_end_ms"):
+			command["gantry_end_ms"] = int(command.get("gantry_end_ms", 0)) + step_ms
+	if str(sp.get("resume_stage", "")) != SpreaderModel.RESUME_HOLD:
+		SpreaderModel.step(sp, _clock.now_ms, true)
+		command["spreader"] = sp
+	return held
 
 
 ## D-139 §5: after a normal QC/RTG release the finished command hands its
@@ -2448,14 +2631,14 @@ func _step_spreader_return(che_id: int, che: Dictionary, step_s: float):
 		_publish_when_due(che)
 
 
-func _mark_che_idle(che: Dictionary):
+func _mark_che_idle(che: Dictionary, trolley_offset_m: float = 0.0, park_height: float = -1.0):
 	che["working"] = false
 	che["is_dispatched"] = false
 	che["is_available"] = bool(che.get("powered_on", false)) and not bool(che.get("is_in_maintenance", false))
 	che["speed_mps"] = 0.0
 	che["fuel_consumption_rate_lph"] = SpreaderModel.fuel_rate_lph(che, false)
 	if SpreaderModel.is_crane_type(str(che.get("equipment_type_code", ""))):
-		SpreaderModel.reset_che_to_parked(che)
+		SpreaderModel.reset_che_to_parked(che, trolley_offset_m, park_height)
 		che["energy_power_kw"] = SpreaderModel.energy_power_kw(che, SpreaderModel.PHASE_IDLE, false)
 
 

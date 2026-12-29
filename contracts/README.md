@@ -55,6 +55,25 @@ queue (keyed together with the vessel visit) from `work_queue_id`, falls back to
 Producer check: `minitos_core/test_d138_track2_followups.py`; consumer check:
 `execution/test_d138_track2_followups.py`.
 
+S1 of the spreader side-view plan (additive and optional, still v1): the QC leg
+(the STS handle leg) in `scms.order.released.v1` `data.legs` carries
+`vessel_slot`, the vessel end of the QC move (its start on discharge, its end on
+load):
+
+    "vessel_slot": {"bay": 33, "row": 6, "tier": 82, "stow": "0330682", "deck_or_hold": "deck"}
+
+`bay`, `row` and `tier` are the ISO 9711 numbers from the MiniTOS vessel slot's
+`logical_address` (integers), `stow` is its 7-digit BBBRRTT code, and
+`deck_or_hold` is derived in MiniTOS from the tier (`deck` for tier 80 and
+above, `hold` below). The key is absent on every other leg, and on a QC leg
+whose vessel slot is not a real BBBRRTT slot (planning's placeholder with
+`stow: null`). Orders released before this field existed carry no `vessel_slot`;
+consumers that do not know the key ignore it. No JSON schema exists for
+`scms.order.released.v1`, so there is no schema or golden file to change.
+Producer check: `minitos_core/test_s1_vessel_slot_release.py`; consumer checks:
+`execution/test_s1_vessel_slot_release.py` (OES stores the leg whole) and
+`apps/historian/tests/test_s1_vessel_slot_release.py`.
+
 ## `schemas/scms.visit.status_changed.v1.schema.json`
 TCL-003b (S2 slice of D-026, timestamps per D-024): the MiniTOS -> UNS visit
 milestone event. One event per saved status change of a carrier visit (vessel,
@@ -134,8 +153,9 @@ QC->TT and TT->RTG (T-006) and `handoff_exception` with reason
 supersedes `NO_TT_TIMEOUT`). That golden is a W1 (QC waits for the TT). Any waiter
 may report `handoff_timed_out` (QC or TT at H1, TT or RTG at H2); the `detail`
 names the absent type (`no <QC|TT|RTG> within <N> s`) and N is that type's
-session timeout. An RTG report (W4) cannot be due until after
-`Sim/Timing/RtgPositioningS` of positioning has ended (D-058). A CHE that
+session timeout. An RTG report (W4) cannot be due until after the leg's positioning
+(gantry + empty trolley return, bounded by `Sim/Timing/RtgPositioningS`) has
+ended (D-052, D-152). A CHE that
 keeps waiting re-reports `handoff_timed_out` every timeout period until the
 wait ends (D-059). `data.handoff_id` is also ignored when comparing (derived from the
 session pk). Producer test `execution/test_contract_handoff_events.py`, consumer
@@ -194,15 +214,25 @@ the real failures. When a bug is fixed the test reports "unexpected success":
 remove its marker in the same change.
 
 
-## Sparkplug timing: `Sim/Timing/RtgPositioningS` (TCL-034e, D-058, `Contract/Version` `tcl-002.4`)
+## Sparkplug timing: `Sim/Timing/RtgPositioningS` and `RtgHold{Min,Max}S` (TCL-034e, D-058, D-152)
 
-Godot publishes this NBIRTH metric as `Int64` (whole seconds of sim time).
-The value comes from the timing profile only; there is no env key:
-`realistic` 30 (`SimTiming.REALISTIC_RTG_POSITIONING_S`), `fast` 0. From
-its command the RTG stays in `gantry_to_bay` for this long and cannot pick;
-the RTG no-show clock (W4) starts when positioning ends and the RTG is
-ready to pick (D-052). `Sim/Timing/RtgHold{Min,Max}S` is the hold after
-the pick (on `realistic`, 60 s cycle − 30 s positioning = 30 s). The
+Godot publishes `Sim/Timing/RtgPositioningS` and `Sim/Timing/RtgHold{Min,Max}S`
+as `Int64` (whole seconds of sim time, rounded up) in NBIRTH. Under D-152
+(T-RTG), RTG moves are no longer padded to a fixed 30 s + 30 s cycle: each move
+runs position-based gantry (`ceil_0.1(5.0 + steps * 6.4 / (130/60))`, 0 s on
+same bay / first move / `fast`), followed by timed empty trolley return from
+the previous set-down row, then the spreader path (including 2.0 s landing
+dwell and `hoist_up_clear` inside the leg, with `State/Working` and
+`State/IsDispatched` kept true until `completed`). NBIRTH reports the
+layout-derived worst-case positioning bound (`RtgPositioningS` = worst
+full-block gantry + worst empty return; e.g. 42 s on a 4×3 block, 123 s on a
+6×5 block, 140 s missing-layout fallback, 1 s on `fast`) and shortest/longest
+spreader path (`RtgHold{Min,Max}S`; e.g. 24..40 s on 4×3, 33..63 s on 6×5,
+24..70 s missing-layout fallback, 2..3 s on `fast`), scaled when a slower RTG
+lift speed is configured. The RTG no-show clock (W4) starts when the leg's
+actual positioning (gantry + empty return) ends and the RTG is ready to pick
+(D-052). `SIMULATOR_RTG_HOLD_WAIT_*` / `SIMULATOR_RTG_WAIT_*` env overrides
+are ignored with a warning. The
 execution-event goldens above do not carry this metric (it is Sparkplug,
 not an OES→MiniTOS envelope). OES does not persist it on the session;
 MiniTOS does not consume it. See `apps/terminal-oes/docs/UNS_CONTRACT.md`.
@@ -244,6 +274,42 @@ inbox row with no retry.
 `SkipId` values in the skip goldens are `uuid5(Session/Id, HandoffId + ":" +
 SkippedStep)` for the documented session id in
 `contracts/sparkplug/tcl-002.5-skip.json`.
+
+## `scms.site.execution-context.v1` (D-152 / S1b)
+
+Compact, epoch-tied MiniTOS event carrying the layout and crane geometry needed
+by read-only Historian consumers (T-RTG KPI alignment and S7 QC OEE) without
+reading OES's live snapshot table. Additive; does not change
+`scms.site.configuration.published.v1` or `scms.site.execution-snapshot.v1`.
+
+- **Producer:** MiniTOS `publish_site_configuration` (`site_sync.py`), in the
+  same transaction as `scms.site.configuration.published.v1`, using the same
+  envelope builder (`reset_epoch` stamped when a fence is active).
+- **Topic and retention:** `scms/v2/{enterprise}/{site}/tos/execution-context`,
+  published with **`retain=True`** so a Historian that subscribes late still
+  receives the epoch's context immediately on subscribe (with its original
+  producer `occurred_at` and `reset_epoch`). `clear_retained_mqtt` clears all
+  retained `scms/#` topics before each scenario reset, and the new epoch's
+  configuration is published after that clear, so the retained copy present
+  after a reset belongs to the new epoch. The UNS retain policy classifies this
+  topic as retained, and the post-reset check requires the retained payload to
+  carry the current `reset_epoch`.
+- **Historian:** in `KNOWN_UNS_EVENT_SCHEMAS` (`apps/historian/historian/ingest.py`),
+  stored in both `uns_raw` and `uns_event`.
+- **Data fields:**
+  - `configuration_revision` (int), `snapshot_checksum` (string)
+  - `storage_grids`: `[{"code", "max_block_tier", "bay_naming", "initial_bay"}]`
+  - `rtg_lift_speeds`: `[{"che_id", "che_name", "lift_empty_m_per_min", "lift_laden_m_per_min"}]` (0.0 = default)
+  - `vessel_profiles`: carried through verbatim from the execution snapshot when present (`null` when absent)
+- **Consumer selection rule:** query by `reset_epoch`. Compare the context
+  event and the move on one clock: the Historian `received_at` of both, when
+  `uns_raw` has it for the move and for every context event in the epoch.
+  The move's `occurred_at` is stamped by OES from the sim clock and runs ahead
+  of wall time when the time scale is above 1, while the context `occurred_at`
+  is MiniTOS wall time. If `received_at` is missing, fall back to producer
+  `occurred_at`. Pick the latest event at or before the move; if none in the
+  epoch is earlier than the move, use the earliest event in that epoch. Runs
+  with no `reset_epoch` (`""`) do not load this event and keep the fallback behaviour.
 
 ## Versioning rule (D-056 CT-1)
 
@@ -304,3 +370,14 @@ on QC and TT results, and on a refused leg.
   (`BlockCheckProbeTests`).
 - **Deploy order:** OES before Godot is safe either way (OES accepts any
   `tcl-002.x` and ignores the metric beyond storing it).
+
+## Site execution snapshot: `vessel_profiles` (S1b, additive, still `scms.site.execution-snapshot.v1`)
+
+The stored execution snapshot gains one additive top-level key, `vessel_profiles`. `scms.site.configuration.published.v1` is unchanged and still carries only the revision, checksum and snapshot path. Existing snapshot consumers read named keys (`layout`, `equipment`, `location`) and ignore the new key.
+
+- `quay`: `quay_height_above_water_m`, `lane_centre_to_quay_face_m`, and `qc_reach` (`outreach_m`, `lift_above_rail_m`, `lift_below_rail_m`, `waterside_rail_setback_m`, `rail_top_above_quay_m`, `source` = `typical` or `recorded`). `null` when the site has no quay profile.
+- `vessels`: one entry per `VesselProfile`, keyed by `vessel_name`: `loa_m`, `beam_m`, `draft_m`, `main_deck_above_keel_m`, `hatch_coaming_height_m`, `tank_top_above_keel_m`, `tier_pitch_m`, `row_pitch_m`, `bay_pitch_20ft_m`, `deck_rows`, `hold_rows`, deck and hold tier ranges, `bay_min`, `bay_max`. Hull heights are above the keel. `loa_m` is not read by berth validation.
+- `visits`: vessel visits of the site that are not `Departed`, plus a `Departed` visit while at least one order tied to it exists. Each entry has `carrier_visit_id`, `visit_name`, `vessel_name`, `side_alongside` (`port`, `starboard` or `null`), `quay_face_to_side_gap_m`, `berth` (`code`, `water_side`, `axis_heading_deg`, `start_bollard` and `end_bollard` with `code` and `chainage_m`, or `null`), `bow_direction` (`along_axis` = `increasing_chainage` or `decreasing_chainage`, `heading_deg`, `compass`, or `null`), `status`, and `profile_status` (`present` or `missing`).
+- `bow_direction`: `water_side` is left or right looking toward increasing chainage. With water on the left, port alongside points the bow opposite to increasing chainage and starboard the same way; water on the right reverses that. `bollard_direction` is not used. Null if `water_side`, `side_alongside` or the berth is missing.
+
+Producer: MiniTOS `services/site_sync.build_execution_snapshot` via `services/vessel_profiles.py`. The OES replay fixture `apps/terminal-oes/execution/fixtures/scenario_import_v1_events.json` includes the seeded section.

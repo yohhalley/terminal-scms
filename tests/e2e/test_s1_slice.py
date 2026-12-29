@@ -643,6 +643,38 @@ class D050BoundsTests(unittest.TestCase):
         self.assertAlmostEqual(d.sim_elapsed_s, 28.5, places=3)
         self.assertLessEqual(d.sim_elapsed_s, d.sim_bound_s)
 
+    def test_step_3d_starts_at_tt_leg_started_when_qc_pick_arrives_first(self):
+        """CI run 52141638030 attempt 1: QC01 container_picked_up before TT leg_started.
+
+        Step 3d must start at the TT leg_started stamp even when the QC pick is
+        recorded first. Counting from the pick includes the command-start gap
+        (29.3 s) and fails the unchanged 28.704 s bound. Starting at TT
+        leg_started keeps the drive at 28.5 s.
+        """
+        c = s1.StepResult("3c", "QC pick", "simulator", [], passed=True)
+        s1.record_sim_time(c, sim_execution(
+            "leg_started", "2026-10-25T00:00:20+00:00", 11, "QC01",
+        ))
+        d = s1.StepResult("3d", "H1", "simulator", [], passed=True, wall_asserted=False)
+        # Arrival order: QC pick first, then TT leg_started. Pick stamp is earlier.
+        s1.record_sim_time(d, sim_execution(
+            "container_picked_up", "2026-10-25T00:00:26.700000+00:00", 11, "QC01",
+        ))
+        s1.record_sim_time(d, sim_execution(
+            "leg_started", "2026-10-25T00:00:27.500000+00:00", 12, "TT02",
+        ))
+        s1.record_sim_time(d, sim_execution(
+            "container_transferred", "2026-10-25T00:00:56+00:00", 11, "QC01",
+        ))
+        s1.record_sim_time(d, sim_execution(
+            "leg_completed", "2026-10-25T00:00:56+00:00", 11, "QC01",
+        ))
+        s1.apply_sim_time_assertions([c, d], self.bounds, tt_name="TT02")
+        self.assertAlmostEqual(d.sim_elapsed_s, 28.5, places=3)
+        self.assertAlmostEqual(d.sim_bound_s, 28.704, places=3)
+        self.assertTrue(d.passed, d.error)
+        self.assertLessEqual(d.sim_elapsed_s, d.sim_bound_s)
+
     def test_sim_time_within_bound_passes(self):
 
         c = s1.StepResult("3c", "QC pick", "simulator", [], elapsed_s=0.51, limit_s=5, passed=True)

@@ -284,7 +284,7 @@ class RtgWorkedExamplesTests(SimpleTestCase):
         self.assertEqual(res.ideal_source, "computed")
         # Per SME-D-139 v0.2 section 4.2, obstacle height includes pick top (4.1 m chassis).
         self.assertAlmostEqual(res.h_top_m, 6.6, places=1)
-        self.assertAlmostEqual(res.t_ideal_s, 22.2, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 19.5, delta=0.6)
         self.assertEqual(self._seg_map(res)["gantry"], 0.0)
 
     def test_r2_lane_to_row4_tier3_over_3high(self):
@@ -300,7 +300,7 @@ class RtgWorkedExamplesTests(SimpleTestCase):
         )
         res = compute_ideal_cycle(ctx)
         self.assertAlmostEqual(res.h_top_m, 10.3, places=1)
-        self.assertAlmostEqual(res.t_ideal_s, 42.3, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 39.9, delta=0.6)
 
     def test_r3_lane_to_row4_tier1_over_3high(self):
         d = 4.0 + 3 * 2.8
@@ -314,7 +314,7 @@ class RtgWorkedExamplesTests(SimpleTestCase):
             approach_distance_m=d,
         )
         res = compute_ideal_cycle(ctx)
-        self.assertAlmostEqual(res.t_ideal_s, 51.8, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 49.3, delta=0.6)
 
     def test_r4_lane_to_row6_tier4_over_5high(self):
         d = 4.0 + 5 * 2.8
@@ -329,7 +329,7 @@ class RtgWorkedExamplesTests(SimpleTestCase):
         )
         res = compute_ideal_cycle(ctx)
         self.assertAlmostEqual(res.h_top_m, 15.5, delta=0.1)
-        self.assertAlmostEqual(res.t_ideal_s, 65.3, delta=0.7)
+        self.assertAlmostEqual(res.t_ideal_s, 63.0, delta=0.7)
 
     def test_r5_stack_to_stack_reshuffle(self):
         ctx = MoveGeometryContext(
@@ -342,7 +342,7 @@ class RtgWorkedExamplesTests(SimpleTestCase):
             approach_distance_m=0.0,
         )
         res = compute_ideal_cycle(ctx)
-        self.assertAlmostEqual(res.t_ideal_s, 29.9, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 27.5, delta=0.6)
 
     def test_r6_with_3bay_gantry(self):
         ctx = MoveGeometryContext(
@@ -357,7 +357,7 @@ class RtgWorkedExamplesTests(SimpleTestCase):
         )
         res = compute_ideal_cycle(ctx)
         self.assertAlmostEqual(self._seg_map(res)["gantry"], 13.9, delta=0.1)
-        self.assertAlmostEqual(res.t_ideal_s, 46.4, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 44.0, delta=0.6)
 
     def test_r7_load_row4_tier1_to_lane(self):
         d = 4.0 + 3 * 2.8
@@ -371,7 +371,7 @@ class RtgWorkedExamplesTests(SimpleTestCase):
             approach_distance_m=d,
         )
         res = compute_ideal_cycle(ctx)
-        self.assertAlmostEqual(res.t_ideal_s, 51.8, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 49.3, delta=0.6)
 
 
 class FallbackAndPerformanceTests(SimpleTestCase):

@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "description": "Per-suite maximum allowed skipped tests in CI (D-147). Update here when eliminating or justifying an environment-gated skip.",
+  "suites": {
+    "minitos-django": {
+      "runner": "python-unittest",
+      "max_skipped": 0,
+      "note": "MiniTOS Django suite on Postgres 17.11 with SCMS_CONTRACT_STRICT=1."
+    },
+    "minitos-js-crane-plan": {
+      "runner": "node-test",
+      "max_skipped": 0,
+      "note": "POL-11 crane plan page JS tests."
+    },
+    "minitos-js-inventory": {
+      "runner": "node-test",
+      "max_skipped": 0,
+      "note": "POL-7 inventory page JS tests."
+    },
+    "minitos-js-demo-minitos": {
+      "runner": "node-test",
+      "max_skipped": 0,
+      "note": "POL-12/13 MiniTOS discharge demo controls JS tests."
+    },
+    "minitos-js-demo-oes": {
+      "runner": "node-test",
+      "max_skipped": 0,
+      "note": "POL-12/13 OES equipment console demo controls JS tests."
+    },
+    "minitos-js-editor": {
+      "runner": "node-test",
+      "max_skipped": 0,
+      "note": "MiniTOS terminal editor, berth plan, live refresh, and discharge filter JS tests."
+    },
+    "terminal-oes-django": {
+      "runner": "python-unittest",
+      "max_skipped": 54,
+      "note": "OES Django suite on SQLite with jsonschema installed (17 Postgres-only select_for_update/concurrency tests + 1 OT-1(b) skip; was 19 before jsonschema). 23 on main after #211; PR #208 adds 20 Postgres-only RTG OEE KPI tests; T-RTG KPI alignment adds 11 Postgres-only tests in test_rtg_oee_kpis (9 original + received_at selection + no-show)."
+    },
+    "terminal-oes-js": {
+      "runner": "node-test",
+      "max_skipped": 0,
+      "note": "OES equipment console JS tests."
+    },
+    "terminal-oes-vitest": {
+      "runner": "vitest",
+      "max_skipped": 0,
+      "note": "OES React console Vitest suite."
+    },
+    "terminal-oes-postgres-django": {
+      "runner": "python-unittest",
+      "max_skipped": 1,
+      "note": "OES Django suite on Postgres 17.11 with jsonschema installed (1 OT-1(b) skip; was 2 before jsonschema)."
+    },
+    "terminal-oes-postgres-django-strict": {
+      "runner": "python-unittest",
+      "max_skipped": 1,
+      "note": "OES Django suite on Postgres 17.11 under SCMS_CONTRACT_STRICT=1 with jsonschema installed (1 OT-1(b) skip; was 2 before jsonschema)."
+    },
+    "simulator-runner-unit": {
+      "runner": "python-unittest",
+      "max_skipped": 0,
+      "note": "Simulator runner Python unit tests."
+    },
+    "simulator-runner-pol14-live": {
+      "runner": "python-unittest",
+      "max_skipped": 0,
+      "note": "POL-14 live harness unit tests."
+    },
+    "ci-scripts-unit": {
+      "runner": "python-unittest",
+      "max_skipped": 0,
+      "note": "CI helper script self-tests (.github/scripts)."
+    },
+    "historian-unit": {
+      "runner": "python-unittest",
+      "max_skipped": 0,
+      "note": "Historian unit, codec-drift, compose, and TimescaleDB integration tests (no skips allowed)."
+    },
+    "knowledge-graph-unit": {
+      "runner": "python-unittest",
+      "max_skipped": 0,
+      "note": "Knowledge Graph unit, safety, API, and compose tests under SCMS_CONTRACT_STRICT=1."
+    },
+    "s1-slice-self-test": {
+      "runner": "python-unittest",
+      "max_skipped": 0,
+      "note": "E2E S1 slice runner self-tests (tests/e2e)."
+    }
+  }
+}
