@@ -312,11 +312,11 @@ class RtgContextTests(RtgContextBase):
                 "top_m": 5.18,
                 "role": "set_down",
             },
-            "truck": {"present": True, "che": self.tt.name, "laden": True},
+            "truck": {"present": True, "che": self.tt.name, "laden": True, "wait_state": "waiting_for_crane"},
             "missing": [],
         })
         self.assertEqual(body["reference"], {
-            "yard_ground_m": 0.0, "tt_chassis_top_m": 4.1, "container_height_m": 2.59,
+            "yard_ground_m": 0.0, "tt_chassis_deck_m": 1.51, "tt_laden_top_m": 4.10, "container_height_m": 2.59,
             "tier_tops_m": [2.59, 5.18, 7.77], "max_tier_height_m": 7.77,
             "row_offsets_m": [4.0, 6.8, 9.6, 12.4],
             "h_clear_m": 8.77, "h_top_m": 10.27,
@@ -336,7 +336,7 @@ class RtgContextTests(RtgContextBase):
         ctx = self.context()
         self.assertEqual(ctx["bay_label"], "3")
         self.assertIsNone(ctx["target_slot"])
-        self.assertEqual(ctx["truck"], {"present": False, "che": None, "laden": None})
+        self.assertEqual(ctx["truck"], {"present": False, "che": None, "laden": None, "wait_state": None})
         self.assertEqual(ctx["missing"], ["no_active_leg"])
 
     def test_six_rows_five_tiers(self):
@@ -656,7 +656,7 @@ class TruckPresentTests(RtgContextBase):
                 truck, missing = self.truck()
                 self.assertEqual(truck, {
                     "present": present, "che": self.tt.name,
-                    "laden": True if present else None,
+                    "laden": True if present else None, "wait_state": "waiting_for_crane" if present else None,
                 })
                 self.assertEqual(missing, [])
 
@@ -675,6 +675,7 @@ class TruckPresentTests(RtgContextBase):
                     expected_laden = (status == Handoff.TRANSFERRED) if present else None
                     self.assertEqual(truck, {
                         "present": present, "che": self.tt.name, "laden": expected_laden,
+                        "wait_state": "waiting_for_crane" if present and status == Handoff.PENDING else None,
                     })
                     self.assertEqual(missing, [])
 
@@ -711,10 +712,11 @@ class TruckPresentTests(RtgContextBase):
                 if not receiver and status == Handoff.TRANSFERRED:
                     # Section 2.4: a giving TT that has transferred the box is
                     # no longer drawn, so laden is null.
-                    self.assertEqual(truck, {"present": False, "che": self.tt.name, "laden": None})
+                    self.assertEqual(truck, {"present": False, "che": self.tt.name, "laden": None, "wait_state": None})
                 else:
                     laden = (status == Handoff.TRANSFERRED) if receiver else True
-                    self.assertEqual(truck, {"present": True, "che": self.tt.name, "laden": laden})
+                    self.assertEqual(truck, {"present": True, "che": self.tt.name, "laden": laden,
+                        "wait_state": "waiting_for_crane" if status == Handoff.PENDING else None})
                     self.assertIs(truck["laden"], laden)
                 self.assertEqual(missing, [])
 
@@ -767,7 +769,7 @@ class TruckPresentTests(RtgContextBase):
 
     def test_no_handoff(self):
         truck, missing = self.truck()
-        self.assertEqual(truck, {"present": False, "che": None, "laden": None})
+        self.assertEqual(truck, {"present": False, "che": None, "laden": None, "wait_state": None})
         self.assertEqual(missing, [])
 
     def test_crane_handoff_partner_is_not_a_truck(self):
@@ -778,7 +780,7 @@ class TruckPresentTests(RtgContextBase):
             giver_equipment=self.qc, receiver_equipment=self.rtg,
         )
         truck, _ = self.truck()
-        self.assertEqual(truck, {"present": False, "che": None, "laden": None})
+        self.assertEqual(truck, {"present": False, "che": None, "laden": None, "wait_state": None})
 
 
 class BlockMaxTierTests(RtgContextBase):
@@ -987,3 +989,158 @@ class RealDispatchBlockMaxTierTests(RtgContextBase):
             cmd = self.command_for(che)
             if cmd is not None:
                 self.assertNotIn("Command/BlockMaxTier", self.dcmd_metrics(cmd))
+
+
+class TruckHeightTests(RtgContextBase):
+    def references(self):
+        yield "RTG", self.body(self.rtg)["reference"]
+        yield "QC", self.body(self.qc)["reference"]
+        self.layout["storage_grids"] = []
+        self.save()
+        body = self.body(self.rtg)
+        self.assertIsNone(body["context"])
+        yield "RTG without context", body["reference"]
+
+    def test_chassis_deck_and_laden_top_replace_old_field(self):
+        for name, ref in self.references():
+            with self.subTest(name=name):
+                self.assertNotIn("tt_chassis_top_m", ref)
+                self.assertEqual(ref["tt_chassis_deck_m"], 1.51)
+                self.assertEqual(ref["tt_laden_top_m"], 4.10)
+
+    def test_laden_top_minus_chassis_deck_is_one_box(self):
+        for name, ref in self.references():
+            with self.subTest(name=name):
+                difference = ref["tt_laden_top_m"] - ref["tt_chassis_deck_m"]
+                self.assertAlmostEqual(difference, 2.59, delta=0.001)
+                self.assertAlmostEqual(difference, ref["container_height_m"], delta=0.001)
+
+
+class TruckWaitStateTests(RtgContextBase):
+    def setUp(self):
+        super().setUp()
+        self.assignment = self.assign_leg()
+        self.set_leg("dispatched")
+
+    def set_leg(self, status):
+        self.leg.refresh_from_db()
+        self.leg.status = status
+        self.leg.save(update_fields=["status"])
+
+    def phase(self, phase, *, locked=False, session=None):
+        raw = {
+            "Session/Id": str((session or self.session).pk),
+            "Sim/TimeMs": 1000,
+            "Spreader/Phase": phase,
+            "State/TwistlockClosed": locked,
+        }
+        EquipmentState.objects.filter(pk=self.rtg.pk).update(raw_state=raw)
+
+    def wait_state(self):
+        truck = self.context()["truck"]
+        self.assertIn("wait_state", truck)
+        return truck["wait_state"]
+
+    def put_truck(self, receiver=False, status=Handoff.PENDING, state=None):
+        if state is None:
+            state = "at_source_waiting" if receiver else "at_destination_waiting"
+        return self.handoff(status=status, state=state, receiver=receiver)
+
+    def test_truck_in_lane_waits_until_rtg_starts_transfer(self):
+        for receiver in (False, True):
+            for status in ("planned", "dispatched", "working"):
+                for phase in (None, "idle", "trolley_to_source"):
+                    with self.subTest(receiver=receiver, status=status, phase=phase):
+                        self.put_truck(receiver)
+                        self.set_leg(status)
+                        if phase is None:
+                            EquipmentState.objects.filter(pk=self.rtg.pk).update(raw_state={})
+                        else:
+                            self.phase(phase)
+                        self.assertEqual(self.wait_state(), "waiting_for_crane")
+
+    def test_null_when_truck_is_not_in_the_lane(self):
+        self.assertIsNone(self.wait_state())  # no hand-off
+        for receiver in (False, True):
+            other = "at_destination_waiting" if receiver else "at_source_waiting"
+            for state in ("driving_to_source", "driving_to_destination", "idle", other, ""):
+                with self.subTest(receiver=receiver, state=state):
+                    self.put_truck(receiver, state=state)
+                    self.assertIsNone(self.wait_state())
+
+    def test_null_when_handoff_is_not_pending(self):
+        for receiver in (False, True):
+            for status in (Handoff.TRANSFERRED, Handoff.CANCELLED, Handoff.EXCEPTION, "unknown"):
+                with self.subTest(receiver=receiver, status=status):
+                    self.put_truck(receiver, status=status)
+                    self.assertIsNone(self.wait_state())
+
+    def test_null_when_rtg_has_started_transfer_from_giving_truck(self):
+        self.put_truck(False)
+        self.set_leg("working")
+        for phase in (
+            "hoist_down_source", "locking", "clear_up", "hoist_up_loaded",
+            "traverse", "lower", "unlocking", "hoist_up_clear",
+        ):
+            with self.subTest(phase=phase):
+                self.phase(phase)
+                self.assertIsNone(self.wait_state())
+        self.phase("idle", locked=True)
+        self.assertIsNone(self.wait_state())
+
+    def test_receiving_truck_waits_until_rtg_lowers_onto_it(self):
+        self.assign_leg("BLOCK01.7.4.03", pick=True)
+        self.put_truck(True)
+        self.set_leg("working")
+        for phase, locked in (("hoist_down_source", False), ("traverse", True)):
+            with self.subTest(phase=phase):
+                self.phase(phase, locked=locked)
+                self.assertEqual(self.wait_state(), "waiting_for_crane")
+        for phase in ("lower", "unlocking", "hoist_up_clear"):
+            with self.subTest(phase=phase):
+                self.phase(phase, locked=phase == "lower")
+                self.assertIsNone(self.wait_state())
+
+    def test_null_when_rtg_leg_is_closed_or_blocked(self):
+        self.put_truck(False)
+        for status in ("complete", "failed", "cancelled", "blocked"):
+            with self.subTest(status=status):
+                self.set_leg(status)
+                self.assertIsNone(self.wait_state())
+
+    def test_uses_rtg_leg_not_truck_leg(self):
+        self.put_truck(False)
+        self.tt_leg.status = "working"
+        self.tt_leg.save(update_fields=["status"])
+        self.assertEqual(self.wait_state(), "waiting_for_crane")
+
+    def test_ignores_spreader_phase_from_another_session(self):
+        self.put_truck(False)
+        self.set_leg("working")
+        self.phase("hoist_down_source")
+        rtg = EquipmentState.objects.get(pk=self.rtg.pk)
+        raw = dict(rtg.raw_state)
+        raw["Session/Id"] = str(uuid.uuid4())
+        EquipmentState.objects.filter(pk=self.rtg.pk).update(raw_state=raw)
+        self.assertEqual(self.wait_state(), "waiting_for_crane")
+
+    def test_null_without_active_leg(self):
+        self.put_truck(False)
+        self.assignment.status = DispatchAssignment.COMPLETE
+        self.assignment.save(update_fields=["status"])
+        self.assertEqual(self.context()["truck"], {
+            "present": False, "che": None, "laden": None, "wait_state": None,
+        })
+
+    def test_wait_state_does_not_read_present(self):
+        self.put_truck(False)
+        equipment = EquipmentState.objects.get(pk=self.rtg.pk)
+        # The helper receives the hand-off directly and has no present argument.
+        h = Handoff.objects.get(receiver_operation=self.leg)
+        self.assertEqual(
+            sp._truck_wait_state(equipment, h, self.tt, True),
+            "waiting_for_crane",
+        )
+        # Refreshing the TT gives the DB value of its lane state.
+        self.tt.refresh_from_db()
+        self.assertEqual(self.tt.work_state, "at_destination_waiting")

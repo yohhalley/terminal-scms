@@ -283,7 +283,9 @@ class SpreaderReferenceTests(SpreaderTestBase):
         _, body = self.get_json(self.qc)
         ref = body["reference"]
         self.assertEqual(ref["quay_datum_m"], 0.0)
-        self.assertEqual(ref["tt_chassis_top_m"], CFG.tt_set_down_height_m)
+        self.assertNotIn("tt_chassis_top_m", ref)
+        self.assertEqual(ref["tt_laden_top_m"], CFG.tt_set_down_height_m)
+        self.assertAlmostEqual(ref["tt_chassis_deck_m"], CFG.tt_set_down_height_m - CFG.container_height_m)
         self.assertEqual(ref["container_height_m"], CFG.container_height_m)
         self.assertEqual(ref["hatch_coaming_top_m"], 16.0)
         self.assertAlmostEqual(ref["deck_top_m"], 15.51)
@@ -303,7 +305,9 @@ class SpreaderReferenceTests(SpreaderTestBase):
         _, body = self.get_json(self.rtg)
         ref = body["reference"]
         self.assertEqual(ref["yard_ground_m"], 0.0)
-        self.assertEqual(ref["tt_chassis_top_m"], 4.1)
+        self.assertNotIn("tt_chassis_top_m", ref)
+        self.assertEqual(ref["tt_chassis_deck_m"], 1.51)
+        self.assertEqual(ref["tt_laden_top_m"], 4.10)
         self.assertEqual(ref["container_height_m"], 2.59)
         self.assertEqual(ref["tier_tops_m"], [2.59, 5.18, 7.77])
         self.assertEqual(ref["max_tier_height_m"], 7.77)
@@ -322,7 +326,9 @@ class SpreaderReferenceTests(SpreaderTestBase):
         changed = replace(CFG, tt_set_down_height_m=4.5)
         with mock.patch("execution.services.oee_ideal_cycle.OEE_IDEAL_CYCLE_CONFIG", changed):
             _, body = self.get_json(self.qc)
-        self.assertEqual(body["reference"]["tt_chassis_top_m"], 4.5)
+        self.assertNotIn("tt_chassis_top_m", body["reference"])
+        self.assertEqual(body["reference"]["tt_laden_top_m"], 4.5)
+        self.assertEqual(body["reference"]["tt_chassis_deck_m"], 1.91)
 
 
 class SpreaderChipsTests(SpreaderTestBase):
