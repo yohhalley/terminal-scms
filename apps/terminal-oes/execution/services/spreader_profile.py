@@ -610,6 +610,9 @@ def _grid_context(snapshot, block):
     return grid, max_rows, max_tier, rows
 
 
+MAX_TIER_DIGITS = 9
+
+
 def _target_slot(slot, role, snapshot, block, max_tier, rows):
     if slot is None:
         return None
@@ -624,7 +627,11 @@ def _target_slot(slot, role, snapshot, block, max_tier, rows):
         return None
     if re.fullmatch(r"[0-9]+", tier_text) is None:
         return None
-    tier = int(tier_text)
+    # Bound conversion while preserving tiers written with leading zeroes.
+    significant_tier = tier_text.lstrip("0") or "0"
+    if len(significant_tier) > MAX_TIER_DIGITS:
+        return None
+    tier = int(significant_tier)
     offsets = {row["label"]: row["offset_m"] for row in rows}
     if row_label not in offsets or not 1 <= tier <= max_tier:
         return None
@@ -809,10 +816,14 @@ def command_block_max_tier(session, order, operation, equipment, *, sweep_contex
     RTG block rule. A malformed snapshot omits the metric instead of failing
     dispatch.
     """
-    from execution.services.dispatch import _session_site_snapshot  # circular at import
+    from execution.services.dispatch import (  # circular at import
+        _MalformedLiveSnapshot, _session_site_snapshot,
+    )
 
     try:
         snapshot = _session_site_snapshot(session, order.site, sweep_context=sweep_context)
+        if isinstance(snapshot, _MalformedLiveSnapshot):
+            raise ValueError("Live site snapshot is not an object")
         return _snapshot_block_max_tier(snapshot, operation, equipment)
     except (AttributeError, TypeError, ValueError, KeyError):
         logger.warning(
@@ -824,10 +835,10 @@ def command_block_max_tier(session, order, operation, equipment, *, sweep_contex
 
 def _snapshot_block_max_tier(snapshot, operation, equipment):
     if not isinstance(snapshot, dict):
-        snapshot = {}
-    layout = snapshot.get("layout") or {}
+        raise ValueError("Site snapshot is not an object")
+    layout = snapshot.get("layout", {})
     if not isinstance(layout, dict):
-        return None
+        raise ValueError("Site snapshot layout is not an object")
     slot, _role = _leg_yard_slot(operation, snapshot)
     if slot is not None and _is_lane_or_dummy(slot.get("code")):
         slot = None

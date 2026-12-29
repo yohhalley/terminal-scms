@@ -266,6 +266,10 @@ def _is_rtg(equipment):
     return (equipment.equipment_type_code or "").upper() in RTG_EQUIPMENT_TYPE_CODES
 
 
+class _MalformedLiveSnapshot(dict):
+    """Empty stand-in for a non-object live snapshot; dispatch still reads a dict."""
+
+
 @dataclass
 class SweepContext:
     """Per-sweep cache shared across orders in one ``auto_dispatch_sweep``.
@@ -308,7 +312,12 @@ def _load_session_site_snapshot(session, site):
     if isinstance(projection, dict) and projection:
         return projection
     snapshot = getattr(site, "snapshot_payload", None)
-    return snapshot if isinstance(snapshot, dict) else {}
+    if isinstance(snapshot, dict):
+        return snapshot
+    if site is None:
+        return {}
+    # Keep the marker in the sweep cache without changing other dispatch readers.
+    return _MalformedLiveSnapshot()
 
 
 def _session_site_snapshot(session, site, *, sweep_context=None):
