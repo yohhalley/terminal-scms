@@ -172,7 +172,9 @@ def reference_for(kind, *, max_rows=4, max_tier=3):
     """Side-profile guide anchors from OEE_IDEAL_CYCLE_CONFIG (single source of truth)."""
     cfg = oee_ideal_cycle.OEE_IDEAL_CYCLE_CONFIG
     common = {
-        "tt_chassis_top_m": _round(cfg.tt_set_down_height_m),
+        # The spreader's truck set-down height is the top of a box on the chassis.
+        "tt_chassis_deck_m": _round(cfg.tt_set_down_height_m - cfg.container_height_m),
+        "tt_laden_top_m": _round(cfg.tt_set_down_height_m),
         "container_height_m": _round(cfg.container_height_m),
     }
     if kind == KIND_QC:
@@ -671,8 +673,40 @@ def _truck_laden(present, giver, status):
     return None
 
 
+# Godot marks an RTG leg working when the RTG starts positioning, before the
+# physical transfer. Like S8 Addendum 2, the transfer starts when the spreader
+# lowers for the hand-off.
+RTG_TRANSFER_PHASES_PICK_FROM_TT = frozenset({
+    "hoist_down_source", "locking", "clear_up", "hoist_up_loaded",
+    "traverse", "lower", "unlocking", "hoist_up_clear",
+})
+RTG_TRANSFER_PHASES_SET_ON_TT = frozenset({"lower", "unlocking", "hoist_up_clear"})
+RTG_OPEN_LEG_STATES = ("planned", "dispatched", "working")
+
+
+def _truck_wait_state(equipment, handoff, partner, giver):
+    """"waiting_for_crane" while the truck waits in the lane for this RTG hand-off."""
+    lane_state = "at_destination_waiting" if giver else "at_source_waiting"
+    if partner.work_state != lane_state:
+        return None
+    if handoff.status != Handoff.PENDING:
+        return None
+    leg = handoff.receiver_operation if giver else handoff.giver_operation
+    if leg.status not in RTG_OPEN_LEG_STATES:
+        return None
+    raw = equipment.raw_state if isinstance(equipment.raw_state, dict) else {}
+    if not _raw_state_from_other_session(equipment, raw):
+        phases = RTG_TRANSFER_PHASES_PICK_FROM_TT if giver else RTG_TRANSFER_PHASES_SET_ON_TT
+        phase = raw.get("Spreader/Phase")
+        if phase is not None and str(phase) in phases:
+            return None
+        if giver and bool(raw.get("State/TwistlockClosed")):
+            return None
+    return "waiting_for_crane"
+
+
 def _truck_context(equipment, assignment):
-    absent = {"present": False, "che": None, "laden": None}
+    absent = {"present": False, "che": None, "laden": None, "wait_state": None}
     if assignment is None:
         return absent
     operation = assignment.operation
@@ -713,7 +747,10 @@ def _truck_context(equipment, assignment):
     else:
         present = state == "at_source_waiting"
     laden = _truck_laden(present, giver, h.status)
-    return {"present": present, "che": partner.name, "laden": laden}
+    return {
+        "present": present, "che": partner.name, "laden": laden,
+        "wait_state": _truck_wait_state(equipment, h, partner, giver),
+    }
 
 
 def _rtg_context(equipment, assignment, snapshot, block, bay, bay_source, slot, role,
