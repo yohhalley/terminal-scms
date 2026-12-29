@@ -34,6 +34,9 @@ from .services import inventory
 MISSING = demo_display.MISSING_VALUE
 TIME_FORMAT = demo_display.TIME_FORMAT
 POLL_INTERVAL_MS = 5000
+# Digit strings longer than this are never handed to ``int()`` (Python rejects
+# more than 4,300 digits with ValueError); same limit as ``crane_plan.MAX_INT_DIGITS``.
+MAX_PAGE_DIGITS = 18
 
 
 def display_zone(zone_name):
@@ -82,11 +85,19 @@ def parse_tab(value):
 
 
 def parse_page(value):
-    """A plain ASCII positive integer, else 1 (``str.isdigit`` accepts ``²``; ``int`` does not)."""
+    """A plain ASCII positive integer, else 1 (``str.isdigit`` accepts ``²``; ``int`` does not).
+
+    More than ``MAX_PAGE_DIGITS`` significant digits (leading zeros ignored) is a
+    page past the end, so it reads as a number no list can reach and the pager
+    shows the last page, like any other page past the end.
+    """
     text = (value or '').strip()
     if not text or not text.isascii() or not text.isdigit():
         return 1
-    return max(1, int(text))
+    digits = text.lstrip('0')
+    if len(digits) > MAX_PAGE_DIGITS:
+        return 10 ** MAX_PAGE_DIGITS
+    return max(1, int(digits or '0'))
 
 
 def departed_window_text(days):
