@@ -729,6 +729,7 @@ def _handoff_metrics(data):
 
 def _issue_leg_command(
     session, order, operation, equipment, assignment, *, handoffs=(), anchor_sim_ms=None,
+    sweep_context=None,
 ):
     """Create and queue the leg DCMD. ``handoffs`` is ``[(handoff, role, counterpart)]``."""
     topic = _command_topic(session, equipment)
@@ -822,7 +823,9 @@ def _issue_leg_command(
     if _is_rtg(equipment) and command.command_type == COMMAND_EXECUTE_ORDER_LEG:
         from execution.services.spreader_profile import command_block_max_tier  # circular at import
 
-        max_tier = command_block_max_tier(session, order, operation, equipment)
+        max_tier = command_block_max_tier(
+            session, order, operation, equipment, sweep_context=sweep_context,
+        )
         if max_tier is not None:
             metrics.append({"name": "Command/BlockMaxTier", "type": "Int64", "value": max_tier})
     metrics.extend(_handoff_metrics(handoff_data))
@@ -1185,6 +1188,7 @@ def dispatch_next_operation(order_id, *, equipment_id=None, _sweep_context=None)
         _issue_leg_command(
             session, order, receiver_operation, receiver, assignment,
             handoffs=[(handoff, Handoff.RECEIVER, giver)], anchor_sim_ms=anchor,
+            sweep_context=_sweep_context,
         )
         _mark_dispatched(order, receiver_operation, receiver)
         if _sweep_context is not None:
@@ -1214,6 +1218,7 @@ def dispatch_next_operation(order_id, *, equipment_id=None, _sweep_context=None)
     _issue_leg_command(
         session, order, first, equipment, assignment,
         handoffs=[(handoff, Handoff.GIVER, receiver)] if handoff else (),
+        sweep_context=_sweep_context,
     )
     if order.status == ExecutionOrder.RELEASED:
         order.status = ExecutionOrder.IN_PROGRESS
@@ -1225,6 +1230,7 @@ def dispatch_next_operation(order_id, *, equipment_id=None, _sweep_context=None)
         _issue_leg_command(
             session, order, receiver_operation, receiver, receiver_assignment,
             handoffs=[(handoff, Handoff.RECEIVER, equipment)],
+            sweep_context=_sweep_context,
         )
         _mark_dispatched(order, receiver_operation, receiver)
     if _sweep_context is not None:

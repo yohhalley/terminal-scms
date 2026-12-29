@@ -765,7 +765,7 @@ def _rtg_context(equipment, assignment, snapshot, block, bay, bay_source, slot, 
     }
 
 
-def command_block_max_tier(session, order, operation, equipment):
+def command_block_max_tier(session, order, operation, equipment, *, sweep_context=None):
     """Design max tier of the block an RTG leg works, else None (metric omitted).
 
     Reads the session's frozen snapshot, else the live site, like dispatch's
@@ -775,7 +775,7 @@ def command_block_max_tier(session, order, operation, equipment):
     from execution.services.dispatch import _session_site_snapshot  # circular at import
 
     try:
-        snapshot = _session_site_snapshot(session, order.site)
+        snapshot = _session_site_snapshot(session, order.site, sweep_context=sweep_context)
         return _snapshot_block_max_tier(snapshot, operation, equipment)
     except (AttributeError, TypeError, ValueError, KeyError):
         logger.warning(
