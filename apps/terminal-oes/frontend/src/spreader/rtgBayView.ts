@@ -2,7 +2,7 @@
 // Slot grid from context.rows x context.tiers, target_slot highlighted, truck lane and truck.
 // No occupancy is drawn (D-153 Q3 A). Inline styles keep the template CSS unchanged.
 import type { Plot } from "./geometry";
-import { fmt, refNum, rtgTruckHeights } from "./geometry";
+import { fmt, refNum } from "./geometry";
 import { isEvenBay, rowPitch, tierBottom, type RtgContext } from "./rtgContext";
 import type { SpreaderReference } from "./types";
 
@@ -45,7 +45,10 @@ export function rtgBayView(ctx: RtgContext, plot: Plot, ref: SpreaderReference, 
 
   // Truck lane: a band around the lane offset, from the ground up to the chassis deck when known.
   const laneX = plot.x(ctx.lane_offset_m);
-  const { deck: chassis, top: ladenTop } = rtgTruckHeights(ref);
+  let chassis = refNum(ref, "tt_chassis_deck_m");
+  let ladenTop = refNum(ref, "tt_laden_top_m");
+  if (ladenTop !== null && ladenTop <= ground) ladenTop = null;
+  if (chassis !== null && (chassis <= ground || (ladenTop !== null && chassis >= ladenTop))) chassis = null;
   const laneTop = chassis !== null ? plot.y(chassis) : plot.y(ground + pitch);
   parts.push(tag("rect", ["data-role", "rtg-truck-lane", "x", laneX - halfW, "y", laneTop, "width", halfW * 2,
     "height", Math.max(0, yGround - laneTop), "fill", "#8a9491", "fill-opacity", 0.14],

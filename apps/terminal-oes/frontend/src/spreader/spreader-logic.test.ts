@@ -6,7 +6,7 @@ import { displayTime, isJump, positionAt, steppedPosition, timeScaleOf, toPoints
 import { isSpreaderPayload, isSpreaderType, type SpreaderPayload, type SpreaderReference, type SpreaderSample } from "./types";
 
 export const QC_REF = {
-  quay_datum_m: 0.0, tt_chassis_top_m: 4.1, container_height_m: 2.59, hatch_coaming_top_m: 16.0,
+  quay_datum_m: 0.0, tt_chassis_deck_m: 1.51, tt_laden_top_m: 4.1, container_height_m: 2.59, hatch_coaming_top_m: 16.0,
   deck_top_m: 15.51, deck_tier1_top_m: 18.1, h_clear_baseline_m: 17.5, h_top_baseline_m: 19.5,
   h_clear_deck_m: 19.6, h_top_deck_m: 21.6, trolley_home_m: 0.0, trolley_home_label: "quay lane",
   trolley_default_m: 45.0, trolley_far_label: "seaside",
@@ -87,10 +87,10 @@ describe("coordinate mapping", () => {
   it("draws no guide and no range when the reference lacks it (no FE fallback constants)", () => {
     const ref: SpreaderReference = { ...QC_REF };
     delete ref.h_clear_deck_m;
-    delete ref.tt_chassis_top_m;
+    delete ref.tt_laden_top_m;
     const guides = guidesFor("QC", ref, "above");
     expect(guides.find((g) => g.key === "h_clear_deck_m")).toBeUndefined();
-    expect(guides.find((g) => g.key === "tt_chassis_top_m")).toBeUndefined();
+    expect(guides.find((g) => g.key === "tt_laden_top_m")).toBeUndefined();
     expect(computeRanges("QC", { trolley_home_m: 0 }, [])).toBeNull();
   });
 });

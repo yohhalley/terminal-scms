@@ -5,7 +5,7 @@ import { che, detailFor, ok, type FakeResponse } from "../test/fixtures";
 import type { DetailPayload, LiveEquipment } from "../types";
 import { rtgContext, rtgPayload } from "./rtg-context.test";
 import { payload, RTG_REF, QC_REF } from "./spreader-logic.test";
-import { computeRanges, guidesFor, makePlot, rtgTruckHeights } from "./geometry";
+import { computeRanges, guidesFor, makePlot } from "./geometry";
 import type { SpreaderReference } from "./types";
 
 
@@ -243,30 +243,18 @@ describe("RTG truck heights after SME pre-merge review", () => {
     expect(q("[data-label='tt_laden_top_m']")!.textContent).toBe("TT box top 3.6 m");
   });
 
-  it("treats an old payload's tt_chassis_top_m as the laden box top", async () => {
+  it("ignores the removed tt_chassis_top_m field", async () => {
     spreaderBody = truckBody(legacy);
     await show(6, "RTG");
-    expectCorrectHeights();
+    expect(q("[data-role='rtg-truck']")).toBeNull();
+    expect(q("[data-role='rtg-truck-lane']")).not.toBeNull();
+    expect(q("[data-guide='tt_laden_top_m']")).toBeNull();
+    expect(q("[data-guide='tt_chassis_top_m']")).toBeNull();
+    const fallback = guidesFor("RTG", legacy, "above");
+    expect(fallback.some((g) => g.key === "tt_laden_top_m" || g.key === "tt_chassis_top_m")).toBe(false);
+    const qc = guidesFor("QC", { ...QC_REF, tt_laden_top_m: null, tt_chassis_top_m: 4.1 }, "above");
+    expect(qc.some((g) => g.key === "tt_laden_top_m" || g.key === "tt_chassis_top_m")).toBe(false);
   });
-
-  it("prefers the new heights when both old and new fields are served", () => {
-    expect(rtgTruckHeights({ ...RTG_REF, tt_chassis_top_m: 6.69 })).toEqual({ deck: 1.51, top: 4.1 });
-    expect(rtgTruckHeights({ ...RTG_REF, tt_chassis_deck_m: null, tt_laden_top_m: null, tt_chassis_top_m: 4.1 }))
-      .toEqual({ deck: null, top: null });
-  });
-
-  for (const [name, value] of [["missing", undefined], ["zero", 0], ["negative", -1], ["too large", 5]] as const) {
-    it("does not draw an old payload's truck when its container height is " + name, async () => {
-      const reference: SpreaderReference = { ...legacy };
-      if (value === undefined) delete reference.container_height_m;
-      else reference.container_height_m = value;
-      spreaderBody = truckBody(reference);
-      await show(6, "RTG");
-      expect(q("[data-role='rtg-truck']")).toBeNull();
-      expect(q("[data-role='rtg-truck-lane']")).not.toBeNull();
-      expect(q("[data-label='tt_laden_top_m']")!.textContent).toBe("TT box top 4.1 m");
-    });
-  }
 
   it("omits the box when the laden top is missing", async () => {
     spreaderBody = truckBody({ ...rest, tt_chassis_deck_m: 1.51 });
@@ -276,23 +264,32 @@ describe("RTG truck heights after SME pre-merge review", () => {
     expect(q("[data-guide='tt_laden_top_m']")).toBeNull();
   });
 
-  it("does not draw a truck when heights are inverted", () => {
-    expect(rtgTruckHeights({ ...RTG_REF, tt_chassis_deck_m: 4.1, tt_laden_top_m: 1.51 }).deck).toBeNull();
+  it("does not draw a truck when heights are inverted", async () => {
+    spreaderBody = truckBody({ ...RTG_REF, tt_chassis_deck_m: 4.1, tt_laden_top_m: 1.51 });
+    await show(6, "RTG");
+    expect(q("[data-role='rtg-truck']")).toBeNull();
   });
 
-  for (const [name, reference] of [["new", RTG_REF], ["old", legacy]] as const) {
-    it("labels the RTG fallback guide at the laden top for a " + name + " payload", async () => {
-      spreaderBody = rtgPayload(null, { reference });
-      await show(6, "RTG");
-      const guide = q("[data-guide='tt_laden_top_m']")!;
-      expect(guide.querySelector("text")!.textContent).toBe("TT box top 4.1 m");
-      expect(guide.querySelector("title")!.textContent).toBe("TT box top 4.1 m");
-      const p = rtgPayload(null, { reference });
-      const plot = makePlot(computeRanges("RTG", reference, p.samples)!);
-      expect(Math.abs(num(guide.querySelector("line")!, "y1") - plot.y(4.1))).toBeLessThanOrEqual(0.1);
-      expect(q("[data-guide='tt_chassis_top_m']")).toBeNull();
-    });
-  }
+  it("labels the RTG fallback guide at the laden top", async () => {
+    const reference = RTG_REF;
+    spreaderBody = rtgPayload(null, { reference });
+    await show(6, "RTG");
+    const guide = q("[data-guide='tt_laden_top_m']")!;
+    expect(guide.querySelector("text")!.textContent).toBe("TT box top 4.1 m");
+    expect(guide.querySelector("title")!.textContent).toBe("TT box top 4.1 m");
+    const p = rtgPayload(null, { reference });
+    const plot = makePlot(computeRanges("RTG", reference, p.samples)!);
+    expect(Math.abs(num(guide.querySelector("line")!, "y1") - plot.y(4.1))).toBeLessThanOrEqual(0.1);
+    expect(q("[data-guide='tt_chassis_top_m']")).toBeNull();
+  });
+
+  it("draws no RTG fallback truck guide when only the removed field is served", async () => {
+    spreaderBody = rtgPayload(null, { reference: legacy });
+    await show(6, "RTG");
+    expect(q("[data-guide='tt_laden_top_m']")).toBeNull();
+    expect(q("[data-guide='tt_chassis_top_m']")).toBeNull();
+    expect(q("[data-guide='yard_ground_m']")).not.toBeNull();
+  });
 });
 
 describe("RTG wait labels after SME pre-merge review", () => {
@@ -388,18 +385,18 @@ describe("RTG wait labels after SME pre-merge review", () => {
     p.chips = { ...p.chips, waiting_for: "TT", wait_cause_che: "TT01" };
     spreaderBody = { ...p, context: rtgContext({ truck: { present: true, che: "TT01", laden: true, wait_state: "waiting_for_crane" } }) };
     await show(7, "QC");
-    expect(q("[data-label='tt_chassis_top_m']")!.textContent).toBe("TT 4.1 m");
-    expect(q("[data-guide='tt_chassis_top_m'] title")!.textContent).toBe("TT chassis top 4.1 m");
+    expect(q("[data-label='tt_laden_top_m']")!.textContent).toBe("TT 4.1 m");
+    expect(q("[data-guide='tt_laden_top_m'] title")!.textContent).toBe("TT chassis top 4.1 m");
     expect(q("[data-chip='wait']")!.textContent).toBe("Waiting for TT01");
     expect(q("[data-chip='truck-wait']")).toBeNull();
   });
 
-  it("keeps the existing QC truck guide when the backend sends the new height fields", () => {
-    const { tt_chassis_top_m: _old, ...newRef } = QC_REF;
-    const current = guidesFor("QC", { ...newRef, tt_chassis_deck_m: 1.51, tt_laden_top_m: 4.1 }, "above");
-    expect(current).toEqual(guidesFor("QC", QC_REF, "above"));
-    expect(current.find((x) => x.key === "tt_chassis_top_m")?.label).toBe("TT 4.1 m");
+  it("keeps the existing QC truck guide from the laden top", () => {
+    const guide = guidesFor("QC", QC_REF, "above").find((x) => x.key === "tt_laden_top_m")!;
+    expect(guide.value).toBe(4.1);
+    expect(guide.label).toBe("TT 4.1 m");
+    expect(guide.title).toBe("TT chassis top 4.1 m");
     const missing = guidesFor("QC", { ...QC_REF, tt_laden_top_m: null }, "above");
-    expect(missing.find((x) => x.key === "tt_chassis_top_m")).toBeUndefined();
+    expect(missing.find((x) => x.key === "tt_laden_top_m")).toBeUndefined();
   });
 });
