@@ -22,7 +22,7 @@ What it does, in order:
    ``data.occurred_at`` (the UNS field filled from the Sparkplug
    ``Event/TimeMs`` envelope stamp, contract §2.1) against a bound derived
    from the import_v1 layout, TT speed, and the effective crane timings
-   published on the session NBIRTH (D-050; ``Sim/Timing/QcHold*``,
+   published on the session NBIRTH (D-050; ``Sim/Timing/QcCycle* (or deprecated QcHold*)``,
    ``RtgHold*`` and ``RtgPositioningS``). Their wall-clock
    time is logged; the wait uses only a generous safety timeout, not the
    5 s limit. Step 4's second dispatch is still checked against the 5 s
@@ -106,6 +106,8 @@ HOLD_OVERRIDE_ENV_KEYS = (
     "SIMULATOR_RTG_HOLD_WAIT_MIN_S", "SIM_RTG_HOLD_WAIT_MIN_S",
     "SIMULATOR_RTG_HOLD_WAIT_MAX_S", "SIM_RTG_HOLD_WAIT_MAX_S",
 )
+NBIRTH_QC_CYCLE = ("Sim/Timing/QcCycleMinS", "Sim/Timing/QcCycleMaxS")
+# Deprecated aliases published during the transition; read only from older NBIRTHs.
 NBIRTH_QC_HOLD = ("Sim/Timing/QcHoldMinS", "Sim/Timing/QcHoldMaxS")
 NBIRTH_RTG_HOLD = ("Sim/Timing/RtgHoldMinS", "Sim/Timing/RtgHoldMaxS")
 NBIRTH_POSITIONING = "Sim/Timing/RtgPositioningS"
@@ -173,7 +175,8 @@ def timings_from_nbirth(metrics: dict) -> dict:
     the step-4 bound needs it. ``Sim/FixedStepMs`` is used for the 2-tick
     slack when present.
     """
-    qc = (_require_metric(metrics, NBIRTH_QC_HOLD[0]), _require_metric(metrics, NBIRTH_QC_HOLD[1]))
+    qc_keys = NBIRTH_QC_CYCLE if any(key in metrics for key in NBIRTH_QC_CYCLE) else NBIRTH_QC_HOLD
+    qc = (_require_metric(metrics, qc_keys[0]), _require_metric(metrics, qc_keys[1]))
     rtg = (_require_metric(metrics, NBIRTH_RTG_HOLD[0]), _require_metric(metrics, NBIRTH_RTG_HOLD[1]))
     if qc[1] < qc[0] or rtg[1] < rtg[0]:
         raise ValueError(f"session NBIRTH hold ranges are inverted: qc={qc}, rtg={rtg}")
@@ -212,6 +215,8 @@ def nbirth_fixture(
     """Build an NBIRTH-like metric map for self-tests (no broker)."""
     metrics = {
         NBIRTH_PROFILE: profile,
+        NBIRTH_QC_CYCLE[0]: qc_hold[0],
+        NBIRTH_QC_CYCLE[1]: qc_hold[1],
         NBIRTH_QC_HOLD[0]: qc_hold[0],
         NBIRTH_QC_HOLD[1]: qc_hold[1],
         NBIRTH_RTG_HOLD[0]: rtg_hold[0],
@@ -362,9 +367,9 @@ class PhysicalBounds:
 
     def bound_3d_s(self, tt_name: str | None = None) -> float:
         drive_s, _, _ = self.tt_drive_to_qc_s(tt_name)
-        # QC hold and TT drive run in parallel; deposit is max(hold end, TT ready).
-        # Measured from TT leg_started, so hold end - t(TT start) <= H_qc.
-        return max(drive_s, self.qc_hold[1]) + self.slack_s
+        # D-152: the QC lowers only when the TT is ready. Summing the TT drive
+        # and the whole QC cycle is a safe upper bound.
+        return drive_s + self.qc_hold[1] + self.slack_s
 
     def bound_4_s(
         self,
@@ -417,8 +422,8 @@ class PhysicalBounds:
         who = used if (tt_name and tt_name in self.tt_starts) else f"worst-case {used}"
         dist = start.distance_to(self.qc_lane)
         return (
-            f"max({who} drive {dist:.1f} m / {self.speed_mps:g} m/s = {drive_s:.3f} s, "
-            f"QC hold <= {self.qc_hold[1]:g} s) + {_fmt_ticks(TICKS_OF_SLACK, self.step_ms)}"
+            f"{who} drive {dist:.1f} m / {self.speed_mps:g} m/s = {drive_s:.3f} s "
+            f"+ QC cycle maximum {self.qc_hold[1]:g} s + {_fmt_ticks(TICKS_OF_SLACK, self.step_ms)}"
         )
 
     def formula_4(
@@ -465,7 +470,7 @@ class PhysicalBounds:
                 f"QC01-L1.01=({self.qc_lane.x:g},{self.qc_lane.y:g}), "
                 f"BLOCK01-TL.01=({self.block_tl.x:g},{self.block_tl.y:g}), "
                 f"TT01=({tt01.x:g},{tt01.y:g}), TT02=({tt02.x:g},{tt02.y:g}); "
-                f"QC hold {self.qc_hold[0]:g}..{self.qc_hold[1]:g} s, "
+                f"QC cycle minimum .. maximum {self.qc_hold[0]:g}..{self.qc_hold[1]:g} s, "
                 f"RTG hold {self.rtg_hold[0]:g}..{self.rtg_hold[1]:g} s, "
                 f"RTG positioning {self.rtg_positioning_s:g} s "
                 f"(from session NBIRTH)"
@@ -1493,7 +1498,7 @@ class SliceRun:
             detail = self.birth.error or "no NBIRTH received"
             raise TimeoutError(
                 "setup timeout waiting for session NBIRTH "
-                f"(Sim/Timing/QcHold* and RtgHold*): {detail}. "
+                f"(Sim/Timing/QcCycle* (or deprecated QcHold*) and RtgHold*): {detail}. "
                 "The D-050 bounds read effective timings from NBIRTH; "
                 "start a fresh simulation session and retry."
             )
@@ -1508,7 +1513,7 @@ class SliceRun:
         seed = metrics.get("Sim/Seed", session.get("seed"))
         self.setup_notes.append(
             f"Session NBIRTH on {self.birth.topic}: profile {timings['profile']}, "
-            f"QC hold {timings['qc_hold'][0]:g}..{timings['qc_hold'][1]:g} s, "
+            f"QC cycle minimum .. maximum {timings['qc_hold'][0]:g}..{timings['qc_hold'][1]:g} s, "
             f"RTG hold {timings['rtg_hold'][0]:g}..{timings['rtg_hold'][1]:g} s, "
             f"RTG positioning {timings['rtg_positioning_s']:g} s, "
             f"tick {timings['step_ms'] or 'unset'} ms, seed {seed}"

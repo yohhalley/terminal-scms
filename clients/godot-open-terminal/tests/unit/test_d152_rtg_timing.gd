@@ -53,6 +53,7 @@ func _initialize():
 	_test_block_max_tier_s4()
 	_test_rtg_position_interpolation_along_block()
 	_test_layout_bounds_margins_and_lift_speed()
+	_test_rtg_lift_speeds_from_snapshot()
 	_test_rtg_hold_env_overrides_ignored()
 	_test_determinism_and_checkpoint_restores()
 	_test_skip_and_stall_failure_restore_prev_bay()
@@ -757,3 +758,56 @@ func _test_margin_check_waits_for_layout():
 	_assert(b.timing_margin_violations().is_empty(), "checkpoint restore: 4x3 layout logs no RTG margin warning (got %s)" % [b.timing_margin_violations()])
 	_free_sim(b)
 	OS.set_environment("SIMULATOR_TIMING_PROFILE", saved_profile)
+
+
+# D-152: RTG lift speeds published in bootstrap equipment.types reach the RTG leg.
+func _snapshot_rtg_run(profile: String, speeds: Dictionary) -> Dictionary:
+	var projection = _grid_projection(10, 4, 3)
+	var rtg_type := {"id": 30, "equipment_type": "RTG"}
+	rtg_type.merge(speeds)
+	projection["equipment"] = {
+		"types": [rtg_type, {"id": 20, "equipment_type": "TT"}],
+		"ches": [
+			{"id": RTG_ID, "name": "RTG01", "equipment_type_id": 30, "block_code": "BLOCK01", "powered_on": true, "latitude": BLOCK_LAT, "longitude": BLOCK_LON},
+			{"id": TT_ID, "name": "TT01", "equipment_type_id": 20, "powered_on": true, "latitude": BLOCK_LAT, "longitude": BLOCK_LON},
+		],
+	}
+	var s = _new_sim(42, profile)
+	s._load_equipment({"projection": JSON.parse_string(JSON.stringify(projection)), "equipment_state": [{"tos_che_id": RTG_ID, "block_code": "BLOCK01"}]})
+	s._recompute_rtg_timing_bounds()
+	var handoff := "55555555-5555-4555-8555-555555555555"
+	_stage_tt_waiting(s, handoff, 502)
+	_send_rtg(s, "BLOCK01.1.1.01", handoff, {"Command/ContainerVisitId": 502, "Command/ContainerNumber": "MSCU1000002"})
+	var initial: Dictionary = (s._active_commands.get(RTG_ID, {}).get("spreader", {}) as Dictionary).duplicate(true)
+	var completed := -1
+	var elapsed := 0
+	for i in range(3000):
+		if not s._active_commands.has(RTG_ID):
+			break
+		_step(s)
+		elapsed = (i + 1) * 100
+	if not _find_ev(_results(s), "completed").is_empty():
+		completed = elapsed
+	var out := {
+		"initial": initial, "completed": completed,
+		"min": _birth_metric(s, "Sim/Timing/RtgHoldMinS"),
+		"max": _birth_metric(s, "Sim/Timing/RtgHoldMaxS"),
+	}
+	_free_sim(s)
+	return out
+
+
+func _test_rtg_lift_speeds_from_snapshot():
+	var e := "lifting_speed_empty_m_per_min"
+	var l := "lifting_speed_full_load_m_per_min"
+	for profile in ["realistic", "fast"]:
+		var missing = _snapshot_rtg_run(profile, {})
+		var zero = _snapshot_rtg_run(profile, {e: 0.0, l: 0.0})
+		var configured = _snapshot_rtg_run(profile, {e: 33.0, l: 22.0})
+		_assert(int(missing.completed) > 0, "%s RTG snapshot: defaults complete (%s)" % [profile, str(missing.completed)])
+		_assert(zero == missing, "%s RTG snapshot: 0.0 equals missing keys (%s / %s)" % [profile, str(zero.completed), str(missing.completed)])
+		if profile == "realistic":
+			_assert(int(configured.completed) > int(missing.completed), "realistic RTG snapshot: configured slower lift lengthens the cycle (%s > %s)" % [str(configured.completed), str(missing.completed)])
+			_assert(int(configured.max) > int(missing.max), "realistic RTG snapshot: configured lift raises the bound")
+		else:
+			_assert(configured == missing, "fast RTG snapshot ignores configured lift speeds")

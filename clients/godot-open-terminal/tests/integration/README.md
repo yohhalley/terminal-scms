@@ -76,12 +76,10 @@ Environment: `SIMULATOR_SEED`, `SIMULATOR_RUN_ID`, `SIMULATOR_FIXED_STEP_MS`,
 `SIMULATOR_TIME_SCALE`, `SIMULATOR_START_EPOCH_MS`,
 `SIMULATOR_DEVICE_ID_MODE` (`name`, the default, uses MiniTOS `Che.name` such as
 `QC01`; `legacy` uses `CHE_{id}`), and
-`SIMULATOR_TIMING_PROFILE` (`realistic`, the default: a 60 s QC and RTG
-cycle, hold = cycle - simulated motion, D-051; `fast`: QC/RTG hold 2..5 s, set
-by `run-godot-test.sh` and CI; see `NOTES-TCL-034.md` and `NOTES-TCL-034e.md`), then
-`SIMULATOR_QC_WAIT_MIN_S` / `SIMULATOR_QC_WAIT_MAX_S`, overridden by
-`SIMULATOR_QC_HOLD_WAIT_MIN_S` / `_MAX_S` (same for `SIMULATOR_RTG_*`); explicit
-keys win over the profile. No-show time-outs per absent CHE (default 300 s,
+`SIMULATOR_TIMING_PROFILE` (`realistic`, the default, or `fast`, set by
+`run-godot-test.sh` and CI). Since D-152, QC and RTG cycles are position-based
+in both profiles; `SIMULATOR_QC_WAIT_*`, `SIMULATOR_QC_HOLD_WAIT_*` and the
+corresponding `SIMULATOR_RTG_*` keys are ignored with a warning. No-show time-outs per absent CHE (default 300 s,
 always on): `SIMULATOR_TT_NO_SHOW_TIMEOUT_S` (QC and RTG wait for a TT),
 `SIMULATOR_QC_NO_SHOW_TIMEOUT_S` (TT waits for its QC),
 `SIMULATOR_RTG_NO_SHOW_TIMEOUT_S` (TT waits for its RTG);

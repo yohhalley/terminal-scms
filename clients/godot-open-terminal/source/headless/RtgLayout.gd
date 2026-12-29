@@ -197,7 +197,7 @@ static func from_projection(projection: Dictionary) -> Dictionary:
 			"code": code,
 			"max_bays": maxi(1, int(grid.get("max_bays", 1))),
 			"max_rows": maxi(1, int(grid.get("max_rows", 1))),
-			"max_tier": maxi(1, int(grid.get("max_tier", SpreaderModel.RTG_MAX_BLOCK_TIERS))),
+			"max_tier": maxi(1, int(SpreaderModel.RTG_MAX_BLOCK_TIERS if grid.get("max_tier") == null else grid["max_tier"])),
 			"bay_naming": str(grid.get("bay_naming", "")).strip_edges(),
 			"initial_bay": str(grid.get("initial_bay", "1")).strip_edges(),
 			"bay_order": str(grid.get("bay_order", "forward")).strip_edges(),

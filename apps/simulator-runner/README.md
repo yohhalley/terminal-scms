@@ -122,10 +122,11 @@ environment are allowlisted explicitly (see `ALLOWED_ENVIRONMENT`):
 `SIMULATOR_SEED`, `SIMULATOR_RUN_ID`, `SIMULATOR_TIME_SCALE`,
 `SIMULATOR_FIXED_STEP_MS`, `SIMULATOR_DEFAULT_SPEED_MPS`, `SIMULATOR_START_EPOCH_MS`, `SIMULATOR_DEVICE_ID_MODE`,
 `SIMULATOR_QC_WAIT_MIN_S`, `SIMULATOR_QC_WAIT_MAX_S`, `SIMULATOR_QC_HOLD_WAIT_MIN_S`,
-`SIMULATOR_QC_HOLD_WAIT_MAX_S`, `SIMULATOR_RTG_WAIT_MIN_S`, `SIMULATOR_RTG_WAIT_MAX_S`,
+`SIMULATOR_QC_HOLD_WAIT_MAX_S` (accepted on the allowlist for backwards compatibility; ignored with a warning by Godot under D-152),
+`SIMULATOR_RTG_WAIT_MIN_S`, `SIMULATOR_RTG_WAIT_MAX_S`,
 `SIMULATOR_RTG_HOLD_WAIT_MIN_S`, `SIMULATOR_RTG_HOLD_WAIT_MAX_S` (accepted on the allowlist for backwards compatibility; ignored with a warning by Godot under D-152),
 `SIMULATOR_TIMING_PROFILE` (`realistic`, the simulator default per D-039, or
-`fast` for tests and CI; explicit wait keys override the profile), the no-show time-outs per absent CHE
+`fast` for tests and CI; QC and RTG cycles follow the spreader path, and QC lift speeds come from the bootstrap snapshot), the no-show time-outs per absent CHE
 `SIMULATOR_TT_NO_SHOW_TIMEOUT_S`, `SIMULATOR_QC_NO_SHOW_TIMEOUT_S`,
 `SIMULATOR_RTG_NO_SHOW_TIMEOUT_S` (300 s each), `SIMULATOR_LEG_STALL_TIMEOUT_S`
 (600 s), `SIMULATOR_NO_SHOW_TIMEOUT_ENABLED` (TCL-034e, D-053: one on/off

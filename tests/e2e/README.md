@@ -49,7 +49,7 @@ The exit code is 0 only when every step passes.
   These keep the 5 s wall-clock limit (`E2E_STEP_LIMIT_S`, D-037). An event that
   arrives after that deadline fails the step. 3c is in this group because the QC
   `leg_started` / `container_picked_up` events are published on command receipt;
-  the QC hold and TT drive happen in step 3d.
+  the QC lift and TT drive happen in step 3d.
 - **Physical-work steps** (TT drive, crane cycle): 3d and 4. These are asserted in
   **sim time** (D-050, option (a) of the GD review of #32). The measured span
   is: for 3d, from this step's first envelope stamp (TT `leg_started`, when
@@ -66,19 +66,20 @@ The exit code is 0 only when every step passes.
     `driving_speed_empty_kmh`, which the simulator would prefer over this
     default;
   - the *effective* crane timings published on the session NBIRTH
-    (`Sim/Timing/QcHold{Min,Max}S`, `RtgHold{Min,Max}S` and
-    `RtgPositioningS`, all required; the runner fails if one is missing,
-    since every simulator on main publishes them from TCL-034e /
-    `Contract/Version` tcl-002.4). Those already include env
-    overrides (`SIMULATOR_QC_[HOLD_]WAIT_*`; D-152 dropped the fixed RTG
-    hold, so `SIMULATOR_RTG_[HOLD_]WAIT_*` are ignored with a warning and
-    the RTG values are layout-based bounds). The runner does not
+    (`Sim/Timing/QcCycle{Min,Max}S`, `RtgHold{Min,Max}S` and
+    `RtgPositioningS`, all required; the runner fails if one is missing).
+    The reader uses the deprecated `Sim/Timing/QcHold{Min,Max}S` only when
+    neither new QC key is present (older simulator or recorded NBIRTH); a
+    partial new pair fails. D-152 dropped the fixed QC and RTG holds:
+    `SIMULATOR_QC_[HOLD_]WAIT_*` and `SIMULATOR_RTG_[HOLD_]WAIT_*` are ignored
+    with a warning. The QC values are cycle bounds from representative moves,
+    and the RTG values are layout-based bounds. The runner does not
     parse `SimTiming.gd`. Slack is `2 × Sim/FixedStepMs` (else
     `SIMULATOR_FIXED_STEP_MS`, else `SimClock.DEFAULT_STEP_MS`).
   - Formulas (Δ is the configured tick; slack is 2 ticks, e.g. 0.2 s at 100 ms):
-    - 3d: `max(TT drive from that TT's start to QC01-L1.01, QC hold max) + 2Δ`
-      (the deposit is `max(hold end, TT ready)`; QC hold is the NBIRTH
-      value, i.e. cycle − simulated motion after TCL-034e);
+    - 3d: `TT drive from that TT's start to QC01-L1.01 + QC cycle maximum + 2Δ`
+      (the QC lowers only when the TT is ready, so a late TT adds the lowering
+      and unlocking time after arrival);
     - 4: `max(TT drive QC01-L1.01 -> BLOCK01-TL.01 + 2Δ, (RTG leg_started − H1) + 2Δ + RTG positioning) + RTG hold max`.
       Both branches carry 2Δ: with one tick, a late RTG (arrival branch
       active) measured exactly at the bound.
@@ -92,7 +93,7 @@ The exit code is 0 only when every step passes.
       that dispatch itself is still checked against the 5 s wall-clock
       reaction limit.
   - On the current `fast` profile and layout, with a prompt dispatch, that
-    is **28.704 s** sim for 3d with TT02 (32.020 s with TT01) and
+    is **32.704 s** sim for 3d with TT02 (36.020 s with TT01) and
     **24.936 s** sim for step 4.
 - Wall-clock time for 3d and 4 is logged in the report and the job summary.
   The physical work is not asserted on the wall clock. The runner waits
@@ -105,8 +106,8 @@ The exit code is 0 only when every step passes.
 ## Fast timings (TCL-034) and CI speed
 
 CI and this job set `SIMULATOR_TIMING_PROFILE=fast` in `.env` so OES forwards it on
-the session claim (D-039). The bounds use the holds (and positioning) the
-running session publishes on NBIRTH, currently 2..5 sim seconds on `fast`.
+the session claim (D-039). The bounds use the crane cycle bounds (and positioning) the
+running session publishes on NBIRTH, currently a QC cycle of 3..4 sim seconds on `fast`.
 The live demo is ×1 (D-040). This job keeps `E2E_TIME_SCALE=10`
 because the TT drives on import_v1 are 20–32 sim seconds (QC/RTG holds add ≤ 5
 sim seconds and are not on the 3d critical path). At ×1 those drives cannot

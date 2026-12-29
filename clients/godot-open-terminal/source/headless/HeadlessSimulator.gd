@@ -214,7 +214,7 @@ var _outcome_json_cache := {}
 ## Sim/Timing/Profile (`fast` | `realistic`); sets the hold ranges below
 ## (realistic: hold = cycle - simulated motion, D-051; SimTiming.gd).
 var _timing_profile := SimTiming.DEFAULT_PROFILE
-## Whole seconds, inclusive, per QC wait step. D-012: only the hold wait exists.
+## D-152: shortest and longest full QC cycle, whole seconds (internal name kept).
 var _qc_wait_s := {
 	"hold": SimTiming.hold_range(SimTiming.DEFAULT_PROFILE, "qc"),
 }
@@ -325,14 +325,16 @@ func _configure_simulation():
 ## SIM_* aliases are for local runs only (not passed by the runner).
 func _configure_timing():
 	configure_timing_profile(_env_any(["SIMULATOR_TIMING_PROFILE", "SIM_TIMING_PROFILE"], SimTiming.DEFAULT_PROFILE))
-	# Generic *_WAIT_* keys (TCL-014a) override the profile; *_HOLD_WAIT_* win over them.
-	var qc_min = _env_any(["SIMULATOR_QC_WAIT_MIN_S", "SIM_QC_WAIT_MIN_S"], str(_qc_wait_s.hold[0]))
-	var qc_max = _env_any(["SIMULATOR_QC_WAIT_MAX_S", "SIM_QC_WAIT_MAX_S"], str(_qc_wait_s.hold[1]))
-	configure_qc_wait(
-		"hold",
-		_env_any(["SIMULATOR_QC_HOLD_WAIT_MIN_S", "SIM_QC_HOLD_WAIT_MIN_S"], qc_min),
-		_env_any(["SIMULATOR_QC_HOLD_WAIT_MAX_S", "SIM_QC_HOLD_WAIT_MAX_S"], qc_max)
-	)
+	# D-152: QC fixed holds are dropped; keep keys recognised so existing
+	# configs still start, but ignore them with a warning.
+	for qc_key in [
+		"SIMULATOR_QC_WAIT_MIN_S", "SIM_QC_WAIT_MIN_S",
+		"SIMULATOR_QC_WAIT_MAX_S", "SIM_QC_WAIT_MAX_S",
+		"SIMULATOR_QC_HOLD_WAIT_MIN_S", "SIM_QC_HOLD_WAIT_MIN_S",
+		"SIMULATOR_QC_HOLD_WAIT_MAX_S", "SIM_QC_HOLD_WAIT_MAX_S",
+	]:
+		if OS.has_environment(qc_key) and not OS.get_environment(qc_key).strip_edges().is_empty():
+			push_warning("IGNORED %s: D-152 dropped fixed QC holds; QC cycle follows its position-based spreader path" % qc_key)
 	# D-152 (answer 9): RTG fixed holds are dropped; keep keys recognised so
 	# existing configs still start, but ignore them for the RTG with a warning.
 	for rtg_key in [
@@ -378,7 +380,7 @@ func configure_timing_profile(text: String) -> bool:
 		push_warning("Unknown timing profile %s; keeping %s" % [text, _timing_profile])
 		return false
 	_timing_profile = name
-	_qc_wait_s["hold"] = SimTiming.hold_range(name, "qc")
+	_recompute_qc_timing_bounds()
 	_recompute_rtg_timing_bounds()
 	return true
 
@@ -532,22 +534,29 @@ func configure_tt_no_show_timeout(text: String) -> bool:
 	return false
 
 
-## Sets the inclusive whole-second range of one QC wait step. Invalid values keep
-## the current (profile) range. Returns true when the given range was applied.
+## D-152: QC fixed holds are dropped; ignore overrides with a warning.
 func configure_qc_wait(step_name: String, min_text: String, max_text: String) -> bool:
-	if not _qc_wait_s.has(step_name):
-		push_warning("Unknown QC wait step %s" % step_name)
-		return false
-	var low_text = min_text.strip_edges()
-	var high_text = max_text.strip_edges()
-	if low_text.is_valid_int() and high_text.is_valid_int():
-		var low = int(low_text)
-		var high = int(high_text)
-		if low >= 0 and high >= low:
-			_qc_wait_s[step_name] = [low, high]
-			return true
-	push_warning("Invalid QC %s wait range %s..%s; keeping %s" % [step_name, min_text, max_text, _qc_wait_s[step_name]])
+	push_warning("Ignoring QC %s wait override %s..%s: D-152 dropped fixed QC holds" % [step_name, min_text, max_text])
 	return false
+
+
+func _qc_lifts(che: Dictionary) -> Array:
+	var eq = che.get("equipment_type_details", {})
+	if not eq is Dictionary:
+		return [0.0, 0.0]
+	return [
+		SpreaderModel.lift_override(eq.get("lifting_speed_empty_m_per_min")),
+		SpreaderModel.lift_override(eq.get("lifting_speed_full_load_m_per_min")),
+	]
+
+
+## Overall bounds across every loaded QC; default speeds before bootstrap.
+func _recompute_qc_timing_bounds():
+	var lifts: Array = []
+	for che in _ches.values():
+		if che is Dictionary and SpreaderModel.is_qc_type(str(che.get("equipment_type_code", ""))):
+			lifts.append(_qc_lifts(che))
+	_qc_wait_s["hold"] = SimTiming.qc_cycle_bounds(_timing_profile, lifts)
 
 
 ## D-152 (answer 9): RTG fixed holds are dropped; ignore overrides with a
@@ -695,6 +704,7 @@ func _on_bootstrap_loaded(ok: bool, document: Dictionary, message: String):
 	_load_equipment(document)
 	_restore_runtime_state()
 	_rtg_layout_known = true
+	_recompute_qc_timing_bounds()
 	_recompute_rtg_timing_bounds()
 	for violation in timing_margin_violations():
 		push_warning("Timing margin (TCL-011 §8 g, post-bootstrap): %s" % violation)
@@ -722,6 +732,9 @@ func node_birth_metrics() -> Array:
 		{"name": "Sim/FixedStepMs", "type": "Int64", "value": _clock.step_ms},
 		{"name": "Sim/ScenarioId", "type": "String", "value": _scenario_id},
 		{"name": "Sim/StartEpochMs", "type": "Int64", "value": _start_epoch_ms},
+		{"name": "Sim/Timing/QcCycleMinS", "type": "Int64", "value": int(_qc_wait_s.hold[0])},
+		{"name": "Sim/Timing/QcCycleMaxS", "type": "Int64", "value": int(_qc_wait_s.hold[1])},
+		# Deprecated aliases, retained for the transition release.
 		{"name": "Sim/Timing/QcHoldMinS", "type": "Int64", "value": int(_qc_wait_s.hold[0])},
 		{"name": "Sim/Timing/QcHoldMaxS", "type": "Int64", "value": int(_qc_wait_s.hold[1])},
 		{"name": "Sim/Timing/RtgHoldMinS", "type": "Int64", "value": int(_rtg_wait_s.hold[0])},
@@ -939,18 +952,15 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 	_ches[che_id] = che
 	_active_commands[che_id] = command
 	if command_type == COMMAND_QC_DISCHARGE:
-		var command_key = _command_seed_key(command)
-		var hold_s = _draw_qc_wait_s(che, command_key, 0, "hold")
-		var qc_eq: Dictionary = che.get("equipment_type_details", {})
-		var pick_h = float(metrics.get("Command/PickHeightM", SpreaderModel.QC_DECK_TIER1_TOP_M))
-		var slot_x = float(metrics.get("Command/TrolleyOffsetM", SpreaderModel.QC_DEFAULT_TROLLEY_M))
+		command["qc_geometry"] = QcDischarge.resolve_geometry(metrics)
+		var lifts = _qc_lifts(che)
 		var events = QcDischarge.start(
-			command, _clock.now_ms, hold_s * 1000, _tt_no_show_timeout_s * 1000,
-			_timing_profile, pick_h, slot_x,
-			float(qc_eq.get("lifting_speed_empty_m_per_min", 0.0)),
-			float(qc_eq.get("lifting_speed_full_load_m_per_min", 0.0))
+			command, _clock.now_ms, 0, _tt_no_show_timeout_s * 1000,
+			_timing_profile,
+			float(command.qc_geometry.pick_height_m), float(command.qc_geometry.trolley_offset_m),
+			float(lifts[0]), float(lifts[1])
 		)
-		_resume_spreader_from_clear(command, pending_return, float(qc_eq.get("lifting_speed_empty_m_per_min", 0.0)))
+		_resume_spreader_from_clear(command, pending_return, float(lifts[0]))
 		SpreaderModel.apply_state_to_che(che, command.get("spreader", {}))
 		_ches[che_id] = che
 		_active_commands[che_id] = command
@@ -1356,11 +1366,6 @@ func _command_seed_key(command: Dictionary) -> String:
 	return "leg:%d" % leg_id if leg_id > 0 else "cmd:%s" % str(command.get("command_id", ""))
 
 
-func _draw_qc_wait_s(che: Dictionary, command_key: String, wait_index: int, step_name: String) -> int:
-	var bounds: Array = _qc_wait_s[step_name]
-	return _random.draw_wait_s(SimIds.seed_key(che), command_key, wait_index, int(bounds[0]), int(bounds[1]))
-
-
 ## Light ISO 6346 shape check (owner code + category U/J/Z + 6 digits + check digit).
 ## The check digit itself is validated by MiniTOS.
 static func is_container_number_format(container_number: String) -> bool:
@@ -1374,8 +1379,9 @@ func _step_qc(che_id: int, che: Dictionary, command: Dictionary):
 	var events = QcDischarge.step(command, _clock.now_ms, ready_id, false)
 	var finished = QcDischarge.is_finished(command)
 	var spreader_changed = false
+	var park_height = float(command.get("final_park_height_m", -1.0))
 	if finished:
-		spreader_changed = SpreaderModel.reset_che_to_parked(che)
+		spreader_changed = SpreaderModel.reset_che_to_parked(che, 0.0, park_height)
 	else:
 		var sp: Dictionary = command.get("spreader", {})
 		spreader_changed = SpreaderModel.apply_state_to_che(che, sp)
@@ -1389,14 +1395,17 @@ func _step_qc(che_id: int, che: Dictionary, command: Dictionary):
 			_publish_when_due(che)
 		return
 	if finished:
-		_mark_che_idle(che)
+		_mark_che_idle(che, 0.0, park_height)
 		_begin_spreader_return(che, command)
 		_ches[che_id] = che
 		_active_commands.erase(che_id)
 	_mark_checkpoint_dirty()
 	_publish_events(che_id, command, events)
+	for item in events:
+		if str(item.get("event", "")) == "handoff_completed":
+			# Release the TT at unlock; the QC continues its final clear.
+			_complete_tt_handoff(int(item.get("counterpart_che_id", 0)), che_id)
 	if finished:
-		_complete_tt_handoff(int(command.get("counterpart_che_id_actual", 0)), che_id)
 		print("HEADLESS completed qc_discharge %s for CHE %s" % [command.command_id, che_id])
 	_publish_equipment_state(che, true)
 
@@ -1949,6 +1958,7 @@ func _try_apply_wait_skip(handoff_id: String, waiter_id: int, switch_off: bool) 
 	var giver_id := 0
 	if wait == SKIP_WAIT_W1:
 		_snap_tt_to_source(absent_id)
+		_active_commands[waiter_id]["skip_force_deposit"] = true
 		_step_qc(waiter_id, _ches[waiter_id], _active_commands[waiter_id])
 		giver_id = waiter_id
 	elif wait == SKIP_WAIT_W2:
@@ -2420,6 +2430,9 @@ func _try_apply_stall_skip(che_id: int, skipped: Dictionary) -> bool:
 	if step.is_empty():
 		return false
 	var counterpart_id := _stall_counterpart(che_id, command)
+	if _is_qc_command(command) and bool(command.get("deposited", false)):
+		# Final clear: the container is already on the TT; only finish the clear.
+		counterpart_id = 0
 	if counterpart_id < 0:
 		return false
 	if not is_uuid_text(_session_id):
@@ -2438,6 +2451,7 @@ func _try_apply_stall_skip(che_id: int, skipped: Dictionary) -> bool:
 	if step == SKIPPED_STEP_TT_DRIVE_TO_SOURCE:
 		_snap_tt_to_source(che_id)
 		if counterpart_id > 0 and _work_state_of(counterpart_id) == QcDischarge.WAITING_FOR_TT:
+			_active_commands[counterpart_id]["skip_force_deposit"] = true
 			_step_qc(counterpart_id, _ches[counterpart_id], _active_commands[counterpart_id])
 	elif step == SKIPPED_STEP_QC_CYCLE:
 		command["skip_force_deposit"] = true
@@ -2715,6 +2729,10 @@ func _publish_command_result(
 	if event == "started" and not str(context.get("block_check", "")).is_empty():
 		# D-128 B (tcl-002.6): a passed RTG block check, on `started` only.
 		metrics.append({"name": METRIC_BLOCK_CHECK, "type": "String", "value": str(context.block_check)})
+	if event == "started" and _is_qc_command(context) and context.get("qc_geometry") is Dictionary:
+		var fallback = str(context.qc_geometry.get("fallback", ""))
+		if not fallback.is_empty():
+			metrics.append({"name": "Command/Result/QcGeometryFallback", "type": "String", "value": fallback})
 	# D-056: skip metrics on every result of a skip, independent of the
 	# context (E2); nothing on any other result.
 	metrics.append_array(_skip_result_metrics())
@@ -2951,6 +2969,7 @@ func _restore_runtime_state():
 			item["packet_id"] = 0
 			_result_outbox.append(item)
 	_persisted_runtime_state.clear()
+	_recompute_qc_timing_bounds()
 
 
 ## A state change the checkpoint must hold (the batch primitive's dirty flag).

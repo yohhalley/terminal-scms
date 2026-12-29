@@ -322,7 +322,7 @@ class ClockTests(unittest.TestCase):
         self.assertTrue(r["3c"].wall_asserted)
         self.assertFalse(r["3d"].wall_asserted)
         self.assertGreater(r["3d"].limit_s, 5.0)
-        self.assertAlmostEqual(r["3d"].sim_bound_s, 28.704, places=3)
+        self.assertAlmostEqual(r["3d"].sim_bound_s, 33.704, places=3)
 
     def test_simulator_step_without_a_passed_trigger_is_not_timed(self):
         run = self.make_run([0.53, 0.54, 1.04, 1.05, 1.06])
@@ -489,15 +489,14 @@ class D050BoundsTests(unittest.TestCase):
         self.assertEqual(b.step_ms, 100)
         self.assertAlmostEqual(b.slack_s, 0.2, places=9)
 
-    def test_step_3d_bound_is_max_of_drive_and_qc_hold(self):
+    def test_step_3d_bound_is_sum_of_drive_and_qc_cycle(self):
         b = self.bounds
-        # Parallel: deposit at max(hold end, TT ready). Fast hold max 5 s is
-        # shorter than either TT drive, so the bound is drive + slack.
-        self.assertAlmostEqual(b.bound_3d_s("TT02"), 28.50438562747845 + 0.2, places=5)
-        self.assertAlmostEqual(b.bound_3d_s("TT01"), 31.81980515339464 + 0.2, places=5)
+        # D-152: the bound is drive + QC cycle maximum + slack.
+        self.assertAlmostEqual(b.bound_3d_s("TT02"), 28.50438562747845 + 5.0 + 0.2, places=5)
+        self.assertAlmostEqual(b.bound_3d_s("TT01"), 31.81980515339464 + 5.0 + 0.2, places=5)
         self.assertEqual(b.bound_3d_s(), b.bound_3d_s("TT01"))  # worst case
         self.assertIn("TT02 drive 114.0 m", b.formula_3d("TT02"))
-        self.assertIn("QC hold <= 5 s", b.formula_3d("TT02"))
+        self.assertIn("QC cycle maximum 5 s", b.formula_3d("TT02"))
         self.assertIn("+ 2 ticks (0.2 s)", b.formula_3d("TT02"))
         self.assertNotIn("≤", b.formula_3d("TT02"))
         self.assertNotIn("→", b.formula_3d("TT02"))
@@ -536,7 +535,7 @@ class D050BoundsTests(unittest.TestCase):
         self.assertEqual(timings["rtg_positioning_s"], 0.0)
         self.assertAlmostEqual(
             realistic.bound_3d_s("TT01"),
-            max(realistic.tt_drive_to_qc_s("TT01")[0], timings["qc_hold"][1]) + realistic.slack_s,
+            (realistic.tt_drive_to_qc_s("TT01")[0] + timings["qc_hold"][1]) + realistic.slack_s,
             places=5,
         )
         self.assertAlmostEqual(
@@ -558,13 +557,13 @@ class D050BoundsTests(unittest.TestCase):
         realistic = s1.load_physical_bounds(
             s1.REPO_ROOT, nbirth=metrics, profile="realistic", time_scale=10,
         )
-        # 3d: max(TT01 drive ~31.8, 60) + 2 ticks = 60.2
+        # 3d: TT01 drive ~31.8 + QC cycle 60 + 2 ticks
         self.assertAlmostEqual(
             realistic.bound_3d_s("TT01"),
-            max(realistic.tt_drive_to_qc_s("TT01")[0], timings["qc_hold"][1]) + realistic.slack_s,
+            (realistic.tt_drive_to_qc_s("TT01")[0] + timings["qc_hold"][1]) + realistic.slack_s,
             places=5,
         )
-        self.assertAlmostEqual(realistic.bound_3d_s("TT01"), 60.0 + 0.2, places=5)
+        self.assertAlmostEqual(realistic.bound_3d_s("TT01"), 31.81980515339464 + 60.0 + 0.2, places=5)
         # L=0: max(19.736+0.2, 0.2+30) + 30 = 60.2
         self.assertAlmostEqual(
             realistic.bound_4_s(),
@@ -583,7 +582,7 @@ class D050BoundsTests(unittest.TestCase):
         self.assertEqual(bounds.step_ms, 200)
         self.assertAlmostEqual(bounds.slack_s, 0.4, places=9)
         self.assertIn("+ 2 ticks (0.4 s)", bounds.formula_3d("TT02"))
-        self.assertAlmostEqual(bounds.bound_3d_s("TT02"), 28.50438562747845 + 0.4, places=5)
+        self.assertAlmostEqual(bounds.bound_3d_s("TT02"), 28.50438562747845 + 5.0 + 0.4, places=5)
 
     def test_env_speed_override_is_used(self):
         faster = s1.load_physical_bounds(
@@ -591,11 +590,34 @@ class D050BoundsTests(unittest.TestCase):
             env={"SIMULATOR_DEFAULT_SPEED_MPS": "8"},
         )
         self.assertEqual(faster.speed_mps, 8.0)
-        self.assertAlmostEqual(faster.bound_3d_s("TT02"), 28.50438562747845 / 2 + 0.2, places=5)
+        self.assertAlmostEqual(faster.bound_3d_s("TT02"), 28.50438562747845 / 2 + 5.0 + 0.2, places=5)
 
     def test_timings_from_nbirth_require_hold_metrics(self):
         with self.assertRaisesRegex(ValueError, "QcHoldMaxS"):
             s1.timings_from_nbirth({"Sim/Timing/QcHoldMinS": 2})
+
+    def test_qc_cycle_metrics_preferred_and_legacy_alias_fallback(self):
+        metrics = s1.nbirth_fixture(profile="realistic", qc_hold=(1.0, 2.0), rtg_hold=(2.0, 5.0))
+        metrics["Sim/Timing/QcCycleMinS"] = 48
+        metrics["Sim/Timing/QcCycleMaxS"] = 132
+        self.assertEqual(s1.timings_from_nbirth(metrics)["qc_hold"], (48.0, 132.0))
+        for partial, missing in (
+            ("Sim/Timing/QcCycleMinS", "Sim/Timing/QcCycleMaxS"),
+            ("Sim/Timing/QcCycleMaxS", "Sim/Timing/QcCycleMinS"),
+        ):
+            broken = dict(metrics)
+            del broken[missing]
+            self.assertIn(partial, broken)
+            with self.assertRaisesRegex(ValueError, missing):
+                s1.timings_from_nbirth(broken)
+        new_only = dict(metrics)
+        del new_only["Sim/Timing/QcHoldMinS"]
+        del new_only["Sim/Timing/QcHoldMaxS"]
+        self.assertEqual(s1.timings_from_nbirth(new_only)["qc_hold"], (48.0, 132.0))
+        legacy = dict(metrics)
+        del legacy["Sim/Timing/QcCycleMinS"]
+        del legacy["Sim/Timing/QcCycleMaxS"]
+        self.assertEqual(s1.timings_from_nbirth(legacy)["qc_hold"], (1.0, 2.0))
 
     def test_timings_from_nbirth_require_rtg_positioning(self):
         """F1: RtgPositioningS is required (tcl-002.4), not defaulted to 0."""
@@ -624,7 +646,7 @@ class D050BoundsTests(unittest.TestCase):
     def test_step_3d_excludes_the_command_start_gap(self):
         """CI run 43977160552: pick 26.900, TT start 27.500, transfer 56.000.
 
-        Chaining from the QC pick would be 29.1 s and fail the 28.704 s
+        Chaining from the QC pick would be 29.1 s and fail the 33.704 s
         drive bound. The layout bound is the drive, from TT leg_started.
         """
         c = s1.StepResult("3c", "QC pick", "simulator", [], passed=True)
@@ -648,7 +670,7 @@ class D050BoundsTests(unittest.TestCase):
 
         Step 3d must start at the TT leg_started stamp even when the QC pick is
         recorded first. Counting from the pick includes the command-start gap
-        (29.3 s) and fails the unchanged 28.704 s bound. Starting at TT
+        (29.3 s) and fails the unchanged 33.704 s bound. Starting at TT
         leg_started keeps the drive at 28.5 s.
         """
         c = s1.StepResult("3c", "QC pick", "simulator", [], passed=True)
@@ -671,7 +693,7 @@ class D050BoundsTests(unittest.TestCase):
         ))
         s1.apply_sim_time_assertions([c, d], self.bounds, tt_name="TT02")
         self.assertAlmostEqual(d.sim_elapsed_s, 28.5, places=3)
-        self.assertAlmostEqual(d.sim_bound_s, 28.704, places=3)
+        self.assertAlmostEqual(d.sim_bound_s, 33.704, places=3)
         self.assertTrue(d.passed, d.error)
         self.assertLessEqual(d.sim_elapsed_s, d.sim_bound_s)
 
@@ -690,7 +712,7 @@ class D050BoundsTests(unittest.TestCase):
         s1.apply_sim_time_assertions([c, d], self.bounds, tt_name="TT02")
         self.assertTrue(d.passed, d.error)
         self.assertAlmostEqual(d.sim_elapsed_s, 28.5, places=3)
-        self.assertTrue(any("D-050 sim time 28.5 s / bound 28.704 s" in x for x in d.checks))
+        self.assertTrue(any("D-050 sim time 28.5 s / bound 33.704 s" in x for x in d.checks))
 
     def test_sim_time_over_the_bound_fails(self):
         c = s1.StepResult("3c", "QC pick", "simulator", [], passed=True)
@@ -704,7 +726,7 @@ class D050BoundsTests(unittest.TestCase):
         self.assertFalse(d.passed)
         self.assertIn("sim time exceeds layout bound", d.error)
         self.assertIn("40 s", d.error)
-        self.assertIn("28.704 s", d.error)
+        self.assertIn("33.704 s", d.error)
 
     def test_step_4_assertion_uses_the_block_drive_plus_hold(self):
         d = s1.StepResult("3d", "H1", "simulator", [], passed=True)
@@ -768,7 +790,7 @@ class D050BoundsTests(unittest.TestCase):
     def test_markdown_includes_sim_columns_and_physical_summary(self):
         ok = s1.StepResult(
             "3d", "H1", "simulator", ["x"], passed=True, elapsed_s=2.522,
-            limit_s=32.87, wall_asserted=False, sim_bound_s=28.704,
+            limit_s=32.87, wall_asserted=False, sim_bound_s=33.704,
         )
         s1.record_sim_time(ok, sim_execution("leg_started", "2026-10-25T00:00:00+00:00", 12, "TT02"))
         s1.record_sim_time(ok, sim_execution(
@@ -777,12 +799,12 @@ class D050BoundsTests(unittest.TestCase):
         # record_sim_time is last-wins for last_sim_at; first then last as in production.
         md = s1.render_markdown([ok], [])
         self.assertIn("| Wall (s) | Wall limit (s) | Sim (s) | Sim bound (s) |", md)
-        self.assertIn("| 3d H1 | PASS | 2.522 | safety 32.87 | 28.5 | 28.704 |", md)
+        self.assertIn("| 3d H1 | PASS | 2.522 | safety 32.87 | 28.5 | 33.704 |", md)
         self.assertIn(
             "Worst step (wall-clock): 3d H1 2.522 s / safety wait 32.87 s (not asserted); sim time 28.5 s.",
             md,
         )
-        self.assertIn("Physical steps (D-050, sim time vs layout bound): 3d 28.5 / 28.704 s.", md)
+        self.assertIn("Physical steps (D-050, sim time vs layout bound): 3d 28.5 / 33.704 s.", md)
 
 
 class NbirthAndTickTests(unittest.TestCase):
