@@ -146,7 +146,7 @@ export function guidesFor(kind: SpreaderKind, ref: SpreaderReference, mode: Deck
   if (kind === "QC") {
     const below = mode === "below";
     const rows: Row[] = [
-      ["quay_datum_m", "Quay", "Quay", 1], ["tt_chassis_deck_m", "TT chassis deck", "TT"], ["tt_laden_top_m", "TT laden top", null, 2],
+      ["quay_datum_m", "Quay", "Quay", 1], ["tt_chassis_deck_m", "TT chassis deck", "TT deck"], ["tt_laden_top_m", "Top of the container on the truck", null, 2],
       ["deck_top_m", "Deck top", null, 2], ["hatch_coaming_top_m", "Hatch coaming top", "Coaming"],
       ["deck_tier1_top_m", "Deck tier 1 top", null, 2],
       ["h_clear_baseline_m", "Below-deck clearance", null, below ? 0 : 2], ["h_top_baseline_m", "Below-deck travel", null, below ? 0 : 2],
@@ -167,7 +167,7 @@ export function guidesFor(kind: SpreaderKind, ref: SpreaderReference, mode: Deck
     add("v", "trolley_default_m", refNum(ref, "trolley_default_m"), refText(ref, "trolley_far_label") || "far", null);
   } else {
     const rows: Row[] = [
-      ["yard_ground_m", "Yard ground", "Ground", 1], ["tt_chassis_deck_m", "TT chassis deck", "TT"], ["tt_laden_top_m", "TT laden top", "TT box"],
+      ["yard_ground_m", "Yard ground", "Ground", 1], ["tt_chassis_deck_m", "TT chassis deck", "TT deck"], ["tt_laden_top_m", "TT laden top", "TT box top"],
       ["h_clear_m", "Clearance", "Clear"], ["h_top_m", "Travel / parked", "Top"],
     ];
     for (const [key, name, label, flags] of rows) {
