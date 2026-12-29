@@ -652,6 +652,14 @@ class TruckPresentTests(RtgContextBase):
 
 
 class BlockMaxTierTests(RtgContextBase):
+    def setUp(self):
+        super().setUp()
+        # Link the fixture's RTG to the RTG under test by id.
+        for che in self.snapshot["equipment"]["ches"]:
+            if che["name"] == self.rtg.name:
+                che["id"] = self.rtg.tos_che_id
+        self.save()
+
     def issue(self, che, operation):
         # Dispatch loads the order afresh; the test's order still caches the
         # site as it was before the fixture saved its snapshot.
