@@ -2093,7 +2093,7 @@ func _realistic_hold(che_kind: String) -> Array:
 	return SimTiming.hold_range("realistic", che_kind)
 
 
-## TCL-034e (D-051): realistic is a full cycle; hold = max(0, cycle - motion).
+## D-152: realistic QC bounds come from the representative moves; the RTG fallback range is still cycle - motion.
 func _test_hold_derived_from_cycle():
 	_assert(SimTiming.PROFILES.realistic.has("rtg_cycle"), "realistic stores the crane cycle (D-051)")
 	_assert(SimTiming.QC_REPRESENTATIVE_MOVES.size() == 5, "D-152: QC bounds use five representative moves")
@@ -2103,12 +2103,12 @@ func _test_hold_derived_from_cycle():
 	_assert(SimTiming.REALISTIC_RTG_CYCLE_S == [60, 60], "Realistic RTG cycle is 60 s (D-054)")
 	_assert(SimTiming.hold_from_cycle([60, 70], 15) == [45, 55], "Simulated motion shrinks the hold")
 	_assert(SimTiming.hold_from_cycle([60, 70], 65) == [0, 5], "The hold never goes below 0")
-	_assert(SimTiming.hold_range("fast", "qc") == [3, 4] and SimTiming.hold_range("fast", "rtg") == [2, 5], "fast keeps its 2..5 s holds as is")
+	_assert(SimTiming.hold_range("fast", "qc") == [3, 4] and SimTiming.hold_range("fast", "rtg") == [2, 5], "fast: QC cycle bounds 3..4 s; RTG fallback range 2..5 s")
 
 
 ## TCL-034e drift check: docs/scenarios/import_v1.md states the realistic
-## cycle as "`SimTiming.REALISTIC_{QC,RTG}_CYCLE_S` ..., currently N s" (or
-## "N–M s"); every such figure must equal the constant. Skipped (with a note)
+## cycle as "SimTiming.qc_cycle_bounds ..." or "SimTiming.REALISTIC_RTG_CYCLE_S ..., currently N s" (or
+## "N–M s"); every such figure must equal SimTiming. Skipped (with a note)
 ## when the repo docs are not next to the project (e.g. the Docker image).
 func _test_import_spec_cycle_matches_constants():
 	var path = ProjectSettings.globalize_path("res://").path_join("../../docs/scenarios/import_v1.md").simplify_path()
@@ -2124,13 +2124,13 @@ func _test_import_spec_cycle_matches_constants():
 		var low = int(found.get_string(1))
 		var high = int(found.get_string(2)) if not found.get_string(2).is_empty() else low
 		for kind in ["QC", "RTG"]:
-			var token = "QC_CYCLE_BOUNDS_S" if kind == "QC" else "REALISTIC_RTG_CYCLE_S"
+			var token = "SimTiming.qc_cycle_bounds" if kind == "QC" else "REALISTIC_RTG_CYCLE_S"
 			if not window.contains(token):
 				continue
 			var cycle: Array = SimTiming.qc_cycle_bounds("realistic") if kind == "QC" else SimTiming.REALISTIC_RTG_CYCLE_S
 			_assert([low, high] == [int(cycle[0]), int(cycle[1])], "import_v1.md says the realistic %s cycle is %s..%s s but SimTiming has %s" % [kind, low, high, cycle])
 			checked[kind] += 1
-	_assert(checked.QC >= 1 and checked.RTG >= 1, "import_v1.md names both realistic cycle constants with their figure (%s)" % [checked])
+	_assert(checked.QC >= 1 and checked.RTG >= 1, "import_v1.md names both realistic cycle sources with their figures (%s)" % [checked])
 
 
 func _test_timing_profiles_and_precedence():
@@ -2146,21 +2146,21 @@ func _test_timing_profiles_and_precedence():
 		_assert(_birth_metric(simulator, name) == 300, "NBIRTH %s defaults to 300" % name)
 	_assert(_birth_metric(simulator, "Sim/Timing/LegStallTimeoutS") == 600, "NBIRTH LegStallTimeoutS defaults to 600")
 	_assert(simulator.configure_timing_profile("REALISTIC"), "realistic profile applies (case-insensitive)")
-	_assert(simulator._qc_wait_s.hold == _realistic_hold("qc") and simulator._rtg_wait_s.hold == [24, 70], "realistic: QC hold = cycle - motion; RTG uses D-152 missing-layout bounds [24, 70]")
+	_assert(simulator._qc_wait_s.hold == _realistic_hold("qc") and simulator._rtg_wait_s.hold == [24, 70], "realistic: QC cycle bounds; RTG uses D-152 missing-layout bounds [24, 70]")
 	_assert(simulator._qc_wait_s.hold == [48, 132], "realistic: D-152 QC cycle bounds 48..132 s")
 	_assert(simulator._rtg_wait_s.hold == [24, 70] and simulator._rtg_positioning_s == 140, "realistic missing-layout fallback: RtgPositioningS=140, RtgHold=[24, 70] (D-152)")
 	_assert(_birth_metric(simulator, "Sim/Timing/RtgPositioningS") == 140, "NBIRTH reports Sim/Timing/RtgPositioningS (missing-layout fallback 140)")
 	_assert(_birth_metric(simulator, "Sim/Timing/QcCycleMinS") == 48 and _birth_metric(simulator, "Sim/Timing/QcCycleMaxS") == 132, "NBIRTH reports QC cycle bounds")
-	_assert(_birth_metric(simulator, "Sim/Timing/QcHoldMinS") == _realistic_hold("qc")[0] and _birth_metric(simulator, "Sim/Timing/RtgHoldMaxS") == 70, "NBIRTH reports the actual (effective) hold values")
+	_assert(_birth_metric(simulator, "Sim/Timing/QcHoldMinS") == _realistic_hold("qc")[0] and _birth_metric(simulator, "Sim/Timing/RtgHoldMaxS") == 70, "NBIRTH reports the effective QC cycle and RTG timing values")
 	_assert(not simulator.configure_timing_profile("turbo") and simulator._timing_profile == "realistic", "Unknown profile keeps the current one")
-	_assert(simulator.configure_timing_profile("fast") and simulator._qc_wait_s.hold == [3, 4], "fast: QC hold 2..5 s")
+	_assert(simulator.configure_timing_profile("fast") and simulator._qc_wait_s.hold == [3, 4], "fast: QC cycle bounds 3..4 s")
 	_assert(simulator._rtg_positioning_s == 1 and _birth_metric(simulator, "Sim/Timing/RtgPositioningS") == 1, "fast: RTG positioning bound 1 s (0 s gantry + 0.2 s return floor, D-152)")
 	_assert(not simulator.configure_qc_no_show_timeout("0") and not simulator.configure_rtg_no_show_timeout("x") and not simulator.configure_leg_stall_timeout("-5"), "Invalid time-outs are refused")
 	_assert(simulator._qc_no_show_timeout_s == 300 and simulator._rtg_no_show_timeout_s == 300 and simulator._leg_stall_timeout_s == 600, "Refused values keep the defaults")
 	_free_simulator(simulator)
 
 
-## env > profile > default, through the real _configure_timing().
+## D-152: crane timing ignores env overrides; time-outs use env, through the real _configure_timing().
 func _test_timing_env_precedence():
 	_clear_timing_env()
 	var simulator = _new_chain_simulator(42, QC_LAT)
@@ -2207,7 +2207,7 @@ func _test_fast_profile_steps_capped():
 		for leg in range(1, 26):
 			worst = maxi(worst, int(simulator._qc_wait_s.hold[1]))
 			worst = maxi(worst, simulator._draw_rtg_wait_s(simulator._ches[RTG_ID], "rtg:leg:%d" % leg, 0, "hold"))
-	_assert(worst <= SimTiming.FAST_STEP_CAP_S and worst >= 2, "fast: every drawn hold is 2..5 s (max %s)" % worst)
+	_assert(worst <= SimTiming.FAST_STEP_CAP_S and worst >= 2, "fast: QC cycle maximum and RTG drawn value are at most 5 s (max %s)" % worst)
 	_free_simulator(simulator)
 	for run_seed in [3, 42, 2024]:
 		var chain = _new_chain_simulator(run_seed, QC_LAT)
@@ -2242,8 +2242,6 @@ func _test_profile_determinism():
 	_assert(not fast_a.is_empty() and fast_a == fast_b, "fast: deterministic per seed")
 	_assert(not real_a.is_empty() and real_a == real_b, "realistic: deterministic per seed")
 	_assert(fast_a != real_a, "The profile changes the run")
-	# A fixed realistic cycle (TCL-034e default [60, 60]) draws no randomness, so
-	# another seed only changes the run when the cycle is a range (D-054 fixed it at 60 s).
 	# D-152: crane timing is position-based; other seeds give the same crane cycles.
 	_assert(_profile_trace(77, "realistic") == real_a, "realistic: D-152 position-based cycles do not depend on the seed")
 	_assert(_profile_trace(1, "fast") == fast_a and _profile_trace(3, "fast") == fast_a, "fast: D-152 position-based cycles do not depend on the seed")
@@ -2254,7 +2252,7 @@ func _test_profile_determinism():
 			picked = row[3]
 		if row[0] == "QC01" and row[1] == "handoff_completed":
 			qc_hold = row[3] - picked
-	_assert(qc_hold >= _realistic_hold("qc")[0] * 1000, "realistic: the QC holds >= the cycle minimum (%s ms)" % qc_hold)
+	_assert(qc_hold >= _realistic_hold("qc")[0] * 1000, "realistic: QC pickup to deposit >= the cycle minimum (%s ms)" % qc_hold)
 
 
 ## TCL-011 §8(g): every time-out >= 2 x the profile's worst normal wait.
@@ -2275,7 +2273,7 @@ func _test_timing_margins_both_profiles():
 	var tight = _new_chain_simulator(42, QC_LAT)
 	_apply_4x3_layout(tight)
 	tight.configure_timing_profile("realistic")
-	# W2 worst = realistic QC hold max; one second under 2 x that must be reported.
+	# W2 worst = realistic QC cycle maximum; one second under 2 x that must be reported.
 	tight.configure_qc_no_show_timeout(str(2 * _realistic_hold("qc")[1] - 1))
 	_assert(tight.timing_margin_violations().size() == 1, "A too-short W2 time-out is reported (%s)" % [tight.timing_margin_violations()])
 	_free_simulator(tight)
@@ -3178,21 +3176,18 @@ func _d102_summary(st: Dictionary) -> String:
 
 ## POL-14 groundwork (D-102): 10 import moves, 1 QC, 2 TTs, 1 RTG, auto-dispatch
 ## style. Duration formulas (vault Design/POL-14-sim-bounds.md):
-## fast      T = (N + 1) x drive + last RTG hold (QC hold 2..5 s < drive: the QC
-##           waits for the TT each box; the RTG is ready when the TT arrives)
-## realistic T = N x QC cycle (60 s) + RTG positioning (30 s) + RTG hold (30 s)
-##           (QC and RTG cycles are both 60 s; drive ~27.9 s < 30 s positioning)
+## fast      T = (N + 1) x drive + QC lowering and unlocking after each late TT
+##           arrival + last RTG cycle (the QC waits for the TT each box)
+## realistic T is set by N position-based QC cycles, each ending with the final
+##           clear, plus the last box's RTG work (D-152; no fixed holds)
 func _test_d102_ten_moves_two_tts():
 	var drive_ms = _d102_drive_ms()
 	var n = D102_BOXES
 	var expected := {
 		# D-152: fast late TT -> the QC still lowers and unlocks after arrival.
 		"fast": [(n + 1) * drive_ms + 2000, 316500],
-		# #192 m-1 Option A (Yael, Board 7, 25 Dec 2026): each back-to-back QC
-		# command lands right after the previous release and the empty spreader
-		# now climbs from the TT set-down height (4.1 m) to h_clear before
-		# trolleying out, instead of teleporting to h_top. That adds ~6.9 s per
-		# chained box (9 gaps), 665000 -> 727100 ms.
+		# D-152: each QC command completes after its final clear; the next one
+		# starts at its own h_top. Measured realistic duration.
 		"realistic": [756000, 756000],
 		# D-087 preview (D-152): fast-moving QC lift speeds, then realistic RTG spreader + empty return per box.
 		"preview": [475500, 475500],
@@ -3210,7 +3205,7 @@ func _test_d102_ten_moves_two_tts():
 		# Both profiles: each H1 after the first transfers before RTG01's
 		# `completed` for the previous box (realistic: in the same fixed step, the
 		# QC steps before the RTG, HS _simulation_step), so every chained H2 after
-		# the first must wait for RTG01 `completed` (retry path). With one 60 s
+		# the first must wait for RTG01 `completed` (retry path). With the realistic placeholder
 		# QC a TT never reaches BLOCK01-TL before its H2 is sent.
 		if profile == "fast":
 			_assert(a.deferred_h2 == n - 1 and a.tt_waiting_no_h2 == 0, "%s: H2 retried on RTG01 completed %s x, no TT waits for H2 (%s)" % [label, a.deferred_h2, a.tt_waiting_no_h2])
@@ -3599,8 +3594,8 @@ func _test_fault_inject_frozen_che_skip_is_not_applicable_keeps_no_show():
 ## without the freeze completes the transfer in the same window. No-show clocks
 ## are left at 300 s so a skip cannot fire here.
 func _test_fault_inject_normal_pairing_excludes_frozen_che():
-	# QC lookup: TT is already at_source_waiting when it freezes; the QC hold
-	# then ends. Neither side hands off; the QC enters waiting_for_tt.
+	# QC lookup: TT is already at_source_waiting when it freezes; the QC then
+	# reaches the truck lane. Neither side hands off; the QC enters waiting_for_tt.
 	_command_counter = 900
 	var simulator = _new_simulator(7, QC_LAT)
 	simulator.configure_timing_profile("fast")

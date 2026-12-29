@@ -54,6 +54,7 @@ func _initialize():
 	_test_rtg_position_interpolation_along_block()
 	_test_layout_bounds_margins_and_lift_speed()
 	_test_rtg_lift_speeds_from_snapshot()
+	_test_rtg_invalid_lift_speeds()
 	_test_rtg_hold_env_overrides_ignored()
 	_test_determinism_and_checkpoint_restores()
 	_test_skip_and_stall_failure_restore_prev_bay()
@@ -811,3 +812,38 @@ func _test_rtg_lift_speeds_from_snapshot():
 			_assert(int(configured.max) > int(missing.max), "realistic RTG snapshot: configured lift raises the bound")
 		else:
 			_assert(configured == missing, "fast RTG snapshot ignores configured lift speeds")
+
+
+func _rtg_lift_run(empty, laden) -> Dictionary:
+	var s = _new_sim(42, "realistic", _grid_projection(10, 4, 3))
+	s._ches[RTG_ID]["equipment_type_details"] = {
+		"lifting_speed_empty_m_per_min": empty,
+		"lifting_speed_full_load_m_per_min": laden,
+	}
+	s._recompute_rtg_timing_bounds()
+	var birth: Array = []
+	for m in s.node_birth_metrics():
+		if str(m.name).begins_with("Sim/Timing/"):
+			birth.append([str(m.name), m.value])
+	_send_rtg(s, "BLOCK01.19.4.01", "h-invalid-lift")
+	var command: Dictionary = s._active_commands.get(RTG_ID, {})
+	_assert(not command.is_empty(), "RTG accepts a command with lift speeds %s, %s" % [str(empty), str(laden)])
+	var out := {
+		"birth": birth,
+		"spreader": JSON.stringify(command.get("spreader", {})),
+		"laden": str(command.get("spreader_lift_laden_m_per_min", "")),
+	}
+	_free_sim(s)
+	return out
+
+
+func _test_rtg_invalid_lift_speeds():
+	var defaults = _rtg_lift_run(0.0, 0.0)
+	var slow = _rtg_lift_run(10.0, 8.0)
+	_assert(defaults != slow, "configured RTG lift speeds differ from defaults")
+	var slow_empty = _rtg_lift_run(10.0, 0.0)
+	var slow_laden = _rtg_lift_run(0.0, 8.0)
+	for bad in [-5.0, -1, INF, -INF, NAN]:
+		_assert(_rtg_lift_run(bad, bad) == defaults, "RTG lift speeds %s use defaults" % str(bad))
+		_assert(_rtg_lift_run(bad, 8.0) == slow_laden, "RTG empty lift speed %s uses default; laden override kept" % str(bad))
+		_assert(_rtg_lift_run(10.0, bad) == slow_empty, "RTG laden lift speed %s uses default; empty override kept" % str(bad))

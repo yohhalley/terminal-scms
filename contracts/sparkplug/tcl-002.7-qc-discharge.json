@@ -76,7 +76,7 @@
     {
       "name": "Command/Result/Event = handoff_resumed",
       "type": "String",
-      "notes": "Once, with Work/State = holding, when the QC leaves waiting_for_tt because the TT normally arrived. Informational; OES adds handoff_resumed to INFORMATIONAL_EVENTS. It ends the waiting_for_tt span and creates no new execution event type."
+      "notes": "Once, with Work/State = holding, when the QC leaves waiting_for_tt because the TT normally arrived. Informational; pending OES change: OES must add handoff_resumed to INFORMATIONAL_EVENTS. It ends the waiting_for_tt span and creates no new execution event type."
     }
   ],
   "event_order": [

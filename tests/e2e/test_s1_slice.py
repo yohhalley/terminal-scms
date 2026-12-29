@@ -429,7 +429,7 @@ class WorstStepTests(unittest.TestCase):
         self.assertIsNone(a.sim_elapsed_s)
         self.assertIsNone(b.sim_elapsed_s)
         self.assertEqual(c.sim_elapsed_s, 0.0)
-        # 3d is the TT drive, from TT leg_started (00:00:26) to transfer
+        # 3d runs from TT leg_started (00:00:26) through the TT drive and QC hand-off to transfer
         # (00:00:54.500) = 28.5 s, not from the QC pick 0.7 s earlier.
         self.assertEqual(d.sim_elapsed_s, 28.5)
         self.assertEqual(four.sim_elapsed_s, 21.8)
@@ -548,7 +548,7 @@ class D050BoundsTests(unittest.TestCase):
         )
 
     def test_bounds_follow_d051_nbirth_holds_and_positioning(self):
-        # TCL-034e / D-051 / D-058: QC hold 60, RTG hold 30, positioning 30.
+        # Fixture timing values: QC cycle maximum 60, RTG post-pick phase 30, RTG positioning 30.
         metrics = s1.nbirth_fixture(
             profile="realistic", qc_hold=(60.0, 60.0), rtg_hold=(30.0, 30.0),
             positioning_s=30.0,
@@ -646,8 +646,9 @@ class D050BoundsTests(unittest.TestCase):
     def test_step_3d_excludes_the_command_start_gap(self):
         """CI run 43977160552: pick 26.900, TT start 27.500, transfer 56.000.
 
-        Chaining from the QC pick would be 29.1 s and fail the 33.704 s
-        drive bound. The layout bound is the drive, from TT leg_started.
+        Chaining from the QC pick would be 29.1 s, which failed the earlier
+        28.704 s drive-only bound. The D-152 bound is the drive from TT
+        leg_started plus the QC cycle maximum (33.704 s in this fixture).
         """
         c = s1.StepResult("3c", "QC pick", "simulator", [], passed=True)
         s1.record_sim_time(c, sim_execution(
@@ -670,8 +671,9 @@ class D050BoundsTests(unittest.TestCase):
 
         Step 3d must start at the TT leg_started stamp even when the QC pick is
         recorded first. Counting from the pick includes the command-start gap
-        (29.3 s) and fails the unchanged 33.704 s bound. Starting at TT
-        leg_started keeps the drive at 28.5 s.
+        (29.3 s), which failed the earlier 28.704 s drive-only bound; the D-152
+        bound also includes the QC cycle maximum (33.704 s). Starting at TT
+        leg_started gives 28.5 s.
         """
         c = s1.StepResult("3c", "QC pick", "simulator", [], passed=True)
         s1.record_sim_time(c, sim_execution(

@@ -550,6 +550,7 @@ func _qc_lifts(che: Dictionary) -> Array:
 	]
 
 
+## The same validated lookup (_qc_lifts) serves QC and RTG lift speeds.
 ## Overall bounds across every loaded QC; default speeds before bootstrap.
 func _recompute_qc_timing_bounds():
 	var lifts: Array = []
@@ -576,9 +577,9 @@ func _recompute_rtg_timing_bounds():
 	for che in _ches.values():
 		if not che is Dictionary or not _is_rtg_che(che):
 			continue
-		var eq: Dictionary = che.get("equipment_type_details", {})
-		var le = float(eq.get("lifting_speed_empty_m_per_min", 0.0))
-		var ll = float(eq.get("lifting_speed_full_load_m_per_min", 0.0))
+		var eq_lifts = _qc_lifts(che)
+		var le = float(eq_lifts[0])
+		var ll = float(eq_lifts[1])
 		if le > 0.0:
 			min_lift_mps = minf(min_lift_mps, le / 60.0)
 		if ll > 0.0:
@@ -1010,18 +1011,18 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 					che["longitude"] = float(target_pos.longitude)
 		var from_offset_m = float(che.get("spreader_offset_m", 0.0)) if bool(che.get("spreader_offset_known", false)) else 0.0
 		var empty_return_ms = SpreaderModel.rtg_empty_trolley_ms(from_offset_m, 0.0, _timing_profile)
-		var rtg_eq: Dictionary = che.get("equipment_type_details", {})
+		var rtg_lifts = _qc_lifts(che)
 		var block_max_tier = int(command.get("block_max_tier", SpreaderModel.RTG_MAX_BLOCK_TIERS))
 		var rtg_events = RtgStack.start(
 			command, 0, rtg_slot, rtg_no_show_timeout_ms(),
 			gantry_ms, _clock.now_ms, _timing_profile,
-			float(rtg_eq.get("lifting_speed_empty_m_per_min", 0.0)),
-			float(rtg_eq.get("lifting_speed_full_load_m_per_min", 0.0)),
+			float(rtg_lifts[0]),
+			float(rtg_lifts[1]),
 			block_max_tier,
 			from_offset_m,
 			empty_return_ms
 		)
-		if _resume_rtg_from_clear(command, pending_return, float(rtg_eq.get("lifting_speed_empty_m_per_min", 0.0))):
+		if _resume_rtg_from_clear(command, pending_return, float(rtg_lifts[0])):
 			SpreaderModel.apply_state_to_che(che, command.get("spreader", {}))
 		elif not (command.get("spreader", {}) as Dictionary).is_empty():
 			SpreaderModel.apply_state_to_che(che, command.get("spreader", {}))

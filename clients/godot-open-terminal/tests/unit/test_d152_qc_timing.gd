@@ -59,6 +59,13 @@ func _initialize():
 	_test_lift_speeds_and_bounds()
 	_test_unconfigured_snapshot_lift_speeds()
 	_test_null_max_tier()
+	_test_contract_pin()
+	_test_bootstrap_recomputes_qc_bounds()
+	_test_invalid_lift_speeds()
+	_test_legacy_d142_resume()
+	_test_arc_dominated_traverse()
+	_test_legacy_deck_boundary()
+	_test_unlock_counterpart_identity_and_latch()
 	if _failures > 0:
 		push_error("D-152 T-QC/S6 checks failed: %d failure(s)" % _failures)
 		quit(1)
@@ -809,3 +816,362 @@ func _test_unconfigured_snapshot_lift_speeds():
 	_assert(int(empty_only.durations.get("hoist_up_clear", 0)) == 96000 and empty_only.durations.get("clear_up") == defaults.durations.get("clear_up"), "missing laden speed defaults; configured empty speed applies")
 	_assert(int(laden_only.durations.get("clear_up", 0)) == 9000 and laden_only.durations.get("hoist_up_clear") == defaults.durations.get("hoist_up_clear"), "0.0 empty speed defaults; configured laden speed applies")
 	_assert(int(defaults.durations.get("clear_up", 0)) != 9000, "laden override differs from the default")
+
+
+func _raw_result_metric(s: HeadlessSimulator, event: String, name: String) -> Dictionary:
+	for call in s._mqtt._manager.calls:
+		if str(call[0]) == "RESULT" and str(call[1]) == "QC01":
+			var found := {}
+			var is_event := false
+			for metric in call[2]:
+				if str(metric.name) == name:
+					found = metric
+				if str(metric.name) == "Command/Result/Event" and str(metric.value) == event:
+					is_event = true
+			if is_event:
+				return found
+	return {}
+
+
+func _test_contract_pin():
+	var pin_path := "../../contracts/sparkplug/tcl-002.7-qc-discharge.json"
+	var parsed = JSON.parse_string(FileAccess.get_file_as_string(pin_path))
+	_assert(parsed is Dictionary, "tcl-002.7 QC discharge pin JSON loads")
+	if not parsed is Dictionary:
+		return
+	var pin: Dictionary = parsed
+	const QC = preload("res://source/headless/QcDischarge.gd")
+	_assert(str(pin.get("contract_version", "")) == HeadlessSimulator.CONTRACT_VERSION, "QC pin keeps Contract/Version")
+	var command: Dictionary = pin.get("command", {})
+	_assert(str(command.get("type", "")) == "qc_discharge", "QC pin command type")
+
+	var types := {}
+	var fallback_command := {}
+	for m in command.get("metrics", []):
+		types[str(m.name)] = str(m.type)
+		var fb = str(m.fallback)
+		if fb == "omitted":
+			continue
+		if str(m.type) == "String":
+			fallback_command[str(m.name)] = "vessel_profile_missing"
+		else:
+			fallback_command[str(m.name)] = float(fb)
+	_assert(types == {
+		QC.PICK: "Double", QC.TROLLEY: "Double", QC.BELOW: "Boolean",
+		QC.COAMING: "Double", QC.NEIGHBOUR: "Double", QC.FALLBACK: "String",
+	}, "QC pin command metric names and types: %s" % str(types))
+	var real: Dictionary = _geo(16.59, 23.35, false, 16.59)
+	for name in real:
+		_assert(types.has(name), "QC pin names real geometry metric " + str(name))
+	_assert(fallback_command.size() == 3 and fallback_command.has("Command/PickHeightM") and fallback_command.has("Command/TrolleyOffsetM") and fallback_command.has("Command/QcGeometryFallback"),
+		"QC pin fallback sends only pick, trolley and the fallback flag")
+
+	var fb: Dictionary = pin.get("fallback", {})
+	var s = _sim("fast")
+	_tt(s, false)
+	_qc(s, fallback_command)
+	_assert(_near(_sp(s).get("pick_height_m"), float(fb.get("pick_height_m", -1))) and _near(_sp(s).get("source_offset_m"), float(fb.get("trolley_offset_m", -1))), "pinned fallback pick and trolley")
+	_assert(_sp(s).get("below_deck") == fb.get("below_deck"), "pinned fallback is above deck")
+	_assert(_near(_sp(s).get("h_clear"), float(fb.get("clear_height_m", -1))) and _near(_sp(s).get("h_top"), float(fb.get("top_height_m", -1))), "pinned fallback clearance and top")
+	var results: Array = pin.get("result_metrics", [])
+	_assert(results.size() == 2, "QC pin has two result metrics")
+	var result_code = str(results[0].get("name", "")) if results.size() > 0 else ""
+	var code = _raw_result_metric(s, "started", result_code)
+	_assert(results.size() > 0 and str(code.get("type", "")) == str(results[0].get("type", "?")) and str(code.get("value", "")) == "vessel_profile_missing", "pinned fallback result name and type: %s" % str(code))
+	_free(s)
+
+	var late = _late("fast")
+	_arrive(late)
+	_finish(late)
+	var resumed = _find(late, "handoff_resumed")
+	_assert(results.size() == 2 and str(results[1].get("name", "")) == "Command/Result/Event = handoff_resumed" and str(results[1].get("type", "")) == "String", "QC pin names handoff_resumed")
+	_assert(str(resumed.get("Work/State", "")) == "holding", "pinned handoff_resumed is sent holding")
+	_free(late)
+
+	var full = _sim("fast")
+	_tt(full, true)
+	_qc(full, real)
+	_finish(full)
+	var order: Array = []
+	for e in pin.get("event_order", []):
+		if not str(e).begins_with("["):
+			order.append(str(e))
+	_assert(_names(full) == order, "pinned QC event order: %s" % str(_names(full)))
+	_free(full)
+
+	for profile in ["realistic", "fast"]:
+		var b = _sim(profile)
+		var birth := {}
+		for m in b.node_birth_metrics():
+			birth[str(m.name)] = m
+		var nbirth: Array = pin.get("nbirth_metrics", [])
+		_assert(nbirth.size() == 4, "QC pin has four NBIRTH metrics")
+		for m in nbirth:
+			var name = str(m.name)
+			_assert(birth.has(name) and str(birth[name].type) == str(m.type), "%s: pinned NBIRTH %s type" % [profile, name])
+			if not birth.has(name):
+				continue
+			if m.has("deprecated_alias_of"):
+				var target = str(m.deprecated_alias_of)
+				_assert(birth.has(target) and birth[name].value == birth[target].value, "%s: pinned alias %s" % [profile, name])
+			else:
+				var key = "default_" + str(profile)
+				_assert(int(birth[name].value) == int(m.get(key, -1)), "%s: pinned %s = %s" % [profile, name, str(m.get(key))])
+		_free(b)
+
+	var snapshot: Dictionary = pin.get("snapshot", {})
+	var fields: Dictionary = snapshot.get("fields", {})
+	_assert(fields.keys().size() == 2 and fields.has("lifting_speed_empty_m_per_min") and fields.has("lifting_speed_full_load_m_per_min"), "QC pin snapshot lift-speed fields")
+	var speeds := {}
+	for field in fields:
+		speeds[str(field)] = 10.0
+		_assert(str(fields[field].get("type", "")) == "number" and str(fields[field].get("unit", "")) == "m/min", "QC pin lift speed is a number in m/min: " + str(field))
+	var run = _snapshot_qc_run("realistic", speeds)
+	_assert(int(run.durations.get("clear_up", 0)) == 9000 and int(run.durations.get("hoist_up_clear", 0)) == 96000, "pinned snapshot fields reach the QC: %s" % str(run.durations))
+
+
+func _test_bootstrap_recomputes_qc_bounds():
+	for profile in ["realistic", "fast"]:
+		var s = _sim(profile)
+		var lo = 48 if profile == "realistic" else 3
+		var hi = 132 if profile == "realistic" else 4
+		_expect_bounds(s, lo, hi, profile + " before bootstrap")
+		var document := {
+			"session": {
+				"id": s._session_id, "site_id": s._site_id,
+				"configuration_revision": 0, "configuration_checksum": "",
+				"sparkplug_group_id": "G", "sparkplug_node_id": "N",
+			},
+			"projection": {
+				"layout": {"storage_grids": [], "piles": []},
+				"equipment": {
+					"types": [
+						{"id": QC_ID, "equipment_type": "QC", "lifting_speed_empty_m_per_min": 60.0, "lifting_speed_full_load_m_per_min": 50.0},
+						{"id": TT_ID, "equipment_type": "TT"},
+					],
+					"ches": [
+						{"id": QC_ID, "name": "QC01", "equipment_type_id": QC_ID, "powered_on": true, "latitude": LAT, "longitude": LON},
+						{"id": TT_ID, "name": "TT01", "equipment_type_id": TT_ID, "powered_on": true, "latitude": LAT, "longitude": LON},
+					],
+				},
+			},
+		}
+		s._on_bootstrap_loaded(true, document, "")
+		_assert(s._configuration_loaded, profile + ": bootstrap loaded")
+		var SimTiming = preload("res://source/headless/SimTiming.gd")
+		var expected: Array = SimTiming.qc_cycle_bounds(profile, [[60.0, 50.0]])
+		if profile == "realistic":
+			_assert(expected != [48, 132], "configured bootstrap speeds differ from defaults")
+		else:
+			_assert(expected == [3, 4], "fast bootstrap ignores configured speeds")
+		_expect_bounds(s, int(expected[0]), int(expected[1]), profile + " bootstrap recomputes bounds")
+		_free(s)
+
+
+func _test_invalid_lift_speeds():
+	const QC = preload("res://source/headless/QcDischarge.gd")
+	var g = _geo(16.59, 23.35, false, 16.59)
+	var geometry: Dictionary = QC.resolve_geometry(g)
+	var defaults = SpreaderModel.new_qc_state("realistic", 0, 16.59, 23.35, 0.0, 0.0, geometry)
+	var empty_only = SpreaderModel.new_qc_state("realistic", 0, 16.59, 23.35, 30.0, 0.0, geometry)
+	var laden_only = SpreaderModel.new_qc_state("realistic", 0, 16.59, 23.35, 0.0, 20.0, geometry)
+	_assert(empty_only.durations_ms != defaults.durations_ms and laden_only.durations_ms != defaults.durations_ms, "valid lift speeds change QC durations")
+	var cases := [
+		[[-5.0, -5.0], defaults, [[0.0, 0.0]]],
+		[[-5.0, 20.0], laden_only, [[0.0, 20.0]]],
+		[[30.0, -5.0], empty_only, [[30.0, 0.0]]],
+	]
+	# Negative values also come through the snapshot, as a real bootstrap would.
+	var run = _snapshot_qc_run("realistic", {"lifting_speed_empty_m_per_min": -5.0, "lifting_speed_full_load_m_per_min": -5.0})
+	_assert(run.lo == 48 and run.hi == 132 and run.durations == defaults.durations_ms, "negative snapshot lift speeds use QC defaults: %s" % str(run))
+	for bad in [-1, INF, -INF, NAN]:
+		cases.append([[bad, bad], defaults, [[0.0, 0.0]]])
+		cases.append([[bad, 20.0], laden_only, [[0.0, 20.0]]])
+		cases.append([[30.0, bad], empty_only, [[30.0, 0.0]]])
+	cases.append([[0.0, 0.0], defaults, [[0.0, 0.0]]])
+	const SimTiming = preload("res://source/headless/SimTiming.gd")
+	for c in cases:
+		var s = _sim("realistic")
+		# Non-finite values cannot round-trip through JSON; set them after loading.
+		s._ches[QC_ID]["equipment_type_details"] = {
+			"lifting_speed_empty_m_per_min": c[0][0],
+			"lifting_speed_full_load_m_per_min": c[0][1],
+		}
+		s._recompute_qc_timing_bounds()
+		var label = "lift speeds %s" % str(c[0])
+		var bounds: Array = SimTiming.qc_cycle_bounds("realistic", c[2])
+		_expect_bounds(s, int(bounds[0]), int(bounds[1]), label)
+		_qc(s, g)
+		_assert(not _sp(s).is_empty() and _sp(s).get("durations_ms") == c[1].get("durations_ms"), "%s: invalid values replaced by defaults (%s)" % [label, str(_sp(s).get("durations_ms"))])
+		_free(s)
+	for bad in [-5.0, -1, INF, -INF, NAN, "60", true, null]:
+		_assert(SpreaderModel.lift_override(bad) == 0.0, "lift_override rejects %s" % str(bad))
+
+
+## D-142 / #192 m-1: only a restored pre-D-152 checkpoint leaves a pending
+## spreader_return on an idle QC. The next QC command continues from there.
+func _test_legacy_d142_resume():
+	for delay in [0, 10, 70]:
+		var label = "legacy D-142 QC resume, delay %d" % delay
+		var a = _sim("realistic")
+		_tt(a, true)
+		_qc(a, _geo(16.59, 23.35, false, 16.59))
+		_until_phase(a, "hoist_up_clear")
+		var pending = SpreaderModel.begin_post_release_clear(_sp(a), a._clock.now_ms)
+		_assert(not pending.is_empty(), label + ": post-release clear exists")
+		# Turn the checkpoint into the pre-D-152 shape: the QC was already idle
+		# after releasing the container, and its clear continued on the CHE.
+		a._active_commands.clear()
+		a._ches[QC_ID]["working"] = false
+		a._ches[QC_ID]["is_dispatched"] = false
+		a._ches[QC_ID]["is_available"] = true
+		a._ches[QC_ID]["work_state"] = "idle"
+		a._ches[QC_ID]["spreader_return"] = pending
+		SpreaderModel.apply_state_to_che(a._ches[QC_ID], pending)
+		var b = _restore(a, a._runtime_state_json())
+		_free(a)
+		_assert(b._ches[QC_ID].has("spreader_return") and not b._active_commands.has(QC_ID), label + ": restored pending return")
+		_step(b, delay)
+		var before = SpreaderModel.post_release_position(b._ches[QC_ID].get("spreader_return", {}), b._clock.now_ms)
+		_assert(not before.is_empty() and bool(before.get("active", false)), label + ": clear still running")
+		if before.is_empty():
+			_free(b)
+			continue
+		var next_handoff := "55555555-5555-4555-8555-555555555556"
+		var g = _geo(16.59, 23.35, false, 16.59)
+		g["Command/HandoffId"] = next_handoff
+		_qc(b, g)
+		_assert(b._active_commands.has(QC_ID), label + ": next QC command accepted")
+		_assert(not b._ches[QC_ID].has("spreader_return"), label + ": pending return consumed")
+		var sp = _sp(b)
+		_assert(bool(sp.get("resume_clear", false)), label + ": new command resumes the clear")
+		_assert(_near(sp.get("hoist_height_m"), float(before.hoist_height_m)) and _near(sp.get("trolley_offset_m"), float(before.trolley_offset_m)),
+			"%s: starts at %.3f m, %.3f m (got %s, %s)" % [label, float(before.hoist_height_m), float(before.trolley_offset_m), str(sp.get("hoist_height_m")), str(sp.get("trolley_offset_m"))])
+		var h_clear = float(sp.get("h_clear", 0.0))
+		if delay < 70:
+			_assert(float(before.hoist_height_m) < h_clear, label + ": starts below h_clear")
+		else:
+			_assert(float(before.hoist_height_m) >= h_clear, label + ": starts at or above h_clear")
+		var prev_h = float(before.hoist_height_m)
+		var prev_x = float(before.trolley_offset_m)
+		var unsafe := 0
+		for _i in range(3000):
+			if not b._active_commands.has(QC_ID) or b._active_commands[QC_ID].get("work_state", "") == "":
+				break
+			_step(b)
+			if not _find(b, "container_picked_up").is_empty():
+				break
+			var cur = _sp(b)
+			var h = float(cur.get("hoist_height_m", 0.0))
+			var x = float(cur.get("trolley_offset_m", 0.0))
+			if (h < h_clear - 0.001 or prev_h < h_clear - 0.001) and absf(x - prev_x) > 0.001 and absf(h - float(g["Command/PickHeightM"])) > 0.001:
+				# Lowering below h_clear is vertical and above the pick position.
+				unsafe += 1
+			if b._ches[QC_ID].has("spreader_return"):
+				unsafe += 1
+			prev_h = h
+			prev_x = x
+		_assert(unsafe == 0, "%s: no trolley motion below h_clear and no stale return (%d)" % [label, unsafe])
+		_assert(not _find(b, "container_picked_up").is_empty(), label + ": resumed QC picks up the container")
+		_free(b)
+
+	# Without a pending return, a new QC command starts at its own h_top.
+	var fresh = _sim("realistic")
+	_qc(fresh, _geo(16.59, 23.35, false, 16.59))
+	_assert(not bool(_sp(fresh).get("resume_clear", false)) and _near(_sp(fresh).get("hoist_height_m"), float(_sp(fresh).get("h_top", -1))), "D-152: fresh QC command starts at h_top")
+	_free(fresh)
+
+
+func _test_arc_dominated_traverse():
+	# 2 m up at 2.06 m/s + 2 m down at 1.63 m/s = 2.198 s -> 2.2 s.
+	# A short trolley move must still take the whole arc.
+	for profile in ["realistic", "fast"]:
+		for offset in [0.0, 1.0]:
+			var s = _sim(profile)
+			_tt(s, true)
+			_qc(s, _geo(16.59, offset, false, 16.59))
+			var d: Dictionary = _sp(s).get("durations_ms", {})
+			var expected = 2200 if profile == "realistic" else 200
+			var label = "%s arc-dominated traverse, trolley %s m" % [profile, str(offset)]
+			_assert(int(d.get(SpreaderModel.PHASE_TRAVERSE, -1)) == expected, "%s: expected %d ms, got %s" % [label, expected, str(d)])
+			_finish(s)
+			_assert(_names(s).has("completed"), label + ": completes")
+			if profile == "realistic" and offset == 0.0:
+				_assert(_near(_time(s, "handoff_completed"), 21.1) and _near(_time(s, "completed"), 28.2),
+					"%s: deposit %.1f s, completed %.1f s" % [label, _time(s, "handoff_completed"), _time(s, "completed")])
+			_free(s)
+	# Slow configured laden lift increases the arc time at a short offset.
+	var s = _sim("realistic")
+	s._ches[QC_ID]["equipment_type_details"] = {"lifting_speed_full_load_m_per_min": 60.0}
+	_qc(s, _geo(16.59, 1.0, false, 16.59))
+	var d: Dictionary = _sp(s).get("durations_ms", {})
+	_assert(int(d.get(SpreaderModel.PHASE_TRAVERSE, -1)) == 4000, "arc traverse at 60 m/min: %s" % str(d))
+	_free(s)
+
+
+func _test_legacy_deck_boundary():
+	for profile in ["realistic", "fast"]:
+		# [pick, below deck, clear height]
+		for c in [[15.999, true, 17.5], [16.0, false, 19.6], [16.005, false, 19.6], [16.01, false, 19.6]]:
+			var s = _sim(profile)
+			_tt(s, true)
+			_qc(s, {"Command/PickHeightM": c[0], "Command/TrolleyOffsetM": 30.0})
+			var label = "%s legacy pick %s m" % [profile, str(c[0])]
+			var g: Dictionary = s._active_commands.get(QC_ID, {}).get("qc_geometry", {})
+			_assert(str(g.get("source", "")) == "legacy" and g.get("below_deck") == c[1], label + ": resolved legacy geometry " + str(g))
+			_assert(_sp(s).get("below_deck") == c[1] and _near(_sp(s).get("h_clear"), float(c[2])), label + ": spreader below-deck flag and clearance")
+			_assert(_find(s, "started").get("Command/Result/QcGeometryFallback", null) == null, label + ": no fallback")
+			_free(s)
+
+
+func _test_unlock_counterpart_identity_and_latch():
+	const QC = preload("res://source/headless/QcDischarge.gd")
+	for profile in ["realistic", "fast"]:
+		for late in [false, true]:
+			# -1 = control (same TT throughout); 0 = TT disappears; 7 = another TT.
+			for at_unlock in [-1, 0, 7]:
+				var label = "%s late=%s, TT %d at unlock" % [profile, str(late), at_unlock]
+				var cmd: Dictionary = {"container_visit_id": 101, "qc_geometry": QC.resolve_geometry(_geo(16.59, 23.35, false, 16.59))}
+				QC.start(cmd, 0, 0, 300000, profile)
+				var now := 0
+				while now < 200000:
+					if late:
+						if str(cmd.get("work_state", "")) == QC.WAITING_FOR_TT:
+							break
+					elif str((cmd.get("spreader", {}) as Dictionary).get("phase", "")) == SpreaderModel.PHASE_LOWER:
+						break
+					now += 100
+					QC.step(cmd, now, 0 if late else TT_ID)
+				var events: Array = []
+				for _i in range(2000):
+					var sp: Dictionary = cmd.get("spreader", {})
+					var phase = str(sp.get("phase", ""))
+					var last_unlock = phase == SpreaderModel.PHASE_UNLOCKING and now + 100 >= int(sp.get("phase_end_ms", 0))
+					now += 100
+					var ready = TT_ID
+					if last_unlock and at_unlock != -1:
+						ready = at_unlock
+					events.append_array(QC.step(cmd, now, ready))
+					if last_unlock:
+						break
+				var names: Array = []
+				for e in events:
+					names.append(str(e.get("event", "")))
+				if at_unlock == -1:
+					_assert(names.has("handoff_completed") and int(cmd.get("counterpart_che_id_actual", 0)) == TT_ID, label + ": deposits onto the TT that allowed lowering")
+					continue
+				_assert(int(cmd.get("lowering_counterpart_id", 0)) == TT_ID, label + ": lowering started for the original TT")
+				_assert(not names.has("handoff_completed") and not bool(cmd.get("deposited", false)), label + ": no deposit at unlock")
+				_assert(bool(cmd.get("handoff_blocked", false)), label + ": blocked state latched")
+				# The original TT returns, and later another TT is ready. Neither
+				# releases the latch: only cancel or stall ends this move.
+				var later: Array = []
+				for i in range(300):
+					now += 100
+					later.append_array(QC.step(cmd, now, TT_ID if i < 150 else 7))
+				var held: Dictionary = cmd.get("spreader", {})
+				_assert(later.is_empty() and not bool(cmd.get("deposited", false)) and not QC.is_finished(cmd), label + ": returning TT does not resume or deposit")
+				_assert(bool(cmd.get("handoff_blocked", false)) and bool(held.get("twistlock_closed", false)) and bool(held.get("laden", false)) and int(cmd.get("load_container_visit_id", 0)) == 101,
+					label + ": QC keeps holding the container")
+				QC.cancel(cmd)
+				_assert(str(cmd.get("work_state", "")) == QC.IDLE, label + ": cancel ends the blocked move")

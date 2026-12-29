@@ -268,7 +268,7 @@ Evidence (today's path): `handoffs.py::no_show_detail`, `apply_handoff_timed_out
 - **AC3.11** *(D-037, D-050)* After each UNS event in AC3.4, MiniTOS and OES show a consistent state within 5 s wall-clock in CI (2 s in the demo) for reaction-only steps; the QC→TT hand-off (3d) is asserted in sim time against a layout-derived bound. The order of AC3.4 is checked strictly.
 - **AC3.12** *(D-040)* During the hold the QC is working (`holding`). From the end of the hold until the QC→TT transfer, if the TT hasn't arrived, the QC's state is "waiting for TT" (QC `waiting_for_handoff`, `Work/State=waiting_for_tt`), not idle, and that time isn't counted as idle (UI and KPIs; not built). If the TT is there at the hold end, the waiting time is 0.
 - **AC3.13** *(D-029; not built)* When the QC handles the container, a "twistlocks locked" signal is published for QC01.
-- **AC3.14** *(D-039, D-152; TCL-034, TCL-034e)* The full QC cycle runs from QC `started` to QC `completed`, including the final clear. Reference bounds for the representative moves: `SimTiming.QC_CYCLE_BOUNDS_S`, currently 48–132 s on `realistic`, and 3–4 s on `fast`; configured lift speeds or another vessel slot can fall outside them. Waiting-for-TT (AC3.12) is additional time. CI never runs `realistic`.
+- **AC3.14** *(D-039, D-152; TCL-034, TCL-034e)* The full QC cycle runs from QC `started` to QC `completed`, including the final clear. Reference bounds for the representative moves: `SimTiming.qc_cycle_bounds("realistic")`, currently 48–132 s on `realistic`, and 3–4 s on `fast`; configured lift speeds or another vessel slot can fall outside them. Waiting-for-TT (AC3.12) is additional time. CI never runs `realistic`.
 
 **Coverage:**
 - **Per service, on open PRs:**
