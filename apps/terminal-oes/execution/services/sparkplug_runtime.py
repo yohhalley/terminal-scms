@@ -49,6 +49,10 @@ INFORMATIONAL_EVENTS = {
     "arrived_at_destination",
     "waiting_for_handoff",
     "wait_started",
+    # D-152 T-QC: the QC left waiting_for_tt because the truck arrived late.
+    # Informational; its Work/State (holding) is still recorded, which ends
+    # the waiting_for_tt span.
+    "handoff_resumed",
 }
 
 
