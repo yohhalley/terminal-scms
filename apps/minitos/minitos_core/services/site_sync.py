@@ -158,6 +158,31 @@ def _published_lift_speed(value):
     return number
 
 
+# The hoist profile keys behind the two lift-speed properties
+# (``che_components.get_equipment_type_legacy_value``).
+_HOIST_LIFT_SPEED_KEYS = {
+    LIFT_SPEED_EMPTY_KEY: 'maximum_speed_empty_m_s',
+    LIFT_SPEED_LADEN_KEY: 'maximum_speed_loaded_m_s',
+}
+
+
+def _stored_hoist_lift_speed(equipment_type, key):
+    """The raw value stored in the active hoist profile, or ``None`` if absent.
+
+    The ``EquipmentType`` property converts the stored value before the
+    snapshot sees it: a stored boolean ``true`` becomes ``60.0`` m/min
+    (``float(True) * 60``), and a stored list or dict raises ``TypeError``.
+    Reading the raw value lets the snapshot publish ``0.0`` for those.
+    """
+    if not equipment_type.pk:
+        return None
+    profile = equipment_type.component_profiles.filter(role='hoist', is_active=True).first()
+    configuration = getattr(profile, 'default_configuration', None)
+    if not isinstance(configuration, dict):
+        return None
+    return configuration.get(_HOIST_LIFT_SPEED_KEYS[key])
+
+
 def _equipment_type_rows(queryset):
     """``equipment.types`` rows plus the two lift-speed properties (D-152 T-QC).
 
@@ -168,12 +193,13 @@ def _equipment_type_rows(queryset):
     rows = []
     for equipment_type in queryset:
         row = _rows([equipment_type])[0]
-        row[LIFT_SPEED_EMPTY_KEY] = _published_lift_speed(
-            equipment_type.lifting_speed_empty_m_per_min,
-        )
-        row[LIFT_SPEED_LADEN_KEY] = _published_lift_speed(
-            equipment_type.lifting_speed_full_load_m_per_min,
-        )
+        for key in (LIFT_SPEED_EMPTY_KEY, LIFT_SPEED_LADEN_KEY):
+            stored = _stored_hoist_lift_speed(equipment_type, key)
+            if isinstance(stored, (bool, list, dict)):
+                row[key] = 0.0
+            else:
+                # Read the property only when the stored value is usable.
+                row[key] = _published_lift_speed(getattr(equipment_type, key))
         rows.append(row)
     return rows
 
