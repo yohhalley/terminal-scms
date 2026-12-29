@@ -1310,3 +1310,104 @@ class SlotReadingRegressionTests(RtgContextBase):
                     self.assertEqual(result["tier"], 1)
                 else:
                     self.assertIsNone(result)
+
+
+class TruckWaitStateLatchTests(RtgContextBase):
+    def setUp(self):
+        super().setUp()
+        self.assignment = self.assign_leg()
+        self.t = 1000
+        self.born = False
+
+    def report(self, phase, *, locked=False):
+        self.t += 1000
+        metrics = self.spreader_metrics(self.t, hoist=6.0, trolley=0.0, phase=phase, locked=locked, working=True)
+        self.send(self.rtg, metrics, kind="DDATA" if self.born else "DBIRTH")
+        self.born = True
+
+    def truck(self, receiver, state=None):
+        if state is None:
+            state = "at_source_waiting" if receiver else "at_destination_waiting"
+        return self.handoff(receiver=receiver, state=state)
+
+    def wait_state(self):
+        return self.context()["truck"]["wait_state"]
+
+    def restore_truck(self, receiver):
+        EquipmentState.objects.filter(pk=self.tt.pk).update(
+            work_state="at_source_waiting" if receiver else "at_destination_waiting",
+        )
+
+    def test_transfer_start_latches_null_without_polling_during_transfer(self):
+        self.report("trolley_to_source")
+        for receiver, start in ((False, "hoist_down_source"), (True, "lower")):
+            for later in ("idle", "trolley_to_source", "unknown_phase"):
+                with self.subTest(receiver=receiver, later=later):
+                    self.report("trolley_to_source")
+                    self.truck(receiver)
+                    self.assertEqual(self.wait_state(), "waiting_for_crane")
+                    # Nobody polls while the RTG is in the transfer phase.
+                    self.report(start)
+                    self.report(later)
+                    self.restore_truck(receiver)
+                    self.assertIsNone(self.wait_state())
+
+    def test_latch_survives_pruning_and_truck_leaving_lane(self):
+        for receiver, start in ((False, "hoist_down_source"), (True, "lower")):
+            with self.subTest(receiver=receiver):
+                self.report("trolley_to_source")
+                self.truck(receiver, state="driving_to_source")
+                self.report(start)
+                self.t += 130_000
+                self.report("idle")
+                self.restore_truck(receiver)
+                self.assertEqual([row[1] for row in self.samples(self.rtg)], ["idle"])
+                self.assertIsNone(self.wait_state())
+
+    def test_receiving_truck_is_not_latched_by_pickup_from_stack(self):
+        self.report("trolley_to_source")
+        self.truck(True)
+        for phase, locked in (
+            ("hoist_down_source", False), ("locking", True),
+            ("hoist_up_loaded", True), ("traverse", True),
+        ):
+            self.report(phase, locked=locked)
+            self.restore_truck(True)
+            self.assertEqual(self.wait_state(), "waiting_for_crane")
+        self.report("lower", locked=True)
+        self.report("traverse", locked=True)
+        self.restore_truck(True)
+        self.assertIsNone(self.wait_state())
+
+    def test_next_leg_starts_unlatched(self):
+        self.report("trolley_to_source")
+        self.truck(False)
+        self.report("hoist_down_source")
+        self.report("idle")
+        self.restore_truck(False)
+        self.assertIsNone(self.wait_state())
+
+        self.assignment.status = DispatchAssignment.COMPLETE
+        self.assignment.save(update_fields=["status"])
+        order = self.order
+        ops = list(order.operations.order_by("sequence"))
+        operation_model = type(self.leg)
+        sequence = max(o.sequence for o in ops)
+        created = []
+        for offset, template in enumerate((self.tt_leg, self.leg), 1):
+            nxt = operation_model.objects.get(pk=template.pk)
+            nxt.pk = None
+            nxt._state.adding = True
+            nxt.sequence = sequence + offset
+            nxt.tos_leg_id = max(o.tos_leg_id for o in ops) + offset
+            nxt.status = "dispatched"
+            nxt.save(force_insert=True)
+            created.append(nxt)
+        self.tt_leg, self.leg = created
+        DispatchAssignment.objects.create(
+            equipment=self.rtg, operation=self.leg, status=DispatchAssignment.EXECUTING,
+        )
+        self.truck(False)
+        self.report("trolley_to_source")
+        self.restore_truck(False)
+        self.assertEqual(self.wait_state(), "waiting_for_crane")
