@@ -69,7 +69,7 @@ import { rtgContextOf } from "./rtgContext";
 import { isSpreaderPayload, type SpreaderPayload } from "./types";
 import { SVG_H, SVG_W } from "./geometry";
 
-// Five synthetic OES responses captured from S3 (vault a389256), kept verbatim.
+// Six synthetic OES responses captured from S3 (vault a389256 and fe288e5), kept verbatim.
 type Sample = Omit<SpreaderPayload, "context"> & {
   context: null | {
     bay_label: string | null;
@@ -89,11 +89,12 @@ const truckStates = [
   [false, null, false],
   null,
   [true, false, false],
+  [true, true, false],
 ] as const;
 
 describe("RTG bay view with S3 sample payloads", () => {
-  it("contains all five responses", () => {
-    expect(samples.length).toBe(5);
+  it("contains all six responses", () => {
+    expect(samples.length).toBe(6);
   });
 
   samples.forEach((p, i) => {
@@ -179,6 +180,34 @@ describe("RTG bay view with S3 sample payloads", () => {
         expect(q("[data-role='rtg-bay-notes']")).toBeNull();
       }
     });
+  });
+
+  it("sample 6: draws a laden receiving truck with its box after the transfer", async () => {
+    const p = structuredClone(samples[5]);
+    const c = p.context!;
+    expect(c.target_slot!.role).toBe("pick");
+    expect(c.truck.present).toBe(true);
+    expect(c.truck.laden).toBe(true);
+    expect(rtgContextOf(p as unknown as SpreaderPayload)!.truck).toEqual(c.truck);
+
+    spreaderBody = structuredClone(p);
+    await show(p.equipment_id, "RTG");
+    const trucks = qa("[data-role='rtg-truck']");
+    expect(trucks.length).toBe(1);
+    const truck = trucks[0];
+    expect(truck.getAttribute("data-laden")).toBe("true");
+    const boxes = truck.querySelectorAll("[data-role='rtg-truck-box']");
+    expect(boxes.length).toBe(1);
+    const box = boxes[0];
+    const chassis = truck.querySelector("[data-role='rtg-truck-chassis']")!;
+    const lane = q("[data-role='rtg-truck-lane']")!;
+    // The box rests on the chassis, centred in the truck lane.
+    expect(Math.abs(num(box, "y") + num(box, "height") - num(chassis, "y"))).toBeLessThanOrEqual(0.2);
+    expect(Math.abs(num(box, "x") + num(box, "width") / 2 - (num(lane, "x") + num(lane, "width") / 2))).toBeLessThanOrEqual(0.2);
+    expect(num(box, "x")).toBeGreaterThanOrEqual(0);
+    expect(num(box, "height")).toBeGreaterThan(0);
+    expect(truck.querySelector("[data-role='rtg-truck-label']")!.textContent).toBe(c.truck.che);
+    expect(truck.querySelector("title")!.textContent).toBe(`Truck ${c.truck.che}, laden in the truck lane`);
   });
 
   it("switches between a context view and the original fallback guides without keeping the extra padding", async () => {
