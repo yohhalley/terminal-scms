@@ -542,7 +542,7 @@ class TruckPresentTests(RtgContextBase):
                 with self.subTest(status=status, state=state):
                     self.handoff(status=status, state=state, receiver=True)
                     truck, missing = self.truck()
-                    expected_laden = False if present and status == Handoff.PENDING else None
+                    expected_laden = (status == Handoff.TRANSFERRED) if present else None
                     self.assertEqual(truck, {
                         "present": present, "che": self.tt.name, "laden": expected_laden,
                     })
@@ -562,6 +562,69 @@ class TruckPresentTests(RtgContextBase):
                     self.assertIs(truck["present"], False)
                     self.assertIsNone(truck["laden"])
                     self.assertEqual(missing, [])
+
+    def test_laden_follows_the_handoff_while_the_truck_is_in_the_lane(self):
+        # D-057 and the contract addendum of 29 Dec: laden says whether the
+        # box is on the chassis.
+        for receiver, status in [
+            (False, Handoff.PENDING),
+            (False, Handoff.TRANSFERRED),
+            (True, Handoff.PENDING),
+            (True, Handoff.TRANSFERRED),
+        ]:
+            with self.subTest(receiver=receiver, status=status):
+                self.handoff(
+                    status=status, receiver=receiver,
+                    state="at_source_waiting" if receiver else "at_destination_waiting",
+                )
+                truck, missing = self.truck()
+                if not receiver and status == Handoff.TRANSFERRED:
+                    # Section 2.4: a giving TT that has transferred the box is
+                    # no longer drawn, so laden is null.
+                    self.assertEqual(truck, {"present": False, "che": self.tt.name, "laden": None})
+                else:
+                    laden = (status == Handoff.TRANSFERRED) if receiver else True
+                    self.assertEqual(truck, {"present": True, "che": self.tt.name, "laden": laden})
+                    self.assertIs(truck["laden"], laden)
+                self.assertEqual(missing, [])
+
+    def test_laden_value_for_each_role_and_handoff_state(self):
+        cases = [
+            (True, True, Handoff.PENDING, True),
+            (True, True, Handoff.TRANSFERRED, False),
+            (True, False, Handoff.PENDING, False),
+            (True, False, Handoff.TRANSFERRED, True),
+        ]
+        for present, giver, status, expected in cases:
+            with self.subTest(present=present, giver=giver, status=status):
+                self.assertIs(sp._truck_laden(present, giver, status), expected)
+        for giver in (True, False):
+            for present in (False, None):
+                for status in (Handoff.PENDING, Handoff.TRANSFERRED):
+                    with self.subTest(present=present, giver=giver, status=status):
+                        self.assertIsNone(sp._truck_laden(present, giver, status))
+            for status in ("", None, "unknown", Handoff.CANCELLED, Handoff.EXCEPTION):
+                with self.subTest(giver=giver, status=status):
+                    self.assertIsNone(sp._truck_laden(True, giver, status))
+
+    def test_laden_is_null_when_truck_is_absent_or_state_is_unknown(self):
+        for receiver in (False, True):
+            here = "at_source_waiting" if receiver else "at_destination_waiting"
+            for status, state in [
+                (Handoff.PENDING, "idle"),
+                (Handoff.TRANSFERRED, "idle"),
+                (Handoff.TRANSFERRED, "driving_to_destination"),
+                (Handoff.PENDING, ""),
+                (Handoff.TRANSFERRED, "something_else"),
+                (Handoff.CANCELLED, here),
+                (Handoff.EXCEPTION, here),
+                ("unknown", here),
+            ]:
+                with self.subTest(receiver=receiver, status=status, state=state):
+                    self.handoff(status=status, receiver=receiver, state=state)
+                    truck, _ = self.truck()
+                    self.assertIsNot(truck["present"], True)
+                    self.assertIsNone(truck["laden"])
 
     def test_unknown_truck_state(self):
         for state in ("", "something_else", "waiting_for_handoff"):
