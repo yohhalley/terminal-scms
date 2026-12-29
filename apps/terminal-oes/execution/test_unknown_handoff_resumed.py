@@ -147,3 +147,31 @@ class HandoffResumedInformationalTests(HandoffTestBase):
 
     def test_handoff_resumed_on_a_new_qc_command_with_geometry_metrics(self):
         self.run_case(new_style=True)
+
+    def test_unknown_event_is_still_rejected(self):
+        """QA #230 m-1: kill H07 (events starting with ``unknown`` made informational).
+
+        Only the listed informational events are informational; an unknown
+        event is still stored as a rejected receipt and changes nothing.
+        """
+        qc_cmd, tt, tt_cmd = self.run_h1()
+        self.result(qc_cmd, "waiting_for_handoff", 15_000, **{"Work/State": "waiting_for_tt"})
+        before = self.leg_state()
+        state_events_before = len(self.state_events())
+        for event in ("unknown_event", "unknown", "handoff_resumed_later"):
+            with self.subTest(event=event):
+                receipt = self.result(qc_cmd, event, 18_000, **{"Work/State": "holding"})
+                self.assertIsNotNone(receipt)
+                self.assertEqual(receipt.status, CommandResultReceipt.REJECTED)
+                self.assertIn("Unsupported command event", receipt.reason)
+        self.qc.refresh_from_db()
+        self.assertEqual(self.qc.work_state, "waiting_for_tt")
+        self.assertEqual(len(self.state_events()), state_events_before)
+        self.assertEqual(self.leg_state(), before)
+        # The later handoff_resumed and completion are still processed normally.
+        self.assertEqual(
+            self.result(qc_cmd, "handoff_resumed", 19_000, **{"Work/State": "holding"}).status,
+            CommandResultReceipt.INFORMATIONAL,
+        )
+        self.assertEqual(self.result(qc_cmd, "handoff_completed", 40_000).status, CommandResultReceipt.APPLIED)
+        self.assertEqual(self.result(qc_cmd, "completed", 46_000).status, CommandResultReceipt.APPLIED)
