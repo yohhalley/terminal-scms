@@ -1008,3 +1008,51 @@ class D016RerunComparisonTests(unittest.TestCase):
         current["3d"] = [self.PICK, self.TT_START, self.TRANSFER, self.COMPLETE]
         result = self.compare(current)
         self.assertTrue(result.passed, result.error)
+
+    def test_identical_rerun_matches(self):
+        result = self.compare(self.first)
+        self.assertTrue(result.passed, result.error)
+
+    def test_transfer_before_pickup_in_step_3d_still_fails(self):
+        current = dict(self.first)
+        current["3d"] = [self.TRANSFER, self.PICK, self.TT_START, self.COMPLETE]
+        result = self.compare(current)
+        self.assertFalse(result.passed)
+        self.assertIn("step 3d:", result.error)
+
+    def test_swapped_step_4_events_still_fail(self):
+        current = dict(self.first)
+        step4 = list(self.STEP4)
+        step4[2], step4[3] = step4[3], step4[2]
+        current["4"] = step4
+        result = self.compare(current)
+        self.assertFalse(result.passed)
+        self.assertIn("step 4:", result.error)
+
+    def test_different_or_missing_step_3d_event_still_fails(self):
+        for changed in (
+            [self.PICK, "leg_started(leg 2, TT01)", self.TRANSFER, self.COMPLETE],
+            [self.PICK, self.TRANSFER, self.COMPLETE],
+            [self.PICK, self.PICK, self.TRANSFER, self.COMPLETE],
+            [self.TT_START, self.PICK, self.COMPLETE, self.TRANSFER],
+        ):
+            with self.subTest(changed=changed):
+                current = dict(self.first)
+                current["3d"] = changed
+                result = self.compare(current)
+                self.assertFalse(result.passed)
+                self.assertIn("step 3d:", result.error)
+
+    def test_missing_step_still_fails(self):
+        current = {k: v for k, v in self.first.items() if k != "3d"}
+        result = self.compare(current)
+        self.assertFalse(result.passed)
+        self.assertIn("step 3d:", result.error)
+
+    def test_step_4_does_not_allow_the_step_3d_swap(self):
+        self.first["4"] = [self.TT_START, self.PICK]
+        current = dict(self.first)
+        current["4"] = [self.PICK, self.TT_START]
+        result = self.compare(current)
+        self.assertFalse(result.passed)
+        self.assertIn("step 4:", result.error)
