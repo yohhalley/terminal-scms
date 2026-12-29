@@ -67,6 +67,11 @@
       "max_skipped": 0,
       "note": "POL-14 live harness unit tests."
     },
+    "s9-baseline-unit": {
+      "runner": "python-unittest",
+      "max_skipped": 0,
+      "note": "S9 baseline measurement harness unit tests (tests/s9)."
+    },
     "ci-scripts-unit": {
       "runner": "python-unittest",
       "max_skipped": 0,

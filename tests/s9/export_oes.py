@@ -2,7 +2,7 @@
 
 Calls the same read-only views as the OES analytics and spreader endpoints,
 with an unsaved in-memory user, so no account or credential has to be created.
-S9_EXPORT=spreader captures spreader payloads; S9_EXPORT=analytics exports KPIs.
+S9_EXPORT=spreader-full captures spreader payloads; S9_EXPORT=analytics exports KPIs.
 """
 import json
 import os
@@ -29,18 +29,13 @@ def get(path, params=None):
     return json.loads(response.content)
 
 
-def spreader(full):
-    since = json.loads(os.environ.get("S9_SINCE", "{}"))
+def spreader():
     out = {}
     equipment = EquipmentState.objects.select_related("site", "simulation_session").order_by("name")
     for item in equipment:
         if spreader_kind(item) is None:
             continue
-        params = {}
-        last = since.get(str(item.pk))
-        if not full and last is not None:
-            params["since_sim_ms"] = str(last)
-        out[item.name] = get(f"/equipment/{item.pk}/spreader.json", params)
+        out[item.name] = get(f"/equipment/{item.pk}/spreader.json")
     return out
 
 
@@ -59,10 +54,8 @@ def analytics():
 
 
 action = os.environ.get("S9_EXPORT", "spreader")
-if action == "spreader":
-    result = spreader(False)
-elif action == "spreader-full":
-    result = spreader(True)
+if action == "spreader-full":
+    result = spreader()
 elif action == "analytics":
     result = analytics()
 else:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -23,11 +24,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCENARIOS = (("import_100_v1", 100), ("import_v1", 10))
-# import_100_v1 uses both yard blocks; the 10-box import_v1 only uses BLOCK01.
-REQUIRED_CRANES = {
-    "import_100_v1": ("QC01", "RTG01", "RTG02"),
-    "import_v1": ("QC01", "RTG01"),
-}
+# Job limit is 120 minutes. Two 45-minute completion timeouts leave 30 minutes
+# for building and starting the stack, resets, exports, logs and cleanup.
+MAX_SCENARIO_TIMEOUT_S = 2700
 
 
 def now() -> str:
@@ -117,37 +116,24 @@ class Driver:
             time.sleep(min(interval, remaining))
 
     def timeout_for(self, count: int) -> int:
-        if self.args.timeout:
-            return self.args.timeout
-        # Same bound as tests/live/pol14_live.sh: realistic 60+10 sim s per box.
-        sim = count * 70 + 60 if self.args.profile == "realistic" else count * 35 + 60
-        return int(sim / self.args.time_scale + 300)
+        return scenario_timeout(self.args, count)
 
     def capture(self, directory: Path, seen: dict, full: bool = False) -> None:
-        since = {}
-        if not full:
-            for key, state in seen.items():
-                if state["last"] is not None:
-                    since[key] = state["last"]
         data = self.probe(directory, "terminal-oes", "export_oes.py", {
-            "S9_EXPORT": "spreader-full" if full else "spreader",
-            "S9_SINCE": json.dumps({}),
+            "S9_EXPORT": "spreader-full",
         })
         captured = now()
         folder = directory / "spreader"
         folder.mkdir(exist_ok=True)
         for code, payload in data.items():
             key = str(payload["equipment_id"])
-            state = seen.setdefault(key, {"last": None, "known": set(), "saved_active": False, "count": 0})
+            state = seen.setdefault(key, {"known": set(), "saved_active": False, "count": 0})
             fresh = []
             for sample in payload.get("samples", []):
                 ident = json.dumps(sample, sort_keys=True)
                 if ident not in state["known"]:
                     state["known"].add(ident)
                     fresh.append(sample)
-                t = sample.get("sim_time_ms")
-                if isinstance(t, int) and (state["last"] is None or t > state["last"]):
-                    state["last"] = t
             safe = re.sub(r"[^A-Za-z0-9_.-]", "_", code)
             with (folder / f"{safe}-samples.jsonl").open("a", encoding="utf-8") as fh:
                 for sample in fresh:
@@ -164,11 +150,9 @@ class Driver:
                 fh.write(json.dumps({"captured_at": captured, "payload": snapshot}, default=str) + "\n")
             latest = payload.get("latest") or {}
             if fresh and latest.get("working") and state["count"] >= 10 and not state["saved_active"]:
-                # Fetch an unmodified endpoint payload while the crane is active.
-                active = self.probe(directory, "terminal-oes", "export_oes.py", {"S9_EXPORT": "spreader-full"})
-                if code in active:
-                    save(folder / f"{safe}-spreader.json", active[code])
-                    state["saved_active"] = True
+                # Save this exact unmodified payload, which was observed while working.
+                save(folder / f"{safe}-spreader.json", payload)
+                state["saved_active"] = True
 
     def write_analytics(self, directory: Path, data: dict) -> None:
         save(directory / "visits.json", data["visits"])
@@ -248,10 +232,7 @@ class Driver:
             self.wait(f"{scenario} simulation session", 180, session_ready)
             session = self.oes(directory, "status")["session"]
             meta["session_start"] = session
-            if (session.get("timing_profile") != self.args.profile
-                    or float(session.get("time_scale")) != self.args.time_scale
-                    or int(session.get("seed")) != self.args.seed):
-                raise RunError(f"{scenario}: simulation session settings do not match requested settings: {session}")
+            verify_session(scenario, session, self.args)
 
             self.make(directory, "scenario-step", f"SCENARIO={scenario}", "STEP=visit-in-operation")
             released = self.probe(directory, "minitos", "minitos_release_all.py", prefix="POL14_JSON ")
@@ -317,20 +298,17 @@ class Driver:
             meta["session_end"] = collected.get("session")
 
             kpis = list(data["kpis"].values())
-            for k in kpis:
-                km = k.get("meta") or {}
-                if km.get("reset_epoch") != epoch:
-                    raise RunError(f"{scenario}: KPI reset_epoch {km.get('reset_epoch')} != {epoch}")
-                if km.get("timing_profile") != self.args.profile:
-                    raise RunError(f"{scenario}: KPI timing_profile {km.get('timing_profile')} != {self.args.profile}")
-            summary = summarize(kpis)
+            verify_kpis(scenario, kpis, epoch, self.args.profile)
+            summary = summarize(kpis, collected.get("orders") or [])
             save(directory / "summary.json", summary)
             write_summary_md(directory / "summary.md", meta, summary)
             meta["spreader_samples"] = {
-                p.name.removesuffix("-samples.jsonl"): sum(1 for _ in p.open(encoding="utf-8"))
+                p.name.removesuffix("-samples.jsonl"): len(p.read_text(encoding="utf-8").splitlines())
                 for p in sorted((directory / "spreader").glob("*-samples.jsonl"))
             }
-            required = required_spreader_cranes(scenario, summary)
+            required = required_spreader_cranes(summary)
+            if not required:
+                raise RunError(f"{scenario}: no cranes with KPI moves for spreader validation")
             meta["required_spreader_cranes"] = required
             missing = [c for c in required if not meta["spreader_samples"].get(c)]
             if missing:
@@ -416,27 +394,100 @@ def stats(values):
     }
 
 
-def summarize(kpis: list[dict]) -> dict:
+def numeric(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def slot_code(move: dict):
+    if move.get("destination_position_code"):
+        return str(move["destination_position_code"])
+    slot = move.get("slot")
+    if isinstance(slot, dict) and slot:
+        return ".".join(str(slot.get(k)) for k in ("block", "bay_label", "row", "tier"))
+    if slot:
+        return str(slot)
+    return None
+
+
+def summarize(kpis: list[dict], orders: list[dict] | None = None) -> dict:
     cranes: dict = {}
+    per_move = []
+    containers = {o.get("order_id"): o.get("container_number") for o in (orders or [])}
     for k in kpis:
+        # QC moves have no slot of their own; use the yard slot of the RTG move
+        # that delivered the same order.
+        rtg_slots = {}
+        for move in k.get("rtg_moves") or []:
+            code = slot_code(move)
+            if code is not None and move.get("order_id") is not None:
+                rtg_slots[move["order_id"]] = code
         for kind in ("qc", "rtg"):
             for move in k.get(f"{kind}_moves") or []:
                 name = str(move.get("crane") or move.get("che_id"))
                 cranes.setdefault(name, {"kind": kind, "moves": []})["moves"].append(move)
-    out = {"cranes": {}, "visits": []}
+                code = slot_code(move) or rtg_slots.get(move.get("order_id"))
+                container = containers.get(move.get("order_id"))
+                if not container:
+                    raise RunError(
+                        f"cannot build a stable key for {kind} move on {name}: "
+                        f"no container number for order {move.get('order_id')}"
+                    )
+                actual, wait = move.get("t_actual_s"), move.get("wait_s")
+                motion = None
+                if kind == "rtg" and numeric(actual) and numeric(wait):
+                    motion = round(float(actual) - float(wait), 3)
+                per_move.append({
+                    "match_key": f"{name}|{container}|{kind}",
+                    "kind": kind,
+                    "crane": name,
+                    "order_id": move.get("order_id"),
+                    "leg_id": move.get("leg_id"),
+                    "container_number": container,
+                    "slot": code,
+                    "excluded": bool(move.get("excluded")),
+                    "ideal_s": move.get("t_ideal_s"),
+                    "motion_s": motion,
+                    "actual_informational_s": actual,
+                    "wait_informational_s": wait,
+                })
+
+    counts = set()
+    for m in per_move:
+        if m["match_key"] in counts:
+            raise RunError(f"duplicate move match key: {m['match_key']}")
+        counts.add(m["match_key"])
+    per_move.sort(key=lambda m: (0 if m["kind"] == "qc" else 1, m["crane"], m["match_key"]))
+
+    out = {
+        "comparison": {
+            "match_by": "match_key",
+            "match_key_definition": "crane|container_number|kind, where kind is qc or rtg and container_number comes from orders.json by order_id.",
+            "tolerance_s": 0.2,
+            "fields": {"qc": ["ideal_s"], "rtg": ["ideal_s", "motion_s"]},
+            "informational_fields": ["actual_informational_s", "wait_informational_s"],
+            "motion_definition": "RTG actual time minus wait time; not recorded for QC.",
+        },
+        "cranes": {},
+        "moves": per_move,
+        "visits": [],
+    }
     for name in sorted(cranes):
         moves = cranes[name]["moves"]
         scored = [m for m in moves if not m.get("excluded")]
-        out["cranes"][name] = {
+        scored_rows = [m for m in per_move if m["crane"] == name and not m["excluded"]]
+        crane = {
             "kind": cranes[name]["kind"],
             "moves": len(moves),
             "excluded": len(moves) - len(scored),
             "fallback": sum(1 for m in moves if m.get("fallback_warning")),
-            "actual_s": stats(m.get("t_actual_s") for m in scored),
             "ideal_s": stats(m.get("t_ideal_s") for m in scored),
-            "wait_sum_s": stats(m.get("wait_s") for m in moves)["sum"],
+            "motion_s": stats(m["motion_s"] for m in scored_rows) if cranes[name]["kind"] == "rtg" else None,
+            "actual_informational_s": stats(m.get("t_actual_s") for m in scored),
+            "wait_informational_s": stats(m.get("wait_s") for m in moves),
+            "wait_sum_informational_s": stats(m.get("wait_s") for m in moves)["sum"],
             "positioning_s": stats(m.get("positioning_s") for m in scored),
         }
+        out["cranes"][name] = crane
     for k in kpis:
         out["visits"].append({
             "meta": k.get("meta"),
@@ -448,9 +499,37 @@ def summarize(kpis: list[dict]) -> dict:
     return out
 
 
-def required_spreader_cranes(scenario: str, summary: dict) -> list[str]:
-    """Require samples for the scenario's cranes and every crane with KPI moves."""
-    return sorted(set(REQUIRED_CRANES[scenario]) | set(summary["cranes"]))
+def verify_kpis(scenario: str, kpis: list[dict], epoch: str, profile: str) -> None:
+    for k in kpis:
+        km = k.get("meta") or {}
+        if km.get("reset_epoch") != epoch:
+            raise RunError(f"{scenario}: KPI reset_epoch {km.get('reset_epoch')} != {epoch}")
+        if km.get("timing_profile") != profile:
+            raise RunError(f"{scenario}: KPI timing_profile {km.get('timing_profile')} != {profile}")
+
+
+def verify_session(scenario: str, session: dict, args) -> None:
+    scale = session.get("time_scale")
+    seed = session.get("seed")
+    if (session.get("timing_profile") != args.profile
+            or scale is None
+            or not math.isclose(float(scale), args.time_scale, rel_tol=0.0, abs_tol=1e-6)
+            or seed is None
+            or int(seed) != args.seed):
+        raise RunError(f"{scenario}: simulation session settings do not match requested settings: {session}")
+
+
+def required_spreader_cranes(summary: dict) -> list[str]:
+    """Require spreader samples for every crane that has KPI moves in this run."""
+    return sorted(summary["cranes"])
+
+
+def scenario_timeout(args, count: int) -> int:
+    if args.timeout:
+        return args.timeout
+    # Same bound as tests/live/pol14_live.sh: realistic 60+10 sim s per box.
+    sim = count * 70 + 60 if args.profile == "realistic" else count * 35 + 60
+    return int(sim / args.time_scale + 300)
 
 
 def fmt(value):
@@ -470,22 +549,53 @@ def write_summary_md(path: Path, meta: dict, summary: dict) -> None:
         m = v.get("meta") or {}
         period = m.get("period") or {}
         start, end = period.get("start_sim_ms"), period.get("end_sim_ms")
-        span = (end - start) / 1000 if isinstance(start, (int, float)) and isinstance(end, (int, float)) else None
+        span = (end - start) / 1000 if numeric(start) and numeric(end) else None
         lines.append(
             f"- Visit {m.get('carrier_visit_id')}: {v['qc_moves']} QC moves, {v['rtg_moves']} RTG moves, "
             f"sim time {fmt(span)} s."
         )
     lines += [
         "",
-        "| Crane | Moves | Excluded | Actual min s | Actual median s | Actual mean s | Actual max s | Actual sum s | Ideal median s | Ideal sum s | Wait sum s |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "Comparison rule: compare ideal time and RTG motion time (RTG actual time minus wait time) "
+        "for each matched move within ±0.2 s. Actual time and wait time are informational. "
+        "Match key: crane|container_number|kind (kind is qc or rtg).",
+        "",
+        "| Crane | Moves | Excluded | Ideal min s | Ideal median s | Ideal mean s | Ideal max s | Ideal sum s "
+        "| RTG motion min s | RTG motion median s | RTG motion mean s | RTG motion max s | RTG motion sum s |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for name, c in summary["cranes"].items():
-        a, i = c["actual_s"], c["ideal_s"]
+        i = c["ideal_s"]
+        mo = c["motion_s"] or {}
         lines.append(
-            f"| {name} | {c['moves']} | {c['excluded']} | {fmt(a['min'])} | {fmt(a['median'])} | "
-            f"{fmt(a['mean'])} | {fmt(a['max'])} | {fmt(a['sum'])} | {fmt(i['median'])} | "
-            f"{fmt(i['sum'])} | {fmt(c['wait_sum_s'])} |"
+            f"| {name} | {c['moves']} | {c['excluded']} | "
+            + " | ".join(fmt(i.get(f)) for f in ("min", "median", "mean", "max", "sum")) + " | "
+            + " | ".join(fmt(mo.get(f)) for f in ("min", "median", "mean", "max", "sum")) + " |"
+        )
+    lines += [
+        "",
+        "| Crane | Actual min s (informational) | Actual median s (informational) | Actual mean s (informational) "
+        "| Actual max s (informational) | Actual sum s (informational) | Wait sum s (informational) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for name, c in summary["cranes"].items():
+        a = c["actual_informational_s"]
+        lines.append(
+            f"| {name} | " + " | ".join(fmt(a.get(f)) for f in ("min", "median", "mean", "max", "sum"))
+            + f" | {fmt(c['wait_sum_informational_s'])} |"
+        )
+    lines += [
+        "",
+        f"### {meta['scenario']}: moves",
+        "",
+        "| Match key | Ideal s | RTG motion s | Actual s (informational) | Wait s (informational) | Excluded |",
+        "| --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for m in summary["moves"]:
+        lines.append(
+            f"| {m['match_key']} | {fmt(m['ideal_s'])} | {fmt(m['motion_s'])} | "
+            f"{fmt(m['actual_informational_s'])} | {fmt(m['wait_informational_s'])} | "
+            f"{'yes' if m['excluded'] else 'no'} |"
         )
     lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8")
@@ -508,8 +618,16 @@ def parse_args(argv=None):
         p.error("time scale must be between 0.01 and 100")
     if args.seed < 0:
         p.error("seed must be a non-negative integer")
-    if args.timeout < 0 or args.timeout > 7200:
-        p.error("timeout must be between 0 and 7200 seconds")
+    if args.timeout < 0 or args.timeout > MAX_SCENARIO_TIMEOUT_S:
+        p.error(f"timeout must be between 0 and {MAX_SCENARIO_TIMEOUT_S} seconds per scenario")
+    for scenario, count in SCENARIOS:
+        timeout = scenario_timeout(args, count)
+        if timeout > MAX_SCENARIO_TIMEOUT_S:
+            p.error(
+                f"derived timeout for {scenario} is {timeout} seconds, above the "
+                f"{MAX_SCENARIO_TIMEOUT_S}-second limit per scenario; use a higher time scale "
+                f"or set an explicit timeout of at most {MAX_SCENARIO_TIMEOUT_S} seconds"
+            )
     return args
 
 
