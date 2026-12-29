@@ -1411,3 +1411,50 @@ class TruckWaitStateLatchTests(RtgContextBase):
         self.report("trolley_to_source")
         self.restore_truck(False)
         self.assertEqual(self.wait_state(), "waiting_for_crane")
+
+    def test_transfer_does_not_latch_another_pending_leg(self):
+        self.report("trolley_to_source")
+        for receiver, start in ((False, "hoist_down_source"), (True, "lower")):
+            with self.subTest(receiver=receiver):
+                self.report("idle")
+                self.truck(receiver)
+                ops = list(self.order.operations.order_by("sequence"))
+                created = []
+                for offset, template in enumerate((self.tt_leg, self.leg), 1):
+                    nxt = type(self.leg).objects.get(pk=template.pk)
+                    nxt.pk = None
+                    nxt._state.adding = True
+                    nxt.sequence = max(o.sequence for o in ops) + offset
+                    nxt.tos_leg_id = max(o.tos_leg_id for o in ops) + offset
+                    nxt.status = "planned"
+                    nxt.save(force_insert=True)
+                    created.append(nxt)
+                tt_op, rtg_op = created
+                if receiver:
+                    other = Handoff.objects.create(
+                        handoff_id=uuid.uuid4(), simulation_session=self.session, order=self.order,
+                        giver_operation=rtg_op, receiver_operation=tt_op,
+                        giver_equipment=self.rtg, receiver_equipment=self.tt,
+                    )
+                else:
+                    other = Handoff.objects.create(
+                        handoff_id=uuid.uuid4(), simulation_session=self.session, order=self.order,
+                        giver_operation=tt_op, receiver_operation=rtg_op,
+                        giver_equipment=self.tt, receiver_equipment=self.rtg,
+                    )
+                self.report(start)
+                self.report("idle")
+                self.restore_truck(receiver)
+                self.assertIsNone(self.wait_state())
+
+                self.assignment.status = DispatchAssignment.COMPLETE
+                self.assignment.save(update_fields=["status"])
+                rtg_op.status = "dispatched"
+                rtg_op.save(update_fields=["status"])
+                self.tt_leg, self.leg = tt_op, rtg_op
+                self.assignment = DispatchAssignment.objects.create(
+                    equipment=self.rtg, operation=rtg_op, status=DispatchAssignment.EXECUTING,
+                )
+                self.assertEqual(self.wait_state(), "waiting_for_crane")
+                other.refresh_from_db()
+                self.assertFalse(other.rtg_transfer_started)
