@@ -354,6 +354,8 @@ def seed(rng=None, containers=DEFAULT_CONTAINERS):
     visit, container_visits = _seed_discharge(
         location, types, site_layout, rng, int(containers), crane=ches['QC01'],
     )
+    from minitos_core.services.vessel_profiles import seed_vessel_profiles
+    seed_vessel_profiles(site, visit)
     publish_layout(site_layout['layout'])
     site.refresh_from_db()
     return {

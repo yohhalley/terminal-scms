@@ -119,6 +119,13 @@ RETAIN_POLICY_RULES: tuple[TopicPolicyRule, ...] = (
         description="MiniTOS site-configuration-published event (non-retained).",
     ),
     TopicPolicyRule(
+        name="scms.tos.execution_context",
+        pattern=re.compile(rf"{_SCMS_V2}/tos/execution-context$"),
+        expected_retain=True,
+        category="retained_context",
+        description="MiniTOS execution-context epoch event (retained so a late Historian receives it; cleared on reset).",
+    ),
+    TopicPolicyRule(
         name="scms.tos.order.released",
         pattern=re.compile(rf"{_SCMS_V2}/tos/orders/(?P<entity_id>{_ID})/released$"),
         expected_retain=False,

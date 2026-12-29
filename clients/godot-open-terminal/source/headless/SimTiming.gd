@@ -51,6 +51,20 @@ const SIMULATED_MOTION_S := {"qc": QC_SIMULATED_MOTION_S, "rtg": RTG_SIMULATED_M
 ## D-037: a fast-profile step never takes longer than this.
 const FAST_STEP_CAP_S := 5
 
+## D-152 / T-RTG missing-layout fallback bounds (whole seconds, realistic at
+## default 1.1 m/s hoist): 120 s gantry + 20 s return = 140 s positioning,
+## and 70 s longest path (22 s non-hoist + 48 s hoist scaled if lift < 1.1 m/s).
+const MISSING_LAYOUT_RTG_GANTRY_S := 120
+const MISSING_LAYOUT_RTG_RETURN_S := 20
+const MISSING_LAYOUT_RTG_POSITIONING_S := MISSING_LAYOUT_RTG_GANTRY_S + MISSING_LAYOUT_RTG_RETURN_S
+const MISSING_LAYOUT_RTG_PATH_MIN_S := 24
+const MISSING_LAYOUT_RTG_PATH_MAX_S := 70
+const MISSING_LAYOUT_RTG_PATH_NON_HOIST_S := 22.0
+const MISSING_LAYOUT_RTG_PATH_HOIST_S := 48.0
+const DEFAULT_RTG_HOIST_MPS := 1.1
+const MISSING_LAYOUT_FAST_RTG_POSITIONING_S := 1
+const MISSING_LAYOUT_FAST_RTG_PATH_RANGE := [2, 3]
+
 const DEFAULT_TT_NO_SHOW_TIMEOUT_S := 300
 const DEFAULT_QC_NO_SHOW_TIMEOUT_S := 300
 const DEFAULT_RTG_NO_SHOW_TIMEOUT_S := 300
@@ -83,11 +97,28 @@ static func hold_range(profile: String, che_kind: String) -> Array:
 	return hold_from_cycle(values[che_kind + "_cycle"], int(SIMULATED_MOTION_S.get(che_kind, 0)))
 
 
-## D-058: whole seconds the RTG spends in gantry_to_bay (positioning) before
-## it is ready to pick, in `profile`. fast: 0.
+## D-152 / T-RTG: fallback RTG positioning and spreader-path bounds when no
+## bootstrap layout is available. Scales the hoist portion of the 70 s path
+## bound when min_lift_mps < 1.1 m/s (realistic).
+static func missing_layout_rtg_bounds(profile: String, min_lift_mps: float = DEFAULT_RTG_HOIST_MPS) -> Dictionary:
+	if profile == PROFILE_FAST:
+		return {
+			"positioning_s": MISSING_LAYOUT_FAST_RTG_POSITIONING_S,
+			"path_range": MISSING_LAYOUT_FAST_RTG_PATH_RANGE.duplicate(),
+		}
+	var path_max = MISSING_LAYOUT_RTG_PATH_MAX_S
+	if min_lift_mps > 0.0 and min_lift_mps < DEFAULT_RTG_HOIST_MPS:
+		var scaled = int(ceil(MISSING_LAYOUT_RTG_PATH_NON_HOIST_S + MISSING_LAYOUT_RTG_PATH_HOIST_S * (DEFAULT_RTG_HOIST_MPS / min_lift_mps)))
+		path_max = maxi(path_max, scaled)
+	return {
+		"positioning_s": MISSING_LAYOUT_RTG_POSITIONING_S,
+		"path_range": [MISSING_LAYOUT_RTG_PATH_MIN_S, path_max],
+	}
+
+
+## D-152: default (no-layout) RTG positioning bound for `profile`.
 static func rtg_positioning_s(profile: String) -> int:
-	var values: Dictionary = PROFILES.get(profile, PROFILES[DEFAULT_PROFILE])
-	return int(values.get("rtg_positioning_s", 0))
+	return int(missing_layout_rtg_bounds(profile).positioning_s)
 
 
 ## D-051: hold = max(0, cycle - simulated motion), applied to both ends.
@@ -124,20 +155,33 @@ static func longest_motion_or_work_s(qc_hold: Array, rtg_hold: Array, speed_mps:
 ## single motion/work phase (a crane hold or the TT drive), not a no-show wait.
 ## D-060: with the no-show switch off the stall clock also runs in hand-off
 ## waits (it is the backstop), so it must clear the worst normal wait too.
-static func margin_violations(qc_hold: Array, rtg_hold: Array, speed_mps: float, timeouts: Dictionary, no_show_enabled := true, rtg_positioning_s := 0) -> Array:
+## include_rtg = false leaves out every check that depends on the RTG bounds
+## (W1, W3, and the RTG hold / positioning terms of the stall phase, including
+## the D-060 backstop over W1/W3). Used before bootstrap, when the layout that
+## sets those bounds is not known yet (D-152 n-3).
+static func margin_violations(qc_hold: Array, rtg_hold: Array, speed_mps: float, timeouts: Dictionary, no_show_enabled := true, rtg_positioning_s := 0, include_rtg := true) -> Array:
 	var waits = worst_normal_waits_s(qc_hold, rtg_hold, speed_mps, rtg_positioning_s)
 	var checks = []
 	if no_show_enabled:
-		checks = [
-			["TtNoShowTimeoutS", int(timeouts.tt), "W1", waits.W1],
-			["QcNoShowTimeoutS", int(timeouts.qc), "W2", waits.W2],
-			["RtgNoShowTimeoutS", int(timeouts.rtg), "W3", waits.W3],
-			["TtNoShowTimeoutS", int(timeouts.tt), "W4", waits.W4],
-		]
+		if include_rtg:
+			checks = [
+				["TtNoShowTimeoutS", int(timeouts.tt), "W1", waits.W1],
+				["QcNoShowTimeoutS", int(timeouts.qc), "W2", waits.W2],
+				["RtgNoShowTimeoutS", int(timeouts.rtg), "W3", waits.W3],
+				["TtNoShowTimeoutS", int(timeouts.tt), "W4", waits.W4],
+			]
+		else:
+			checks = [
+				["QcNoShowTimeoutS", int(timeouts.qc), "W2", waits.W2],
+				["TtNoShowTimeoutS", int(timeouts.tt), "W4", waits.W4],
+			]
 	var stall_phase_s = longest_motion_or_work_s(qc_hold, rtg_hold, speed_mps, rtg_positioning_s)
+	if not include_rtg:
+		var drive_s = int(ceil(DEMO_MAX_TT_DRIVE_M / max(speed_mps, 0.1)))
+		stall_phase_s = maxi(int(qc_hold[1]), drive_s)
 	var stall_what = "longest motion/work phase"
 	if not no_show_enabled:
-		for key in ["W1", "W2", "W3", "W4"]:
+		for key in (["W1", "W2", "W3", "W4"] if include_rtg else ["W2", "W4"]):
 			if int(waits[key]) > stall_phase_s:
 				stall_phase_s = int(waits[key])
 				stall_what = "worst wait %s (D-060 backstop)" % key

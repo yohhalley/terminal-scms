@@ -418,6 +418,35 @@ class TestPillarBStaleGhostRetained(unittest.TestCase):
             {f"{ROOT}/oes/orders/501/execution", f"spBv1.0/{GROUP}/DBIRTH/{NODE}/QC01"},
         )
 
+    def test_retained_execution_context_with_current_epoch_is_expected_at_post_reset(self):
+        # D-152 / TL B-1: tos/execution-context is retained so a late Historian receives it.
+        snap, db = _build_checkpoint_fixture(CHECKPOINT_POST_RESET)
+        topic = f"{ROOT}/tos/execution-context"
+        snap.retained_messages[topic] = _json_msg(
+            topic,
+            {"schema": "scms.site.execution-context.v1", "reset_epoch": db.reset_epoch},
+            retain=True,
+        )
+        findings = check_stale_ghost_retained(snap, db, checkpoint=CHECKPOINT_POST_RESET)
+        self.assertEqual([f for f in findings if f.topic == topic and f.severity == "error"], [])
+        policy = audit_retain_policy(snap)
+        self.assertEqual([f for f in policy if f.topic == topic], [])
+        rule, _ = classify_topic(topic)
+        self.assertIsNotNone(rule)
+        self.assertTrue(rule.expected_retain)
+
+    def test_retained_execution_context_with_stale_or_missing_epoch_fails_post_reset(self):
+        topic = f"{ROOT}/tos/execution-context"
+        for body in (
+            {"schema": "scms.site.execution-context.v1", "reset_epoch": "epoch-0"},
+            {"schema": "scms.site.execution-context.v1"},
+        ):
+            snap, db = _build_checkpoint_fixture(CHECKPOINT_POST_RESET)
+            snap.retained_messages[topic] = _json_msg(topic, body, retain=True)
+            findings = check_stale_ghost_retained(snap, db, checkpoint=CHECKPOINT_POST_RESET)
+            stale = [f for f in findings if f.topic == topic and f.code == "stale_reset_epoch_retained"]
+            self.assertEqual(len(stale), 1, body)
+
     def test_flags_foreign_site_and_stale_epoch_retained(self):
         snap, db = _build_checkpoint_fixture(CHECKPOINT_POST_RE_RESET)
         snap.retained_messages["scms/v2/other-ent/other-site/oes/orders/1/state"] = _json_msg(
@@ -505,6 +534,7 @@ class TestPillarDRetainPolicyAudit(unittest.TestCase):
         must_retain = [
             f"spBv1.0/STATE/{HOST_ID}",
             f"{ROOT}/tos/site/state",
+            f"{ROOT}/tos/execution-context",
             f"{ROOT}/tos/carrier-visits/1/state",
             f"{ROOT}/tos/container-visits/2/state",
             f"{ROOT}/tos/orders/3/state",

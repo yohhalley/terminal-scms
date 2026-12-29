@@ -167,17 +167,19 @@ function RtgMoveRow({
             )}
           </div>
           <div className="muted" style={{ fontSize: 11 }} data-testid="rtg-move-positioning">
-            {"Positioning (gantry to bay): "}
+            {"Positioning (gantry to bay and empty trolley return): "}
             <strong>{positioningS !== null ? formatSeconds(positioningS) : "—"}</strong>
           </div>
         </td>
         <td>
           {excluded ? (
-            <span className="an-badge muted">
+            <span className="an-badge muted" data-testid="rtg-move-status">
               {`Excluded${str(move.excluded_reason) ? `: ${move.excluded_reason}` : ""}`}
             </span>
+          ) : num(move.t_actual_s) === null ? (
+            <span className="an-badge blue" data-testid="rtg-move-status">In progress</span>
           ) : (
-            <span className="an-badge green">Scored</span>
+            <span className="an-badge green" data-testid="rtg-move-status">Scored</span>
           )}
           {assumptionFlags.length > 0 && (
             <div className="muted" style={{ fontSize: 11, marginTop: 3 }}>
@@ -392,8 +394,8 @@ export function RtgOeePanel({
         <div className="an-card-head">
           <h3>{`RTG Moves (${moves.length})`}</h3>
           <span className="muted" style={{ fontSize: 12 }}>
-            RTG waiting for truck and bay travel (positioning) are shown beside P for context. RTG T_actual starts at
-            the beginning of positioning, and bay travel is included in both actual and ideal.
+            RTG waiting for truck and positioning (bay travel and the empty trolley return) are shown beside P for context. RTG T_actual starts at
+            the beginning of positioning, and positioning is included in both actual and ideal.
           </span>
         </div>
         {moves.length === 0 ? (

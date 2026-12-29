@@ -22,7 +22,14 @@
        "source_latitude": 17.970480584961443,
        "source_longitude": -102.16631183937517,
        "start_position": 124,
-       "status": "planned"
+       "status": "planned",
+       "vessel_slot": {
+        "bay": 33,
+        "deck_or_hold": "deck",
+        "row": 6,
+        "stow": "0330682",
+        "tier": 82
+       }
       },
       {
        "destination_inventory_position_id": null,
@@ -109,7 +116,7 @@
      "layout_version_id": 1,
      "lifecycle_status": "published",
      "simulation_enabled": true,
-     "snapshot_checksum": "96717c56fb01c64e88924eb8d4e4c92f3fce2d8391061225c3abfed4da10a404",
+     "snapshot_checksum": "dfd5cd86a3f041ff2544f94ef47da6fff370b8d3946861a47b404d213dc4e601",
      "snapshot_path": "/minitos_core/sites/2ae1455e-25a2-575c-88f3-d4b918b0def1/execution-snapshot/?revision=1",
      "snapshot_schema": "scms.site.execution-snapshot.v1"
     },
@@ -158,7 +165,7 @@
   }
  },
  "snapshot_document": {
-  "checksum": "96717c56fb01c64e88924eb8d4e4c92f3fce2d8391061225c3abfed4da10a404",
+  "checksum": "dfd5cd86a3f041ff2544f94ef47da6fff370b8d3946861a47b404d213dc4e601",
   "layout_version": 1,
   "payload": {
    "enterprise": {
@@ -8832,6 +8839,71 @@
     "name": "Test Terminal",
     "simulation_enabled": true,
     "source_location_id": 1
+   },
+   "vessel_profiles": {
+    "quay": {
+     "lane_centre_to_quay_face_m": 20.0,
+     "qc_reach": {
+      "lift_above_rail_m": 50.0,
+      "lift_below_rail_m": 20.0,
+      "outreach_m": 65.0,
+      "rail_top_above_quay_m": 0.0,
+      "source": "typical",
+      "waterside_rail_setback_m": 3.0
+     },
+     "quay_height_above_water_m": 3.5
+    },
+    "vessels": [
+     {
+      "bay_max": 86,
+      "bay_min": 2,
+      "bay_pitch_20ft_m": 6.45,
+      "beam_m": 51.2,
+      "deck_rows": 20,
+      "deck_tier_max": 94,
+      "deck_tier_min": 82,
+      "draft_m": 15.0,
+      "hatch_coaming_height_m": 2.0,
+      "hold_rows": 18,
+      "hold_tier_max": 22,
+      "hold_tier_min": 2,
+      "loa_m": 366.0,
+      "main_deck_above_keel_m": 30.5,
+      "row_pitch_m": 2.5,
+      "tank_top_above_keel_m": 2.0,
+      "tier_pitch_m": 2.59,
+      "vessel_name": "TV PIONEER"
+     }
+    ],
+    "visits": [
+     {
+      "berth": {
+       "axis_heading_deg": 90.0,
+       "code": "BERTH-01",
+       "end_bollard": {
+        "chainage_m": 175.0,
+        "code": "QUAY-01.FACE.M008"
+       },
+       "start_bollard": {
+        "chainage_m": 50.0,
+        "code": "QUAY-01.FACE.M003"
+       },
+       "water_side": "left"
+      },
+      "bow_direction": {
+       "along_axis": "decreasing_chainage",
+       "compass": "west",
+       "heading_deg": 270.0
+      },
+      "carrier_visit_id": 1,
+      "profile_status": "present",
+      "quay_face_to_side_gap_m": 1.5,
+      "side_alongside": "port",
+      "status": "Arrived",
+      "vessel_name": "TV PIONEER",
+      "visit_name": "V001"
+     }
+    ]
    }
   },
   "revision": 1,

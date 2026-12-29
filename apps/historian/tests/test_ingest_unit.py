@@ -161,10 +161,38 @@ class HistorianParserUnitTests(unittest.TestCase):
         from historian.ingest import KNOWN_UNS_EVENT_SCHEMAS
 
         src = (REPO_ROOT / "apps" / "minitos" / "minitos_core" / "services" / "site_sync.py").read_text()
-        emitted = set(re.findall(r"schema = '(scms\.[a-z_.]+\.v\d+)'", src))
+        emitted = set(re.findall(r"schema = '(scms\.[a-z0-9_.-]+\.v\d+)'", src))
         self.assertIn("scms.site.configuration.published.v1", emitted)
         self.assertTrue(emitted <= KNOWN_UNS_EVENT_SCHEMAS, emitted - KNOWN_UNS_EVENT_SCHEMAS)
         self.assertNotIn("scms.configuration.published.v1", KNOWN_UNS_EVENT_SCHEMAS)
+
+
+    def test_parse_site_execution_context_is_known_uns_event(self):
+        from historian.ingest import KNOWN_UNS_EVENT_SCHEMAS, parse_message
+
+        self.assertIn("scms.site.execution-context.v1", KNOWN_UNS_EVENT_SCHEMAS)
+        env = {
+            "schema": "scms.site.execution-context.v1",
+            "event_id": "11111111-1111-4111-8111-111111111107",
+            "occurred_at": "2026-12-27T10:00:00+00:00",
+            "reset_epoch": "20261227T100000Z-abc123",
+            "enterprise": {"code": "enterprise-a"},
+            "site": {"code": "site-a"},
+            "data": {
+                "configuration_revision": 1,
+                "snapshot_checksum": "abc",
+                "storage_grids": [{"code": "BLOCK01", "max_block_tier": 3, "bay_naming": "1,3,5...", "initial_bay": "1"}],
+                "rtg_lift_speeds": [{"che_name": "RTG01", "lift_empty_m_per_min": 0.0, "lift_laden_m_per_min": 0.0}],
+                "vessel_profiles": None,
+            },
+        }
+        topic = "scms/v2/enterprise-a/site-a/tos/execution-context"
+        parsed = parse_message(topic, json.dumps(env).encode("utf-8"), current_epoch="")
+        self.assertEqual(parsed.validation_status, "ok")
+        self.assertEqual(parsed.target_table, "uns_event")
+        self.assertEqual(parsed.event_row["schema"], "scms.site.execution-context.v1")
+        self.assertEqual(parsed.event_row["reset_epoch"], "20261227T100000Z-abc123")
+        self.assertEqual(parsed.event_row["occurred_at"].isoformat(), "2026-12-27T10:00:00+00:00")
 
     def test_malformed_equipment_state_changed_is_undecodable(self):
         """#165 n-1: malformed state_changed payloads never become transitions."""

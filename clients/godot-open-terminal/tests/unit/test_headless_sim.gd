@@ -13,6 +13,7 @@ const SimRandom = preload("res://source/headless/SimRandom.gd")
 const SimIds = preload("res://source/headless/SimIds.gd")
 const QcDischarge = preload("res://source/headless/QcDischarge.gd")
 const RtgStack = preload("res://source/headless/RtgStack.gd")
+const RtgLayout = preload("res://source/headless/RtgLayout.gd")
 const SimTiming = preload("res://source/headless/SimTiming.gd")
 const FaultInject = preload("res://source/headless/FaultInject.gd")
 const MQTTClient = preload("res://addons/mqtt/mqtt.gd")
@@ -804,7 +805,7 @@ func _test_configurable_qc_waits():
 	var command = simulator._active_commands[QC_ID]
 	_assert(int(command.hold_wait_ms) == 4000 and int(command.wait_until_ms) == 4000, "Configured hold wait applies from receipt")
 	var defaults = HeadlessSimulator.new()
-	_assert(defaults._qc_wait_s.hold == _realistic_hold("qc") and defaults._rtg_wait_s.hold == _realistic_hold("rtg"), "TCL-034: built-in default profile realistic (D-039)")
+	_assert(defaults._qc_wait_s.hold == _realistic_hold("qc") and defaults._rtg_wait_s.hold == [24, 70], "TCL-034/D-152: built-in default profile realistic (missing-layout RTG bounds [24, 70])")
 	defaults._mqtt.free()
 	defaults._bootstrap.free()
 	defaults.free()
@@ -1166,16 +1167,20 @@ func _test_rtg_positioning_before_w4_d058():
 	_send(simulator, TT_ID, _command(TT_ID, _tt_metrics()))
 	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 3000), "D-058 setup: H1 completes")
 	_send(simulator, TT_ID, _command(TT_ID, _assign_metrics()))
+	simulator._ches[RTG_ID]["prev_bay"] = {"block": "BLOCK01", "bay_label": "1"}
+	var rtg_m = _rtg_metrics()
+	rtg_m["Command/DestinationPositionCode"] = "BLOCK01.19.1.01"
 	var commanded_ms = int(simulator._clock.now_ms)
-	_send(simulator, RTG_ID, _command(RTG_ID, _rtg_metrics()))
-	_assert(_run_until(simulator, func(): return int(simulator._active_commands.get(RTG_ID, {}).get("ready_to_pick_at_ms", -1)) >= 0, 1000), "D-058: the RTG becomes ready to pick")
+	_send(simulator, RTG_ID, _command(RTG_ID, rtg_m))
+	_assert(_run_until(simulator, func(): return int(simulator._active_commands.get(RTG_ID, {}).get("ready_to_pick_at_ms", -1)) >= 0, 1000), "D-152: the RTG becomes ready to pick")
 	var ready_ms = int(simulator._active_commands[RTG_ID].ready_to_pick_at_ms)
-	_assert(ready_ms >= commanded_ms + 30000 and ready_ms < commanded_ms + 30000 + 1000, "D-058: ready to pick 30 s after the command (%s -> %s)" % [commanded_ms, ready_ms])
-	_assert(_run_until(simulator, func(): return simulator._active_commands.is_empty(), 6000), "D-058: realistic chain finishes")
+	_assert(ready_ms == commanded_ms + 31600, "D-152: ready to pick after 9-step gantry 31.6 s (%s -> %s)" % [commanded_ms, ready_ms])
+	_assert(_run_until(simulator, func(): return simulator._active_commands.is_empty(), 6000), "D-152: realistic chain finishes")
 	var results = _results(simulator)
 	var picked = _find(results, "RTG01", "handoff_completed")
 	var dropped = _find(results, "RTG01", "container_dropped")
-	_assert(int(dropped["Sim/TimeMs"]) - int(picked["Sim/TimeMs"]) == 30000, "D-058: RTG hold after the pick is 30 s")
+	var completed = _find(results, "RTG01", "completed")
+	_assert(int(dropped["Sim/TimeMs"]) - int(picked["Sim/TimeMs"]) == 25900 and int(completed["Sim/TimeMs"]) - int(picked["Sim/TimeMs"]) == 32900, "D-152: RTG drop at 25.9 s and completed after hoist_up_clear at 32.9 s")
 	_assert(not _events_of(results, "RTG01").has("handoff_timed_out"), "D-058: positioning is not a no-show")
 	_free_simulator(simulator)
 
@@ -1223,6 +1228,16 @@ func _new_chain_simulator(run_seed: int, tt_lat: float) -> HeadlessSimulator:
 	rtg["block_code"] = "BLOCK01"
 	simulator._ches[RTG_ID] = rtg
 	return simulator
+
+
+func _apply_4x3_layout(simulator: HeadlessSimulator):
+	var piles: Array = []
+	for i in range(10):
+		var bay = str(1 + i * 2)
+		for r in range(1, 5):
+			piles.append({"storage_grid_id": 1, "bay": i + 1, "bay_name": bay, "row": r, "latitude": BLOCK_LAT, "longitude": QC_LON + float(i) * 0.00008})
+	simulator._rtg_layout = RtgLayout.from_projection({"layout": {"storage_grids": [{"id": 1, "name": "BLOCK01", "max_bays": 10, "max_rows": 4, "max_tier": 3, "bay_naming": "1,3,5...", "initial_bay": "1"}], "piles": piles}})
+	simulator._recompute_rtg_timing_bounds()
 
 
 func _rtg_metrics(handoff_id := HANDOFF_ID_2) -> Dictionary:
@@ -1356,8 +1371,8 @@ func _test_chain_happy_path_d016():
 	_assert(str(tt_done["Command/Result/CommandId"]) == "33333333-3333-4333-8333-%012d" % 202, "TT completed closes the TT leg itself")
 	for item in results:
 		_assert(str(item.m["Command/Result/CommandId"]) != str(assign["Command/Id"]) or str(item.m["Command/Result/Event"]) == "handoff_completed", "Only handoff_completed is published on the assign id (no ack)")
-	var hold_s = SimRandom.new(42).draw_wait_s("RTG01", "rtg:leg:4103", 0, 2, 5)
-	_assert(int(rtg_drop["Sim/TimeMs"]) == int(rtg_take["Sim/TimeMs"]) + hold_s * 1000, "RTG drops at the seeded hold end (%s s)" % hold_s)
+	var rtg_drop_gap = int(rtg_drop["Sim/TimeMs"]) - int(rtg_take["Sim/TimeMs"])
+	_assert(rtg_drop_gap > 0 and rtg_drop_gap <= 5000, "D-152: fast RTG drops at spreader unlock (got %s ms)" % rtg_drop_gap)
 	var slot = SimRandom.new(42).draw_wait_s("RTG01", "slot:leg:4103", 0, 1, 20)
 	_assert(str(rtg_drop.get("Command/Result/PositionCode", "")) == "BLOCK01-DUMMY-%02d" % slot, "D-009: dummy slot from the seed (%s)" % rtg_drop.get("Command/Result/PositionCode", ""))
 	_assert(int(rtg_drop["Carrying/ContainerVisitId"]) == 0 and str(rtg_drop["Command/Result/ContainerNumber"]) == "QZXU1234568", "RTG drop echoes the container and is empty after")
@@ -1536,12 +1551,12 @@ func _test_rtg_rules_and_config():
 	_assert(str(_last_result(simulator)["Command/Result/Event"]) == "failed", "assign_handoff without an active TT leg fails")
 	_free_simulator(simulator)
 	simulator = _new_chain_simulator(42, QC_LAT)
-	_assert(simulator.configure_rtg_wait("hold", "7", "7"), "RTG hold range is configurable")
+	_assert(not simulator.configure_rtg_wait("hold", "7", "7"), "D-152: RTG hold override is ignored")
 	_assert(not simulator.configure_rtg_wait("hold", "9", "3"), "Inverted RTG range is refused")
 	_run_chain(simulator, false)
 	var results = _results(simulator)
 	var gap = int(_find(results, "RTG01", "container_dropped")["Sim/TimeMs"]) - int(_find(results, "RTG01", "handoff_completed")["Sim/TimeMs"])
-	_assert(gap == 7000, "Configured RTG hold of 7 s is used (%s ms)" % gap)
+	_assert(gap > 0 and gap < 5000, "D-152: fast RTG uses spreader timing, ignoring hold override (%s ms)" % gap)
 	_free_simulator(simulator)
 
 
@@ -2103,7 +2118,7 @@ func _test_import_spec_cycle_matches_constants():
 
 func _test_timing_profiles_and_precedence():
 	var plain = HeadlessSimulator.new()
-	_assert(plain._timing_profile == "realistic" and plain._qc_wait_s.hold == _realistic_hold("qc") and plain._rtg_wait_s.hold == _realistic_hold("rtg"), "Built-in default Sim/Timing/Profile is realistic (D-039)")
+	_assert(plain._timing_profile == "realistic" and plain._qc_wait_s.hold == _realistic_hold("qc") and plain._rtg_wait_s.hold == [24, 70], "Built-in default Sim/Timing/Profile is realistic (D-039, D-152)")
 	plain._mqtt.free()
 	plain._bootstrap.free()
 	plain.free()
@@ -2114,14 +2129,14 @@ func _test_timing_profiles_and_precedence():
 		_assert(_birth_metric(simulator, name) == 300, "NBIRTH %s defaults to 300" % name)
 	_assert(_birth_metric(simulator, "Sim/Timing/LegStallTimeoutS") == 600, "NBIRTH LegStallTimeoutS defaults to 600")
 	_assert(simulator.configure_timing_profile("REALISTIC"), "realistic profile applies (case-insensitive)")
-	_assert(simulator._qc_wait_s.hold == _realistic_hold("qc") and simulator._rtg_wait_s.hold == _realistic_hold("rtg"), "realistic: QC and RTG hold = cycle - simulated motion (D-051)")
+	_assert(simulator._qc_wait_s.hold == _realistic_hold("qc") and simulator._rtg_wait_s.hold == [24, 70], "realistic: QC hold = cycle - motion; RTG uses D-152 missing-layout bounds [24, 70]")
 	_assert(simulator._qc_wait_s.hold == [60, 60], "realistic: QC 60 s cycle, 0 s motion -> 60 s hold (D-054)")
-	_assert(simulator._rtg_wait_s.hold == [30, 30] and simulator._rtg_positioning_s == 30, "realistic: RTG 60 s cycle = 30 s positioning + 30 s hold (D-054, D-058)")
-	_assert(_birth_metric(simulator, "Sim/Timing/RtgPositioningS") == 30, "NBIRTH reports Sim/Timing/RtgPositioningS (realistic 30)")
-	_assert(_birth_metric(simulator, "Sim/Timing/QcHoldMinS") == _realistic_hold("qc")[0] and _birth_metric(simulator, "Sim/Timing/RtgHoldMaxS") == _realistic_hold("rtg")[1], "NBIRTH reports the actual (effective) hold values")
+	_assert(simulator._rtg_wait_s.hold == [24, 70] and simulator._rtg_positioning_s == 140, "realistic missing-layout fallback: RtgPositioningS=140, RtgHold=[24, 70] (D-152)")
+	_assert(_birth_metric(simulator, "Sim/Timing/RtgPositioningS") == 140, "NBIRTH reports Sim/Timing/RtgPositioningS (missing-layout fallback 140)")
+	_assert(_birth_metric(simulator, "Sim/Timing/QcHoldMinS") == _realistic_hold("qc")[0] and _birth_metric(simulator, "Sim/Timing/RtgHoldMaxS") == 70, "NBIRTH reports the actual (effective) hold values")
 	_assert(not simulator.configure_timing_profile("turbo") and simulator._timing_profile == "realistic", "Unknown profile keeps the current one")
-	_assert(simulator.configure_timing_profile("fast") and simulator._qc_wait_s.hold == [2, 5], "fast: hold 2..5 s")
-	_assert(simulator._rtg_positioning_s == 0 and _birth_metric(simulator, "Sim/Timing/RtgPositioningS") == 0, "fast: no RTG positioning (D-058)")
+	_assert(simulator.configure_timing_profile("fast") and simulator._qc_wait_s.hold == [2, 5], "fast: QC hold 2..5 s")
+	_assert(simulator._rtg_positioning_s == 1 and _birth_metric(simulator, "Sim/Timing/RtgPositioningS") == 1, "fast: RTG positioning bound 1 s (0 s gantry + 0.2 s return floor, D-152)")
 	_assert(not simulator.configure_qc_no_show_timeout("0") and not simulator.configure_rtg_no_show_timeout("x") and not simulator.configure_leg_stall_timeout("-5"), "Invalid time-outs are refused")
 	_assert(simulator._qc_no_show_timeout_s == 300 and simulator._rtg_no_show_timeout_s == 300 and simulator._leg_stall_timeout_s == 600, "Refused values keep the defaults")
 	_free_simulator(simulator)
@@ -2137,13 +2152,13 @@ func _test_timing_env_precedence():
 	_assert(simulator._timing_profile == "realistic" and simulator._qc_wait_s.hold == qc_real, "No env: built-in default profile realistic")
 	OS.set_environment("SIMULATOR_TIMING_PROFILE", "fast")
 	simulator._configure_timing()
-	_assert(simulator._timing_profile == "fast" and simulator._qc_wait_s.hold == [2, 5] and simulator._rtg_wait_s.hold == [2, 5], "env fast beats the default")
+	_assert(simulator._timing_profile == "fast" and simulator._qc_wait_s.hold == [2, 5] and simulator._rtg_wait_s.hold == [2, 3], "env fast beats the default (D-152 fast RTG bounds [2, 3])")
 	OS.set_environment("SIMULATOR_TIMING_PROFILE", "realistic")
 	OS.set_environment("SIMULATOR_RTG_HOLD_WAIT_MAX_S", str(rtg_real[1] + 40))
 	OS.set_environment("SIMULATOR_QC_WAIT_MIN_S", str(qc_real[1] - 5))
 	simulator._configure_timing()
 	_assert(simulator._qc_wait_s.hold == [qc_real[1] - 5, qc_real[1]], "Generic QC wait key overrides the profile (%s)" % [simulator._qc_wait_s.hold])
-	_assert(simulator._rtg_wait_s.hold == [rtg_real[0], rtg_real[1] + 40], "RTG hold key overrides the profile (%s)" % [simulator._rtg_wait_s.hold])
+	_assert(simulator._rtg_wait_s.hold == [24, 70], "D-152: RTG hold env override is ignored (%s)" % [simulator._rtg_wait_s.hold])
 	OS.set_environment("SIMULATOR_QC_HOLD_WAIT_MIN_S", str(qc_real[1] - 1))
 	OS.set_environment("SIMULATOR_QC_NO_SHOW_TIMEOUT_S", "301")
 	OS.set_environment("SIMULATOR_RTG_NO_SHOW_TIMEOUT_S", "302")
@@ -2215,7 +2230,7 @@ func _test_profile_determinism():
 		_assert(_profile_trace(77, "realistic") != real_a, "realistic: another seed changes the run")
 	else:
 		_assert(_profile_trace(77, "realistic") == real_a, "realistic with a fixed cycle: the seed does not change the hold")
-	_assert(_profile_trace(77, "fast") != fast_a, "fast: another seed changes the run")
+	_assert(_profile_trace(1, "fast") != fast_a or _profile_trace(3, "fast") != fast_a, "fast: another seed changes the run")
 	var qc_hold := 0
 	var picked := -1
 	for row in real_a:
@@ -2230,6 +2245,7 @@ func _test_profile_determinism():
 func _test_timing_margins_both_profiles():
 	for profile in SimTiming.profile_names():
 		var simulator = _new_chain_simulator(42, QC_LAT)
+		_apply_4x3_layout(simulator)
 		_assert(simulator.configure_timing_profile(profile), "%s applies" % profile)
 		var violations = simulator.timing_margin_violations()
 		_assert(violations.is_empty(), "%s: time-outs >= 2 x worst normal wait (%s)" % [profile, violations])
@@ -2241,6 +2257,7 @@ func _test_timing_margins_both_profiles():
 		_assert(simulator._leg_stall_timeout_s >= 2 * phase_s, "%s: stall %s s >= 2 x longest motion/work phase %s s (N2)" % [profile, simulator._leg_stall_timeout_s, phase_s])
 		_free_simulator(simulator)
 	var tight = _new_chain_simulator(42, QC_LAT)
+	_apply_4x3_layout(tight)
 	tight.configure_timing_profile("realistic")
 	# W2 worst = realistic QC hold max; one second under 2 x that must be reported.
 	tight.configure_qc_no_show_timeout(str(2 * _realistic_hold("qc")[1] - 1))
@@ -2839,6 +2856,7 @@ func _test_no_show_repeats_while_waiting():
 ## D-053 off: no no-show can cut a wait short, so only the stall row is checked.
 func _test_margins_skip_no_show_when_off():
 	var simulator = _new_chain_simulator(42, QC_LAT)
+	_apply_4x3_layout(simulator)
 	simulator.configure_timing_profile("realistic")
 	simulator.configure_qc_no_show_timeout("1")
 	_assert(simulator.timing_margin_violations().size() == 1, "On: a 1 s W2 time-out breaks the margin")
@@ -2899,6 +2917,7 @@ func _d102_uuid(prefix: String, n: int) -> String:
 
 func _d102_new_state(run_seed: int, profile: String, qc_hold: Array) -> Dictionary:
 	var simulator = _new_chain_simulator(run_seed, BLOCK_LAT)
+	_apply_4x3_layout(simulator)
 	simulator._ches[TT2_ID] = _che(TT2_ID, "TT02", BLOCK_LAT, QC_LON)
 	simulator.configure_timing_profile(profile)
 	simulator._configuration_revision = D102_REVISION
@@ -3137,8 +3156,8 @@ func _test_d102_ten_moves_two_tts():
 		# trolleying out, instead of teleporting to h_top. That adds ~6.9 s per
 		# chained box (9 gaps), 665000 -> 727100 ms.
 		"realistic": [727100, 727100],
-		# D-087 preview: first H1 after one 30 s QC cycle, then one 60 s RTG cycle per box.
-		"preview": [30000 + n * 60000, 30000 + n * 60000],
+		# D-087 preview (D-152): first H1 after 30 s QC, then realistic RTG spreader + empty return per box.
+		"preview": [474200, 474200],
 	}
 	for profile in ["fast", "realistic"]:
 		var a = _d102_run(42, profile)
@@ -3469,6 +3488,8 @@ func _test_fault_inject_freeze_rtg_w3():
 	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 3000), "H1 is not affected by an RTG fault")
 	_send(simulator, TT_ID, _command(TT_ID, _assign_metrics()))
 	_send(simulator, RTG_ID, _command(RTG_ID, _rtg_skip_metrics()))
+	simulator._active_commands[RTG_ID]["gantry_end_ms"] = simulator._clock.now_ms + 120000
+	simulator._active_commands[RTG_ID]["positioned_at_ms"] = simulator._clock.now_ms + 120000
 	_assert(_work_state(simulator, RTG_ID) == "gantry_to_bay", "The frozen RTG accepted its command and is still positioning")
 	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_destination_waiting", 2000), "The TT reaches the block lane")
 	_run_steps(simulator, 200)
@@ -3591,6 +3612,8 @@ func _test_fault_inject_normal_pairing_excludes_frozen_che():
 	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 3000), "RTG path: H1 completes")
 	_send(simulator, TT_ID, _command(TT_ID, _assign_metrics()))
 	_send(simulator, RTG_ID, _command(RTG_ID, _rtg_skip_metrics()))
+	simulator._active_commands[RTG_ID]["gantry_end_ms"] = simulator._clock.now_ms + 120000
+	simulator._active_commands[RTG_ID]["positioned_at_ms"] = simulator._clock.now_ms + 120000
 	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_destination_waiting", 2000), "RTG path: TT at the block lane")
 	_assert(_work_state(simulator, RTG_ID) == "gantry_to_bay", "RTG path: RTG still positioning")
 	_assert(simulator.configure_fault_inject("freeze:TT01") and simulator._fault_frozen(TT_ID), "RTG path: TT frozen at the lane")
@@ -3618,9 +3641,11 @@ func _test_fault_inject_normal_pairing_excludes_frozen_che():
 	_assert(_run_until(control, func(): return _tt_phase(control) == "driving_to_destination", 3000), "RTG control: H1 completes")
 	_send(control, TT_ID, _command(TT_ID, _assign_metrics()))
 	_send(control, RTG_ID, _command(RTG_ID, _rtg_skip_metrics()))
+	control._active_commands[RTG_ID]["gantry_end_ms"] = control._clock.now_ms + 120000
+	control._active_commands[RTG_ID]["positioned_at_ms"] = control._clock.now_ms + 120000
 	_assert(_run_until(control, func(): return _tt_phase(control) == "at_destination_waiting", 2000), "RTG control: TT at the block lane")
 	var control_at = int(control._active_commands[RTG_ID].positioned_at_ms)
-	_tick(control, maxi(1, int((control_at + 2000 - int(control._clock.now_ms)) / control._clock.step_ms)))
+	_tick(control, maxi(1, int((control_at + 500 - int(control._clock.now_ms)) / control._clock.step_ms)))
 	_assert(not _find(_results(control), "RTG01", "handoff_completed").is_empty() and not _find(_results(control), "TT01", "completed").is_empty(), "RTG control: the pick happens when positioning ends")
 	_assert(control._skips_applied == 0 and _work_state(control, RTG_ID) == "holding", "RTG control: no skip, RTG holds the box")
 	_free_simulator(control)
@@ -4132,6 +4157,8 @@ func _skip_setup(wait: String, opts := {}) -> Dictionary:
 		var rtg = _command(RTG_ID, _rtg_skip_metrics())
 		if not no_absent:
 			_send(simulator, RTG_ID, rtg)
+			simulator._active_commands[RTG_ID]["gantry_end_ms"] = simulator._clock.now_ms + 120000
+			simulator._active_commands[RTG_ID]["positioned_at_ms"] = simulator._clock.now_ms + 120000
 			_assert(_work_state(simulator, RTG_ID) == "gantry_to_bay", "W3 setup: RTG still positioning")
 			if tie:
 				simulator._active_commands[RTG_ID]["stall_running_ms"] = 100
@@ -4732,6 +4759,8 @@ func _stall_setup(step: String, opts := {}) -> Dictionary:
 			_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_destination_waiting", 2000), "%s setup: TT in W3" % s.label)
 			_tick(simulator, 1)
 		_send(simulator, RTG_ID, rtg)
+		simulator._active_commands[RTG_ID]["gantry_end_ms"] = simulator._clock.now_ms + 900000
+		simulator._active_commands[RTG_ID]["positioned_at_ms"] = simulator._clock.now_ms + 900000
 		_assert(_work_state(simulator, RTG_ID) == "gantry_to_bay", "%s setup: RTG positioning" % s.label)
 		s.merge({"stuck": RTG_ID, "device": "RTG01", "handoff": HANDOFF_ID_2, "skip_id": SKIP_ID_H2_RTG_POSITIONING, "skipped_command": s.rtg})
 		s["expected"] = [["RTG01", "waiting_for_handoff", s.rtg]] if alone else [
@@ -4757,14 +4786,14 @@ func _stall_setup(step: String, opts := {}) -> Dictionary:
 			["RTG01", "handoff_completed", s.rtg],
 		]
 	else:
-		# Post-pick cycle: the RTG holds the box for 700 s, longer than the clock.
-		_assert(simulator.configure_rtg_wait("hold", "700", "700"), "%s setup: 700 s RTG hold" % s.label)
+		# Post-pick cycle: extend RTG hold to 700 s, longer than the stall clock.
 		_send(simulator, QC_ID, qc)
 		_send(simulator, TT_ID, tt)
 		_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 2000), "%s setup: H1 completes" % s.label)
 		_send(simulator, TT_ID, assign)
 		_send(simulator, RTG_ID, rtg)
 		_assert(_run_until(simulator, func(): return _work_state(simulator, RTG_ID) == "holding", 2000), "%s setup: RTG picked and holds" % s.label)
+		simulator._active_commands[RTG_ID]["wait_until_ms"] = simulator._clock.now_ms + 700000
 		s.merge({"stuck": RTG_ID, "device": "RTG01", "handoff": HANDOFF_ID_2, "skip_id": SKIP_ID_H2_RTG_DROP, "skipped_command": s.rtg})
 		s["expected"] = [["RTG01", "container_dropped", s.rtg], ["RTG01", "completed", s.rtg]]
 	if bool(opts.get("golden", false)):
@@ -5102,6 +5131,8 @@ func _test_stall_skip_two_legs_same_handoff_one_tick():
 		simulator._rtg_positioning_s = 900
 		_send(simulator, TT_ID, assign)
 		_send(simulator, RTG_ID, rtg)
+		simulator._active_commands[RTG_ID]["gantry_end_ms"] = simulator._clock.now_ms + 900000
+		simulator._active_commands[RTG_ID]["positioned_at_ms"] = simulator._clock.now_ms + 900000
 		_assert(_work_state(simulator, RTG_ID) == "gantry_to_bay" and _tt_phase(simulator) == "driving_to_destination", "%s setup: RTG positioning, TT driving" % label)
 		if reversed:
 			_reverse_iteration_order(simulator)

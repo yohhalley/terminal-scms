@@ -10,7 +10,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-FORMULA_VERSION = "d139-v0.2-d140"
+FORMULA_VERSION = "d139-v0.3-d152"
 SPEED_BASIS = "telemetry_reference"
 ACTUAL_BASIS = "includes_truck_waits"
 FALLBACK_IDEAL_S = 60.0
@@ -103,13 +103,15 @@ class MoveGeometryContext:
     obstacle_height_m: float | None = None
     approach_distance_m: float | None = None
     below_deck: bool | None = None
-    bay_change_count: int = 0
+    bay_change_count: float = 0.0
     pick_tier: int | None = None
     set_down_tier: int | None = None
     pick_row: int | None = None
     set_down_row: int | None = None
     max_block_tier: int | None = None
     spreader_start_known: bool | None = None
+    lift_empty_m_per_min: float | None = None
+    lift_laden_m_per_min: float | None = None
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None, *, default_crane_type: str = "QC") -> "MoveGeometryContext | None":
@@ -143,7 +145,7 @@ class MoveGeometryContext:
 
         crane_type = str(raw.get("crane_type") or default_crane_type).strip().upper() or default_crane_type
         move_type = str(raw.get("move_type") or "unknown").strip().lower() or "unknown"
-        bay_changes = _opt_int("bay_change_count")
+        bay_changes = _opt_float("bay_change_count")
         return cls(
             crane_type=crane_type,
             move_type=move_type,
@@ -153,7 +155,7 @@ class MoveGeometryContext:
             obstacle_height_m=_opt_float("obstacle_height_m"),
             approach_distance_m=_opt_float("approach_distance_m"),
             below_deck=below_deck,
-            bay_change_count=max(0, bay_changes or 0),
+            bay_change_count=max(0.0, float(bay_changes or 0.0)),
             pick_tier=_opt_int("pick_tier"),
             set_down_tier=_opt_int("set_down_tier"),
             pick_row=_opt_int("pick_row"),
@@ -399,26 +401,43 @@ def _compute_rtg_ideal(ctx: MoveGeometryContext, cfg: OeeIdealCycleConfig) -> Id
     h_clear = obstacle_height + cfg.rtg_clearance_m
     h_top = h_clear + cfg.rtg_arc_rise_m
 
-    bay_changes = max(0, ctx.bay_change_count)
+    bay_changes = max(0.0, float(ctx.bay_change_count))
     t_gantry = (
         _ceil_step(
             cfg.rtg_gantry_start_stop_s + (bay_changes * cfg.rtg_bay_pitch_m) / cfg.rtg_gantry_mps,
             cfg.sim_step_s,
         )
-        if bay_changes > 0
+        if bay_changes > 0.0
         else 0.0
     )
 
+    v_empty = (
+        ctx.lift_empty_m_per_min / 60.0
+        if (ctx.lift_empty_m_per_min is not None and ctx.lift_empty_m_per_min > 0.0)
+        else cfg.rtg_hoist_mps
+    )
+    v_laden = (
+        ctx.lift_laden_m_per_min / 60.0
+        if (ctx.lift_laden_m_per_min is not None and ctx.lift_laden_m_per_min > 0.0)
+        else cfg.rtg_hoist_mps
+    )
+
+    # D-152 / T-RTG: measure clear_up and lower to/from h_clear, and fold the
+    # parabolic arc rise + descent into traverse as max(trolley, arc).
     approach_traverse = _ceil_step(max(0.0, approach_distance) / cfg.rtg_trolley_mps, cfg.sim_step_s)
-    approach_lower = _ceil_step(max(0.0, h_top - pick_height) / cfg.rtg_hoist_mps, cfg.sim_step_s)
+    approach_lower = _ceil_step(max(0.0, h_top - pick_height) / v_empty, cfg.sim_step_s)
     t_approach = round(approach_traverse + approach_lower, 1)
     t_land = _ceil_step(cfg.landing_s, cfg.sim_step_s)
     t_lock = _ceil_step(cfg.lock_dwell_s, cfg.sim_step_s)
-    t_clear_up = _ceil_step(max(0.0, h_top - pick_height) / cfg.rtg_hoist_mps, cfg.sim_step_s)
-    t_traverse = _ceil_step(max(0.0, trolley_distance) / cfg.rtg_trolley_mps, cfg.sim_step_s)
-    t_lower = _ceil_step(max(0.0, h_top - set_down_height) / cfg.rtg_hoist_mps, cfg.sim_step_s)
+    t_clear_up = _ceil_step(max(0.0, h_clear - pick_height) / v_laden, cfg.sim_step_s)
+    arc_hoist_s = max(0.0, h_top - h_clear) / v_laden + max(0.0, h_top - h_clear) / v_laden
+    t_traverse = _ceil_step(
+        max(max(0.0, trolley_distance) / cfg.rtg_trolley_mps, arc_hoist_s),
+        cfg.sim_step_s,
+    )
+    t_lower = _ceil_step(max(0.0, h_clear - set_down_height) / v_laden, cfg.sim_step_s)
     t_unlock = _ceil_step(cfg.unlock_dwell_s, cfg.sim_step_s)
-    t_hoist_clear = _ceil_step(max(0.0, h_top - set_down_height) / cfg.rtg_hoist_mps, cfg.sim_step_s)
+    t_hoist_clear = _ceil_step(max(0.0, h_top - set_down_height) / v_empty, cfg.sim_step_s)
 
     segments = (
         {"name": "gantry", "seconds": t_gantry},

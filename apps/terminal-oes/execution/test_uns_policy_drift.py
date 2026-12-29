@@ -25,6 +25,7 @@ SAMPLE_TOPICS = (
     "scms/v2/ent/site/tos/site/state",
     "scms/v2/ent/site/tos/site/created",
     "scms/v2/ent/site/tos/configuration/published",
+    "scms/v2/ent/site/tos/execution-context",
     "scms/v2/ent/site/tos/carrier-visits/3/state",
     "scms/v2/ent/site/tos/carrier-visits/3/status-changed",
     "scms/v2/ent/site/tos/container-visits/9/state",
@@ -74,13 +75,14 @@ class RetainPolicyDriftTests(unittest.TestCase):
         self.assertEqual(names, {
             "sparkplug.host_state",
             "scms.tos.site.state",
+            "scms.tos.execution_context",
             "scms.tos.carrier_visit.state",
             "scms.tos.container_visit.state",
             "scms.tos.order.state",
             "scms.oes.order.state",
             "scms.oes.equipment.state",
         })
-        self.assertEqual(len(self.policy.RETAIN_POLICY_RULES), 16)
+        self.assertEqual(len(self.policy.RETAIN_POLICY_RULES), 17)
 
     def test_classification_matches_on_sample_topics(self):
         for topic in SAMPLE_TOPICS:
