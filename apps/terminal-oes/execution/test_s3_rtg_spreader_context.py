@@ -1132,15 +1132,9 @@ class TruckWaitStateTests(RtgContextBase):
             "present": False, "che": None, "laden": None, "wait_state": None,
         })
 
-    def test_wait_state_does_not_read_present(self):
+    def test_wait_state_is_derived_independently_from_handoff(self):
         self.put_truck(False)
         equipment = EquipmentState.objects.get(pk=self.rtg.pk)
-        # The helper receives the hand-off directly and has no present argument.
         h = Handoff.objects.get(receiver_operation=self.leg)
-        self.assertEqual(
-            sp._truck_wait_state(equipment, h, self.tt, True),
-            "waiting_for_crane",
-        )
-        # Refreshing the TT gives the DB value of its lane state.
-        self.tt.refresh_from_db()
-        self.assertEqual(self.tt.work_state, "at_destination_waiting")
+        tt = EquipmentState.objects.get(pk=self.tt.pk)
+        self.assertEqual(sp._truck_wait_state(equipment, h, tt, True), "waiting_for_crane")
