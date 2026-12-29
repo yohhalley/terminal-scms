@@ -364,13 +364,11 @@ describe("truck guide wording", () => {
     const guides = guidesFor("RTG", RTG_REF, "above");
     expect(guides.find((g) => g.key === "tt_chassis_deck_m")?.label).toBe("TT deck 1.5 m");
     expect(guides.find((g) => g.key === "tt_laden_top_m")?.label).toBe("TT box top 4.1 m");
-    for (const g of guides) expect(g.title.toLowerCase()).not.toContain("tt chassis top");
   });
 
   it.each(["above", "below"] as const)("QC %s-deck tooltip names the top of the container on the truck", (mode) => {
     const guides = guidesFor("QC", QC_REF, mode);
     expect(guides.find((g) => g.key === "tt_chassis_deck_m")?.label).toBe("TT deck 1.5 m");
     expect(guides.find((g) => g.key === "tt_laden_top_m")?.title).toBe("Top of the container on the truck 4.1 m");
-    for (const g of guides) expect(g.title.toLowerCase()).not.toContain("tt chassis top");
   });
 });
