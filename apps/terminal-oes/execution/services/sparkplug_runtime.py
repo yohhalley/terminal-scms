@@ -32,7 +32,7 @@ from execution.services.contract_version import (
     skip_only_metrics_in,
     supports_skip_results,
 )
-from execution.services.spreader_profile import record_spreader_sample
+from execution.services.spreader_profile import latch_rtg_transfer, record_spreader_sample
 from execution.services.skips import (
     WAIT_STALL,
     emit_step_skipped,
@@ -181,6 +181,7 @@ def _apply_device_metrics(equipment, session, metrics, sequence, *, birth=False)
     equipment.save(update_fields=list(dict.fromkeys(changed)))
     # Live QC/RTG spreader side-profile: keep the ~120 s sample window.
     record_spreader_sample(equipment, metrics, received_at=now, birth=birth)
+    latch_rtg_transfer(equipment, metrics)
     # POL-13 / F2: first valid data, or back from stale / fault / maintenance.
     schedule_if_equipment_became_ready(equipment, was_ready)
     return equipment

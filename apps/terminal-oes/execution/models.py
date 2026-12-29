@@ -675,6 +675,9 @@ class Handoff(models.Model):
     exception_detail = models.CharField(max_length=200, blank=True)
     # D-056 BE-1: custody moved by a simulator skip (Godot ``Synthetic=true``).
     synthetic = models.BooleanField(default=False)
+    # Latched when the RTG starts transferring for this hand-off; never cleared
+    # during that leg, even if later telemetry reports an earlier phase.
+    rtg_transfer_started = models.BooleanField(default=False)
     conflict_count = models.PositiveIntegerField(default=0)
     last_conflict = models.CharField(max_length=200, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)

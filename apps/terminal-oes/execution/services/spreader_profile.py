@@ -12,7 +12,7 @@ import re
 import uuid
 from types import SimpleNamespace
 
-from django.db.models import Max
+from django.db.models import Max, Q
 from django.utils import timezone
 
 from execution.models import (
@@ -691,6 +691,49 @@ RTG_TRANSFER_PHASES_SET_ON_TT = frozenset({"lower", "unlocking", "hoist_up_clear
 RTG_OPEN_LEG_STATES = ("planned", "dispatched", "working")
 
 
+def _transfer_started(equipment, raw, giver):
+    if not isinstance(raw, dict) or _raw_state_from_other_session(equipment, raw):
+        return False
+    phases = RTG_TRANSFER_PHASES_PICK_FROM_TT if giver else RTG_TRANSFER_PHASES_SET_ON_TT
+    phase = raw.get("Spreader/Phase")
+    if phase is not None and str(phase) in phases:
+        return True
+    return bool(giver and raw.get("State/TwistlockClosed"))
+
+
+def latch_rtg_transfer(equipment, metrics):
+    """Remember a started transfer on the RTG's active leg as telemetry arrives."""
+    if spreader_kind(equipment) != KIND_RTG:
+        return
+    pick = _transfer_started(equipment, metrics, True)
+    set_down = _transfer_started(equipment, metrics, False)
+    if not pick and not set_down:
+        return
+    assignment = _active_assignment(equipment)
+    if assignment is None:
+        return
+    leg = assignment.operation
+    if leg.status in ("complete", "failed", "cancelled"):
+        return
+    roles = Q(pk__in=[])
+    if pick:
+        roles |= Q(
+            receiver_operation=leg, receiver_equipment=equipment,
+            giver_equipment__equipment_type_code__iexact="TT",
+        )
+    if set_down:
+        roles |= Q(
+            giver_operation=leg, giver_equipment=equipment,
+            receiver_equipment__equipment_type_code__iexact="TT",
+        )
+    Handoff.objects.filter(
+        roles,
+        simulation_session_id=equipment.simulation_session_id,
+        status=Handoff.PENDING,
+        rtg_transfer_started=False,
+    ).update(rtg_transfer_started=True)
+
+
 def _truck_wait_state(equipment, handoff, partner, giver):
     """"waiting_for_crane" while the truck waits in the lane for this RTG hand-off."""
     lane_state = "at_destination_waiting" if giver else "at_source_waiting"
@@ -701,14 +744,10 @@ def _truck_wait_state(equipment, handoff, partner, giver):
     leg = handoff.receiver_operation if giver else handoff.giver_operation
     if leg.status not in RTG_OPEN_LEG_STATES:
         return None
-    raw = equipment.raw_state if isinstance(equipment.raw_state, dict) else {}
-    if not _raw_state_from_other_session(equipment, raw):
-        phases = RTG_TRANSFER_PHASES_PICK_FROM_TT if giver else RTG_TRANSFER_PHASES_SET_ON_TT
-        phase = raw.get("Spreader/Phase")
-        if phase is not None and str(phase) in phases:
-            return None
-        if giver and bool(raw.get("State/TwistlockClosed")):
-            return None
+    if handoff.rtg_transfer_started:
+        return None
+    if _transfer_started(equipment, equipment.raw_state, giver):
+        return None
     return "waiting_for_crane"
 
 
