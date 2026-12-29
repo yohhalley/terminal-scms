@@ -9,6 +9,7 @@ import {
   formatWaitCauseChe,
   formatWaitCauseKind,
 } from "./format";
+import { RtgOeePanel } from "./RtgOeePanel";
 import type { KpisResponse, QcMove, TtBucket, WaitByCauseItem } from "./types";
 
 interface AnalyticsKpiViewProps {
@@ -204,11 +205,13 @@ function QcMoveRow({
         </td>
         <td>
           {move.excluded ? (
-            <span className="an-badge muted">
+            <span className="an-badge muted" data-testid="qc-move-status">
               {`Excluded${move.excluded_reason ? `: ${move.excluded_reason}` : ""}`}
             </span>
+          ) : move.t_actual_s == null ? (
+            <span className="an-badge blue" data-testid="qc-move-status">In progress</span>
           ) : (
-            <span className="an-badge green">Scored</span>
+            <span className="an-badge green" data-testid="qc-move-status">Scored</span>
           )}
           {move.assumption_flags.length > 0 && (
             <div className="muted" style={{ fontSize: 11, marginTop: 3 }}>
@@ -370,10 +373,10 @@ export function AnalyticsKpiView({
               </div>
               <div className="an-kpi-sub">
                 {qc.wait_s !== null
-                  ? "Total wait (in T_actual)"
+                  ? "QC waiting for truck (in T_actual)"
                   : qc.wait_reason === "wait_phases_not_recorded"
-                    ? "Wait phases not recorded"
-                    : "Wait time"}
+                    ? "QC waiting for truck: wait phases not recorded"
+                    : "QC waiting for truck"}
               </div>
             </div>
           </div>
@@ -664,6 +667,13 @@ export function AnalyticsKpiView({
           </div>
         )}
       </section>
+
+      {/* RTG OEE (KG and KPI iteration 2, slice S1). Tolerates payloads without rtg_oee / rtg_moves. */}
+      <RtgOeePanel
+        rtgOee={kpis.rtg_oee}
+        rtgMoves={kpis.rtg_moves}
+        onInspectContainerInKg={onInspectContainerInKg}
+      />
     </div>
   );
 }

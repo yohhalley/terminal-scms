@@ -176,9 +176,16 @@ function TreeBranch({
   );
 }
 
+// Stable default fetch (walkthrough finding 13, D-151). A default parameter of
+// `window.fetch.bind(window)` created a new function on every render, so the
+// inspector's history effect restarted and aborted on each snapshot refresh and
+// "Recent messages" never left "Loading". This wrapper keeps one identity and
+// still calls the current `window.fetch`.
+const defaultFetch: typeof fetch = (input, init) => window.fetch(input, init);
+
 export function UnsExplorerApp({
   config,
-  fetchImpl = window.fetch.bind(window),
+  fetchImpl = defaultFetch,
   syncUrl = true,
   initialSearch,
 }: UnsExplorerAppProps) {

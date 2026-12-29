@@ -656,3 +656,162 @@ class SpreaderSinceLengthTests(SpreaderTestBase):
                 self.assertEqual(response.status_code, 200)
         response = self.client.get(url(self.qc) + '?since_sim_ms=' + '0' * 30 + '999')
         self.assertEqual([x['sim_time_ms'] for x in response.json()['samples']], [1_000])
+
+
+class SpreaderSampleHardeningTests(SpreaderTestBase):
+    """Post-merge QA #194 n-2 and n-4 (QA-PR191-194-postmerge-8270d90 §6)."""
+
+    def new_session(self):
+        return SpreaderSessionScopeTests.new_session(self)
+
+    def served_times(self, che, query=""):
+        _, body = self.get_json(che, query)
+        return body, [s["sim_time_ms"] for s in body["samples"]]
+
+    # --- n-2: a far-future Sim/TimeMs must not prune real samples ---
+
+    def test_far_future_sample_does_not_prune_real_samples(self):
+        self.send(self.qc, self.spreader_metrics(600_000, hoist=19.6), kind="DBIRTH")
+        self.send(self.qc, self.spreader_metrics(602_000, hoist=17.5))
+        for bad in (10 ** 18, 2 ** 63 - 1):
+            with self.subTest(sim_time_ms=bad):
+                self.send(self.qc, self.spreader_metrics(bad, hoist=16.0))
+                self.assertEqual([r[0] for r in self.samples(self.qc)], [600_000, 602_000])
+                body, times = self.served_times(self.qc)
+                self.assertEqual(times, [600_000, 602_000])
+                # latest stays on the retained clock so the trail is not dropped.
+                self.assertEqual(body["latest"]["sim_time_ms"], 602_000)
+
+    def test_far_future_dbirth_does_not_prune_real_samples(self):
+        self.send(self.qc, self.spreader_metrics(10_000), kind="DBIRTH")
+        self.send(self.qc, self.spreader_metrics(12_000, hoist=20.0))
+        self.send(self.qc, self.spreader_metrics(10 ** 18, hoist=21.6), kind="DBIRTH")
+        body, times = self.served_times(self.qc)
+        self.assertEqual(times, [10_000, 12_000])
+
+    def test_real_samples_continue_after_far_future_sample(self):
+        self.send(self.qc, self.spreader_metrics(600_000), kind="DBIRTH")
+        self.send(self.qc, self.spreader_metrics(602_000, hoist=17.5))
+        self.send(self.qc, self.spreader_metrics(2 ** 63 - 1, hoist=16.0))
+        self.send(self.qc, self.spreader_metrics(604_000, hoist=16.5, phase="locking"))
+        body, times = self.served_times(self.qc)
+        self.assertEqual(times, [600_000, 602_000, 604_000])
+        self.assertEqual(body["latest"]["sim_time_ms"], 604_000)
+        # The 120 s window still prunes normally afterwards.
+        self.send(self.qc, self.spreader_metrics(724_000, hoist=18.0))
+        _, times = self.served_times(self.qc)
+        self.assertEqual(times, [604_000, 724_000])
+        self.send(self.qc, self.spreader_metrics(724_001, hoist=18.0))
+        _, times = self.served_times(self.qc)
+        self.assertEqual(times, [724_000, 724_001])
+
+    def test_far_future_sample_on_empty_window_is_replaced_by_real_sample(self):
+        self.send(self.qc, self.spreader_metrics(10 ** 18), kind="DBIRTH")
+        self.send(self.qc, self.spreader_metrics(2_000, hoist=20.0))
+        _, times = self.served_times(self.qc)
+        self.assertEqual(times, [2_000])
+
+    def test_large_legitimate_forward_jump_still_prunes(self):
+        # QA probe: an RTG jump to sim 10,000,000 prunes the RTG's old samples.
+        self.send(self.rtg, self.spreader_metrics(1_000), kind="DBIRTH")
+        self.send(self.rtg, self.spreader_metrics(3_000, hoist=9.0))
+        self.send(self.qc, self.spreader_metrics(1_000), kind="DBIRTH")
+        self.send(self.rtg, self.spreader_metrics(10_000_000, hoist=10.27))
+        _, times = self.served_times(self.rtg)
+        self.assertEqual(times, [10_000_000])
+        _, qc_times = self.served_times(self.qc)
+        self.assertEqual(qc_times, [1_000])
+
+    def test_forward_jump_at_far_future_horizon_still_prunes(self):
+        # A forward jump of exactly the horizon is still a real sample and prunes;
+        # one millisecond beyond it is far-future and must not prune.
+        horizon = 31_536_000_000  # 365 days of sim time
+        self.send(self.qc, self.spreader_metrics(1_000), kind="DBIRTH")
+        self.send(self.qc, self.spreader_metrics(1_000 + horizon, hoist=20.0))
+        _, times = self.served_times(self.qc)
+        self.assertEqual(times, [1_000 + horizon])
+        self.send(self.qc, self.spreader_metrics(1_000 + 2 * horizon + 1, hoist=19.0))
+        _, times = self.served_times(self.qc)
+        self.assertEqual(times, [1_000 + horizon])
+
+    # --- n-4: latest must not show the previous run after a session rebind ---
+
+    def test_latest_is_null_after_rebind_before_new_run_telemetry(self):
+        self.send(self.qc, self.spreader_metrics(600_000, hoist=19.6), kind="DBIRTH")
+        self.send(self.qc, self.spreader_metrics(602_000, hoist=17.5))
+        self.send(self.rtg, self.spreader_metrics(602_000, hoist=10.27), kind="DBIRTH")
+        self.new_session()
+        for che in (self.qc, self.rtg):
+            with self.subTest(che=che.name):
+                response, body = self.get_json(che)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(body["samples"], [])
+                self.assertIsNone(body["latest"])
+                self.assertEqual(set(body), {
+                    "equipment_id", "code", "kind", "contract_version", "latest",
+                    "samples", "chips", "reference", "cadence",
+                })
+
+    def test_latest_returns_after_new_run_reports(self):
+        self.send(self.qc, self.spreader_metrics(600_000), kind="DBIRTH")
+        self.send(self.qc, self.spreader_metrics(602_000, hoist=17.5))
+        self.new_session()
+        _, body = self.get_json(self.qc)
+        self.assertIsNone(body["latest"])
+        self.send(self.qc, self.spreader_metrics(0, hoist=21.6), kind="DBIRTH")
+        self.send(self.qc, self.spreader_metrics(2_000, hoist=20.0))
+        _, body = self.get_json(self.qc)
+        self.assertEqual(body["latest"]["sim_time_ms"], 2_000)
+        self.assertEqual([s["sim_time_ms"] for s in body["samples"]], [0, 2_000])
+        self.assertIs(body["latest"]["edge"], False)
+
+    def test_latest_kept_when_since_sim_ms_filters_every_sample(self):
+        self.send(self.qc, self.spreader_metrics(1_000), kind="DBIRTH")
+        self.send(self.qc, self.spreader_metrics(3_000, hoist=20.0))
+        body, times = self.served_times(self.qc, "?since_sim_ms=3000")
+        self.assertEqual(times, [])
+        self.assertEqual(body["latest"]["sim_time_ms"], 3_000)
+
+    def test_latest_kept_after_same_session_disconnect(self):
+        self.send(self.qc, self.spreader_metrics(1_000), kind="DBIRTH")
+        EquipmentState.objects.filter(pk=self.qc.pk).update(
+            device_connected=False, data_valid=False,
+        )
+        _, body = self.get_json(self.qc)
+        self.assertEqual(body["latest"]["sim_time_ms"], 1_000)
+        self.assertEqual([s["sim_time_ms"] for s in body["samples"]], [1_000])
+
+    def test_latest_kept_when_raw_state_has_no_session_id(self):
+        self.send(self.qc, self.spreader_metrics(1_000), kind="DBIRTH")
+        qc = EquipmentState.objects.get(pk=self.qc.pk)
+        raw = dict(qc.raw_state)
+        raw.pop("Session/Id", None)
+        EquipmentState.objects.filter(pk=self.qc.pk).update(raw_state=raw)
+        self.new_session()
+        _, body = self.get_json(self.qc)
+        self.assertEqual(body["samples"], [])
+        self.assertEqual(body["latest"]["sim_time_ms"], 1_000)
+
+    def test_latest_follows_forward_jump_of_exactly_the_horizon(self):
+        horizon = 31_536_000_000
+        self.send(self.qc, self.spreader_metrics(1_000), kind="DBIRTH")
+        self.send(self.qc, self.spreader_metrics(1_000 + horizon, hoist=20.0))
+        body, times = self.served_times(self.qc)
+        self.assertEqual(times, [1_000 + horizon])
+        self.assertEqual(body["latest"]["sim_time_ms"], 1_000 + horizon)
+
+    def test_latest_is_null_when_session_was_deleted(self):
+        self.send(self.qc, self.spreader_metrics(1_000), kind="DBIRTH")
+        EquipmentState.objects.filter(pk=self.qc.pk).update(simulation_session=None)
+        _, body = self.get_json(self.qc)
+        self.assertEqual(body["samples"], [])
+        self.assertIsNone(body["latest"])
+
+    def test_latest_kept_when_raw_state_session_id_is_unparseable(self):
+        self.send(self.qc, self.spreader_metrics(1_000), kind="DBIRTH")
+        qc = EquipmentState.objects.get(pk=self.qc.pk)
+        raw = dict(qc.raw_state)
+        raw["Session/Id"] = "not-a-session"
+        EquipmentState.objects.filter(pk=self.qc.pk).update(raw_state=raw)
+        _, body = self.get_json(self.qc)
+        self.assertEqual(body["latest"]["sim_time_ms"], 1_000)

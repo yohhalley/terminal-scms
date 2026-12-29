@@ -213,7 +213,7 @@ class ResetEpochSeedTests(TestCase):
             schemas.add(event.schema)
             self.assertEqual(event.payload.get('reset_epoch'), RUN_2, event.schema)
         self.assertEqual(schemas, {
-            'scms.site.created.v1', 'scms.site.configuration.published.v1',
+            'scms.site.created.v1', 'scms.site.configuration.published.v1', 'scms.site.execution-context.v1',
             'scms.order.released.v1',
             # TCL-003b: the seeded visits' creation events (stamped too).
             'scms.visit.status_changed.v1',

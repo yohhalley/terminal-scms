@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:17
+        image: postgres:17.11-alpine3.24
         env:
           POSTGRES_DB: minitos_test
           POSTGRES_USER: minitos
@@ -33,6 +33,7 @@ jobs:
       DB_PASSWORD: minitos
       DB_HOST: 127.0.0.1
       DB_PORT: "5432"
+      SCMS_CONTRACT_STRICT: "1"
     defaults:
       run:
         working-directory: apps/minitos
@@ -49,16 +50,16 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r requirements.txt
       - name: POL-11 crane plan page JS tests
-        run: node --test minitos_core/static/crane_plan.test.js
+        run: python ../../.github/scripts/check-skip-baseline.py --suite minitos-js-crane-plan -- node --test minitos_core/static/crane_plan.test.js
       - run: python manage.py makemigrations --check --dry-run
       - name: POL-7 inventory page JS tests
-        run: node --test minitos_core/static/inventory_page.test.js
+        run: python ../../.github/scripts/check-skip-baseline.py --suite minitos-js-inventory -- node --test minitos_core/static/inventory_page.test.js
       - name: POL-12/13 demo controls JS tests
         run: |
-          node --test minitos_core/static/discharge_demo_controls.test.js
-          node --test ../terminal-oes/execution/static/execution/equipment_console_demo_controls.test.js
-      - run: python manage.py test
-      - run: node --test minitos_core/static/terminal_editor_map_tools.test.js minitos_core/static/terminal_editor_render.test.js minitos_core/static/live_refresh.test.js minitos_core/static/manual_etd.test.js  minitos_core/static/berth_plan_helpers.test.js minitos_core/static/live_refresh.test.js minitos_core/static/discharge_list_filters.test.js
+          python ../../.github/scripts/check-skip-baseline.py --suite minitos-js-demo-minitos -- node --test minitos_core/static/discharge_demo_controls.test.js
+          python ../../.github/scripts/check-skip-baseline.py --suite minitos-js-demo-oes -- node --test ../terminal-oes/execution/static/execution/equipment_console_demo_controls.test.js
+      - run: python ../../.github/scripts/check-skip-baseline.py --suite minitos-django -- python manage.py test
+      - run: python ../../.github/scripts/check-skip-baseline.py --suite minitos-js-editor -- node --test minitos_core/static/terminal_editor_map_tools.test.js minitos_core/static/terminal_editor_render.test.js minitos_core/static/live_refresh.test.js minitos_core/static/manual_etd.test.js  minitos_core/static/berth_plan_helpers.test.js minitos_core/static/live_refresh.test.js minitos_core/static/discharge_list_filters.test.js
 
   terminal-oes:
     runs-on: ubuntu-latest
@@ -72,17 +73,19 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: apps/terminal-oes/requirements.txt
+          cache-dependency-path: |
+            apps/terminal-oes/requirements.txt
+            apps/terminal-oes/requirements-test.txt
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: apps/terminal-oes/frontend/package-lock.json
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install -r requirements.txt
+      - run: python -m pip install -r requirements.txt -r requirements-test.txt
       - run: python manage.py makemigrations --check --dry-run
-      - run: python manage.py test
-      - run: node --test execution/static/execution/equipment_console_live.test.js execution/static/execution/equipment_console_layout.test.js execution/static/execution/equipment_console_geo.test.js execution/static/execution/equipment_console_basemap.test.js
+      - run: python ../../.github/scripts/check-skip-baseline.py --suite terminal-oes-django -- python manage.py test
+      - run: python ../../.github/scripts/check-skip-baseline.py --suite terminal-oes-js -- node --test execution/static/execution/equipment_console_live.test.js execution/static/execution/equipment_console_layout.test.js execution/static/execution/equipment_console_geo.test.js execution/static/execution/equipment_console_basemap.test.js
       # D-119 React console (on by default since D-125): rebuild the committed
       # bundle, fail on drift, then run the component tests. Same job, so CI
       # stays at 8 checks.
@@ -100,7 +103,7 @@ jobs:
           npm run check:bundle
       - name: React spike - vitest
         working-directory: apps/terminal-oes/frontend
-        run: npm test
+        run: python ../../../.github/scripts/check-skip-baseline.py --suite terminal-oes-vitest -- npm test
 
   # Same suite on the Postgres that compose.yaml runs (same image tag as the
   # oes-db service), with the same DATABASE_URL shape as compose. SQLite (the job
@@ -135,9 +138,11 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: apps/terminal-oes/requirements.txt
+          cache-dependency-path: |
+            apps/terminal-oes/requirements.txt
+            apps/terminal-oes/requirements-test.txt
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install -r requirements.txt
+      - run: python -m pip install -r requirements.txt -r requirements-test.txt
       - name: Check the tests run on Postgres with row locks
         # Without this a missing DATABASE_URL would fall back to SQLite and
         # silently skip the race tests again.
@@ -146,11 +151,11 @@ jobs:
           assert c.vendor == 'postgresql' and c.features.has_select_for_update,
           c.vendor; print(c.vendor, c.pg_version)"
       - run: python manage.py makemigrations --check --dry-run
-      - run: python manage.py test
+      - run: python ../../.github/scripts/check-skip-baseline.py --suite terminal-oes-postgres-django -- python manage.py test
       - name: Run the OES tests under SCMS_CONTRACT_STRICT
         env:
           SCMS_CONTRACT_STRICT: "1"
-        run: python manage.py test
+        run: python ../../.github/scripts/check-skip-baseline.py --suite terminal-oes-postgres-django-strict -- python manage.py test
 
   simulator-runner:
     runs-on: ubuntu-latest
@@ -160,9 +165,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m unittest discover -v -s apps/simulator-runner -p 'test_*.py'
+      - run: python .github/scripts/check-skip-baseline.py --suite simulator-runner-unit -- python -m unittest discover -v -s apps/simulator-runner -p 'test_*.py'
       - name: POL-14 live harness unit tests
-        run: python -m unittest discover -v -s tests/live -p 'test_*.py'
+        run: python .github/scripts/check-skip-baseline.py --suite simulator-runner-pol14-live -- python -m unittest discover -v -s tests/live -p 'test_*.py'
+      - name: CI skip-baseline guard self-tests
+        run: python .github/scripts/check-skip-baseline.py --suite ci-scripts-unit -- python -m unittest discover -v -s .github/scripts -p 'test_*.py'
 
   # Builds the simulator-runner image (amd64). The build imports the Godot
   # project as the godot user and fails if any imported file is missing; the
@@ -214,6 +221,8 @@ jobs:
         run: ../../.github/scripts/run-godot-test.sh 600 tests/unit/test_d132_multiblock.gd
       - name: test_d135_spreader_telemetry.gd
         run: ../../.github/scripts/run-godot-test.sh 600 tests/unit/test_d135_spreader_telemetry.gd
+      - name: test_d152_rtg_timing.gd
+        run: ../../.github/scripts/run-godot-test.sh 600 tests/unit/test_d152_rtg_timing.gd
       - name: test_terminal_integration.gd
         run: ../../.github/scripts/run-godot-test.sh 600 tests/unit/test_terminal_integration.gd
       - name: test_che_rails.gd
@@ -223,12 +232,11 @@ jobs:
       - name: test_acceptance_d012_d013.gd
         run: ../../.github/scripts/run-godot-test.sh 600 tests/acceptance/test_acceptance_d012_d013.gd
 
-  # Optional: live MQTT lifecycle against HiveMQ CE (same image as compose.yaml).
-  # It does not block the workflow; promote it once it has proven stable.
+  # Live MQTT lifecycle against HiveMQ CE (same image as compose.yaml).
+  # Blocking CI check since D-147.
   godot-mqtt-broker:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    continue-on-error: true
     services:
       hivemq:
         image: hivemq/hivemq-ce:2026.5
@@ -290,13 +298,7 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r apps/historian/requirements.txt
       - name: Run Historian unit, codec-drift, compose, and TimescaleDB integration tests (no skips allowed)
-        run: |
-          set -o pipefail
-          python -m unittest discover -v -s apps/historian/tests -p 'test_*.py' 2>&1 | tee historian-tests.log
-          if grep -Eq "skipped|\(skipped=" historian-tests.log; then
-            echo "::error::Historian tests were skipped; integration tests must run against TimescaleDB"
-            exit 1
-          fi
+        run: python .github/scripts/check-skip-baseline.py --suite historian-unit -- python -m unittest discover -v -s apps/historian/tests -p 'test_*.py'
       - name: Verify TimescaleDB hypertables were created
         run: >-
           python -c "import os, sys, psycopg; sys.path.insert(0, 'apps/historian');
@@ -326,4 +328,4 @@ jobs:
         env:
           PYTHONPATH: apps/knowledge-graph
           SCMS_CONTRACT_STRICT: "1"
-        run: python -m unittest discover -s apps/knowledge-graph/tests -v
+        run: python .github/scripts/check-skip-baseline.py --suite knowledge-graph-unit -- python -m unittest discover -s apps/knowledge-graph/tests -v

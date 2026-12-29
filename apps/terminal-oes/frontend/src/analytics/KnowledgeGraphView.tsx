@@ -4,6 +4,7 @@ import {
   formatSimTimeMs,
   formatWaitCauseChe,
   formatWaitCauseKind,
+  kgDelayWaitLabel,
   nodeDisplayName,
 } from "./format";
 import type {
@@ -326,7 +327,14 @@ export function KnowledgeGraphView({
                   <tbody>
                     {summary.top_causes.slice(0, 8).map((c, idx) => (
                       <tr key={idx}>
-                        <td>{formatWaitCauseKind(c.cause)}</td>
+                        <td>
+                          {formatWaitCauseKind(c.cause)}
+                          {kgDelayWaitLabel(c) && (
+                            <span className="an-badge muted" style={{ marginLeft: 6 }}>
+                              {kgDelayWaitLabel(c)}
+                            </span>
+                          )}
+                        </td>
                         <td>
                           <span className="an-badge muted">{c.category ? formatWaitCauseKind(c.category) : "—"}</span>
                         </td>
@@ -752,7 +760,14 @@ export function KnowledgeGraphView({
                       <tbody>
                         {containerDelays.delays.map((d) => (
                           <tr key={d.key} className={d.excluded ? "is-excluded" : undefined}>
-                            <td>{formatWaitCauseKind(d.wait_cause_kind ?? d.cause)}</td>
+                            <td>
+                              {formatWaitCauseKind(d.wait_cause_kind ?? d.cause)}
+                              {kgDelayWaitLabel(d) && (
+                                <span className="an-badge muted" style={{ marginLeft: 6 }}>
+                                  {kgDelayWaitLabel(d)}
+                                </span>
+                              )}
+                            </td>
                             <td>{d.owner_che_name || "—"}</td>
                             <td>{formatWaitCauseChe(d.wait_cause_che_name)}</td>
                             <td>{d.process_step || "—"}</td>

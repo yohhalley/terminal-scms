@@ -37,6 +37,7 @@ from uns_current_state import (  # noqa: E402
     BrokerSnapshot,
     DbSnapshot,
     audit_retain_policy,
+    collect_broker_snapshot,
     audit_source_publishers,
     check_che_sparkplug_parity,
     check_cold_subscriber_parity,
@@ -418,6 +419,35 @@ class TestPillarBStaleGhostRetained(unittest.TestCase):
             {f"{ROOT}/oes/orders/501/execution", f"spBv1.0/{GROUP}/DBIRTH/{NODE}/QC01"},
         )
 
+    def test_retained_execution_context_with_current_epoch_is_expected_at_post_reset(self):
+        # D-152 / TL B-1: tos/execution-context is retained so a late Historian receives it.
+        snap, db = _build_checkpoint_fixture(CHECKPOINT_POST_RESET)
+        topic = f"{ROOT}/tos/execution-context"
+        snap.retained_messages[topic] = _json_msg(
+            topic,
+            {"schema": "scms.site.execution-context.v1", "reset_epoch": db.reset_epoch},
+            retain=True,
+        )
+        findings = check_stale_ghost_retained(snap, db, checkpoint=CHECKPOINT_POST_RESET)
+        self.assertEqual([f for f in findings if f.topic == topic and f.severity == "error"], [])
+        policy = audit_retain_policy(snap)
+        self.assertEqual([f for f in policy if f.topic == topic], [])
+        rule, _ = classify_topic(topic)
+        self.assertIsNotNone(rule)
+        self.assertTrue(rule.expected_retain)
+
+    def test_retained_execution_context_with_stale_or_missing_epoch_fails_post_reset(self):
+        topic = f"{ROOT}/tos/execution-context"
+        for body in (
+            {"schema": "scms.site.execution-context.v1", "reset_epoch": "epoch-0"},
+            {"schema": "scms.site.execution-context.v1"},
+        ):
+            snap, db = _build_checkpoint_fixture(CHECKPOINT_POST_RESET)
+            snap.retained_messages[topic] = _json_msg(topic, body, retain=True)
+            findings = check_stale_ghost_retained(snap, db, checkpoint=CHECKPOINT_POST_RESET)
+            stale = [f for f in findings if f.topic == topic and f.code == "stale_reset_epoch_retained"]
+            self.assertEqual(len(stale), 1, body)
+
     def test_flags_foreign_site_and_stale_epoch_retained(self):
         snap, db = _build_checkpoint_fixture(CHECKPOINT_POST_RE_RESET)
         snap.retained_messages["scms/v2/other-ent/other-site/oes/orders/1/state"] = _json_msg(
@@ -505,6 +535,7 @@ class TestPillarDRetainPolicyAudit(unittest.TestCase):
         must_retain = [
             f"spBv1.0/STATE/{HOST_ID}",
             f"{ROOT}/tos/site/state",
+            f"{ROOT}/tos/execution-context",
             f"{ROOT}/tos/carrier-visits/1/state",
             f"{ROOT}/tos/container-visits/2/state",
             f"{ROOT}/tos/orders/3/state",
@@ -935,3 +966,284 @@ class TestStaticAuditHardening(unittest.TestCase):
         self._mutate(rel, "\nfunc leak(topic, payload):\n\treturn _publish(\"DDATA\", topic, payload, 0, true)\n",
                      append=True)
         self.assertIn("godot_sparkplug_message_retained", self._codes())
+
+
+# ---------------------------------------------------------------------------
+# D-147 broker-outage follow-up: collect_broker_snapshot() must wait for a
+# successful MQTT CONNACK and fail clearly on broker faults.
+# ---------------------------------------------------------------------------
+
+import socket
+import subprocess
+import threading
+import time
+
+
+def _closed_local_port() -> int:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+def _encode_remaining_length(length: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = length % 128
+        length //= 128
+        if length:
+            byte |= 0x80
+        out.append(byte)
+        if not length:
+            return bytes(out)
+
+
+def _read_mqtt_packet(conn: socket.socket) -> tuple[int, bytes] | None:
+    header = conn.recv(1)
+    if not header:
+        return None
+    multiplier = 1
+    remaining = 0
+    while True:
+        encoded = conn.recv(1)
+        if not encoded:
+            return None
+        remaining += (encoded[0] & 127) * multiplier
+        if not (encoded[0] & 128):
+            break
+        multiplier *= 128
+    body = b""
+    while len(body) < remaining:
+        chunk = conn.recv(remaining - len(body))
+        if not chunk:
+            return None
+        body += chunk
+    return header[0], body
+
+
+def _retained_publish(topic: str, payload: bytes) -> bytes:
+    topic_b = topic.encode("utf-8")
+    body = len(topic_b).to_bytes(2, "big") + topic_b + payload
+    return bytes([0x31]) + _encode_remaining_length(len(body)) + body
+
+
+class _FaultBroker:
+    """Local TCP listener that accepts MQTT clients and misbehaves before CONNACK."""
+
+    def __init__(self, mode: str):
+        self.mode = mode
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(5)
+        self._srv.settimeout(0.2)
+        self.port = self._srv.getsockname()[1]
+        self._stop = threading.Event()
+        self._held: list[socket.socket] = []
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if self.mode == "drop":
+                try:
+                    conn.recv(64)
+                except OSError:
+                    pass
+                conn.close()
+            elif self.mode == "hang":
+                self._held.append(conn)
+            elif self.mode == "ok":
+                threading.Thread(target=self._serve_ok, args=(conn,), daemon=True).start()
+            elif self.mode == "refuse_connack":
+                threading.Thread(target=self._serve_refuse, args=(conn,), daemon=True).start()
+
+    def _serve_refuse(self, conn: socket.socket) -> None:
+        try:
+            _read_mqtt_packet(conn)
+            # CONNACK, return code 5 = not authorized
+            conn.sendall(b"\x20\x02\x00\x05")
+            while not self._stop.is_set():
+                if _read_mqtt_packet(conn) is None:
+                    break
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def _serve_ok(self, conn: socket.socket) -> None:
+        try:
+            packet = _read_mqtt_packet(conn)
+            if packet is None:
+                return
+            conn.sendall(b"\x20\x02\x00\x00")
+            published = False
+            conn.settimeout(0.5)
+            while not self._stop.is_set():
+                try:
+                    packet = _read_mqtt_packet(conn)
+                except socket.timeout:
+                    continue
+                if packet is None:
+                    break
+                ptype = packet[0] >> 4
+                if ptype == 8 and not published:  # SUBSCRIBE
+                    body = packet[1]
+                    packet_id = body[0:2]
+                    # count subscriptions roughly: remaining payload after packet id
+                    grants = b""
+                    idx = 2
+                    while idx < len(body):
+                        tlen = int.from_bytes(body[idx:idx + 2], "big")
+                        idx += 2 + tlen + 1
+                        grants += b"\x00"
+                    suback_body = packet_id + (grants or b"\x00")
+                    conn.sendall(b"\x90" + _encode_remaining_length(len(suback_body)) + suback_body)
+                    conn.sendall(_retained_publish("spBv1.0/STATE/TERMINAL-OES", b"ONLINE"))
+                    published = True
+                elif ptype == 12:  # PINGREQ
+                    conn.sendall(b"\xd0\x00")
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        for conn in self._held:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        try:
+            self._srv.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2)
+
+
+class TestCollectBrokerSnapshotConnack(unittest.TestCase):
+    """D-147: broker faults must fail clearly instead of returning an empty snapshot."""
+
+    def test_refused_connection_raises_clear_connack_error(self):
+        port = _closed_local_port()
+        started = time.monotonic()
+        with self.assertRaises(RuntimeError) as ctx:
+            collect_broker_snapshot(host="127.0.0.1", port=port, settle_seconds=0.2)
+        self.assertLess(time.monotonic() - started, 5.0)
+        message = str(ctx.exception)
+        self.assertIn("CONNACK", message)
+        self.assertIn(str(port), message)
+
+    def test_accept_and_drop_raises_clear_connack_error(self):
+        with _FaultBroker("drop") as broker:
+            started = time.monotonic()
+            with self.assertRaises(RuntimeError) as ctx:
+                collect_broker_snapshot(host="127.0.0.1", port=broker.port, settle_seconds=0.3)
+            self.assertLess(time.monotonic() - started, 5.0)
+            self.assertIn("CONNACK", str(ctx.exception))
+
+    def test_accept_and_hang_times_out_waiting_for_connack(self):
+        with _FaultBroker("hang") as broker:
+            started = time.monotonic()
+            with self.assertRaises(RuntimeError) as ctx:
+                collect_broker_snapshot(
+                    host="127.0.0.1",
+                    port=broker.port,
+                    settle_seconds=0.2,
+                )
+            elapsed = time.monotonic() - started
+            self.assertGreaterEqual(elapsed, 0.4)
+            self.assertLess(elapsed, 12.0)
+            self.assertIn("CONNACK", str(ctx.exception))
+
+    def test_rejected_connack_raises_clear_error(self):
+        with _FaultBroker("refuse_connack") as broker:
+            with self.assertRaises(RuntimeError) as ctx:
+                collect_broker_snapshot(host="127.0.0.1", port=broker.port, settle_seconds=0.2)
+            self.assertIn("CONNACK", str(ctx.exception))
+
+    def test_successful_connack_collects_retained_state(self):
+        with _FaultBroker("ok") as broker:
+            snapshot = collect_broker_snapshot(
+                host="127.0.0.1",
+                port=broker.port,
+                settle_seconds=0.4,
+            )
+        self.assertIn("spBv1.0/STATE/TERMINAL-OES", snapshot.retained_messages)
+        self.assertEqual(snapshot.host_states.get("TERMINAL-OES"), "ONLINE")
+
+    def test_cli_surfaces_connack_failure_for_accept_and_drop(self):
+        import http.server
+        import json as json_mod
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith("/api/sites/"):
+                    body = [{"id": 1, "code": "test-terminal", "enterprise_code": "terminal-velocity"}]
+                elif self.path.startswith(("/api/simulation-sessions/", "/api/equipment/", "/api/orders/")):
+                    body = []
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                data = json_mod.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp, _FaultBroker("drop") as broker:
+                state = Path(tmp) / "minitos_state.json"
+                state.write_text(json_mod.dumps({
+                    "ok": True,
+                    "site_code": "test-terminal",
+                    "reset_epoch": "20261227T000000Z-connack",
+                    "carrier_visits": [],
+                    "container_visits": [],
+                    "orders": [],
+                }), encoding="utf-8")
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(_THIS_DIR / "uns_current_state.py"),
+                        "--checkpoint", "post-reset",
+                        "--mqtt-host", "127.0.0.1",
+                        "--mqtt-port", str(broker.port),
+                        "--settle-seconds", "0.3",
+                        "--oes-url", f"http://127.0.0.1:{httpd.server_address[1]}",
+                        "--minitos-state-json", str(state),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        combined = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, combined)
+        self.assertIn("CONNACK", combined)
+        self.assertNotIn("missing_host_state_retained", combined)

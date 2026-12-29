@@ -527,6 +527,8 @@ def seed(rng=None, containers=1):
     )
     # Real publish path: validates the layout, writes the snapshot and the
     # scms.site.configuration.published.v1 outbox event for OES/Godot.
+    from minitos_core.services.vessel_profiles import seed_vessel_profiles
+    seed_vessel_profiles(site, visit)
     publish_layout(site_layout['layout'])
     site.refresh_from_db()
     return {
