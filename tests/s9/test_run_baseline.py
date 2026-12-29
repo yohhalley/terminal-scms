@@ -22,6 +22,15 @@ class S9BaselineTests(unittest.TestCase):
         with self.assertRaisesRegex(s9.RunError, r"TIMEOUT: import_100_v1.*completed.*3"):
             self.driver.wait("import_100_v1", 0, lambda: (False, {"completed": 3}))
 
+    def test_required_spreader_cranes_depend_on_scenario_and_moves(self):
+        ten = {"cranes": {"QC01": {}, "RTG01": {}}}
+        self.assertEqual(s9.required_spreader_cranes("import_v1", ten), ["QC01", "RTG01"])
+        self.assertEqual(
+            s9.required_spreader_cranes("import_100_v1", ten), ["QC01", "RTG01", "RTG02"]
+        )
+        extra = {"cranes": {"QC01": {}, "RTG01": {}, "RTG02": {}}}
+        self.assertEqual(s9.required_spreader_cranes("import_v1", extra), ["QC01", "RTG01", "RTG02"])
+
     def test_wait_returns_when_done(self):
         self.assertEqual(self.driver.wait("x", 1, lambda: (True, 10)), 10)
 

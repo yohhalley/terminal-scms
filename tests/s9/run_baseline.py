@@ -23,7 +23,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCENARIOS = (("import_100_v1", 100), ("import_v1", 10))
-REQUIRED_CRANES = ("QC01", "RTG01", "RTG02")
+# import_100_v1 uses both yard blocks; the 10-box import_v1 only uses BLOCK01.
+REQUIRED_CRANES = {
+    "import_100_v1": ("QC01", "RTG01", "RTG02"),
+    "import_v1": ("QC01", "RTG01"),
+}
 
 
 def now() -> str:
@@ -326,7 +330,9 @@ class Driver:
                 p.name.removesuffix("-samples.jsonl"): sum(1 for _ in p.open(encoding="utf-8"))
                 for p in sorted((directory / "spreader").glob("*-samples.jsonl"))
             }
-            missing = [c for c in REQUIRED_CRANES if not meta["spreader_samples"].get(c)]
+            required = required_spreader_cranes(scenario, summary)
+            meta["required_spreader_cranes"] = required
+            missing = [c for c in required if not meta["spreader_samples"].get(c)]
             if missing:
                 raise RunError(f"{scenario}: no spreader samples captured for {', '.join(missing)}")
             meta["status"] = "completed"
@@ -440,6 +446,11 @@ def summarize(kpis: list[dict]) -> dict:
             "rtg_oee": k.get("rtg_oee"),
         })
     return out
+
+
+def required_spreader_cranes(scenario: str, summary: dict) -> list[str]:
+    """Require samples for the scenario's cranes and every crane with KPI moves."""
+    return sorted(set(REQUIRED_CRANES[scenario]) | set(summary["cranes"]))
 
 
 def fmt(value):

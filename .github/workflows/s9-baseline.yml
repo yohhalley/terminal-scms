@@ -2,6 +2,7 @@ name: S9 baseline measurement (manual)
 
 # Records cycle times for the S9 before/after acceptance checklists on a
 # throwaway GitHub-hosted Compose stack. Never uses the testing server.
+# Spreader samples are required for every crane that works in each scenario.
 # The pull_request trigger runs only when this workflow file changes, to prove
 # the workflow end to end on a PR. It is not a required check.
 
