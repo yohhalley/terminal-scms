@@ -1,0 +1,203 @@
+name: S9 baseline measurement (manual)
+
+# Records cycle times for the S9 before/after acceptance checklists on a
+# throwaway GitHub-hosted Compose stack. Never uses the testing server.
+# The pull_request trigger runs only when this workflow file changes, to prove
+# the workflow end to end on a PR. It is not a required check.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit or ref to measure (branch, tag, full or abbreviated SHA)"
+        required: false
+        type: string
+        default: main
+      profile:
+        description: "Simulator timing profile"
+        required: false
+        type: choice
+        options: [realistic, fast]
+        default: realistic
+      seed:
+        description: "Scenario and simulator seed"
+        required: false
+        type: string
+        default: "1"
+      time_scale:
+        description: "Simulator time scale"
+        required: false
+        type: string
+        default: "10"
+      timeout_seconds:
+        description: "Completion timeout per scenario in wall seconds (0 = derive from scenario size and time scale)"
+        required: false
+        type: string
+        default: "0"
+  pull_request:
+    paths:
+      - .github/workflows/s9-baseline.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s9-baseline-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  s9-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      COMPOSE: docker compose
+      COMPOSE_PROJECT_NAME: terminal-scms
+      RUNNER_IDENTITY: ci-s9
+      S9_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.ref || 'main' }}
+      S9_PROFILE: ${{ inputs.profile || 'realistic' }}
+      S9_SEED: ${{ inputs.seed || '1' }}
+      S9_TIME_SCALE: ${{ inputs.time_scale || '10' }}
+      S9_TIMEOUT: ${{ inputs.timeout_seconds || '0' }}
+    steps:
+      - name: Check out the workflow commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Save the measurement harness and resolve the measured ref
+        id: resolve
+        run: |
+          set -euo pipefail
+          python -m unittest discover -v -s tests/s9 -p 'test_*.py'
+
+          harness="$RUNNER_TEMP/s9-harness"
+          mkdir -p "$harness" "$RUNNER_TEMP/s9-baseline"
+          cp tests/s9/run_baseline.py tests/s9/export_oes.py \
+             tests/live/oes_probe.py tests/live/minitos_release_all.py "$harness/"
+          {
+            echo "S9_HARNESS=$harness"
+            echo "S9_HARNESS_SHA=$(git rev-parse HEAD)"
+            echo "S9_OUT=$RUNNER_TEMP/s9-baseline"
+          } >> "$GITHUB_ENV"
+
+          python "$harness/run_baseline.py" --validate-only \
+            --profile "$S9_PROFILE" --seed "$S9_SEED" \
+            --time-scale "$S9_TIME_SCALE" --timeout "$S9_TIMEOUT"
+
+          ref="$S9_REF"
+          if [[ -z "$ref" || "$ref" == -* ]]; then
+            echo "::error::Invalid ref to measure: '$ref'"
+            exit 2
+          fi
+          sha=""
+          for candidate in "refs/remotes/origin/$ref" "refs/tags/$ref" "$ref"; do
+            if sha="$(git rev-parse --verify --quiet "$candidate^{commit}")"; then
+              break
+            fi
+            sha=""
+          done
+          if [[ -z "$sha" ]]; then
+            # Allow a commit that is only reachable through a pull request ref.
+            if git fetch --no-tags origin "$ref"; then
+              sha="$(git rev-parse --verify 'FETCH_HEAD^{commit}' || true)"
+            fi
+          fi
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve ref '$ref' to a commit"
+            exit 2
+          fi
+          echo "Measuring $sha (requested: $ref)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "S9_SHA=$sha" >> "$GITHUB_ENV"
+
+      - name: Check out the measured commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: Create a throwaway .env (generated per run, never uploaded)
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$S9_SHA"
+          cp .env.example .env
+          runner_token="$(openssl rand -hex 32)"
+          oes_token="$(openssl rand -hex 32)"
+          echo "::add-mask::$runner_token"
+          echo "::add-mask::$oes_token"
+          sed -i \
+            -e "s/^SIMULATOR_RUNNER_TOKEN=.*/SIMULATOR_RUNNER_TOKEN=$runner_token/" \
+            -e "s/^OES_API_TOKEN=.*/OES_API_TOKEN=$oes_token/" \
+            -e "s/^SIMULATOR_TIMING_PROFILE=.*/SIMULATOR_TIMING_PROFILE=$S9_PROFILE/" \
+            -e "s/^RUNNER_IDENTITY=.*/RUNNER_IDENTITY=ci-s9/" \
+            -e "s/^RUNNER_POLL_INTERVAL=.*/RUNNER_POLL_INTERVAL=1/" .env
+          # Keep generated tokens outside the workspace only for log redaction.
+          (umask 077; printf '%s\n%s\n' "$runner_token" "$oes_token" > "$RUNNER_TEMP/s9-redact")
+          docker compose --profile historian --profile simulation config --quiet
+
+      - name: Start the core stack and Historian
+        env:
+          SIMULATOR_TIMING_PROFILE: ${{ env.S9_PROFILE }}
+          SIMULATOR_SEED: ${{ env.S9_SEED }}
+        run: docker compose --profile historian up -d --build --wait --wait-timeout 300
+
+      - name: Start the simulator runner
+        env:
+          SIMULATOR_TIMING_PROFILE: ${{ env.S9_PROFILE }}
+          SIMULATOR_SEED: ${{ env.S9_SEED }}
+        run: make up-runner COMPOSE="$COMPOSE"
+
+      - name: Run import_100_v1 and 10-box import_v1
+        run: |
+          python "$S9_HARNESS/run_baseline.py" \
+            --repo "$GITHUB_WORKSPACE" --out "$S9_OUT" \
+            --ref "$S9_REF" --expected-sha "$S9_SHA" \
+            --profile "$S9_PROFILE" --seed "$S9_SEED" \
+            --time-scale "$S9_TIME_SCALE" --timeout "$S9_TIMEOUT"
+
+      - name: Collect logs
+        if: always()
+        run: |
+          set -u
+          out="$RUNNER_TEMP/s9-baseline"
+          mkdir -p "$out/logs"
+          docker compose --profile historian --profile simulation ps --all > "$out/logs/compose-ps.txt" 2>&1 || true
+          docker compose --profile historian --profile simulation logs --timestamps --no-color > "$out/logs/compose.log" 2>&1 || true
+          rm -f .env
+          python3 - "$out" "$RUNNER_TEMP/s9-redact" <<'PY'
+          from pathlib import Path
+          import sys
+          root, secret_file = Path(sys.argv[1]), Path(sys.argv[2])
+          secrets = secret_file.read_text().splitlines() if secret_file.exists() else []
+          for path in root.rglob("*"):
+              if path.is_file():
+                  if path.name == ".env" or path.name.startswith(".env."):
+                      path.unlink()
+                      continue
+                  data = path.read_bytes()
+                  changed = data
+                  for secret in secrets:
+                      if secret:
+                          changed = changed.replace(secret.encode(), b"[REDACTED]")
+                  if changed != data:
+                      path.write_bytes(changed)
+          secret_file.unlink(missing_ok=True)
+          PY
+
+      - name: Upload the S9 measurement
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: s9-baseline-${{ steps.resolve.outputs.sha || 'unresolved' }}-${{ env.S9_PROFILE }}
+          path: ${{ runner.temp }}/s9-baseline/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Tear down
+        if: always()
+        run: docker compose --profile historian --profile simulation down --volumes --remove-orphans || true
