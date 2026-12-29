@@ -381,3 +381,14 @@ The stored execution snapshot gains one additive top-level key, `vessel_profiles
 - `bow_direction`: `water_side` is left or right looking toward increasing chainage. With water on the left, port alongside points the bow opposite to increasing chainage and starboard the same way; water on the right reverses that. `bollard_direction` is not used. Null if `water_side`, `side_alongside` or the berth is missing.
 
 Producer: MiniTOS `services/site_sync.build_execution_snapshot` via `services/vessel_profiles.py`. The OES replay fixture `apps/terminal-oes/execution/fixtures/scenario_import_v1_events.json` includes the seeded section.
+
+## Site execution snapshot: lift speeds on `equipment.types` (D-152 T-QC, additive, still `scms.site.execution-snapshot.v1`)
+
+Every entry of `equipment.types` in the stored execution snapshot (and so in the simulator bootstrap `projection`) gains two additive keys:
+
+- `lifting_speed_empty_m_per_min`: number, metres per minute. `0.0` = not configured; the consumer keeps its default speed.
+- `lifting_speed_full_load_m_per_min`: number, metres per minute. `0.0` = not configured.
+
+Both are the `EquipmentType` properties of the same name, read from the hoist component profile, and are published for every equipment type, not only QC (STS) and RTG. A non-finite, negative, boolean or unreadable value is published as `0.0`. Snapshots published before this change do not have the keys; consumers treat a missing key as `0.0`. Existing consumers read named keys and ignore the new ones. `scms.site.execution-context.v1` is unchanged. The snapshot content changes, so `snapshot_checksum` changes on the next publish.
+
+Producer: MiniTOS `services/site_sync.build_execution_snapshot`. Consumer: Godot `HeadlessSimulator.gd`, which maps each CHE to its `equipment.types` entry by `equipment_type_id`.

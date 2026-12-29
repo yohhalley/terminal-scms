@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
@@ -133,6 +134,48 @@ def _rows(queryset):
             row[field.attname] = _json_value(getattr(instance, field.attname))
         result.append(row)
     return result
+
+
+LIFT_SPEED_EMPTY_KEY = 'lifting_speed_empty_m_per_min'
+LIFT_SPEED_LADEN_KEY = 'lifting_speed_full_load_m_per_min'
+
+
+def _published_lift_speed(value):
+    """A lift speed for the snapshot: metres per minute, ``0.0`` = not configured.
+
+    Non-finite, negative, boolean, missing or unreadable values are published
+    as ``0.0`` so the canonical JSON (which rejects NaN) and every consumer
+    see a finite, non-negative number.
+    """
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(number) or number < 0.0:
+        return 0.0
+    return number
+
+
+def _equipment_type_rows(queryset):
+    """``equipment.types`` rows plus the two lift-speed properties (D-152 T-QC).
+
+    The lift speeds are properties over the hoist component profile, so
+    ``_rows`` (concrete fields only) leaves them out. Godot reads them from
+    the bootstrap projection's ``equipment.types``.
+    """
+    rows = []
+    for equipment_type in queryset:
+        row = _rows([equipment_type])[0]
+        row[LIFT_SPEED_EMPTY_KEY] = _published_lift_speed(
+            equipment_type.lifting_speed_empty_m_per_min,
+        )
+        row[LIFT_SPEED_LADEN_KEY] = _published_lift_speed(
+            equipment_type.lifting_speed_full_load_m_per_min,
+        )
+        rows.append(row)
+    return rows
 
 
 def _yard_geometry_rows(grids):
@@ -270,7 +313,7 @@ def build_execution_snapshot(site, layout, revision):
             ),
         },
         'equipment': {
-            'types': _rows(equipment_types),
+            'types': _equipment_type_rows(equipment_types),
             'component_types': _rows(
                 domain.ComponentType.objects.filter(pk__in=component_type_ids).order_by('pk')
             ),
