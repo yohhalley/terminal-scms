@@ -1,0 +1,704 @@
+[
+  {
+    "equipment_id": 4,
+    "code": "RTG01",
+    "kind": "RTG",
+    "contract_version": "tcl-002.7",
+    "latest": {
+      "sim_time_ms": 1000,
+      "received_at": "2026-12-29T08:19:51.806922Z",
+      "hoist_height_m": 5.5,
+      "trolley_offset_m": 0.0,
+      "hoist_speed_mps": 0.0,
+      "trolley_speed_mps": 0.0,
+      "twistlock_locked": false,
+      "phase": "hoist_down_source",
+      "working": true,
+      "power_kw": 12.5,
+      "consumed_kwh_since_start": 1.25,
+      "edge": true
+    },
+    "samples": [
+      {
+        "sim_time_ms": 1000,
+        "hoist_height_m": 5.5,
+        "trolley_offset_m": 0.0,
+        "twistlock_locked": false,
+        "phase": "hoist_down_source",
+        "edge": true
+      }
+    ],
+    "chips": {
+      "spreader_size_ft": null,
+      "container_number": "QZXU1234568",
+      "wait_cause_che": null,
+      "waiting_for": null,
+      "block": "BLOCK01",
+      "bay": "5",
+      "gantrying": false,
+      "freshness": {
+        "stale": false,
+        "connected": true,
+        "last_seen": "2026-12-29T08:19:51.806922Z"
+      },
+      "energy_source": "Electric",
+      "representative": null
+    },
+    "reference": {
+      "yard_ground_m": 0.0,
+      "tt_chassis_top_m": 4.1,
+      "container_height_m": 2.59,
+      "tier_tops_m": [
+        2.59,
+        5.18,
+        7.77
+      ],
+      "max_tier_height_m": 7.77,
+      "row_offsets_m": [
+        4.0,
+        6.8,
+        9.6,
+        12.4
+      ],
+      "h_clear_m": 8.77,
+      "h_top_m": 10.27,
+      "trolley_home_m": 0.0,
+      "trolley_home_label": "truck lane",
+      "trolley_max_m": 12.4,
+      "trolley_far_label": "rows 1..4"
+    },
+    "context": {
+      "kind": "rtg",
+      "block": "BLOCK01",
+      "bay_label": "5",
+      "bay_label_source": "active_leg",
+      "bay_span_labels": [
+        "5"
+      ],
+      "max_rows": 4,
+      "max_tier": 3,
+      "rows": [
+        {
+          "label": "1",
+          "offset_m": 4.0
+        },
+        {
+          "label": "2",
+          "offset_m": 6.8
+        },
+        {
+          "label": "3",
+          "offset_m": 9.6
+        },
+        {
+          "label": "4",
+          "offset_m": 12.4
+        }
+      ],
+      "tiers": [
+        {
+          "tier": 1,
+          "top_m": 2.59
+        },
+        {
+          "tier": 2,
+          "top_m": 5.18
+        },
+        {
+          "tier": 3,
+          "top_m": 7.77
+        }
+      ],
+      "h_clear_m": 8.77,
+      "h_top_m": 10.27,
+      "truck_lane": {
+        "offset_m": 0.0,
+        "side": "left",
+        "label": "truck lane"
+      },
+      "target_slot": {
+        "code": "BLOCK01.5.2.02",
+        "bay_label": "5",
+        "row_label": "2",
+        "tier": 2,
+        "row_offset_m": 6.8,
+        "top_m": 5.18,
+        "role": "set_down"
+      },
+      "truck": {
+        "present": true,
+        "che": "TT01",
+        "laden": true
+      },
+      "missing": []
+    },
+    "cadence": {
+      "working_ms": 2000,
+      "idle_ms": 20000,
+      "edge_publish": true,
+      "time_scale": 1.0
+    }
+  },
+  {
+    "equipment_id": 4,
+    "code": "RTG01",
+    "kind": "RTG",
+    "contract_version": "tcl-002.7",
+    "latest": {
+      "sim_time_ms": 3000,
+      "received_at": "2026-12-29T08:19:51.829687Z",
+      "hoist_height_m": 6.5,
+      "trolley_offset_m": 6.8,
+      "hoist_speed_mps": 0.0,
+      "trolley_speed_mps": 0.0,
+      "twistlock_locked": true,
+      "phase": "lower",
+      "working": true,
+      "power_kw": 12.5,
+      "consumed_kwh_since_start": 1.25,
+      "edge": true
+    },
+    "samples": [
+      {
+        "sim_time_ms": 1000,
+        "hoist_height_m": 5.5,
+        "trolley_offset_m": 0.0,
+        "twistlock_locked": false,
+        "phase": "hoist_down_source",
+        "edge": true
+      },
+      {
+        "sim_time_ms": 3000,
+        "hoist_height_m": 6.5,
+        "trolley_offset_m": 6.8,
+        "twistlock_locked": true,
+        "phase": "lower",
+        "edge": true
+      }
+    ],
+    "chips": {
+      "spreader_size_ft": null,
+      "container_number": "QZXU1234568",
+      "wait_cause_che": null,
+      "waiting_for": null,
+      "block": "BLOCK01",
+      "bay": "5",
+      "gantrying": false,
+      "freshness": {
+        "stale": false,
+        "connected": true,
+        "last_seen": "2026-12-29T08:19:51.829687Z"
+      },
+      "energy_source": "Electric",
+      "representative": null
+    },
+    "reference": {
+      "yard_ground_m": 0.0,
+      "tt_chassis_top_m": 4.1,
+      "container_height_m": 2.59,
+      "tier_tops_m": [
+        2.59,
+        5.18,
+        7.77
+      ],
+      "max_tier_height_m": 7.77,
+      "row_offsets_m": [
+        4.0,
+        6.8,
+        9.6,
+        12.4
+      ],
+      "h_clear_m": 8.77,
+      "h_top_m": 10.27,
+      "trolley_home_m": 0.0,
+      "trolley_home_label": "truck lane",
+      "trolley_max_m": 12.4,
+      "trolley_far_label": "rows 1..4"
+    },
+    "context": {
+      "kind": "rtg",
+      "block": "BLOCK01",
+      "bay_label": "5",
+      "bay_label_source": "active_leg",
+      "bay_span_labels": [
+        "5"
+      ],
+      "max_rows": 4,
+      "max_tier": 3,
+      "rows": [
+        {
+          "label": "1",
+          "offset_m": 4.0
+        },
+        {
+          "label": "2",
+          "offset_m": 6.8
+        },
+        {
+          "label": "3",
+          "offset_m": 9.6
+        },
+        {
+          "label": "4",
+          "offset_m": 12.4
+        }
+      ],
+      "tiers": [
+        {
+          "tier": 1,
+          "top_m": 2.59
+        },
+        {
+          "tier": 2,
+          "top_m": 5.18
+        },
+        {
+          "tier": 3,
+          "top_m": 7.77
+        }
+      ],
+      "h_clear_m": 8.77,
+      "h_top_m": 10.27,
+      "truck_lane": {
+        "offset_m": 0.0,
+        "side": "left",
+        "label": "truck lane"
+      },
+      "target_slot": {
+        "code": "BLOCK01.5.2.02",
+        "bay_label": "5",
+        "row_label": "2",
+        "tier": 2,
+        "row_offset_m": 6.8,
+        "top_m": 5.18,
+        "role": "set_down"
+      },
+      "truck": {
+        "present": false,
+        "che": "TT01",
+        "laden": null
+      },
+      "missing": []
+    },
+    "cadence": {
+      "working_ms": 2000,
+      "idle_ms": 20000,
+      "edge_publish": true,
+      "time_scale": 1.0
+    }
+  },
+  {
+    "equipment_id": 4,
+    "code": "RTG01",
+    "kind": "RTG",
+    "contract_version": "tcl-002.7",
+    "latest": {
+      "sim_time_ms": 5000,
+      "received_at": "2026-12-29T08:19:51.843703Z",
+      "hoist_height_m": 10.27,
+      "trolley_offset_m": 0.0,
+      "hoist_speed_mps": 0.0,
+      "trolley_speed_mps": 0.0,
+      "twistlock_locked": false,
+      "phase": "idle",
+      "working": false,
+      "power_kw": 12.5,
+      "consumed_kwh_since_start": 1.25,
+      "edge": true
+    },
+    "samples": [
+      {
+        "sim_time_ms": 1000,
+        "hoist_height_m": 5.5,
+        "trolley_offset_m": 0.0,
+        "twistlock_locked": false,
+        "phase": "hoist_down_source",
+        "edge": true
+      },
+      {
+        "sim_time_ms": 3000,
+        "hoist_height_m": 6.5,
+        "trolley_offset_m": 6.8,
+        "twistlock_locked": true,
+        "phase": "lower",
+        "edge": true
+      },
+      {
+        "sim_time_ms": 5000,
+        "hoist_height_m": 10.27,
+        "trolley_offset_m": 0.0,
+        "twistlock_locked": false,
+        "phase": "idle",
+        "edge": true
+      }
+    ],
+    "chips": {
+      "spreader_size_ft": null,
+      "container_number": null,
+      "wait_cause_che": null,
+      "waiting_for": null,
+      "block": "BLOCK01",
+      "bay": "3",
+      "gantrying": false,
+      "freshness": {
+        "stale": false,
+        "connected": true,
+        "last_seen": "2026-12-29T08:19:51.843703Z"
+      },
+      "energy_source": "Electric",
+      "representative": null
+    },
+    "reference": {
+      "yard_ground_m": 0.0,
+      "tt_chassis_top_m": 4.1,
+      "container_height_m": 2.59,
+      "tier_tops_m": [
+        2.59,
+        5.18,
+        7.77
+      ],
+      "max_tier_height_m": 7.77,
+      "row_offsets_m": [
+        4.0,
+        6.8,
+        9.6,
+        12.4
+      ],
+      "h_clear_m": 8.77,
+      "h_top_m": 10.27,
+      "trolley_home_m": 0.0,
+      "trolley_home_label": "truck lane",
+      "trolley_max_m": 12.4,
+      "trolley_far_label": "rows 1..4"
+    },
+    "context": {
+      "kind": "rtg",
+      "block": "BLOCK01",
+      "bay_label": "3",
+      "bay_label_source": "standing_position",
+      "bay_span_labels": [
+        "3"
+      ],
+      "max_rows": 4,
+      "max_tier": 3,
+      "rows": [
+        {
+          "label": "1",
+          "offset_m": 4.0
+        },
+        {
+          "label": "2",
+          "offset_m": 6.8
+        },
+        {
+          "label": "3",
+          "offset_m": 9.6
+        },
+        {
+          "label": "4",
+          "offset_m": 12.4
+        }
+      ],
+      "tiers": [
+        {
+          "tier": 1,
+          "top_m": 2.59
+        },
+        {
+          "tier": 2,
+          "top_m": 5.18
+        },
+        {
+          "tier": 3,
+          "top_m": 7.77
+        }
+      ],
+      "h_clear_m": 8.77,
+      "h_top_m": 10.27,
+      "truck_lane": {
+        "offset_m": 0.0,
+        "side": "left",
+        "label": "truck lane"
+      },
+      "target_slot": null,
+      "truck": {
+        "present": false,
+        "che": null,
+        "laden": null
+      },
+      "missing": [
+        "no_active_leg"
+      ]
+    },
+    "cadence": {
+      "working_ms": 2000,
+      "idle_ms": 20000,
+      "edge_publish": true,
+      "time_scale": 1.0
+    }
+  },
+  {
+    "equipment_id": 4,
+    "code": "RTG01",
+    "kind": "RTG",
+    "contract_version": "tcl-002.7",
+    "latest": {
+      "sim_time_ms": 7000,
+      "received_at": "2026-12-29T08:19:51.857338Z",
+      "hoist_height_m": 8.77,
+      "trolley_offset_m": 12.4,
+      "hoist_speed_mps": 0.0,
+      "trolley_speed_mps": 0.0,
+      "twistlock_locked": false,
+      "phase": "hoist_down_source",
+      "working": true,
+      "power_kw": 12.5,
+      "consumed_kwh_since_start": 1.25,
+      "edge": true
+    },
+    "samples": [
+      {
+        "sim_time_ms": 1000,
+        "hoist_height_m": 5.5,
+        "trolley_offset_m": 0.0,
+        "twistlock_locked": false,
+        "phase": "hoist_down_source",
+        "edge": true
+      },
+      {
+        "sim_time_ms": 3000,
+        "hoist_height_m": 6.5,
+        "trolley_offset_m": 6.8,
+        "twistlock_locked": true,
+        "phase": "lower",
+        "edge": true
+      },
+      {
+        "sim_time_ms": 5000,
+        "hoist_height_m": 10.27,
+        "trolley_offset_m": 0.0,
+        "twistlock_locked": false,
+        "phase": "idle",
+        "edge": true
+      },
+      {
+        "sim_time_ms": 7000,
+        "hoist_height_m": 8.77,
+        "trolley_offset_m": 12.4,
+        "twistlock_locked": false,
+        "phase": "hoist_down_source",
+        "edge": true
+      }
+    ],
+    "chips": {
+      "spreader_size_ft": null,
+      "container_number": "QZXU1234568",
+      "wait_cause_che": null,
+      "waiting_for": null,
+      "block": "BLOCK01",
+      "bay": "7",
+      "gantrying": false,
+      "freshness": {
+        "stale": false,
+        "connected": true,
+        "last_seen": "2026-12-29T08:19:51.857338Z"
+      },
+      "energy_source": "Electric",
+      "representative": null
+    },
+    "reference": {
+      "yard_ground_m": 0.0,
+      "tt_chassis_top_m": 4.1,
+      "container_height_m": 2.59,
+      "tier_tops_m": [
+        2.59,
+        5.18,
+        7.77
+      ],
+      "max_tier_height_m": 7.77,
+      "row_offsets_m": [
+        4.0,
+        6.8,
+        9.6,
+        12.4
+      ],
+      "h_clear_m": 8.77,
+      "h_top_m": 10.27,
+      "trolley_home_m": 0.0,
+      "trolley_home_label": "truck lane",
+      "trolley_max_m": 12.4,
+      "trolley_far_label": "rows 1..4"
+    },
+    "context": null,
+    "cadence": {
+      "working_ms": 2000,
+      "idle_ms": 20000,
+      "edge_publish": true,
+      "time_scale": 1.0
+    }
+  },
+  {
+    "equipment_id": 4,
+    "code": "RTG01",
+    "kind": "RTG",
+    "contract_version": "tcl-002.7",
+    "latest": {
+      "sim_time_ms": 7000,
+      "received_at": "2026-12-29T08:19:51.857338Z",
+      "hoist_height_m": 8.77,
+      "trolley_offset_m": 12.4,
+      "hoist_speed_mps": 0.0,
+      "trolley_speed_mps": 0.0,
+      "twistlock_locked": false,
+      "phase": "hoist_down_source",
+      "working": true,
+      "power_kw": 12.5,
+      "consumed_kwh_since_start": 1.25,
+      "edge": true
+    },
+    "samples": [
+      {
+        "sim_time_ms": 1000,
+        "hoist_height_m": 5.5,
+        "trolley_offset_m": 0.0,
+        "twistlock_locked": false,
+        "phase": "hoist_down_source",
+        "edge": true
+      },
+      {
+        "sim_time_ms": 3000,
+        "hoist_height_m": 6.5,
+        "trolley_offset_m": 6.8,
+        "twistlock_locked": true,
+        "phase": "lower",
+        "edge": true
+      },
+      {
+        "sim_time_ms": 5000,
+        "hoist_height_m": 10.27,
+        "trolley_offset_m": 0.0,
+        "twistlock_locked": false,
+        "phase": "idle",
+        "edge": true
+      },
+      {
+        "sim_time_ms": 7000,
+        "hoist_height_m": 8.77,
+        "trolley_offset_m": 12.4,
+        "twistlock_locked": false,
+        "phase": "hoist_down_source",
+        "edge": true
+      }
+    ],
+    "chips": {
+      "spreader_size_ft": null,
+      "container_number": "QZXU1234568",
+      "wait_cause_che": null,
+      "waiting_for": null,
+      "block": "BLOCK01",
+      "bay": "7",
+      "gantrying": false,
+      "freshness": {
+        "stale": false,
+        "connected": true,
+        "last_seen": "2026-12-29T08:19:51.857338Z"
+      },
+      "energy_source": "Electric",
+      "representative": null
+    },
+    "reference": {
+      "yard_ground_m": 0.0,
+      "tt_chassis_top_m": 4.1,
+      "container_height_m": 2.59,
+      "tier_tops_m": [
+        2.59,
+        5.18,
+        7.77
+      ],
+      "max_tier_height_m": 7.77,
+      "row_offsets_m": [
+        4.0,
+        6.8,
+        9.6,
+        12.4
+      ],
+      "h_clear_m": 8.77,
+      "h_top_m": 10.27,
+      "trolley_home_m": 0.0,
+      "trolley_home_label": "truck lane",
+      "trolley_max_m": 12.4,
+      "trolley_far_label": "rows 1..4"
+    },
+    "context": {
+      "kind": "rtg",
+      "block": "BLOCK01",
+      "bay_label": "7",
+      "bay_label_source": "active_leg",
+      "bay_span_labels": [
+        "7"
+      ],
+      "max_rows": 4,
+      "max_tier": 3,
+      "rows": [
+        {
+          "label": "1",
+          "offset_m": 4.0
+        },
+        {
+          "label": "2",
+          "offset_m": 6.8
+        },
+        {
+          "label": "3",
+          "offset_m": 9.6
+        },
+        {
+          "label": "4",
+          "offset_m": 12.4
+        }
+      ],
+      "tiers": [
+        {
+          "tier": 1,
+          "top_m": 2.59
+        },
+        {
+          "tier": 2,
+          "top_m": 5.18
+        },
+        {
+          "tier": 3,
+          "top_m": 7.77
+        }
+      ],
+      "h_clear_m": 8.77,
+      "h_top_m": 10.27,
+      "truck_lane": {
+        "offset_m": 0.0,
+        "side": "left",
+        "label": "truck lane"
+      },
+      "target_slot": {
+        "code": "BLOCK01.7.4.03",
+        "bay_label": "7",
+        "row_label": "4",
+        "tier": 3,
+        "row_offset_m": 12.4,
+        "top_m": 7.77,
+        "role": "pick"
+      },
+      "truck": {
+        "present": true,
+        "che": "TT01",
+        "laden": false
+      },
+      "missing": []
+    },
+    "cadence": {
+      "working_ms": 2000,
+      "idle_ms": 20000,
+      "edge_publish": true,
+      "time_scale": 1.0
+    }
+  }
+]

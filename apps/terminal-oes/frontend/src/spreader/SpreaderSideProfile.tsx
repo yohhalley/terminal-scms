@@ -9,7 +9,7 @@ import { caveatFor, headerChips, phaseLabel } from "./chips";
 import { computeRanges, deckMode, fmt, growRanges, guidesFor, makePlot, refNum, SVG_H, SVG_W, type Ranges } from "./geometry";
 import { directions, displayTime, positionAt, steppedPosition, toPoints, trailSegments, unmovedForCadence, type Anchor } from "./motion";
 import { isSpreaderPayload, type SpreaderPayload } from "./types";
-import { rtgContextOf } from "./rtgContext";
+import { rowPitch, rtgContextOf } from "./rtgContext";
 import { rtgBayView } from "./rtgBayView";
 
 const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
@@ -164,7 +164,20 @@ export function SpreaderSideProfile({ equipmentId, detailUrl }: { equipmentId: n
   const workingMs = payload.cadence.working_ms;
   const latestSim = latest && typeof latest.sim_time_ms === "number" ? latest.sim_time_ms : (points.length ? points[points.length - 1].sim : 0);
   const mode = deckMode(samples, payload.reference);
-  const plot = ranges ? makePlot(ranges) : null;
+  // Rows and the truck lane are centred on their offsets: include half a cell on each side
+  // so the truck lane is not clipped and the last row does not run into the right-hand labels.
+  // Derived at render time only; fallback and QC plots keep the stored ranges.
+  let plotRanges = ranges;
+  if (ranges && bayContext) {
+    const half = rowPitch(bayContext) / 2;
+    const centres = [bayContext.lane_offset_m, ...bayContext.rows.map((r) => r.offset_m)];
+    plotRanges = {
+      ...ranges,
+      xMin: Math.min(ranges.xMin, Math.min(...centres) - half),
+      xMax: Math.max(ranges.xMax, Math.max(...centres) + half),
+    };
+  }
+  const plot = plotRanges ? makePlot(plotRanges) : null;
   const qc = payload.kind === "QC";
 
   let pos: ReturnType<typeof positionAt> = null;
