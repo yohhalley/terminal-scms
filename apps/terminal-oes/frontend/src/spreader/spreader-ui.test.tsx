@@ -370,8 +370,9 @@ describe("rendering", () => {
     await select(7);
     const sec = section()!;
     const labels = [...sec.querySelectorAll("text[data-label]")].map((n) => n.textContent).sort();
-    expect(labels).toEqual(["19.6 / 21.6 m", "Coaming 16 m", "Quay 0 m", "TT 1.5 m"].sort());
+    expect(labels).toEqual(["19.6 / 21.6 m", "Coaming 16 m", "Quay 0 m", "TT deck 1.5 m"].sort());
     expect(sec.querySelector("[data-guide='deck_top_m'] title")!.textContent).toContain("Deck top");
+    expect(sec.querySelector("[data-guide='tt_laden_top_m'] title")!.textContent).toBe("Top of the container on the truck 4.1 m");
     expect(sec.querySelector("svg")!.getAttribute("data-deck")).toBe("above");
     expect(sec.querySelector("[data-leg='laden']")).not.toBeNull();
     expect(sec.textContent).toContain("Laden (twistlock locked)");
@@ -388,7 +389,7 @@ describe("rendering", () => {
     await select(7);
     const sec = section()!;
     const labels = [...sec.querySelectorAll("text[data-label]")].map((n) => n.textContent).sort();
-    expect(labels).toEqual(["17.5 / 19.5 m", "Coaming 16 m", "Quay 0 m", "TT 1.5 m"].sort());
+    expect(labels).toEqual(["17.5 / 19.5 m", "Coaming 16 m", "Quay 0 m", "TT deck 1.5 m"].sort());
     expect(sec.textContent).toContain("below deck (hold)");
   });
 

@@ -100,12 +100,12 @@ describe("coordinate mapping", () => {
 describe("QC guide labels (SME §3)", () => {
   const labels = (mode: "below" | "above") => guidesFor("QC", QC_REF, mode).filter((g) => g.label).map((g) => g.label);
   it("below-deck move labels only Quay, TT, Coaming and 17.5 / 19.5", () => {
-    expect(labels("below").sort()).toEqual(["17.5 / 19.5 m", "Coaming 16 m", "Quay 0 m", "TT 1.5 m"].sort());
+    expect(labels("below").sort()).toEqual(["17.5 / 19.5 m", "Coaming 16 m", "Quay 0 m", "TT deck 1.5 m"].sort());
     const subtle = guidesFor("QC", QC_REF, "below").filter((g) => g.subtle).map((g) => g.key);
     expect(subtle).toEqual(expect.arrayContaining(["deck_top_m", "deck_tier1_top_m", "h_clear_deck_m", "h_top_deck_m"]));
   });
   it("above-deck move labels only Quay, TT, Coaming and 19.6 / 21.6", () => {
-    expect(labels("above").sort()).toEqual(["19.6 / 21.6 m", "Coaming 16 m", "Quay 0 m", "TT 1.5 m"].sort());
+    expect(labels("above").sort()).toEqual(["19.6 / 21.6 m", "Coaming 16 m", "Quay 0 m", "TT deck 1.5 m"].sort());
   });
   it("detects the current move: below coaming or negative since last idle; no samples = above", () => {
     expect(deckMode([], QC_REF)).toBe("above");
@@ -337,6 +337,7 @@ describe("truck deck and laden heights", () => {
     const guides = guidesFor(kind, ref, "above");
     expect(guides.find((g) => g.key === "tt_chassis_deck_m")?.value).toBe(1.51);
     expect(guides.find((g) => g.key === "tt_laden_top_m")?.value).toBe(4.1);
+    expect(guides.find((g) => g.key === "tt_chassis_deck_m")?.label).toBe("TT deck 1.5 m");
   });
 
   it("uses the API baseline and omits shapes whose heights are missing", () => {
@@ -355,5 +356,21 @@ describe("truck deck and laden heights", () => {
     const noDeck: SpreaderReference = { ...RTG_REF };
     delete noDeck.tt_chassis_deck_m;
     expect(truckShapes("RTG", noDeck, plot)).toBe("");
+  });
+});
+
+describe("truck guide wording", () => {
+  it("labels the RTG deck and the top of the box on the truck", () => {
+    const guides = guidesFor("RTG", RTG_REF, "above");
+    expect(guides.find((g) => g.key === "tt_chassis_deck_m")?.label).toBe("TT deck 1.5 m");
+    expect(guides.find((g) => g.key === "tt_laden_top_m")?.label).toBe("TT box top 4.1 m");
+    for (const g of guides) expect(g.title.toLowerCase()).not.toContain("tt chassis top");
+  });
+
+  it.each(["above", "below"] as const)("QC %s-deck tooltip names the top of the container on the truck", (mode) => {
+    const guides = guidesFor("QC", QC_REF, mode);
+    expect(guides.find((g) => g.key === "tt_chassis_deck_m")?.label).toBe("TT deck 1.5 m");
+    expect(guides.find((g) => g.key === "tt_laden_top_m")?.title).toBe("Top of the container on the truck 4.1 m");
+    for (const g of guides) expect(g.title.toLowerCase()).not.toContain("tt chassis top");
   });
 });
