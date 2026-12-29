@@ -414,8 +414,8 @@ class RtgContextTests(RtgContextBase):
             ("BLOCK01.5.5.01", "5"),
             ("BLOCK01.5.1.04", "5"),
             ("BLOCK01.5.-1.01", "5"),
-            ("BLOCK01-TL.5.1.01", "5"),
-            ("BLOCK01-DUMMY-03.5.1.01", "5"),
+            ("BLOCK01-TL.5.1.01", "3"),
+            ("BLOCK01-DUMMY-03.5.1.01", "3"),
             ("BLOCK01.99.1.01", "3"),
             ("", "3"),
             (None, "3"),
@@ -458,6 +458,136 @@ class RtgContextTests(RtgContextBase):
                     ctx = self.context()
                     self.assertEqual(ctx["target_slot"]["bay_label"], bay)
                     self.assertEqual(ctx["bay_label"], bay)
+
+    def test_lane_or_dummy_code_stored_as_yard_slot_does_not_set_the_bay(self):
+        self.stand("3")
+        for pile in self.layout["piles"]:
+            if pile["bay_name"] == "1":
+                pile["bay_name"] = "01"
+        self.assign_leg("BLOCK01.5.1.01")
+        p = self.slot("BLOCK01.5.1.01")
+        for code in (
+            "BLOCK01-TL.5.1.01", "BLOCK01-DUMMY-03.5.1.01",
+            "BLOCK01-TL.01", "BLOCK01-DUMMY-03",
+        ):
+            for pick in (False, True):
+                with self.subTest(code=code, pick=pick):
+                    p["code"] = code
+                    self.save()
+                    if pick:
+                        self.leg.source_position_id = p["id"]
+                        self.leg.destination_position_id = 121
+                        self.leg.source_payload = {}
+                    else:
+                        self.leg.source_position_id = 121
+                        self.leg.destination_position_id = p["id"]
+                        self.leg.source_payload = {"destination_position_code": code}
+                    self.leg.save()
+                    body = self.body()
+                    self.assertEqual(body["chips"]["block"], "BLOCK01")
+                    self.assertEqual(body["chips"]["bay"], "3")
+                    self.assertEqual(body["context"]["bay_label"], "3")
+                    self.assertEqual(body["context"]["bay_label_source"], "standing_position")
+                    self.assertIsNone(body["context"]["target_slot"])
+                    self.assertEqual(body["context"]["missing"], ["target_slot_unreadable"])
+
+        # No standing position either: there is no bay to show.
+        self.stand(None)
+        body = self.body()
+        self.assertIsNone(body["chips"]["bay"])
+        self.assertIsNone(body["context"]["bay_label"])
+
+        # Another yard slot on the same leg is still used.
+        real = self.slot("BLOCK01.7.1.01")
+        self.leg.source_position_id = p["id"]
+        self.leg.destination_position_id = real["id"]
+        self.leg.source_payload = {}
+        self.leg.save()
+        body = self.body()
+        self.assertEqual(body["chips"]["bay"], "7")
+        self.assertEqual(body["context"]["target_slot"]["code"], "BLOCK01.7.1.01")
+
+    def test_target_code_naming_another_block_is_unreadable(self):
+        self.stand("3")
+        self.assign_leg("BLOCK01.5.1.01")
+        p = self.slot("BLOCK01.5.1.01")
+        p["code"] = "BLOCK02.5.1.01"
+        self.save()
+        ctx = self.context()
+        self.assertEqual(ctx["block"], "BLOCK01")
+        self.assertIsNone(ctx["target_slot"])
+        self.assertEqual(ctx["missing"], ["target_slot_unreadable"])
+        # The address still places the position in BLOCK01, where bay 5 exists.
+        self.assertEqual(ctx["bay_label"], "5")
+
+    def test_two_blocks_each_use_their_own_grid(self):
+        layout = self.layout
+        asset = copy.deepcopy(next(a for a in layout["assets"] if a.get("code") == "BLOCK01"))
+        asset.update(id=900, code="BLOCK02", name="Yard block BLOCK02")
+        grid = copy.deepcopy(self.grid)
+        grid.update(id=901, name="BLOCK02", layout_asset_id=900, max_rows=6, max_tier=5)
+        lane = copy.deepcopy(next(t for t in layout["transfer_interfaces"] if t["code"] == "BLOCK01-TL"))
+        lane.update(id=902, code="BLOCK02-TL", asset_id=900, storage_grid_id=901, side="right")
+        layout["assets"].append(asset)
+        layout["storage_grids"].insert(0, grid)
+        layout["transfer_interfaces"].insert(0, lane)
+        template_pile = layout["piles"][0]
+        template_slot = copy.deepcopy(self.slot("BLOCK01.5.1.01"))
+        next_id = 2000
+        for row in range(6, 0, -1):
+            next_id += 1
+            pile = copy.deepcopy(template_pile)
+            pile.update(id=next_id, storage_grid_id=901, bay=3, bay_name="5", row=row,
+                        row_name=str(row), tiers=5)
+            layout["piles"].insert(0, pile)
+            next_id += 1
+            slot = copy.deepcopy(template_slot)
+            code = f"BLOCK02.5.{row}.05"
+            slot.update(id=next_id, code=code, name=code, asset_id=900,
+                        logical_address={"block": "BLOCK02", "bay": "5", "row": str(row), "tier": 5})
+            layout["operational_positions"].insert(0, slot)
+        self.save()
+
+        self.assign_leg("BLOCK01.5.1.01")
+        first = self.body()
+        self.assertEqual(first["context"]["block"], "BLOCK01")
+        self.assertEqual((first["context"]["max_rows"], first["context"]["max_tier"]), (4, 3))
+        self.assertEqual([r["label"] for r in first["context"]["rows"]], ["1", "2", "3", "4"])
+        self.assertEqual(first["context"]["truck_lane"]["side"], "left")
+        self.assertEqual(first["reference"]["h_clear_m"], 8.77)
+
+        self.assign_leg("BLOCK02.5.6.05")
+        second = self.body()
+        self.assertEqual(second["context"]["block"], "BLOCK02")
+        self.assertEqual((second["context"]["max_rows"], second["context"]["max_tier"]), (6, 5))
+        self.assertEqual([r["offset_m"] for r in second["context"]["rows"]],
+                         [4.0, 6.8, 9.6, 12.4, 15.2, 18.0])
+        self.assertEqual(second["context"]["truck_lane"]["side"], "right")
+        self.assertEqual(second["context"]["target_slot"]["code"], "BLOCK02.5.6.05")
+        self.assertEqual(second["context"]["target_slot"]["row_offset_m"], 18.0)
+        self.assertEqual(second["reference"]["h_clear_m"], 13.95)
+
+        self.assign_leg("BLOCK01.5.1.01")
+        self.assertEqual(self.body()["reference"], first["reference"])
+
+    def test_rows_from_grid_definition_when_no_piles_or_slots(self):
+        self.layout["piles"] = []
+        self.layout["operational_positions"] = [
+            p for p in self.layout["operational_positions"] if p["position_kind"] != "yard_slot"
+        ]
+        self.grid.update(max_rows=3, row_naming="1,2,3...", initial_row="3")
+        self.save()
+        self.assertEqual([r["label"] for r in self.context()["rows"]], ["3", "4", "5"])
+
+        self.grid.update(row_naming="1,3,5...", initial_row="1")
+        self.save()
+        self.assertEqual([r["label"] for r in self.context()["rows"]], ["1", "3", "5"])
+
+        self.grid.update(row_naming="A,B,C...", initial_row="A")
+        self.save()
+        body = self.body()
+        self.assertIsNone(body["context"])
+        self.assertEqual(body["reference"], sp.reference_for("RTG"))
 
     def test_active_leg_without_yard_slot_in_block(self):
         self.stand("3")
@@ -741,6 +871,81 @@ class BlockMaxTierTests(RtgContextBase):
         self.assertEqual(self.rtg_metric(), [])
         self.layout["storage_grids"] = []
         self.save()
+        self.assertEqual(self.rtg_metric(), [])
+
+    def freeze(self, projection=None):
+        self.session.bootstrap_payload = {
+            "projection": copy.deepcopy(self.snapshot if projection is None else projection),
+        }
+        self.session.save(update_fields=["bootstrap_payload"])
+
+    def test_frozen_session_snapshot_wins_over_republished_site(self):
+        self.assign_leg()
+        self.grid["max_tier"] = 5
+        self.save()
+        self.freeze()
+        self.grid["max_tier"] = 2
+        self.save()
+        self.assertEqual(self.rtg_metric(), [("Int64", 5)])
+        # spreader.json still describes the live site snapshot.
+        self.assertEqual(self.context()["max_tier"], 2)
+
+        # Clearing the frozen projection falls back to the live site.
+        self.session.bootstrap_payload = {}
+        self.session.save(update_fields=["bootstrap_payload"])
+        self.assertEqual(self.rtg_metric(), [("Int64", 2)])
+
+    def test_frozen_unknown_block_is_not_replaced_by_live_value(self):
+        self.assign_leg()
+        frozen = copy.deepcopy(self.snapshot)
+        frozen["layout"]["storage_grids"] = []
+        self.freeze(frozen)
+        self.assertEqual(self.rtg_metric(), [])
+
+    def test_malformed_snapshot_omits_the_metric(self):
+        self.assign_leg()
+        no_slot = copy.deepcopy(self.snapshot)
+        no_slot["equipment"] = ["malformed"]
+
+        bad_positions = copy.deepcopy(self.snapshot)
+        bad_positions["layout"]["operational_positions"] = 5
+
+        bad_grids = copy.deepcopy(self.snapshot)
+        bad_grids["layout"]["storage_grids"] = 5
+
+        bad_assets = copy.deepcopy(self.snapshot)
+        bad_assets["layout"]["storage_grids"][0]["name"] = "Renamed"
+        bad_assets["layout"]["assets"] = 5
+
+        bad_layout = copy.deepcopy(self.snapshot)
+        bad_layout["layout"] = ["malformed"]
+
+        for name, frozen, has_slot in [
+            ("equipment", no_slot, False),
+            ("positions", bad_positions, True),
+            ("grids", bad_grids, True),
+            ("assets", bad_assets, True),
+            ("layout", bad_layout, True),
+        ]:
+            with self.subTest(name=name):
+                if has_slot:
+                    self.leg.destination_position_id = self.slot("BLOCK01.5.1.01")["id"]
+                else:
+                    self.leg.destination_position_id = None
+                self.leg.source_position_id = 121
+                self.leg.save()
+                self.freeze(frozen)
+                command = self.issue(self.rtg, self.leg)
+                self.assertEqual(command.command_type, "execute_order_leg")
+                self.assertEqual(self.metric(command), [])
+
+        # The same malformed data on the live fallback is also omitted.
+        self.session.bootstrap_payload = {}
+        self.session.save(update_fields=["bootstrap_payload"])
+        self.site.snapshot_payload = no_slot
+        self.site.save(update_fields=["snapshot_payload"])
+        self.leg.destination_position_id = None
+        self.leg.save()
         self.assertEqual(self.rtg_metric(), [])
 
     def test_not_sent_on_cancel(self):
