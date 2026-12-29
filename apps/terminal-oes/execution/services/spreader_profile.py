@@ -652,6 +652,17 @@ def _lane_side(layout, grid):
     return side if side not in (None, "") else None
 
 
+def _truck_laden(present, giver, status):
+    """Whether the box is on the chassis (D-057); None if absent or unknown."""
+    if present is not True:
+        return None
+    if status == Handoff.PENDING:
+        return giver
+    if status == Handoff.TRANSFERRED:
+        return not giver
+    return None
+
+
 def _truck_context(equipment, assignment):
     absent = {"present": False, "che": None, "laden": None}
     if assignment is None:
@@ -693,9 +704,7 @@ def _truck_context(equipment, assignment):
         present = state == "at_destination_waiting"
     else:
         present = state == "at_source_waiting"
-    laden = None
-    if present is True and h.status == Handoff.PENDING:
-        laden = giver
+    laden = _truck_laden(present, giver, h.status)
     return {"present": present, "che": partner.name, "laden": laden}
 
 
