@@ -6,6 +6,7 @@ with Design/FE-spreader-side-profile-2026-12-24.md v0.2.
 
 import hashlib
 import json
+import logging
 import math
 import re
 import uuid
@@ -27,6 +28,8 @@ from execution.services.live_equipment import (
     is_equipment_stale,
 )
 from execution.services.simulations import che_block_codes
+
+logger = logging.getLogger(__name__)
 
 CONTRACT_VERSION = "tcl-002.7"
 KIND_QC = "QC"
@@ -371,11 +374,16 @@ def _anchor_bay_label(row):
 
 def _generated_bay_labels(grid):
     """20 ft bay labels from the grid definition (MiniTOS Pile._grid_label)."""
-    count = _positive_int(grid.get("max_bays"))
+    return _generated_axis_labels(grid, "bay")
+
+
+def _generated_axis_labels(grid, axis):
+    """Labels of one axis from the grid definition (MiniTOS Pile._grid_label)."""
+    count = _positive_int(grid.get(f"max_{axis}s"))
     if count is None:
         return set()
-    naming = grid.get("bay_naming")
-    initial = str(grid.get("initial_bay") or "1").strip()
+    naming = grid.get(f"{axis}_naming")
+    initial = str(grid.get(f"initial_{axis}") or "1").strip()
     labels = set()
     if naming == "A,B,C...":
         start = 0
@@ -544,7 +552,7 @@ def _active_leg_slot(assignment, snapshot, block):
 
 
 def _active_leg_bay(slot, snapshot, block):
-    if slot is None or not block:
+    if slot is None or not block or _is_lane_or_dummy(slot.get("code")):
         return None
     label = _slot_bay_label(slot)
     if label is not None and label in _block_bay_labels(snapshot.get("layout") or {}, block):
@@ -572,7 +580,7 @@ def _grid_rows(layout, grid, block, max_rows):
     if not labels:
         if str(grid.get("row_naming") or "").upper() in ("A,B,C...", "LETTERS"):
             return None
-        labels = [str(n) for n in range(1, max_rows + 1)]
+        labels = list(_generated_axis_labels(grid, "row"))
     unique = list(dict.fromkeys(labels))
     if any(re.fullmatch(r"[0-9]+", label) is None for label in unique):
         return None
@@ -610,7 +618,7 @@ def _target_slot(slot, role, snapshot, block, max_tier, rows):
     if len(parts) != 4:
         return None
     code_block, bay_label, row_label, tier_text = parts
-    if not code_block or re.fullmatch(r"[0-9]+", row_label) is None:
+    if code_block != block or re.fullmatch(r"[0-9]+", row_label) is None:
         return None
     if re.fullmatch(r"[0-9]+", tier_text) is None:
         return None
@@ -757,9 +765,27 @@ def _rtg_context(equipment, assignment, snapshot, block, bay, bay_source, slot, 
     }
 
 
-def command_block_max_tier(order, operation, equipment):
-    """Design max tier of the block an RTG leg works, else None (metric omitted)."""
-    snapshot = order.site.snapshot_payload
+def command_block_max_tier(session, order, operation, equipment):
+    """Design max tier of the block an RTG leg works, else None (metric omitted).
+
+    Reads the session's frozen snapshot, else the live site, like dispatch's
+    RTG block rule. A malformed snapshot omits the metric instead of failing
+    dispatch.
+    """
+    from execution.services.dispatch import _session_site_snapshot  # circular at import
+
+    try:
+        snapshot = _session_site_snapshot(session, order.site)
+        return _snapshot_block_max_tier(snapshot, operation, equipment)
+    except (AttributeError, TypeError, ValueError, KeyError):
+        logger.warning(
+            "Omitting Command/BlockMaxTier: malformed site snapshot for RTG %s",
+            equipment.name,
+        )
+        return None
+
+
+def _snapshot_block_max_tier(snapshot, operation, equipment):
     if not isinstance(snapshot, dict):
         snapshot = {}
     layout = snapshot.get("layout") or {}

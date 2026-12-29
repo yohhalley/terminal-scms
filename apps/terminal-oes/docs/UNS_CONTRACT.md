@@ -216,6 +216,12 @@ file preserves active commands and recent CHE state across process restart.
   `Command/DestinationLatitude`/`Longitude`. These are the names Godot
   TCL-014b reads (contract rev 9.3); Godot prefers the inventory id, then the
   position id, and uses a seeded dummy slot only when none is sent (O6).
+- **RTG block height.** An RTG `execute_order_leg` DCMD carries
+  `Command/BlockMaxTier` (Int64, ≥ 1): the design `max_tier` of the leg's
+  yard-slot block, else of the RTG's block, read from the session's frozen
+  snapshot (or the site snapshot when the session has none). It is omitted
+  when unknown or when the snapshot is malformed, and Godot then uses 3. QC,
+  TT, `assign_handoff` and `cancel` commands do not carry it.
 - **Cancel.** `Command/Type=cancel`, `Command/CancelCommandId` = the command to
   cancel, `Command/Reason`, plus the normal envelope (`Command/AssignmentId` of
   the target, `Command/ExpiresAtMs`). The cancel's own `Command/Id` is derived

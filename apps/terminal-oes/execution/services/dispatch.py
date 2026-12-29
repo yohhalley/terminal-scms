@@ -822,7 +822,7 @@ def _issue_leg_command(
     if _is_rtg(equipment) and command.command_type == COMMAND_EXECUTE_ORDER_LEG:
         from execution.services.spreader_profile import command_block_max_tier  # circular at import
 
-        max_tier = command_block_max_tier(order, operation, equipment)
+        max_tier = command_block_max_tier(session, order, operation, equipment)
         if max_tier is not None:
             metrics.append({"name": "Command/BlockMaxTier", "type": "Int64", "value": max_tier})
     metrics.extend(_handoff_metrics(handoff_data))
