@@ -1403,6 +1403,49 @@ def block_check_error(rows, expected: str = ONE_BOX_BLOCK_CHECK) -> str:
     return ""
 
 
+def rerun_comparison_sequence(step_id: str, observed: list):
+    """Canonical sequence for D-016, using the unordered groups in s1_plan.
+
+    Only a complete unordered group at its expected position is reordered.
+    Every other event keeps its position, so any other ordering or content
+    change remains visible. The recorded observations themselves are unchanged.
+    """
+    result = list(observed)
+    for plan_step, _title, _trigger, expectations in s1_plan(include_step4=True):
+        if plan_step != step_id:
+            continue
+        idx = 0
+        while idx < len(expectations):
+            group_name = expectations[idx].unordered_group
+            if not group_name:
+                idx += 1
+                continue
+            group = []
+            start = idx
+            while idx < len(expectations) and expectations[idx].unordered_group == group_name:
+                group.append(expectations[idx])
+                idx += 1
+            segment = result[start:idx]
+            if len(segment) != len(group) or not all(isinstance(e, str) for e in segment):
+                continue
+            remaining = list(group)
+            for event in segment:
+                match = next((e for e in remaining if _observed_matches_expect(e, event)), None)
+                if match is None:
+                    break
+                remaining.remove(match)
+            if not remaining:
+                result[start:idx] = sorted(segment)
+    return result
+
+
+def _observed_matches_expect(expect: Expect, observed: str) -> bool:
+    """Match a recorded UnsMessage.describe string against an expectation."""
+    label = expect.label()
+    pattern = re.escape(label).replace(r"\*", r"[^,()>-]*")
+    return re.fullmatch(pattern, observed) is not None
+
+
 class SliceRun:
     def __init__(self, args):
         self.args = args
@@ -1748,7 +1791,10 @@ class SliceRun:
         return error
 
     def compare_with_previous(self) -> None:
-        """D-016 rerun check: same events, same order, same CHEs as a prior run."""
+        """D-016 rerun check: same events, same order, same CHEs as a prior run.
+
+        Events in an unordered_group of s1_plan may appear in either order.
+        """
         path = self.args.compare_with
         if not path or not all(r.passed for r in self.results):
             return
@@ -1765,7 +1811,15 @@ class SliceRun:
             return
         before = {s["step"]: s["observed"] for s in previous.get("steps", []) if s["step"] not in ("end", "rerun")}
         now = {r.step: r.observed for r in self.results if r.step not in ("end", "rerun")}
-        diffs = [f"step {k}: {before.get(k)} != {now.get(k)}" for k in sorted(set(before) | set(now)) if before.get(k) != now.get(k)]
+        diffs = []
+        for k in sorted(set(before) | set(now)):
+            a, b = before.get(k), now.get(k)
+            if a == b:
+                continue
+            if (isinstance(a, list) and isinstance(b, list)
+                    and rerun_comparison_sequence(k, a) == rerun_comparison_sequence(k, b)):
+                continue
+            diffs.append(f"step {k}: {a} != {b}")
         step.error = "; ".join(diffs)
         step.passed = not diffs
         step.checks.append(f"compared {len(now)} steps")
