@@ -367,8 +367,13 @@ class PhysicalBounds:
 
     def bound_3d_s(self, tt_name: str | None = None) -> float:
         drive_s, _, _ = self.tt_drive_to_qc_s(tt_name)
-        # D-152: the QC lowers only when the TT is ready. Summing the TT drive
-        # and the whole QC cycle is a safe upper bound.
+        # D-152: the QC lowers only when the TT is ready. This sums the TT drive
+        # and the published QC cycle maximum (Sim/Timing/QcCycleMaxS), plus slack.
+        # QcCycleMaxS is a reference value over five fixed representative moves
+        # and every loaded QC's lift speeds. S6 sends the real vessel-slot
+        # geometry on every qc_discharge, so a longer move (for example a deeper
+        # hold slot or a longer trolley move) can exceed this sum. It is not a
+        # guaranteed upper bound for every move.
         return drive_s + self.qc_hold[1] + self.slack_s
 
     def bound_4_s(
