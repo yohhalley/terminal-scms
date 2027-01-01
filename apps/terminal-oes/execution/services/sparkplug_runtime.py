@@ -11,7 +11,7 @@ from execution.models import (
     EquipmentState,
     SimulationSession,
 )
-from execution.services.dispatch import COMMAND_CANCEL, apply_command_event
+from execution.services.dispatch import COMMAND_CANCEL, TERMINAL_COMMAND_STATES, apply_command_event
 from execution.services.equipment_state import record_work_state, reset_work_states
 from execution.services.events import source_sim_time
 from execution.services.handoffs import (
@@ -50,8 +50,8 @@ INFORMATIONAL_EVENTS = {
     "waiting_for_handoff",
     "wait_started",
     # D-152 T-QC: the QC left waiting_for_tt because the truck arrived late.
-    # Informational; its Work/State (holding) is still recorded, which ends
-    # the waiting_for_tt span.
+    # Informational; while the command is open its Work/State (holding) is
+    # still recorded, which ends the waiting_for_tt span.
     "handoff_resumed",
 }
 
@@ -366,6 +366,7 @@ def _apply_command_result(metrics, session=None):
     status = CommandResultReceipt.APPLIED
     reason = ""
     skip = None
+    was_closed = command.status in TERMINAL_COMMAND_STATES
     try:
         with transaction.atomic(), source_sim_time(_optional_int(metrics, "Sim/TimeMs")):
             _require_skip_version(session or command.simulation_session, metrics, result_id)
@@ -398,7 +399,10 @@ def _apply_command_result(metrics, session=None):
     )
     # Slice 0 (K12): accepted receipts (applied or informational) may move the
     # CHE's Work/State; same transaction as the receipt.
-    if status != CommandResultReceipt.REJECTED:
+    # A late informational result for a closed command (complete, failed or
+    # cancelled) keeps its receipt but must not change Work/State.
+    late_informational = status == CommandResultReceipt.INFORMATIONAL and was_closed
+    if status != CommandResultReceipt.REJECTED and not late_informational:
         record_work_state(receipt, command, metrics, session)
     return receipt
 

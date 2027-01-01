@@ -240,6 +240,7 @@ file preserves active commands and recent CHE state across process restart.
   no command, leg or hand-off, but its `Work/State` is recorded, which ends the
   `waiting_for_tt` span. One
   `handoff_completed` per side; the first emits `container_transferred`.
+  Once the command is closed (complete, failed or cancelled), a late `handoff_resumed` or other informational result does not change `Work/State`; its receipt is still informational and is not rejected.
   `handoff_timed_out` from either side (QC or TT at H1, TT or RTG at
   H2) raises `handoff_exception` with `reason` `SIMULATOR_FAILURE` and
   `detail` `"no <QC|TT|RTG> within <N> s"`. The absent type is the
@@ -382,7 +383,7 @@ file preserves active commands and recent CHE state across process restart.
   | Result | Sparkplug type | Rule |
   |---|---|---|
   | `Command/Result/QcGeometryFallback` | String | On the QC started result only, when Godot used fallback geometry: the value OES sent, invalid_command_metrics, or vessel_slot_missing for a legacy command missing either existing geometry metric. Informational; OES keeps it in CommandResultReceipt.raw_metrics. |
-  | `Command/Result/Event = handoff_resumed` | String | Once, with Work/State = holding, when the QC leaves waiting_for_tt because the TT normally arrived. Informational; OES adds handoff_resumed to INFORMATIONAL_EVENTS. It ends the waiting_for_tt span and creates no new execution event type. |
+  | `Command/Result/Event = handoff_resumed` | String | Once, with Work/State = holding, when the QC leaves waiting_for_tt because the TT normally arrived. Informational; OES adds handoff_resumed to INFORMATIONAL_EVENTS. While the command is open, its Work/State is recorded and it ends the waiting_for_tt span; once the command is closed (complete, failed or cancelled), its Work/State is ignored and the receipt is still informational, not rejected. It creates no new execution event type. |
 
   - **Legacy:** a command with none of the four new metrics keeps the previous geometry inference from the two existing metrics (absent ones default to 18.1 m and 45.0 m), with the new timing.
   - **Invalid:** null, a wrong type (numeric strings and booleans are not numbers), a non-finite value, a negative trolley offset, a partial set, or a fallback flag together with real-geometry metrics makes Godot warn and use the whole placeholder move: 18.1 m pick, 45.0 m trolley, above deck, `h_clear` 19.6 m, `h_top` 21.6 m, reported as `invalid_command_metrics`. The command is not rejected.
