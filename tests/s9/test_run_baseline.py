@@ -300,8 +300,22 @@ class S9BaselineTests(unittest.TestCase):
         fast = s9.parse_args(["--profile", "fast"])
         self.assertEqual(s9.scenario_timeout(realistic, 100), 1726)
         self.assertEqual(s9.scenario_timeout(realistic, 10), 448)
-        self.assertEqual(s9.scenario_timeout(fast, 100), 446)
-        self.assertEqual(s9.scenario_timeout(fast, 10), 320)
+        self.assertEqual(s9.scenario_timeout(fast, 100), 656)
+        self.assertEqual(s9.scenario_timeout(fast, 10), 341)
+
+    def test_fast_timeout_keeps_the_previous_allowance(self):
+        """TL #234 m-1: fast must not drop below the previous 35 sim s per box."""
+        for scale in (10, 2, 1):
+            fast = s9.parse_args(["--profile", "fast", "--time-scale", str(scale), "--timeout", "1"])
+            fast.timeout = 0
+            for count in (10, 100):
+                old = int((count * 35 + 60) / scale + 300)
+                with self.subTest(scale=scale, count=count):
+                    self.assertGreaterEqual(s9.scenario_timeout(fast, count), old)
+        realistic = s9.parse_args(["--profile", "realistic"])
+        # Realistic uses the QC-derived allowance, 132 + 10 sim s per box.
+        self.assertEqual(s9.scenario_timeout(realistic, 100), int((100 * (132 + 10) + 60) / 10 + 300))
+        self.assertEqual(s9.scenario_timeout(realistic, 10), int((10 * (132 + 10) + 60) / 10 + 300))
 
     def test_published_qc_cycle_max_raises_the_timeout(self):
         args = s9.parse_args([])
@@ -326,7 +340,7 @@ class S9BaselineTests(unittest.TestCase):
     def test_invalid_published_qc_cycle_max_falls_back(self):
         args = s9.parse_args([])
         base = s9.scenario_timeout(args, 100)
-        for published in (0, -5, float("nan"), "nope"):
+        for published in (0, -5, float("nan"), float("inf"), "nope"):
             with self.subTest(published=published):
                 self.assertEqual(s9.qc_cycle_max_s("realistic", published), 132)
                 self.assertEqual(
@@ -364,7 +378,6 @@ class S9BaselineTests(unittest.TestCase):
             finally:
                 if env is not None:
                     os.environ["S9_EXPORT"] = env
-            self.assertEqual(ns["action"], "spreader-full")
             self.assertEqual(ns["action"], "spreader-full")
         finally:
             for name, module in saved.items():

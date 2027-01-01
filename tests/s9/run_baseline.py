@@ -524,15 +524,27 @@ def required_spreader_cranes(summary: dict) -> list[str]:
     return sorted(summary["cranes"])
 
 
-# Documented defaults of SimTiming.qc_cycle_bounds / NBIRTH Sim/Timing/QcCycleMaxS.
+# Copies of the simulator defaults of SimTiming.qc_cycle_bounds, published as
+# NBIRTH Sim/Timing/QcCycleMaxS. Sources:
+# clients/godot-open-terminal/source/headless/SimTiming.gd (qc_cycle_bounds)
+# and the documented defaults in apps/terminal-oes/docs/UNS_CONTRACT.md and
+# contracts/README.md (realistic 132 s, fast 4 s). No test checks that these
+# copies stay in sync with the simulator.
 # OES does not store the published value, and the timeout is validated before the
 # stack starts, so these profile defaults are the reliable source. A published
 # value, when a caller has one, is used if it is larger.
 QC_CYCLE_MAX_S = {"realistic": 132, "fast": 4}
-# Per-box slack above the reference cycle bound: truck waits, and moves that
-# fall outside the five representative moves. The longest observed deck cycle
-# on import_100_v1 was 104.1 s, below 132 s.
+# Extra simulated seconds per box above the reference cycle bound, as a margin
+# for truck waits. It is not a guarantee for every slot or lift speed:
+# QcCycleMaxS is a reference over five representative moves, and slower
+# configured lift speeds raise the published value, which this harness does not
+# read. The seeded default scenarios are covered. The longest observed deck
+# cycle on import_100_v1 was 104.1 s, below 132 s.
 QC_CYCLE_SLACK_S = 10
+# Previous per-box allowances, kept as a floor so a profile never gets a
+# shorter timeout than before. Fast crane cycles are short, but truck speed
+# does not depend on the timing profile.
+PREVIOUS_PER_BOX_S = {"realistic": 70, "fast": 35}
 
 
 def qc_cycle_max_s(profile: str, published=None) -> float:
@@ -553,7 +565,9 @@ def scenario_timeout(args, count: int, published_qc_cycle_max_s=None) -> int:
         return args.timeout
     # Completion timeout: (QC cycle maximum + slack) per box, plus the existing
     # 60 simulated seconds and 300 wall seconds of start-up slack.
-    per_box = qc_cycle_max_s(args.profile, published_qc_cycle_max_s) + QC_CYCLE_SLACK_S
+    qc_per_box = qc_cycle_max_s(args.profile, published_qc_cycle_max_s) + QC_CYCLE_SLACK_S
+    previous_per_box = PREVIOUS_PER_BOX_S.get(args.profile, PREVIOUS_PER_BOX_S["realistic"])
+    per_box = max(previous_per_box, qc_per_box)
     sim = count * per_box + 60
     return int(sim / args.time_scale + 300)
 
