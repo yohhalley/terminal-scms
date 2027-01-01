@@ -1157,3 +1157,126 @@ class D016RerunComparisonTests(unittest.TestCase):
         result = self.compare(current)
         self.assertFalse(result.passed)
         self.assertIn("step 4:", result.error)
+
+
+class Step3dQcGeometryBoundTests(unittest.TestCase):
+    """S7 / Rabbid follow-up: derive step 3d bound from dispatched qc_geometry."""
+
+    def setUp(self):
+        self.realistic_bounds = s1.load_physical_bounds(
+            s1.REPO_ROOT,
+            nbirth=s1.nbirth_fixture(
+                profile="realistic", qc_hold=(48.0, 132.0), rtg_hold=(24.0, 70.0),
+                positioning_s=30.0,
+            ),
+            profile="realistic",
+            time_scale=10,
+        )
+        self.fast_bounds = s1.load_physical_bounds(
+            s1.REPO_ROOT,
+            nbirth=s1.nbirth_fixture(
+                profile="fast", qc_hold=(3.0, 4.0), rtg_hold=(2.0, 3.0),
+                positioning_s=1.0,
+            ),
+            profile="fast",
+            time_scale=10,
+        )
+        self.row06_tier82 = {
+            "source": "vessel_slot",
+            "pick_height_m": 16.59,
+            "trolley_offset_m": 40.85,
+            "below_deck": False,
+            "obstacle_height_m": 32.13,
+            "lift_empty_m_per_min": 0.0,
+            "lift_laden_m_per_min": 0.0,
+        }
+
+    def test_qc_cycle_bound_realistic_matches_s7_ideal(self):
+        self.assertAlmostEqual(
+            s1.qc_cycle_bound_s(self.row06_tier82, profile="realistic"),
+            99.3,
+            places=1,
+        )
+        # With lift-speed overrides at 60 m/min -> 142.4 s.
+        slow = dict(self.row06_tier82, lift_empty_m_per_min=60.0, lift_laden_m_per_min=60.0)
+        self.assertAlmostEqual(s1.qc_cycle_bound_s(slow, profile="realistic"), 142.4, places=1)
+        # Deep slot exceeding fixed 132 s QcCycleMaxS reference -> bound adapts above 132 s.
+        deep = {
+            "source": "vessel_slot",
+            "pick_height_m": -18.0,
+            "trolley_offset_m": 75.0,
+            "below_deck": True,
+            "obstacle_height_m": 14.0,
+            "lift_empty_m_per_min": 0.0,
+            "lift_laden_m_per_min": 0.0,
+        }
+        deep_cycle = s1.qc_cycle_bound_s(deep, profile="realistic")
+        self.assertGreater(deep_cycle, 132.0)
+        drive_s, _, _ = self.realistic_bounds.tt_drive_to_qc_s("TT02")
+        self.assertAlmostEqual(
+            self.realistic_bounds.bound_3d_s("TT02", qc_geometry=deep),
+            drive_s + deep_cycle + self.realistic_bounds.slack_s,
+            places=5,
+        )
+
+    def test_qc_cycle_bound_fast_ignores_lift_overrides(self):
+        fast_default = s1.qc_cycle_bound_s(self.row06_tier82, profile="fast")
+        slow = dict(self.row06_tier82, lift_empty_m_per_min=30.0, lift_laden_m_per_min=30.0)
+        self.assertEqual(s1.qc_cycle_bound_s(slow, profile="fast"), fast_default)
+        # Fast deck cycle: 8 phases (including landing) at >= 0.2 s, trolley 40.85/100=0.5 s each -> ~2.6 s.
+        self.assertGreaterEqual(fast_default, 2.0)
+        self.assertLessEqual(fast_default, 4.0)
+
+    def test_fallback_geometry_uses_placeholder_cycle_and_malformed_uses_nbirth(self):
+        fb = {
+            "source": "fallback",
+            "pick_height_m": 18.1,
+            "trolley_offset_m": 45.0,
+            "below_deck": None,
+            "obstacle_height_m": 18.1,
+            "lift_empty_m_per_min": 0.0,
+            "lift_laden_m_per_min": 0.0,
+        }
+        self.assertAlmostEqual(s1.qc_cycle_bound_s(fb, profile="realistic"), 70.3, places=1)
+        # Malformed geometry falls back to NBIRTH QcCycleMaxS.
+        self.assertIsNone(s1.qc_cycle_bound_s({"source": "vessel_slot", "pick_height_m": None}, profile="realistic"))
+        self.assertEqual(
+            self.realistic_bounds.bound_3d_s("TT02", qc_geometry={"source": "vessel_slot", "pick_height_m": None}),
+            self.realistic_bounds.bound_3d_s("TT02"),
+        )
+
+    def test_formula_3d_and_apply_sim_time_assertions_use_qc_geometry(self):
+        formula = self.realistic_bounds.formula_3d("TT02", qc_geometry=self.row06_tier82)
+        self.assertIn("99.3 s", formula)
+        self.assertIn("qc_geometry", formula)
+
+        c = s1.StepResult("3c", "QC pick", "simulator", [], passed=True)
+        s1.record_sim_time(c, sim_execution("leg_started", "2026-10-25T00:00:00+00:00", 11, "QC01"))
+        d = s1.StepResult("3d", "H1", "simulator", [], passed=True, wall_asserted=False)
+        s1.record_sim_time(d, sim_execution("leg_started", "2026-10-25T00:00:00+00:00", 12, "TT02"))
+        # Elapsed 120 s: within 28.504 + 99.3 + 0.2 = 128.004 s.
+        s1.record_sim_time(d, sim_execution("leg_completed", "2026-10-25T00:02:00+00:00", 11, "QC01"))
+        s1.apply_sim_time_assertions([c, d], self.realistic_bounds, tt_name="TT02", qc_geometry=self.row06_tier82)
+        self.assertTrue(d.passed, d.error)
+        self.assertAlmostEqual(d.sim_bound_s, round(28.50438562747845 + 99.3 + 0.2, 3), places=3)
+
+    def test_slice_run_captures_qc_geometry_from_leg1_leg_started(self):
+        args = s1.parse_args([])
+        run = s1.SliceRun(args)
+        run.validator = None
+        run.stream.leg_seq[11] = 1
+        msg = s1.UnsMessage(
+            topic="enterprise/site/execution/event",
+            payload={
+                "schema": "scms.execution.event.v1",
+                "data": {
+                    "event": "leg_started",
+                    "leg_id": 11,
+                    "che_name": "QC01",
+                    "qc_geometry": self.row06_tier82,
+                },
+            },
+            received_at=0.0,
+        )
+        run.on_message(msg)
+        self.assertEqual(run.qc_geometry, self.row06_tier82)

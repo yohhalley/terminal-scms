@@ -369,7 +369,7 @@ file preserves active commands and recent CHE state across process restart.
   timeouts, the profile, and the switch). MiniTOS does not consume the metric.
 - **QC real-slot discharge and cycle bounds (D-152 T-QC / S6).**
 
-  Pin: `contracts/sparkplug/tcl-002.7-qc-discharge.json`. `Contract/Version` stays `tcl-002.7`; the metrics are additive. **S6 delivered by #232; QC ideal pending S7:** #232 sends the `qc_discharge` geometry metrics and stores `qc_geometry`, which is copied to `leg_started`. Godot implements this section. OES resolves the geometry once at dispatch from the session-frozen snapshot and sends one complete set on every `qc_discharge` DCMD (QoS 1, not retained), rounding metres to 3 decimals. Godot ignores these metrics on every other command type.
+  Pin: `contracts/sparkplug/tcl-002.7-qc-discharge.json`. `Contract/Version` stays `tcl-002.7`; the metrics are additive. **S6 delivered by #232; S7 computes the QC ideal from the stored geometry:** #232 sends the `qc_discharge` geometry metrics and stores `qc_geometry`, which is copied to `leg_started`. Godot implements this section. OES resolves the geometry once at dispatch from the session-frozen snapshot and sends one complete set on every `qc_discharge` DCMD (QoS 1, not retained), rounding metres to 3 decimals. Godot ignores these metrics on every other command type.
 
   | Metric | Sparkplug type | Unit | Real geometry | Fallback |
   |---|---|---|---|---|
@@ -443,3 +443,5 @@ high-frequency series.
 | `Command/QcGeometryFallback` | String | omitted | comma-separated S2 flags that caused the fallback, without reach flags, S2 order, no spaces |
 
 Every `qc_discharge` carries `Command/PickHeightM` and `Command/TrolleyOffsetM` (Double). Real geometry also carries `Command/BelowDeck` (Boolean, also `false`), `Command/CoamingTopM` and `Command/NeighbourTopM` (Double). Fallback geometry carries `Command/QcGeometryFallback` (String: the S2 flags that caused the fallback, without reach flags, comma-separated) with 18.1 m and 45.0 m instead. `Contract/Version` stays `tcl-002.7`. The geometry is stored as `command.payload.data.qc_geometry` and copied to `leg_started.data.qc_geometry`. `Command/Result/QcGeometryFallback` on the QC `started` result is informational and stays in `CommandResultReceipt.raw_metrics`; `invalid_command_metrics` makes the `leg_started` copy a fallback record.
+
+**S7 analytics consumption:** OES analytics reads `leg_started.data.qc_geometry` when no explicit `move_context` is present (treating its presence as a QC discharge leg) and computes the aligned `d139-v0.4-d152-tqc` QC ideal with profile-resolved clearance and realistic lift-speed overrides; `source = "fallback"` or absent geometry keeps the 60 s fallback with the D-140 warning and stored `flags` in `assumption_flags`.

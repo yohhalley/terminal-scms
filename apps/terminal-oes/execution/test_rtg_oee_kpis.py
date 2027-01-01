@@ -850,9 +850,26 @@ class ExistingKpiPayloadUnchangedTests(TestCase):
                 from execution.services.oee_ideal_cycle import FORMULA_VERSION
                 existing = {k: v for k, v in payload.items() if k not in ("rtg_oee", "rtg_moves")}
                 expected = json.loads(json.dumps(baseline[profile]))
-                # D-152 bumps formula_version only; every other QC/TT/visit field stays identical.
+                # S7 (D-152 T-QC) bumps formula_version and aligns Q1 ideal (73.8 -> 70.3 s);
+                # every other QC/TT/visit field stays identical.
                 self.assertEqual(existing["qc_oee"]["formula_version"], FORMULA_VERSION)
                 expected["qc_oee"]["formula_version"] = FORMULA_VERSION
+                q1 = expected["qc_moves"][0]
+                q1["t_ideal_s"] = 70.3
+                q1["deltas"]["reference_ideal_s"] = 70.3
+                for seg in q1["segments"]:
+                    if seg["name"] == "approach":
+                        seg["seconds"] = 23.1
+                    elif seg["name"] == "clear_up":
+                        seg["seconds"] = 0.8
+                    elif seg["name"] == "lower":
+                        seg["seconds"] = 9.6
+                if profile == "realistic":
+                    q1["p"] = 0.703
+                    expected["qc_oee"]["sum_ideal_s"] = 130.3
+                    expected["qc_oee"]["effective_mean_ideal_cycle_s"] = 65.15
+                    expected["qc_oee"]["performance"] = 0.8687
+                    expected["qc_oee"]["value"] = 0.8687
                 self.assertEqual(
                     json.dumps(existing, sort_keys=True, default=str),
                     json.dumps(expected, sort_keys=True, default=str),

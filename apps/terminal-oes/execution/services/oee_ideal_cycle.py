@@ -10,7 +10,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-FORMULA_VERSION = "d139-v0.3-d152"
+FORMULA_VERSION = "d139-v0.4-d152-tqc"
 SPEED_BASIS = "telemetry_reference"
 ACTUAL_BASIS = "includes_truck_waits"
 FALLBACK_IDEAL_S = 60.0
@@ -112,6 +112,7 @@ class MoveGeometryContext:
     spreader_start_known: bool | None = None
     lift_empty_m_per_min: float | None = None
     lift_laden_m_per_min: float | None = None
+    obstacle_from_profile: bool = False
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None, *, default_crane_type: str = "QC") -> "MoveGeometryContext | None":
@@ -198,13 +199,13 @@ def _ceil_step(seconds: float, step: float) -> float:
     return round(steps * step, 1)
 
 
-def _fallback_result() -> IdealCycleResult:
+def _fallback_result(assumption_flags: Sequence[str] = ()) -> IdealCycleResult:
     return IdealCycleResult(
         t_ideal_s=FALLBACK_IDEAL_S,
         ideal_source="fallback",
         fallback_warning=True,
         fallback_warning_text=format_fallback_warning_text(1),
-        assumption_flags=(),
+        assumption_flags=tuple(assumption_flags),
         segments=(),
         deltas=None,
         h_clear_m=None,
@@ -212,19 +213,66 @@ def _fallback_result() -> IdealCycleResult:
     )
 
 
+def _finite_number(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _positive_lift_mps(val: Any) -> float | None:
+    f = _finite_number(val)
+    if f is None or f <= 0.0:
+        return None
+    return f / 60.0
+
+
+def _clean_flags(raw_flags: Any) -> tuple[str, ...]:
+    if not isinstance(raw_flags, Sequence) or isinstance(raw_flags, (str, bytes)):
+        return ()
+    seen: list[str] = []
+    for item in raw_flags:
+        if isinstance(item, str) and item and item not in seen:
+            seen.append(item)
+    return tuple(seen)
+
+
+def _effective_qc_speeds(ctx: MoveGeometryContext, cfg: OeeIdealCycleConfig) -> tuple[float, float, float, float]:
+    """Return (empty_up, empty_down, laden_up, laden_down) in m/s."""
+    empty_override = _positive_lift_mps(ctx.lift_empty_m_per_min)
+    laden_override = _positive_lift_mps(ctx.lift_laden_m_per_min)
+    v_empty_up = empty_override if empty_override is not None else cfg.qc_hoist_empty_up_mps
+    v_empty_down = empty_override if empty_override is not None else cfg.qc_hoist_empty_down_mps
+    v_laden_up = laden_override if laden_override is not None else cfg.qc_hoist_laden_up_mps
+    v_laden_down = laden_override if laden_override is not None else cfg.qc_hoist_laden_down_mps
+    return v_empty_up, v_empty_down, v_laden_up, v_laden_down
+
+
 def _compute_qc_reference_q1(cfg: OeeIdealCycleConfig) -> float:
-    """Reference QC move Q1 (above deck tier 1, 45 m, no taller obstacle)."""
+    """Reference QC move Q1 (above deck tier 1, 45 m, no taller obstacle; S7 aligned)."""
     h_pick = cfg.qc_deck_tier1_top_m
     h_set = cfg.tt_set_down_height_m
-    h_top = h_pick + cfg.qc_clearance_m + cfg.qc_arc_rise_m
+    h_clear = h_pick + cfg.qc_clearance_m
+    h_top = h_clear + cfg.qc_arc_rise_m
+    approach_p1 = _ceil_step(
+        max(
+            cfg.qc_default_trolley_m / cfg.qc_trolley_mps,
+            max(0.0, h_top - h_clear) / cfg.qc_hoist_empty_down_mps,
+        ),
+        cfg.sim_step_s,
+    )
+    approach_p2 = _ceil_step(max(0.0, h_clear - h_pick) / cfg.qc_hoist_empty_down_mps, cfg.sim_step_s)
+    arc_hoist_s = (
+        max(0.0, h_top - h_clear) / cfg.qc_hoist_laden_up_mps
+        + max(0.0, h_top - h_clear) / cfg.qc_hoist_laden_down_mps
+    )
     segs = (
-        _ceil_step(cfg.qc_default_trolley_m / cfg.qc_trolley_mps, cfg.sim_step_s)
-        + _ceil_step(max(0.0, h_top - h_pick) / cfg.qc_hoist_empty_down_mps, cfg.sim_step_s),
+        round(approach_p1 + approach_p2, 1),
         _ceil_step(cfg.landing_s, cfg.sim_step_s),
         _ceil_step(cfg.lock_dwell_s, cfg.sim_step_s),
-        _ceil_step(max(0.0, h_top - h_pick) / cfg.qc_hoist_laden_up_mps, cfg.sim_step_s),
-        _ceil_step(cfg.qc_default_trolley_m / cfg.qc_trolley_mps, cfg.sim_step_s),
-        _ceil_step(max(0.0, h_top - h_set) / cfg.qc_hoist_laden_down_mps, cfg.sim_step_s),
+        _ceil_step(max(0.0, h_clear - h_pick) / cfg.qc_hoist_laden_up_mps, cfg.sim_step_s),
+        _ceil_step(max(cfg.qc_default_trolley_m / cfg.qc_trolley_mps, arc_hoist_s), cfg.sim_step_s),
+        _ceil_step(max(0.0, h_clear - h_set) / cfg.qc_hoist_laden_down_mps, cfg.sim_step_s),
         _ceil_step(cfg.unlock_dwell_s, cfg.sim_step_s),
         _ceil_step(max(0.0, h_top - h_set) / cfg.qc_hoist_empty_up_mps, cfg.sim_step_s),
     )
@@ -257,16 +305,21 @@ def _compute_qc_ideal(ctx: MoveGeometryContext, cfg: OeeIdealCycleConfig) -> Ide
         assumptions.append("trolley_distance_assumed")
 
     obstacle_height = ctx.obstacle_height_m
-    min_obstacle_height = (
-        max(cfg.qc_hatch_coaming_top_m, pick_height, set_down_height)
-        if below_deck
-        else max(pick_height, set_down_height)
-    )
-    if obstacle_height is None:
-        obstacle_height = min_obstacle_height
-        assumptions.append("obstacle_estimated")
+    if ctx.obstacle_from_profile and obstacle_height is not None:
+        # S7 (GD design note §6.5 step 5): profile-resolved geometry uses the
+        # vessel profile coaming and does not impose the 16.0 m placeholder.
+        obstacle_height = max(obstacle_height, pick_height, set_down_height)
     else:
-        obstacle_height = max(obstacle_height, min_obstacle_height)
+        min_obstacle_height = (
+            max(cfg.qc_hatch_coaming_top_m, pick_height, set_down_height)
+            if below_deck
+            else max(pick_height, set_down_height)
+        )
+        if obstacle_height is None:
+            obstacle_height = min_obstacle_height
+            assumptions.append("obstacle_estimated")
+        else:
+            obstacle_height = max(obstacle_height, min_obstacle_height)
 
     approach_distance = ctx.approach_distance_m
     if approach_distance is None:
@@ -278,16 +331,33 @@ def _compute_qc_ideal(ctx: MoveGeometryContext, cfg: OeeIdealCycleConfig) -> Ide
     h_clear = obstacle_height + cfg.qc_clearance_m
     h_top = h_clear + cfg.qc_arc_rise_m
 
-    approach_traverse = _ceil_step(max(0.0, approach_distance) / cfg.qc_trolley_mps, cfg.sim_step_s)
-    approach_lower = _ceil_step(max(0.0, h_top - pick_height) / cfg.qc_hoist_empty_down_mps, cfg.sim_step_s)
-    t_approach = round(approach_traverse + approach_lower, 1)
+    v_empty_up, v_empty_down, v_laden_up, v_laden_down = _effective_qc_speeds(ctx, cfg)
+
+    # S7 (GD design note §5.2): two-phase approach, clear_up/lower to/from
+    # h_clear, and traverse = max(trolley, arc rise + arc descent).
+    approach_p1 = _ceil_step(
+        max(
+            max(0.0, approach_distance) / cfg.qc_trolley_mps,
+            max(0.0, h_top - h_clear) / v_empty_down,
+        ),
+        cfg.sim_step_s,
+    )
+    approach_p2 = _ceil_step(max(0.0, h_clear - pick_height) / v_empty_down, cfg.sim_step_s)
+    t_approach = round(approach_p1 + approach_p2, 1)
     t_land = _ceil_step(cfg.landing_s, cfg.sim_step_s)
     t_lock = _ceil_step(cfg.lock_dwell_s, cfg.sim_step_s)
-    t_clear_up = _ceil_step(max(0.0, h_top - pick_height) / cfg.qc_hoist_laden_up_mps, cfg.sim_step_s)
-    t_traverse = _ceil_step(max(0.0, trolley_distance) / cfg.qc_trolley_mps, cfg.sim_step_s)
-    t_lower = _ceil_step(max(0.0, h_top - set_down_height) / cfg.qc_hoist_laden_down_mps, cfg.sim_step_s)
+    t_clear_up = _ceil_step(max(0.0, h_clear - pick_height) / v_laden_up, cfg.sim_step_s)
+    arc_hoist_s = (
+        max(0.0, h_top - h_clear) / v_laden_up
+        + max(0.0, h_top - h_clear) / v_laden_down
+    )
+    t_traverse = _ceil_step(
+        max(max(0.0, trolley_distance) / cfg.qc_trolley_mps, arc_hoist_s),
+        cfg.sim_step_s,
+    )
+    t_lower = _ceil_step(max(0.0, h_clear - set_down_height) / v_laden_down, cfg.sim_step_s)
     t_unlock = _ceil_step(cfg.unlock_dwell_s, cfg.sim_step_s)
-    t_hoist_clear = _ceil_step(max(0.0, h_top - set_down_height) / cfg.qc_hoist_empty_up_mps, cfg.sim_step_s)
+    t_hoist_clear = _ceil_step(max(0.0, h_top - set_down_height) / v_empty_up, cfg.sim_step_s)
     t_cell_guide = _ceil_step(cfg.qc_cell_guide_s, cfg.sim_step_s) if below_deck else 0.0
 
     segments = (
@@ -310,10 +380,10 @@ def _compute_qc_ideal(ctx: MoveGeometryContext, cfg: OeeIdealCycleConfig) -> Ide
     obs_delta_m = obstacle_height - cfg.qc_deck_tier1_top_m
     if obs_delta_m > 0.05:
         extra_hoist = obs_delta_m * (
-            1.0 / cfg.qc_hoist_empty_down_mps
-            + 1.0 / cfg.qc_hoist_laden_up_mps
-            + 1.0 / cfg.qc_hoist_laden_down_mps
-            + 1.0 / cfg.qc_hoist_empty_up_mps
+            1.0 / v_empty_down
+            + 1.0 / v_laden_up
+            + 1.0 / v_laden_down
+            + 1.0 / v_empty_up
         )
         delta_items.append({"label": "obstacle", "seconds": round(extra_hoist, 1)})
     trol_delta_m = trolley_distance - cfg.qc_default_trolley_m
@@ -541,4 +611,68 @@ def estimate_tt_fuel_liters(*, driving_s: float, stationary_s: float) -> float:
         drv_h * TT_FUEL_RATES_REALISTIC["driving_lph"]
         + stat_h * TT_FUEL_RATES_REALISTIC["stationary_lph"],
         4,
+    )
+
+
+def compute_qc_ideal_from_geometry(
+    qc_geometry: Mapping[str, Any] | None,
+    *,
+    config: OeeIdealCycleConfig = OEE_IDEAL_CYCLE_CONFIG,
+) -> IdealCycleResult:
+    """S7: compute QC ideal cycle from stored leg_started.data.qc_geometry.
+
+    - source == "vessel_slot" builds MoveGeometryContext with explicit
+      below_deck, obstacle_height_m (profile-resolved, no 16.0 m floor)
+      and lift-speed overrides, and copies informational flags into
+      assumption_flags.
+    - source == "fallback", missing, or malformed geometry returns the
+      existing 60 s fallback with the D-140 warning and any stored flags.
+    """
+    if not isinstance(qc_geometry, Mapping):
+        return _fallback_result()
+
+    flags = _clean_flags(qc_geometry.get("flags"))
+    if qc_geometry.get("source") != "vessel_slot":
+        return _fallback_result(flags)
+
+    pick = _finite_number(qc_geometry.get("pick_height_m"))
+    trolley = _finite_number(qc_geometry.get("trolley_offset_m"))
+    obstacle = _finite_number(qc_geometry.get("obstacle_height_m"))
+    below_deck = qc_geometry.get("below_deck")
+    if pick is None or trolley is None or obstacle is None or not isinstance(below_deck, bool):
+        return _fallback_result(flags)
+
+    lift_empty = _finite_number(qc_geometry.get("lift_empty_m_per_min"))
+    lift_laden = _finite_number(qc_geometry.get("lift_laden_m_per_min"))
+    ctx = MoveGeometryContext(
+        crane_type="QC",
+        move_type="discharge",
+        pick_height_m=pick,
+        set_down_height_m=config.tt_set_down_height_m,
+        trolley_distance_m=trolley,
+        obstacle_height_m=obstacle,
+        approach_distance_m=trolley,
+        below_deck=below_deck,
+        spreader_start_known=True,
+        lift_empty_m_per_min=lift_empty,
+        lift_laden_m_per_min=lift_laden,
+        obstacle_from_profile=True,
+    )
+    res = _compute_qc_ideal(ctx, config)
+    if not flags:
+        return res
+    merged_flags = list(res.assumption_flags)
+    for flag in flags:
+        if flag not in merged_flags:
+            merged_flags.append(flag)
+    return IdealCycleResult(
+        t_ideal_s=res.t_ideal_s,
+        ideal_source=res.ideal_source,
+        fallback_warning=res.fallback_warning,
+        fallback_warning_text=res.fallback_warning_text,
+        assumption_flags=tuple(merged_flags),
+        segments=res.segments,
+        deltas=res.deltas,
+        h_clear_m=res.h_clear_m,
+        h_top_m=res.h_top_m,
     )

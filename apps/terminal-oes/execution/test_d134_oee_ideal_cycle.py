@@ -138,7 +138,7 @@ class QcWorkedExamplesTests(SimpleTestCase):
         self.assertIsNone(res.fallback_warning_text)
         self.assertEqual(res.assumption_flags, ())
         self.assertAlmostEqual(res.h_top_m, 21.6, places=1)
-        self.assertAlmostEqual(res.t_ideal_s, 73.5, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 70.3, delta=0.1)
         segs = self._seg_map(res)
         self.assertEqual(segs["cell_guide"], 0.0)
         self.assertEqual(segs["land"], 2.0)
@@ -162,7 +162,7 @@ class QcWorkedExamplesTests(SimpleTestCase):
         )
         res = compute_ideal_cycle(ctx)
         self.assertAlmostEqual(res.h_top_m, 29.4, places=1)
-        self.assertAlmostEqual(res.t_ideal_s, 90.9, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 87.5, delta=0.1)
         labels = {item["label"]: item["seconds"] for item in res.deltas["items"]}
         self.assertIn("obstacle", labels)
         self.assertGreater(labels["obstacle"], 15.0)
@@ -181,7 +181,7 @@ class QcWorkedExamplesTests(SimpleTestCase):
         )
         res = compute_ideal_cycle(ctx)
         self.assertAlmostEqual(res.h_top_m, 29.4, places=1)
-        self.assertAlmostEqual(res.t_ideal_s, 81.7, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 78.4, delta=0.1)
 
     def test_q4_below_deck_upper_hold(self):
         ctx = MoveGeometryContext(
@@ -196,7 +196,7 @@ class QcWorkedExamplesTests(SimpleTestCase):
         )
         res = compute_ideal_cycle(ctx)
         self.assertAlmostEqual(res.h_top_m, 19.5, places=1)
-        self.assertAlmostEqual(res.t_ideal_s, 90.7, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 87.4, delta=0.1)
         self.assertEqual(self._seg_map(res)["cell_guide"], 10.0)
 
     def test_q5_below_deck_deep_hold_with_high_deck_stack(self):
@@ -212,7 +212,7 @@ class QcWorkedExamplesTests(SimpleTestCase):
         )
         res = compute_ideal_cycle(ctx)
         self.assertAlmostEqual(res.h_top_m, 29.4, places=1)
-        self.assertAlmostEqual(res.t_ideal_s, 127.0, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 123.6, delta=0.1)
         self.assertEqual(self._seg_map(res)["cell_guide"], 10.0)
 
     def test_q6_above_deck_seaside_row_65m(self):
@@ -228,7 +228,7 @@ class QcWorkedExamplesTests(SimpleTestCase):
         )
         res = compute_ideal_cycle(ctx)
         self.assertAlmostEqual(res.h_top_m, 21.6, places=1)
-        self.assertAlmostEqual(res.t_ideal_s, 93.0, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 89.9, delta=0.1)
 
     def test_qc_deck_tier_derivation_and_assumed_inputs_not_fallback(self):
         # Provide deck/tier only (no obstacle height, no approach distance, no trolley distance)
@@ -244,7 +244,7 @@ class QcWorkedExamplesTests(SimpleTestCase):
         self.assertIn("spreader_start_assumed", res.assumption_flags)
         self.assertIn("obstacle_estimated", res.assumption_flags)
         self.assertIn("trolley_distance_assumed", res.assumption_flags)
-        self.assertAlmostEqual(res.t_ideal_s, 73.5, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 70.3, delta=0.1)
 
     def test_qc_step_rounding_rounds_up_to_100ms(self):
         # Every segment must be an exact multiple of 0.1 s
@@ -456,7 +456,7 @@ class ObstacleClampingAndRoundingRegressionTests(SimpleTestCase):
         self.assertEqual(_ceil_step(1.01, 0.1), 1.1)
         self.assertEqual(_ceil_step(1.09, 0.1), 1.1)
         # Q1 exact segments confirm ceiling, not floor:
-        # clear_up = (21.6 - 18.1) / 2.06 = 1.6990 -> 1.7 (floor would give 1.6)
+        # clear_up = (19.6 - 18.1) / 2.06 = 0.7282 -> 0.8 (floor would give 0.7)
         # traverse = 45.0 / (123/60) = 21.9512 -> 22.0 (floor would give 21.9)
         res = compute_ideal_cycle(
             MoveGeometryContext(
@@ -471,7 +471,7 @@ class ObstacleClampingAndRoundingRegressionTests(SimpleTestCase):
             )
         )
         segs = {s["name"]: s["seconds"] for s in res.segments}
-        self.assertEqual(segs["clear_up"], 1.7)
+        self.assertEqual(segs["clear_up"], 0.8)
         self.assertEqual(segs["traverse"], 22.0)
 
     def test_explicit_low_obstacle_height_clamped_qc_above_deck(self):

@@ -22,7 +22,9 @@ from .oee_ideal_cycle import (
     SPEED_BASIS,
     TT_FUEL_RATES_REALISTIC,
     MoveGeometryContext,
+    IdealCycleResult,
     compute_ideal_cycle,
+    compute_qc_ideal_from_geometry,
     compute_move_performance,
     compute_rollup_performance,
     format_fallback_warning_text,
@@ -644,6 +646,40 @@ def _extract_move_context(order_payload: dict[str, Any] | None, leg_meta: dict[s
     return None
 
 
+def _extract_leg_started_qc_geometry(exec_events: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """S7: read data.qc_geometry from the leg's leg_started event, if present."""
+    for ev in exec_events:
+        if ev.get("event_name") != "leg_started":
+            continue
+        data = (ev.get("payload") or {}).get("data")
+        if isinstance(data, dict) and isinstance(data.get("qc_geometry"), dict):
+            return data["qc_geometry"]
+    return None
+
+
+def _resolve_qc_leg_ideal(
+    order_payload: dict[str, Any] | None,
+    leg_meta: dict[str, Any] | None,
+    leg_events: list[dict[str, Any]],
+    move_type: str,
+) -> tuple[IdealCycleResult, str]:
+    """Resolve T_ideal and move_type for a QC leg (S7 §6.5 precedence).
+
+    1. Explicit move_context wins unchanged.
+    2. Otherwise leg_started.data.qc_geometry identifies a QC discharge leg
+       and drives compute_qc_ideal_from_geometry.
+    3. Otherwise return the 60 s fallback.
+    """
+    ctx = _extract_move_context(order_payload, leg_meta, leg_events)
+    if ctx is not None:
+        return compute_ideal_cycle(ctx), move_type
+    qc_geometry = _extract_leg_started_qc_geometry(leg_events)
+    if qc_geometry is not None:
+        resolved_move_type = "discharge" if move_type == "unknown" else move_type
+        return compute_qc_ideal_from_geometry(qc_geometry), resolved_move_type
+    return compute_ideal_cycle(None), move_type
+
+
 def _compute_qc_wait_for_move(
     *,
     qc_spans: list[dict[str, Any]],
@@ -1049,8 +1085,7 @@ def compute_visit_kpis(
             else None
         )
 
-        ctx = _extract_move_context(order_payload, leg_meta, leg_events)
-        ideal_res = compute_ideal_cycle(ctx)
+        ideal_res, move_type = _resolve_qc_leg_ideal(order_payload, leg_meta, leg_events, move_type)
 
         if ideal_res.ideal_source == "fallback":
             fallback_count += 1

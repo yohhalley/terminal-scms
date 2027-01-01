@@ -250,7 +250,7 @@ H2, the `assign_handoff` id).
 
 ## Sparkplug: QC real-slot discharge and position-based timing (D-152 T-QC / S6)
 
-Pin: `contracts/sparkplug/tcl-002.7-qc-discharge.json`. `Contract/Version` stays `tcl-002.7`; the metrics are additive. **S6 delivered by #232; QC ideal pending S7:** #232 sends the `qc_discharge` geometry metrics and stores `qc_geometry`, which is copied to `leg_started`. Godot implements this section. OES resolves the geometry once at dispatch from the session-frozen snapshot and sends one complete set on every `qc_discharge` DCMD (QoS 1, not retained), rounding metres to 3 decimals. Godot ignores these metrics on every other command type.
+Pin: `contracts/sparkplug/tcl-002.7-qc-discharge.json`. `Contract/Version` stays `tcl-002.7`; the metrics are additive. **S6 delivered by #232; S7 computes the QC ideal from the stored geometry:** #232 sends the `qc_discharge` geometry metrics and stores `qc_geometry`, which is copied to `leg_started`. Godot implements this section. OES resolves the geometry once at dispatch from the session-frozen snapshot and sends one complete set on every `qc_discharge` DCMD (QoS 1, not retained), rounding metres to 3 decimals. Godot ignores these metrics on every other command type.
 
 | Metric | Sparkplug type | Unit | Real geometry | Fallback |
 |---|---|---|---|---|
@@ -436,3 +436,12 @@ OES sends the real vessel-slot geometry on every `qc_discharge` DCMD. Pin: `cont
 Metres are rounded to 3 decimals. The metrics are not sent on `qc_load`, RTG or TT commands, `assign_handoff` or `cancel`. Godot reports `Command/Result/QcGeometryFallback` on the QC `started` result when it used fallback geometry; OES keeps it in `CommandResultReceipt.raw_metrics`.
 
 Dispatch stores the same geometry, with the QC lift speeds from the session-frozen snapshot, as `command.payload.data.qc_geometry`, and `leg_started` carries a deep copy as `data.qc_geometry` (see the execution event schema). If `started` reports `invalid_command_metrics`, the event copy becomes a fallback record with that flag added; the command keeps its record.
+
+### QC ideal cycle from stored geometry (D-152 T-QC / S7)
+
+OES analytics (`execution/services/analytics_kpis.py`, `execution/services/oee_ideal_cycle.py`) computes per-move QC ideal times using `formula_version = "d139-v0.4-d152-tqc"`:
+
+- **Precedence:** an explicit `move_context` still wins; otherwise OES reads `leg_started.data.qc_geometry` (whose presence identifies a QC discharge leg even when `leg_kind` is `"handle"`).
+- **Real geometry (`source = "vessel_slot"`):** builds `MoveGeometryContext` with explicit `below_deck`, profile-resolved `obstacle_height_m` (no 16.0 m placeholder coaming floor), and stored `lift_empty_m_per_min` / `lift_laden_m_per_min` overrides (realistic only; `> 0` replaces both up and down speeds of that kind; fast profile is not recalculated). Informational flags (such as reach flags) are copied into `assumption_flags`.
+- **Fallback or legacy runs (`source = "fallback"`, missing, or malformed `qc_geometry`):** keeps the existing 60 s fallback with the D-140 warning and copies any stored `flags` into `assumption_flags`.
+- **Aligned QC segments:** two-phase `approach` (`max(trolley, (h_top - h_clear) / v_empty_down)` then `(h_clear - pick) / v_empty_down`, rounded separately), `clear_up` to `h_clear`, `traverse = max(trolley, arc rise + arc descent)`, and `lower` from `h_clear` (matching Godot `SpreaderModel.qc_durations_ms`). Reference Q1 uses the same formula (70.3 s).
