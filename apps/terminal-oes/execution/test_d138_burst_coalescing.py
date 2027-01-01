@@ -196,8 +196,12 @@ class D138DeferredBootstrapPayloadTests(HandoffTestBase):
 
         session_sqls = [q["sql"] for q in queries if "execution_simulationsession" in q["sql"]]
         self.assertTrue(session_sqls, "Expected SimulationSession to be queried/locked.")
-        for sql in session_sqls:
-            self.assertNotIn("bootstrap_payload", sql)
+        # S6 (D-152 T-QC): a qc_discharge reads the session-frozen snapshot once,
+        # in its own unlocked read. The session lock itself still defers it.
+        lock_sqls = [sql for sql in session_sqls if "bootstrap_payload" not in sql]
+        self.assertTrue(lock_sqls, "Expected the session row to be locked without bootstrap_payload.")
+        bootstrap_reads = [sql for sql in session_sqls if "bootstrap_payload" in sql]
+        self.assertLessEqual(len(bootstrap_reads), 1, bootstrap_reads)
 
     def test_record_command_event_session_lock_defers_bootstrap_payload(self):
         self.site.auto_dispatch_enabled = False
@@ -318,8 +322,12 @@ class D138UndispatchableOrderSkipTests(HandoffTestBase):
             len(queries), 55,
             f"100-order sweep ran {len(queries)} SQL queries; expected <= 55.",
         )
-        for q in queries:
-            self.assertNotIn("bootstrap_payload", q["sql"])
+        # S6 (D-152 T-QC): the one dispatched qc_discharge reads the frozen
+        # snapshot once; the 99 skipped orders do not read it.
+        bootstrap_reads = [q["sql"] for q in queries if "bootstrap_payload" in q["sql"]]
+        self.assertLessEqual(len(bootstrap_reads), 1, bootstrap_reads)
+        for sql in bootstrap_reads:
+            self.assertNotIn("FOR UPDATE", sql)
 
     def test_100_preplanned_visit_orders_skipped_without_locking(self):
         visit_id = 404

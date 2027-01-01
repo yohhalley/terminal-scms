@@ -87,13 +87,13 @@ def check_schema(instance, schema, path="$"):
     expected = schema.get("type")
     types = {
         "object": dict, "string": str, "integer": int, "array": list,
-        "boolean": bool, "null": type(None),
+        "boolean": bool, "null": type(None), "number": (int, float),
     }
     if expected:
         allowed = expected if isinstance(expected, list) else [expected]
         if not any(
             isinstance(instance, types[name]) and not (
-                name == "integer" and isinstance(instance, bool)
+                name in ("integer", "number") and isinstance(instance, bool)
             )
             for name in allowed
         ):

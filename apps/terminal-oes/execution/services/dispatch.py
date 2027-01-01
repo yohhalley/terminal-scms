@@ -781,6 +781,18 @@ def _issue_leg_command(
         "movement_mode": operation.required_movement_mode,
         **handoff_data,
     }
+    # S6 (D-152 T-QC): QC discharge geometry, stored before the command is saved.
+    qc_geometry_record = None
+    qc_fallback = None
+    if command_type == COMMAND_QC_DISCHARGE:
+        from execution.services.qc_geometry import qc_geometry_for_dispatch
+
+        # The snapshot read is not guarded (note section 7).
+        snapshot = _session_site_snapshot(session, order.site, sweep_context=sweep_context)
+        qc_geometry_record, qc_fallback = qc_geometry_for_dispatch(
+            session, order, operation, equipment, snapshot,
+        )
+        data["qc_geometry"] = qc_geometry_record
     command.payload = {
         "schema": "scms.equipment.command.v1",
         "command_id": str(command.command_id),
@@ -838,6 +850,10 @@ def _issue_leg_command(
         if max_tier is not None:
             metrics.append({"name": "Command/BlockMaxTier", "type": "Int64", "value": max_tier})
     metrics.extend(_handoff_metrics(handoff_data))
+    if qc_geometry_record is not None:
+        from execution.services.qc_geometry import qc_geometry_metrics
+
+        metrics.extend(qc_geometry_metrics(qc_geometry_record, qc_fallback))
     _queue_command(command, metrics)
     return command
 
@@ -1252,7 +1268,7 @@ def dispatch_next_operation(order_id, *, equipment_id=None, _sweep_context=None)
 @transaction.atomic
 def apply_command_event(
     command_id, event, *, position_id=None, reason="", detail="", event_ms=None, source=None,
-    notify_che=False, skip_flags=None,
+    notify_che=False, skip_flags=None, qc_geometry_fallback=None,
 ):
     """Apply one command result or operator event.
 
@@ -1321,8 +1337,13 @@ def apply_command_event(
         operation.save(update_fields=["status", "actual_start"])
         equipment.working = True
         equipment.save(update_fields=["working"])
+        # S6: leg_started carries a deep copy of the QC discharge geometry.
+        from execution.services.qc_geometry import leg_started_qc_geometry
+
+        started_geometry = leg_started_qc_geometry(command, qc_geometry_fallback)
         outgoing = queue_execution_event(
             order, "leg_started", operation=operation, equipment=equipment,
+            extra={"qc_geometry": started_geometry} if started_geometry is not None else None,
             occurred_at=occurred_at,
         )
         finalize_outbox_event(outgoing)

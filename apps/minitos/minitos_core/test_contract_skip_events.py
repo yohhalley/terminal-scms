@@ -43,7 +43,7 @@ SKIP_WAIT = ['W1', 'W2', 'W3', 'W4', 'STALL']
 
 TYPES = {
     'object': dict, 'string': str, 'integer': int, 'array': list,
-    'boolean': bool, 'null': type(None),
+    'boolean': bool, 'null': type(None), 'number': (int, float),
 }
 
 
@@ -58,7 +58,7 @@ def check_execution_schema(instance, schema, path='$'):
     if expected:
         allowed = expected if isinstance(expected, list) else [expected]
         if not any(
-            isinstance(instance, TYPES[name]) and not (name == 'integer' and isinstance(instance, bool))
+            isinstance(instance, TYPES[name]) and not (name in ('integer', 'number') and isinstance(instance, bool))
             for name in allowed
         ):
             return [f'{path}: expected {expected}, got {type(instance).__name__}']

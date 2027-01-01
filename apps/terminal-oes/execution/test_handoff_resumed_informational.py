@@ -56,34 +56,59 @@ class HandoffResumedInformationalTests(HandoffTestBase):
             for e in OutboxEvent.objects.filter(schema=STATE_CHANGED_SCHEMA).order_by("created_at", "event_id")
         ]
 
-    def make_new_style(self, qc_cmd):
-        """Give the stored DCMD the S6 real-geometry metrics."""
+    def rewrite_geometry(self, qc_cmd, values):
+        """Rewrite the stored DCMD without the geometry that S6 dispatch sent."""
         outbox = OutboxEvent.objects.get(event_id=qc_cmd.command_id)
-        metrics = decode_payload(bytes(outbox.payload_bytes))["metrics"]
-        names = {m["name"] for m in metrics}
-        for name, value in NEW_GEOMETRY_METRICS.items():
-            if name in names:
-                continue
+        geometry = set(NEW_GEOMETRY_METRICS) | {"Command/QcGeometryFallback"}
+        metrics = [
+            m for m in decode_payload(bytes(outbox.payload_bytes))["metrics"]
+            if m["name"] not in geometry
+        ]
+        for name, value in values.items():
             kind = "Boolean" if isinstance(value, bool) else "Double"
             metrics.append({"name": name, "type": kind, "value": value})
         outbox.payload_bytes = encode_payload(metrics, sequence=0)
         outbox.save(update_fields=["payload_bytes"])
-        stored = metrics_by_name(decode_payload(bytes(OutboxEvent.objects.get(pk=outbox.pk).payload_bytes)))
+
+    def make_new_style(self, qc_cmd):
+        """Give the stored DCMD the S6 real-geometry metrics."""
+        self.rewrite_geometry(qc_cmd, NEW_GEOMETRY_METRICS)
+        stored = metrics_by_name(decode_payload(bytes(
+            OutboxEvent.objects.get(event_id=qc_cmd.command_id).payload_bytes
+        )))
         self.assertIs(stored["Command/BelowDeck"], False)
+        self.assertNotIn("Command/QcGeometryFallback", stored)
+        for name, value in NEW_GEOMETRY_METRICS.items():
+            self.assertEqual(stored[name], value)
+
+    def make_legacy(self, qc_cmd):
+        """Turn the command into one issued by an OES before S6."""
+        stored = metrics_by_name(decode_payload(bytes(
+            OutboxEvent.objects.get(event_id=qc_cmd.command_id).payload_bytes
+        )))
+        # S6: every newly dispatched qc_discharge carries geometry.
+        self.assertIn("Command/PickHeightM", stored)
+        self.assertIn("Command/TrolleyOffsetM", stored)
+        self.rewrite_geometry(qc_cmd, {})
+        qc_cmd.refresh_from_db()
+        qc_cmd.payload["data"].pop("qc_geometry", None)
+        qc_cmd.save(update_fields=["payload"])
+        self.assert_legacy(qc_cmd)
 
     def assert_legacy(self, qc_cmd):
         stored = metrics_by_name(decode_payload(bytes(
             OutboxEvent.objects.get(event_id=qc_cmd.command_id).payload_bytes
         )))
-        for name in NEW_GEOMETRY_METRICS:
+        for name in set(NEW_GEOMETRY_METRICS) | {"Command/QcGeometryFallback"}:
             self.assertNotIn(name, stored)
+        self.assertNotIn("qc_geometry", qc_cmd.payload["data"])
 
     def run_case(self, *, new_style):
         qc_cmd, tt, tt_cmd = self.run_h1()
         if new_style:
             self.make_new_style(qc_cmd)
         else:
-            self.assert_legacy(qc_cmd)
+            self.make_legacy(qc_cmd)
 
         # The QC picked the box and waits over the lane for a late truck.
         waiting = self.result(qc_cmd, "waiting_for_handoff", 15_000, **{"Work/State": "waiting_for_tt"})

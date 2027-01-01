@@ -368,7 +368,7 @@ file preserves active commands and recent CHE state across process restart.
   timeouts, the profile, and the switch). MiniTOS does not consume the metric.
 - **QC real-slot discharge and cycle bounds (D-152 T-QC / S6).**
 
-  Pin: `contracts/sparkplug/tcl-002.7-qc-discharge.json`. `Contract/Version` stays `tcl-002.7`; the metrics are additive. **Backend parts pending S6/S7:** Godot implements this section; today's OES still sends legacy commands without these metrics. Pending S6: OES will resolve the geometry once at dispatch from the session-frozen snapshot and send one complete set on every `qc_discharge` DCMD (QoS 1, not retained), rounding metres to 3 decimals. Godot ignores these metrics on every other command type.
+  Pin: `contracts/sparkplug/tcl-002.7-qc-discharge.json`. `Contract/Version` stays `tcl-002.7`; the metrics are additive. **S6 delivered by #232; QC ideal pending S7:** #232 sends the `qc_discharge` geometry metrics and stores `qc_geometry`, which is copied to `leg_started`. Godot implements this section. OES resolves the geometry once at dispatch from the session-frozen snapshot and sends one complete set on every `qc_discharge` DCMD (QoS 1, not retained), rounding metres to 3 decimals. Godot ignores these metrics on every other command type.
 
   | Metric | Sparkplug type | Unit | Real geometry | Fallback |
   |---|---|---|---|---|
@@ -387,7 +387,7 @@ file preserves active commands and recent CHE state across process restart.
   - **Legacy:** a command with none of the four new metrics keeps the previous geometry inference from the two existing metrics (absent ones default to 18.1 m and 45.0 m), with the new timing.
   - **Invalid:** null, a wrong type (numeric strings and booleans are not numbers), a non-finite value, a negative trolley offset, a partial set, or a fallback flag together with real-geometry metrics makes Godot warn and use the whole placeholder move: 18.1 m pick, 45.0 m trolley, above deck, `h_clear` 19.6 m, `h_top` 21.6 m, reported as `invalid_command_metrics`. The command is not rejected.
   - **Clearance:** `h_obstacle = max(pick, 4.1, coaming, neighbour_top)`, `h_clear = h_obstacle + 1.5`, `h_top = h_clear + 2.0`.
-  - **Stored geometry (pending S6/S7):** OES stores `command.payload.data.qc_geometry` and copies it to `leg_started.data.qc_geometry` (optional, `scms.execution.event.v1`; also to be added to the execution event schema). S7 identifies a QC discharge leg by that stored geometry. If Godot reports `invalid_command_metrics`, the event copy records the placeholder fallback; the command keeps its original record.
+  - **Stored geometry (S6, #232):** OES stores `command.payload.data.qc_geometry` and copies it to `leg_started.data.qc_geometry` (optional, `scms.execution.event.v1`). S7 identifies a QC discharge leg by that stored geometry. If Godot reports `invalid_command_metrics`, the event copy records the placeholder fallback; the command keeps its original record.
   - **Cycle:** no fixed QC hold in realistic or fast. Order: `acknowledged`, `started`, `container_picked_up`, optional `waiting_for_handoff` and `handoff_resumed`, `handoff_completed`, `completed`. The QC waits for a late TT above the lane; the TT is released at unlock, and the QC stays busy until `hoist_up_clear` ends. `Work/WaitUntilSimMs` is 0 for the QC. No `handoff_resumed` is sent on a W1 skip or a TT stall skip, which force the deposit and complete in the same tick. Start a fresh session after deploying.
   - **Lift speeds:** the bootstrap snapshot's `projection.equipment.types[]` carries `lifting_speed_empty_m_per_min` and `lifting_speed_full_load_m_per_min` (numbers, m/min) for every equipment type. `0.0` means not configured; missing keys on older snapshots and invalid values also use the defaults, independently for each speed. Overrides apply in realistic only. Lift speeds are not command metrics.
   - **Bounds:** NBIRTH `Sim/Timing/QcCycleMinS` and `Sim/Timing/QcCycleMaxS` (`Int64`, whole seconds, rounded up) are the shortest and longest full QC cycle, `started` to `completed` without a truck wait, over five fixed representative moves and every loaded QC's lift speeds. Defaults: realistic 48 and 132 s, fast 3 and 4 s. They are reference bounds for warnings and tests, not typical productivity; no move is cut short by them. Recomputed at bootstrap, on profile change and after checkpoint restore.
@@ -429,3 +429,16 @@ high-frequency series.
 - Snapshot/reconciliation APIs repair projections; direct database access does not.
 - Site configuration revisions only move forward; stale events are acknowledged
   idempotently and cannot replace a newer projection.
+
+### QC discharge geometry (D-152 T-QC / S6)
+
+| Metric | Type | Real geometry | Fallback |
+|---|---|---|---|
+| `Command/PickHeightM` | Double | S2 `pick_height_m` (m above the quay apron, may be negative) | 18.1 |
+| `Command/TrolleyOffsetM` | Double | S2 `trolley_offset_m` | 45.0 |
+| `Command/BelowDeck` | Boolean | S2 `below_deck`, always sent, including `false` | omitted |
+| `Command/CoamingTopM` | Double | `cross_section.coaming_top_m` | omitted |
+| `Command/NeighbourTopM` | Double | deck: highest deck tier if a deck row lies between the pick and the quay, else the coaming; hold: the coaming | omitted |
+| `Command/QcGeometryFallback` | String | omitted | comma-separated S2 flags that caused the fallback, without reach flags, S2 order, no spaces |
+
+Every `qc_discharge` carries `Command/PickHeightM` and `Command/TrolleyOffsetM` (Double). Real geometry also carries `Command/BelowDeck` (Boolean, also `false`), `Command/CoamingTopM` and `Command/NeighbourTopM` (Double). Fallback geometry carries `Command/QcGeometryFallback` (String: the S2 flags that caused the fallback, without reach flags, comma-separated) with 18.1 m and 45.0 m instead. `Contract/Version` stays `tcl-002.7`. The geometry is stored as `command.payload.data.qc_geometry` and copied to `leg_started.data.qc_geometry`. `Command/Result/QcGeometryFallback` on the QC `started` result is informational and stays in `CommandResultReceipt.raw_metrics`; `invalid_command_metrics` makes the `leg_started` copy a fallback record.
