@@ -15,7 +15,7 @@ from .models import (
     Handoff,
     OutboxEvent,
 )
-from .services.dispatch import TERMINAL_COMMAND_STATES
+from .services.dispatch import TERMINAL_COMMAND_STATES, apply_command_event
 from .services.sparkplug_runtime import INFORMATIONAL_EVENTS, _apply_command_result
 from .test_handoffs import HandoffTestBase
 
@@ -181,3 +181,41 @@ class LateHandoffResumedTests(HandoffTestBase):
                 )
                 self.assert_informational(resumed)
                 self.assertEqual(self.work_state(), "holding")
+
+    def test_first_simulator_cancellation_after_operator_cancel_records_work_state(self):
+        """TL #233 m-1: the operator closes the command before Godot confirms it."""
+        qc_cmd, tt, tt_cmd = self.run_h1()
+        self.result(qc_cmd, "waiting_for_handoff", 15_000, **{"Work/State": "waiting_for_tt"})
+        self.result(qc_cmd, "handoff_resumed", 18_000, **{"Work/State": "holding"})
+        self.assertEqual(self.work_state(), "holding")
+
+        apply_command_event(qc_cmd.pk, "cancelled", reason="operator", notify_che=True)
+
+        qc_cmd.refresh_from_db()
+        self.assertEqual(qc_cmd.status, EquipmentCommand.CANCELLED)
+        self.assertEqual(self.work_state(), "holding")
+        self.assertFalse(
+            CommandResultReceipt.objects.filter(command=qc_cmd, event="cancelled").exists()
+        )
+
+        confirmation = self.result(qc_cmd, "cancelled", 20_000, **{"Work/State": "idle"})
+
+        self.assertEqual(confirmation.status, CommandResultReceipt.APPLIED, confirmation.reason)
+        self.assertEqual(self.work_state(), "idle")
+        self.assertEqual(
+            self.state_events(),
+            [
+                ("idle", "waiting_for_tt", 15_000),
+                ("waiting_for_tt", "holding", 18_000),
+                ("holding", "idle", 20_000),
+            ],
+        )
+        qc_cmd.refresh_from_db()
+        self.assertEqual(qc_cmd.status, EquipmentCommand.CANCELLED)
+        before = self.snapshot()
+
+        late = self.result(qc_cmd, "handoff_resumed", 21_000, **{"Work/State": "holding"})
+
+        self.assert_informational(late)
+        self.assertEqual(self.work_state(), "idle")
+        self.assertEqual(self.snapshot(), before)
