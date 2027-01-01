@@ -14,8 +14,9 @@ const NAMING_LETTERS := "A,B,C..."
 
 ## Parses a yard slot code matching PR #208 rtg_oee.parse_yard_slot_code:
 ## "BLOCK01.5.1.01" (dot) or "BLOCK01-03-02-1" (dash).
-## Strict 4 parts, numeric row >= 1 and tier >= 1. Lane ("TL"), dummy ("DUMMY")
-## and malformed codes return {} so the caller treats bay/slot as unreadable.
+## Strict 4 parts, block is [A-Za-z][A-Za-z0-9]*, numeric row >= 1 and
+## tier >= 1. Lane ("TL"), dummy ("DUMMY") and malformed codes return {}
+## so the caller treats bay/slot as unreadable.
 static func parse_yard_slot_code(code: String) -> Dictionary:
 	var cleaned = code.strip_edges()
 	if cleaned.is_empty():
@@ -35,6 +36,8 @@ static func parse_yard_slot_code(code: String) -> Dictionary:
 	var tier_text = parts[3].strip_edges()
 	if block.is_empty() or bay_label.is_empty():
 		return {}
+	if not _valid_slot_block(parts[0]):
+		return {}
 	var bay_upper = bay_label.to_upper()
 	if bay_upper == "TL" or bay_upper == "DUMMY":
 		return {}
@@ -52,10 +55,21 @@ static func parse_yard_slot_code(code: String) -> Dictionary:
 	}
 
 
+## OES rtg_oee.parse_yard_slot_code: [A-Za-z][A-Za-z0-9]*.
+static func _valid_slot_block(block: String) -> bool:
+	for i in range(block.length()):
+		var c = block.unicode_at(i)
+		var letter = (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+		var digit = c >= 48 and c <= 57
+		if not letter and not (i > 0 and digit):
+			return false
+	return not block.is_empty()
+
+
 ## Validates Command/BlockMaxTier (S4). Accepts integral numbers >= 1.
 ## Returns {"ok": bool, "value": int, "absent": bool}.
 ## Absent -> ok=true, value=3, absent=true.
-## Invalid (0, negative, fractional, non-numeric, bool) -> ok=false, value=3.
+## Invalid (0, negative, fractional, non-numeric, numeric strings, bool) -> ok=false, value=3.
 static func parse_block_max_tier(has_key: bool, raw) -> Dictionary:
 	if not has_key or raw == null:
 		return {"ok": true, "value": SpreaderModel.RTG_MAX_BLOCK_TIERS, "absent": true}
@@ -70,10 +84,6 @@ static func parse_block_max_tier(has_key: bool, raw) -> Dictionary:
 		if not is_nan(f) and not is_inf(f) and is_equal_approx(f, floor(f)) and int(round(f)) >= 1:
 			return {"ok": true, "value": int(round(f)), "absent": false}
 		return {"ok": false, "value": SpreaderModel.RTG_MAX_BLOCK_TIERS, "absent": false}
-	if typeof(raw) == TYPE_STRING:
-		var text = str(raw).strip_edges()
-		if text.is_valid_int() and int(text) >= 1:
-			return {"ok": true, "value": int(text), "absent": false}
 	return {"ok": false, "value": SpreaderModel.RTG_MAX_BLOCK_TIERS, "absent": false}
 
 

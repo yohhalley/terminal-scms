@@ -59,6 +59,7 @@ func _initialize():
 	_test_determinism_and_checkpoint_restores()
 	_test_skip_and_stall_failure_restore_prev_bay()
 	_test_margin_check_waits_for_layout()
+	_test_215_deferred_nits()
 	if _failures > 0:
 		push_error("D-152 T-RTG timing checks failed: %d failure(s)" % _failures)
 		quit(1)
@@ -847,3 +848,135 @@ func _test_rtg_invalid_lift_speeds():
 		_assert(_rtg_lift_run(bad, bad) == defaults, "RTG lift speeds %s use defaults" % str(bad))
 		_assert(_rtg_lift_run(bad, 8.0) == slow_laden, "RTG empty lift speed %s uses default; laden override kept" % str(bad))
 		_assert(_rtg_lift_run(10.0, bad) == slow_empty, "RTG laden lift speed %s uses default; empty override kept" % str(bad))
+
+
+func _test_215_deferred_nits():
+	# n-1: Command/BlockMaxTier accepts only integral numbers >= 1.
+	for bad in ["5", " 5 ", "1", "", "5.0", false, INF, -INF, NAN, [], {}]:
+		var res = RtgLayout.parse_block_max_tier(true, bad)
+		_assert(not bool(res.ok) and int(res.value) == 3 and not bool(res.absent), "#215 n-1: invalid BlockMaxTier %s falls back to 3" % str(bad))
+	for good in [1, 3, 5]:
+		var res = RtgLayout.parse_block_max_tier(true, good)
+		_assert(bool(res.ok) and int(res.value) == good, "#215 n-1: BlockMaxTier %d accepted" % good)
+
+	var s = _new_sim(42, "realistic", _grid_projection(10, 4, 3))
+	_send_rtg(s, "BLOCK01.1.1.05", "h-215-drop", {"Command/BlockMaxTier": "5"})
+	_assert(s._active_commands.has(RTG_ID), "#215 n-1: RTG accepts the command with a warning")
+	_assert(int(s._active_commands.get(RTG_ID, {}).get("block_max_tier", 0)) == 3, "#215 n-1: numeric string BlockMaxTier uses default 3 on a command")
+	_free_sim(s)
+
+	# n-2 (M05, M06): a drop above the block maximum sets h_clear 1 m above it.
+	for c in [
+		["BLOCK01.1.1.05", 3, 13.95],
+		["BLOCK01-01-01-5", 3, 13.95],
+		["BLOCK01.1.1.02", 3, 8.77],
+	]:
+		s = _new_sim(42, "realistic", _grid_projection(10, 4, 3))
+		_stage_tt_waiting(s, "h-215-high")
+		_send_rtg(s, c[0], "h-215-high", {"Command/BlockMaxTier": c[1]})
+		var cmd: Dictionary = s._active_commands.get(RTG_ID, {})
+		_assert(not cmd.is_empty(), "#215 n-2: command for %s accepted" % c[0])
+		var expected_clear = float(c[2])
+		_assert(is_equal_approx(float(cmd.get("empty_return_h_top", 0.0)), expected_clear + 1.5), "#215 n-2: %s empty return height (got %s)" % [c[0], str(cmd.get("empty_return_h_top"))])
+		var high: Dictionary = {}
+		for _i in range(1000):
+			var sp: Dictionary = s._active_commands.get(RTG_ID, {}).get("spreader", {})
+			if not sp.is_empty() and not bool(sp.get("empty_return_only", false)):
+				high = sp
+				break
+			_step(s)
+		_assert(is_equal_approx(float(high.get("h_clear", 0.0)), expected_clear), "#215 n-2: %s over block max %d -> h_clear %.2f (got %s)" % [c[0], int(c[1]), expected_clear, str(high.get("h_clear"))])
+		_assert(is_equal_approx(float(high.get("h_top", 0.0)), expected_clear + 1.5), "#215 n-2: %s -> h_top %.2f" % [c[0], expected_clear + 1.5])
+		_free_sim(s)
+
+	# n-2 (M17): slow lift speeds make the arc, not the trolley, set traverse time.
+	for c in [[6.0, 30000], [12.0, 15000]]:
+		s = _new_sim(42, "realistic", _grid_projection(10, 4, 3), float(c[0]), float(c[0]))
+		_stage_tt_waiting(s, "h-215-arc")
+		_send_rtg(s, "BLOCK01.1.1.01", "h-215-arc")
+		var found := false
+		for _i in range(1000):
+			var sp: Dictionary = s._active_commands.get(RTG_ID, {}).get("spreader", {})
+			if not sp.is_empty() and not bool(sp.get("empty_return_only", false)):
+				found = true
+				var durations: Dictionary = sp.get("durations_ms", {})
+				_assert(int(durations.get(SpreaderModel.PHASE_TRAVERSE, -1)) == int(c[1]), "#215 n-2: RTG arc traverse at %s m/min expected %d ms (got %s)" % [str(c[0]), int(c[1]), str(durations)])
+				break
+			_step(s)
+		_assert(found, "#215 n-2: slow RTG picks up the container")
+		_free_sim(s)
+	var default_sp = SpreaderModel.new_rtg_state("realistic", 0, "BLOCK01.1.1.01")
+	_assert(int(default_sp.get("durations_ms", {}).get(SpreaderModel.PHASE_TRAVERSE, -1)) == 3200, "#215 n-2: default RTG traverse is trolley-dominated")
+
+	# n-2 (M14): a previous bay in another block does not produce gantry motion.
+	for previous in ["BLOCK02", "BLOCK01"]:
+		s = _new_sim(42, "realistic", _grid_projection(10, 4, 3))
+		s._ches[RTG_ID]["prev_bay"] = {"block": previous, "bay_label": "1"}
+		_send_rtg(s, "BLOCK01.19.1.01", "h-215-prev")
+		var cmd: Dictionary = s._active_commands.get(RTG_ID, {})
+		_assert(not cmd.is_empty(), "#215 n-2: command after previous bay in %s accepted" % previous)
+		var gantry = int(cmd.get("gantry_end_ms", -1)) - int(cmd.get("gantry_start_ms", 0))
+		var expected = 0 if previous == "BLOCK02" else 31600
+		_assert(gantry == expected, "#215 n-2: previous bay %s.1 -> BLOCK01.19 gantry %d ms, expected %d" % [previous, gantry, expected])
+		_assert(s._ches[RTG_ID].get("prev_bay", {}) == {"block": "BLOCK01", "bay_label": "19"}, "#215 n-2: new bay recorded")
+		_free_sim(s)
+
+	# n-2 (M15): before bootstrap, a short stall timeout ignores RTG terms.
+	var saved_profile = OS.get_environment("SIMULATOR_TIMING_PROFILE")
+	OS.set_environment("SIMULATOR_TIMING_PROFILE", "realistic")
+	s = HeadlessSimulator.new()
+	s._session_id = "11111111-2222-4333-8444-555555555555"
+	s._site_id = "site-test"
+	s._mqtt._manager = FakeMqttManager.new()
+	s._mqtt._connected = true
+	s._mqtt_connected = true
+	s._configure_simulation()
+	OS.set_environment("SIMULATOR_TIMING_PROFILE", saved_profile)
+	s._qc_wait_s.hold = [10, 60]
+	s._rtg_wait_s.hold = [24, 70]
+	s._rtg_positioning_s = 140
+	s._default_speed_mps = 10.0
+	s._leg_stall_timeout_s = 200
+	_assert(not s._rtg_layout_known, "#215 n-2: layout unknown before bootstrap")
+	var pre = _stall_violations(s.timing_margin_violations())
+	_assert(pre.is_empty(), "#215 n-2: 200 s stall timeout covers the 60 s phase before bootstrap (got %s)" % str(pre))
+	s._leg_stall_timeout_s = 60
+	pre = _stall_violations(s.timing_margin_violations())
+	_assert(pre == ["LegStallTimeoutS=60 s < 2 x longest motion/work phase (60 s)"], "#215 n-2: pre-bootstrap stall phase excludes RTG terms (got %s)" % str(pre))
+	s._on_bootstrap_loaded(true, _bootstrap_doc(s, _grid_projection(10, 4, 3)), "")
+	_assert(s._rtg_layout_known, "#215 n-2: layout known after bootstrap")
+	s._qc_wait_s.hold = [10, 60]
+	s._rtg_wait_s.hold = [24, 70]
+	s._rtg_positioning_s = 140
+	s._default_speed_mps = 10.0
+	s._leg_stall_timeout_s = 200
+	var post = _stall_violations(s.timing_margin_violations())
+	_assert(post == ["LegStallTimeoutS=200 s < 2 x longest motion/work phase (140 s)"], "#215 n-2: post-bootstrap stall phase includes RTG terms (got %s)" % str(post))
+	_free_sim(s)
+
+	# n-2 (M18) and n-3: slot parser agrees with OES.
+	for code in ["BLOCK01.1.1.1.1", "BLOCK01-01-01-1-1", "BLOCK01.1.1.1."]:
+		_assert(RtgLayout.parse_yard_slot_code(code).is_empty(), "#215 n-2: more than four parts rejected: " + code)
+	for code in ["1.5.1.01", "1BLOCK.5.1.01", "1-05-01-1", "1BLOCK-05-01-1", "_BLOCK.5.1.01", "BLOCK_01.5.1.01"]:
+		_assert(RtgLayout.parse_yard_slot_code(code).is_empty(), "#215 n-3: invalid block rejected: " + code)
+	for code in ["BLOCK01.5.1.01", "BLOCK01-05-01-1", "b2.5.1.01", "A.5.1.01"]:
+		var parsed = RtgLayout.parse_yard_slot_code(code)
+		_assert(not parsed.is_empty() and int(parsed.get("row", 0)) == 1 and int(parsed.get("tier", 0)) == 1, "#215 n-3: letter-leading block accepted: " + code)
+
+	for code in ["1.5.1.01", "1-05-01-1"]:
+		s = _new_sim(42, "realistic", _grid_projection(10, 4, 3))
+		_seed_prev(s)
+		var cid = _send_rtg(s, code, "h-215-digit")
+		var failed = _find_ev(_results(s), "failed", cid)
+		_assert(not s._active_commands.has(RTG_ID), "#215 n-3: RTG refuses %s" % code)
+		_assert(str(failed).contains("rtg_block_unknown"), "#215 n-3: refusal of %s is rtg_block_unknown (got %s)" % [code, str(_results(s))])
+		_assert(s._ches[RTG_ID].get("prev_bay", {}) == {"block": "BLOCK01", "bay_label": "1"}, "#215 n-3: refused command keeps the previous bay")
+		_free_sim(s)
+
+
+func _stall_violations(violations: Array) -> Array:
+	var out: Array = []
+	for v in violations:
+		if str(v).begins_with("LegStallTimeoutS="):
+			out.append(str(v))
+	return out
