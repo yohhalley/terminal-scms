@@ -25,7 +25,7 @@ EMPTY = "lifting_speed_empty_m_per_min"
 LADEN = "lifting_speed_full_load_m_per_min"
 
 
-class SnapshotLiftSpeedTests(TestCase):
+class SnapshotLiftSpeedTestBase(TestCase):
     def setUp(self):
         reset_scenario("import_v1", containers=1, reset_epoch="20261229T120000Z-lift01")
 
@@ -50,6 +50,8 @@ class SnapshotLiftSpeedTests(TestCase):
         hoist.default_configuration = config
         hoist.save(update_fields=["default_configuration"])
 
+
+class SnapshotLiftSpeedTests(SnapshotLiftSpeedTestBase):
     def test_unset_lift_speeds_are_published_as_zero(self):
         types = self.types_by_code(self.republish())
         for code in ("STS", "RTG"):
@@ -119,7 +121,7 @@ class SnapshotLiftSpeedTests(TestCase):
         self.assertEqual(types["STS"]["id"], self.type_of("STS").pk)
 
 
-class SnapshotStoredMalformedLiftSpeedTests(SnapshotLiftSpeedTests):
+class SnapshotStoredMalformedLiftSpeedTests(SnapshotLiftSpeedTestBase):
     """QA #230 m-2: malformed values stored in the hoist profile publish 0.0.
 
     The values are written straight into the stored hoist configuration, not
@@ -163,7 +165,7 @@ class SnapshotStoredMalformedLiftSpeedTests(SnapshotLiftSpeedTests):
         self.assertEqual(row[LADEN], 0.0)
 
 
-class SnapshotLiftSpeedPrecisionTests(SnapshotLiftSpeedTests):
+class SnapshotLiftSpeedPrecisionTests(SnapshotLiftSpeedTestBase):
     """QA #230 m-1: kill S12 (fractional speeds truncated) and S14 (positive
     speeds below 30 m/min treated as unset)."""
 
