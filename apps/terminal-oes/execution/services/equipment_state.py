@@ -6,8 +6,13 @@ and, for every accepted ``CommandResultReceipt`` whose ``Work/State`` is present
 non-empty and different from the tracked state, queues one
 ``scms.equipment.state_changed.v1`` outbox row in the same transaction as the
 receipt. The value is passed through unchanged. A missing or empty
-``Work/State`` is no state change and never clears the tracked state. Rejected
-and duplicate receipts never reach this module. NBIRTH resets every CHE of the
+``Work/State`` is no state change and never clears the tracked state.
+
+Informational results record Work/State only while the command is open. If the
+command was already closed (complete, failed or cancelled) when an
+informational result arrived, the receipt stays informational and is not
+rejected, but its Work/State is ignored and no state-changed event is queued.
+Rejected and duplicate receipts never reach this module. NBIRTH resets every CHE of the
 site to ``idle`` (see ``reset_work_states``).
 
 Topic: ``scms/v2/{enterprise}/{site}/oes/equipment/{che_id}/state-changed``.
