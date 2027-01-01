@@ -361,6 +361,15 @@ func _m1_snapshot(s, che_id: int) -> Dictionary:
 	}
 
 
+# D-152: the QC final clear is part of the active leg, after the deposit.
+func _qc_final_clear(s) -> bool:
+	if not s._active_commands.has(QC_ID):
+		return false
+	var c: Dictionary = s._active_commands[QC_ID]
+	var sp: Dictionary = c.get("spreader", {})
+	return bool(c.get("deposited", false)) and str(sp.get("phase", "")) == SpreaderModel.PHASE_HOIST_UP_CLEAR
+
+
 func _m1_step(s):
 	s._clock.step()
 	s._simulation_step(s._clock.step_seconds())
@@ -407,31 +416,51 @@ func _m1_check_trace(trace: Array, profile: String, kind: String, label: String)
 	return out
 
 
-## QC: first discharge completes, then delay_steps later a second QC command.
+## QC: a second command during the final clear is refused; one sent
+## delay_steps after completion continues from the parked position.
 func _m1_qc_back_to_back(profile: String, delay_steps: int, second_pick_h := -999.0) -> Dictionary:
 	var s = _fu_chain(profile)
 	var label = "QC %s delay %d" % [profile, delay_steps]
+	var cleared := false
+	for _i in range(3000):
+		_m1_step(s)
+		if _qc_final_clear(s):
+			cleared = true
+			break
+	_assert(cleared and not s._ches[QC_ID].has("spreader_return"), "%s: QC released and clearing inside its active leg" % label)
+	var during = _m1_snapshot(s, QC_ID)
+	var early = _qc_metrics()
+	early["Command/HandoffId"] = "H-M1-QC-EARLY"
+	_send(s, QC_ID, _command(QC_ID, early))
+	var refused: Dictionary = _results(s)[-1].m
+	var reason = str(refused.get("Command/Result/Reason", ""))
+	_assert(str(refused.get("Command/Result/Event", "")) == "failed" and reason in ["che_busy", "handoff_already_active"],
+		"%s: second command during hoist_up_clear is refused (got %s)" % [label, str(refused)])
+	var still = _m1_snapshot(s, QC_ID)
+	_assert(_qc_final_clear(s) and absf(float(still.h) - float(during.h)) < 0.001, "%s: refused command leaves the final clear unchanged" % label)
 	var done := false
 	for _i in range(3000):
 		_m1_step(s)
 		if not _find(_results(s), "QC01", "completed").is_empty():
 			done = true
 			break
-	_assert(done and s._ches[QC_ID].has("spreader_return"), "%s: QC released and clearing" % label)
+	_assert(done, "%s: first QC command completes after the final clear" % label)
 	for _i in range(delay_steps):
 		_m1_step(s)
 	var before = _m1_snapshot(s, QC_ID)
-	_assert(bool(before.ret) and str(before.phase) == SpreaderModel.PHASE_HOIST_UP_CLEAR,
-		"%s: second command arrives during hoist_up_clear (phase %s)" % [label, before.phase])
+	_assert(not bool(before.ret) and str(before.phase) == SpreaderModel.PHASE_IDLE and is_equal_approx(float(before.h), SpreaderModel.QC_TOP_HEIGHT_M),
+		"%s: QC parked at h_top before the next command (phase %s)" % [label, before.phase])
 	var m = _qc_metrics()
 	m["Command/HandoffId"] = "H-M1-QC2"
 	if second_pick_h > -900.0:
 		m["Command/PickHeightM"] = second_pick_h
 	_send(s, QC_ID, _command(QC_ID, m))
 	var at_accept = _m1_snapshot(s, QC_ID)
-	_assert(bool(at_accept.active), "%s: back-to-back QC command accepted during the clear" % label)
-	_assert(absf(float(at_accept.h) - float(before.h)) < 0.001 and absf(float(at_accept.x) - float(before.x)) < 0.001,
-		"%s: spreader stays at its current position on acceptance (h %.3f->%.3f, x %.3f->%.3f)" % [label, before.h, at_accept.h, before.x, at_accept.x])
+	_assert(bool(at_accept.active), "%s: back-to-back QC command accepted after the clear" % label)
+	# D-152 (TL review finding 17): each QC move starts at its own h_top.
+	var start_h = float(before.h) if second_pick_h <= -900.0 else 19.5
+	_assert(absf(float(at_accept.h) - start_h) < 0.001 and absf(float(at_accept.x) - float(before.x)) < 0.001,
+		"%s: next move starts at its own h_top over the lane (h %.3f->%.3f, x %.3f->%.3f)" % [label, before.h, at_accept.h, before.x, at_accept.x])
 	var trace: Array = [at_accept]
 	for _i in range(3000):
 		_m1_step(s)
@@ -457,23 +486,18 @@ func _m1_qc_back_to_back(profile: String, delay_steps: int, second_pick_h := -99
 
 func _test_m1_qc_back_to_back_during_clear():
 	for profile in ["fast", "realistic"]:
-		# Below h_clear (shortly after release) and above h_clear (late in the clear).
 		var delays: Array = [0, 1] if profile == "fast" else [5, 70]
 		for d in delays:
 			var out = _m1_qc_back_to_back(profile, int(d))
 			var before: Dictionary = out.before
-			var res: Dictionary = out.res
-			if int(d) == int(delays[0]) and profile == "realistic":
-				_assert(float(before.h) < 19.6, "%s: starts below h_clear (h=%.2f)" % [out.label, before.h])
-				_assert(int(res.below_clear_samples) > 0, "%s: climb from below h_clear observed" % out.label)
-				_assert("hoist_up_clear" in res.phases, "%s: continues in hoist_up_clear" % out.label)
-			if int(d) == int(delays[1]):
-				_assert(float(before.h) >= 19.6, "%s: starts at/above h_clear (h=%.2f)" % [out.label, before.h])
+			_assert(float(before.h) >= 19.6, "%s: starts at/above h_clear (h=%.2f)" % [out.label, before.h])
 			_free_simulator(out.s)
 	# Below-deck next move (h_clear 17.5): continuation still respects clearance.
 	var bd = _m1_qc_back_to_back("realistic", 5, 8.0)
-	_assert(float(bd.before.h) < 17.5, "%s: below-deck next move starts below 17.5" % bd.label)
+	_assert(is_equal_approx(float(bd.before.h), SpreaderModel.QC_TOP_HEIGHT_M), "%s: below-deck next move starts at the parked height" % bd.label)
 	_free_simulator(bd.s)
+
+
 
 
 ## RTG: first chain completes, then delay_steps later a second RTG leg for a
@@ -562,9 +586,10 @@ func _test_m1_checkpoint_restore_resume_then_back_to_back():
 	var saved_resume := false
 	var diverged := false
 	var steps_after := 0
+	var second_steps := 0
 	for _i in range(2000):
 		_m1_step(a)
-		if not restored and a._ches[QC_ID].has("spreader_return"):
+		if not restored and _qc_final_clear(a):
 			var saved = JSON.parse_string(a._runtime_state_json())
 			b._active_commands.clear()
 			b._persisted_runtime_state = saved
@@ -575,7 +600,7 @@ func _test_m1_checkpoint_restore_resume_then_back_to_back():
 		_m1_step(b)
 		if restored:
 			steps_after += 1
-			if not sent and steps_after == 5:
+			if not sent and not a._active_commands.has(QC_ID):
 				for sim in [a, b]:
 					var m = _qc_metrics()
 					m["Command/HandoffId"] = "H-M1-CKPT"
@@ -584,9 +609,11 @@ func _test_m1_checkpoint_restore_resume_then_back_to_back():
 					_send(sim, QC_ID, cmd)
 				sent = true
 				_assert(a._active_commands.has(QC_ID), "m-1 checkpoint: back-to-back command accepted")
-			if sent and not saved_resume and steps_after == 20:
+			if sent:
+				second_steps += 1
+			if sent and not saved_resume and second_steps == 20:
 				var sp: Dictionary = a._active_commands.get(QC_ID, {}).get("spreader", {})
-				_assert(bool(sp.get("resume_clear", false)), "m-1 checkpoint: resumed spreader state on the new command")
+				_assert(not sp.is_empty(), "m-1 checkpoint: spreader state on the new command")
 				var saved2 = JSON.parse_string(a._runtime_state_json())
 				b._active_commands.clear()
 				b._persisted_runtime_state = saved2
@@ -599,75 +626,63 @@ func _test_m1_checkpoint_restore_resume_then_back_to_back():
 		if saved_resume and steps_after > 600:
 			break
 	_assert(restored and sent and saved_resume, "m-1 checkpoint: scenario reached restore, back-to-back and mid-resume save")
-	_assert(not diverged, "m-1 checkpoint: save/restore across a back-to-back command during hoist_up_clear replays identically")
+	_assert(not diverged, "m-1 checkpoint: save/restore across the final clear and the next command replays identically")
 	_free_simulator(a)
 	_free_simulator(b)
 
 
 func _test_m1_cancel_during_post_release_clear():
-	# Cancel while the idle crane is in its post-release clear: the finished
-	# command is no longer active, so the cancel is refused (no_active_command)
-	# and the clear keeps running unchanged (same as main).
 	for profile in ["fast", "realistic"]:
+		# Late cancel after completion: refused, spreader stays parked.
 		var s = _fu_chain(profile)
 		for _i in range(3000):
 			_m1_step(s)
-			if s._ches[QC_ID].has("spreader_return"):
+			if not s._active_commands.has(QC_ID):
 				break
-		_m1_step(s)
-		_assert(s._ches[QC_ID].has("spreader_return"), "%s: QC clearing before cancel" % profile)
 		var first_id := "33333333-3333-4333-8333-%012d" % 201
 		var before = _m1_snapshot(s, QC_ID)
 		_send(s, QC_ID, _cancel(QC_ID, first_id))
 		var after = _m1_snapshot(s, QC_ID)
 		var last: Dictionary = _results(s)[-1].m
 		_assert(str(last.get("Command/Result/Event", "")) == "failed" and str(last.get("Command/Result/Reason", "")) == "no_active_command",
-			"%s: cancel during idle post-release clear is refused with no_active_command (got %s/%s)" % [profile, last.get("Command/Result/Event"), last.get("Command/Result/Reason")])
-		_assert(bool(after.ret) and str(after.phase) == SpreaderModel.PHASE_HOIST_UP_CLEAR, "%s: clear continues after refused cancel" % profile)
-		_assert(absf(float(after.h) - float(before.h)) < 0.001, "%s: refused cancel does not move the spreader" % profile)
-		var prev_h = float(after.h)
-		var v_h = _m1_speed(profile, "qc_hoist_empty_up_mps")
-		for _i in range(300):
-			_m1_step(s)
-			var h = float(s._ches[QC_ID].get("hoist_height_m", 0.0))
-			_assert(h >= prev_h - 0.001 and h - prev_h <= v_h * 0.1 + 0.01, "%s: clear keeps rising smoothly after refused cancel" % profile)
-			prev_h = h
-			if not s._ches[QC_ID].has("spreader_return"):
-				break
-		_assert(str(s._ches[QC_ID].get("spreader_phase", "")) == SpreaderModel.PHASE_IDLE and is_equal_approx(float(s._ches[QC_ID].hoist_height_m), SpreaderModel.QC_TOP_HEIGHT_M),
-			"%s: clear ends parked at h_top" % profile)
+			"%s: cancel after completion is refused with no_active_command (got %s/%s)" % [profile, last.get("Command/Result/Event"), last.get("Command/Result/Reason")])
+		_assert(not bool(after.ret) and str(after.phase) == SpreaderModel.PHASE_IDLE and absf(float(after.h) - float(before.h)) < 0.001,
+			"%s: refused cancel leaves the spreader parked" % profile)
 		_free_simulator(s)
-	# Cancel of the back-to-back command while its resumed spreader is still
-	# clearing: normal cancel semantics, spreader parks, no stale return.
-	var s2 = _fu_chain("realistic")
-	for _i in range(3000):
-		_m1_step(s2)
-		if s2._ches[QC_ID].has("spreader_return"):
-			break
-	_m1_step(s2)
-	var m2 = _qc_metrics()
-	m2["Command/HandoffId"] = "H-M1-CANCEL"
-	var cmd2 = _command(QC_ID, m2)
-	_send(s2, QC_ID, cmd2)
-	for _i in range(5):
-		_m1_step(s2)
-	_send(s2, QC_ID, _cancel(QC_ID, str(cmd2["Command/Id"])))
-	var c2: Dictionary = s2._ches[QC_ID]
-	_assert(not s2._active_commands.has(QC_ID), "cancel of resumed back-to-back command ends it")
-	_assert(not c2.has("spreader_return"), "cancel of resumed back-to-back command leaves no spreader_return")
-	_assert(str(c2.get("spreader_phase", "")) == SpreaderModel.PHASE_IDLE and not bool(c2.get("twistlock_closed", true)),
-		"cancel of resumed back-to-back command parks the spreader with twistlock open")
-	_free_simulator(s2)
+
+		# D-152: cancel during the final clear parks the QC; the released TT keeps the box.
+		var c = _fu_chain(profile)
+		for _i in range(3000):
+			_m1_step(c)
+			if _qc_final_clear(c):
+				break
+		_assert(_qc_final_clear(c), "%s: QC clearing before cancel" % profile)
+		var carried = int(c._active_commands.get(TT_ID, {}).get("load_container_visit_id", 0))
+		_send(c, QC_ID, _cancel(QC_ID, first_id))
+		_assert(not c._active_commands.has(QC_ID), "%s: cancel ends the QC final clear" % profile)
+		_assert(not c._ches[QC_ID].has("spreader_return") and str(c._ches[QC_ID].get("spreader_phase", "")) == SpreaderModel.PHASE_IDLE,
+			"%s: cancel during final clear parks the spreader" % profile)
+		var tt_cmd: Dictionary = c._active_commands.get(TT_ID, {})
+		_assert(carried > 0 and int(tt_cmd.get("load_container_visit_id", 0)) == carried and str(tt_cmd.get("tt_phase", "")) == "driving_to_destination",
+			"%s: the released TT keeps the container after cancel (%s -> %s)" % [profile, carried, tt_cmd.get("load_container_visit_id", 0)])
+		var tt_handoffs := 0
+		for e in _events_of(_results(c), "TT01"):
+			if e == "handoff_completed":
+				tt_handoffs += 1
+		_assert(tt_handoffs == 1, "%s: cancel does not repeat the TT hand-off" % profile)
+		_free_simulator(c)
+
+
 
 
 func _test_m1_single_move_chain_unchanged():
 	var expected := {
-		"realistic": ["QC01 acknowledged @0","QC01 started @0","TT01 acknowledged @0","TT01 started @0","QC01 container_picked_up @26100","TT01 arrived_at_source @27900","TT01 waiting_for_handoff @27900","QC01 handoff_completed @60500","QC01 completed @60500","TT01 handoff_completed @60500","TT01 arrived_at_destination @88400","TT01 waiting_for_handoff @88400","RTG01 acknowledged @88400","RTG01 started @88400","TT01 handoff_completed @88500","TT01 completed @88500","RTG01 handoff_completed @88500","RTG01 container_dropped @114400","RTG01 completed @121400"],
-		"fast": ["QC01 acknowledged @0","QC01 started @0","TT01 acknowledged @0","TT01 started @0","QC01 container_picked_up @900","QC01 waiting_for_handoff @3000","TT01 arrived_at_source @27900","TT01 waiting_for_handoff @27900","QC01 handoff_completed @27900","QC01 completed @27900","TT01 handoff_completed @27900","TT01 arrived_at_destination @55800","TT01 waiting_for_handoff @55800","RTG01 acknowledged @55800","RTG01 started @55800","TT01 handoff_completed @55900","TT01 completed @55900","RTG01 handoff_completed @55900","RTG01 container_dropped @57500","RTG01 completed @57800"],
+		"realistic": ["QC01 acknowledged @0","QC01 started @0","TT01 acknowledged @0","TT01 started @0","TT01 arrived_at_source @27900","TT01 waiting_for_handoff @27900","QC01 container_picked_up @28100","QC01 handoff_completed @62500","TT01 handoff_completed @62500","QC01 completed @70300","TT01 arrived_at_destination @90400","TT01 waiting_for_handoff @90400","RTG01 acknowledged @90400","RTG01 started @90400","TT01 handoff_completed @90500","TT01 completed @90500","RTG01 handoff_completed @90500","RTG01 container_dropped @116400","RTG01 completed @123400"],
+		"fast": ["QC01 acknowledged @0","QC01 started @0","TT01 acknowledged @0","TT01 started @0","QC01 container_picked_up @1100","QC01 waiting_for_handoff @1800","TT01 arrived_at_source @27900","TT01 waiting_for_handoff @27900","QC01 handoff_resumed @27900","QC01 handoff_completed @28400","TT01 handoff_completed @28400","QC01 completed @28700","TT01 arrived_at_destination @56300","TT01 waiting_for_handoff @56300","RTG01 acknowledged @56300","RTG01 started @56300","TT01 handoff_completed @56400","TT01 completed @56400","RTG01 handoff_completed @56400","RTG01 container_dropped @58000","RTG01 completed @58300"],
 	}
 	for profile in ["realistic", "fast"]:
 		var rec = _fu_record_chain(profile)
-		_assert(rec.events == expected[profile], "%s: single-move QC -> TT -> RTG chain events/timestamps identical to main (got %s)" % [profile, JSON.stringify(rec.events)])
+		_assert(rec.events == expected[profile], "%s: single-move QC -> TT -> RTG chain events/timestamps match the D-152 golden (got %s)" % [profile, JSON.stringify(rec.events)])
 
 
 ## Forces the RTG's pending post-release clear back to a low height (2.59 m)
@@ -875,8 +890,11 @@ func _test_fu_model_unlock_opens_twistlock_and_hoists_clear():
 
 func _test_fu_qc_hoist_up_clear_after_release(profile: String):
 	var rec = _fu_record_chain(profile)
-	var done = int(rec.qc_done_ms)
-	_assert(done > 0, "%s: QC completed" % profile)
+	var done := -1
+	for e in rec.events:
+		if str(e).begins_with("QC01 handoff_completed @"):
+			done = int(str(e).split("@")[1])
+	_assert(done > 0, "%s: QC handed off" % profile)
 	var at_done = _fu_at(rec.qc, done)
 	_assert(str(at_done[1]) == SpreaderModel.PHASE_HOIST_UP_CLEAR,
 		"%s: QC enters hoist_up_clear at release (got %s)" % [profile, at_done[1]])
@@ -904,6 +922,7 @@ func _test_fu_qc_hoist_up_clear_after_release(profile: String):
 	_assert(rose, "%s: QC empty spreader rises during hoist_up_clear (no teleport)" % profile)
 	_assert(not closed_after, "M08: %s QC twistlock never closed again after release" % profile)
 	_assert(parked_ms > done, "%s: QC hoist_up_clear takes time after release (parked %s, released %s)" % [profile, parked_ms, done])
+	_assert(parked_ms == int(rec.qc_done_ms), "%s: QC completed when the final clear ends" % profile)
 	if profile == "realistic":
 		_assert(is_equal_approx(float(at_done[3]), SpreaderModel.TT_CHASSIS_TOP_M),
 			"realistic: QC released on the TT at 4.1 m (got %s)" % at_done[3])
@@ -976,11 +995,12 @@ func _test_fu_checkpoint_restore_during_hoist_up_clear():
 	for _i in range(1500):
 		a._clock.step()
 		a._simulation_step(a._clock.step_seconds())
-		if not restored and a._ches[QC_ID].has("spreader_return"):
+		if not restored and _qc_final_clear(a):
 			# Save mid-clear, restore into the twin through JSON, continue both.
 			var saved = JSON.parse_string(a._runtime_state_json())
-			_assert(saved is Dictionary and saved.ches.get(str(QC_ID), {}).has("spreader_return"),
-				"Checkpoint holds the QC post-release spreader_return")
+			var saved_qc: Dictionary = saved.get("active_commands", {}).get(str(QC_ID), {}) if saved is Dictionary else {}
+			_assert(bool(saved_qc.get("deposited", false)) and str(saved_qc.get("spreader", {}).get("phase", "")) == SpreaderModel.PHASE_HOIST_UP_CLEAR,
+				"Checkpoint holds the QC final clear on the active command")
 			b._active_commands.clear()
 			b._persisted_runtime_state = saved
 			b._restore_runtime_state()
@@ -1099,14 +1119,14 @@ func _test_qa192_diesel_qc_empty_motion_rate():
 					saw_empty_approach = true
 					_assert(is_equal_approx(rate, SpreaderModel.QC_FUEL_MOTION_EMPTY_LPH),
 						"M09: %s QC %s empty approach (%s) fuel %s L/h (got %s)" % [src, profile, phase, SpreaderModel.QC_FUEL_MOTION_EMPTY_LPH, rate])
-				if not s._active_commands.has(QC_ID) and c.has("spreader_return"):
+				if _qc_final_clear(s):
 					if released and phase == SpreaderModel.PHASE_HOIST_UP_CLEAR:
 						# Skip the release step itself (one-step idle-rate lag, QA n-3 / TL n-2).
 						saw_empty_clear = true
 						_assert(is_equal_approx(rate, SpreaderModel.QC_FUEL_MOTION_EMPTY_LPH),
 							"M09: %s QC %s post-release hoist_up_clear fuel %s L/h (got %s)" % [src, profile, SpreaderModel.QC_FUEL_MOTION_EMPTY_LPH, rate])
 					released = true
-				if released and not c.has("spreader_return"):
+				if released and not _qc_final_clear(s):
 					break
 			_assert(saw_empty_approach, "M09: %s QC %s empty approach observed" % [src, profile])
 			_assert(saw_empty_clear, "M09: %s QC %s post-release hoist_up_clear observed" % [src, profile])
@@ -1127,9 +1147,8 @@ func _test_qa192_below_deck_boundary_strict():
 			"M11: pick %s m starts parked at 21.6 m (got %s)" % [pick, at.hoist_height_m])
 
 
-## QA M12 (n-1): a late-TT deposit (QC released from hoist_up_loaded while it
-## held the container) starts the post-release clear from the spreader's current
-## height (clear_from_height_m, ~19.6 m), not from the TT drop height (4.1 m).
+## QA M12 (n-1), D-152: after a late TT arrives the QC lowers the container,
+## deposits it, and starts the final clear from the 4.1 m drop height.
 func _test_qa192_late_tt_clear_starts_from_current_height():
 	for cfg in [["fast", 0.0009], ["realistic", 0.0036]]:
 		var profile = str(cfg[0])
@@ -1139,43 +1158,49 @@ func _test_qa192_late_tt_clear_starts_from_current_height():
 		_send(s, QC_ID, _command(QC_ID, _qc_metrics()))
 		_send(s, TT_ID, _command(TT_ID, _tt_metrics()))
 		var held_high := false
+		var lowered := false
+		var in_clear := false
 		var first_clear_h := -1.0
 		var clear_from := -1.0
-		var min_clear_h := 1e9
 		var prev_h := -1.0
+		var max_dh := 0.0
 		var monotonic := true
-		var in_clear := false
 		for _i in range(3000):
 			s._clock.step()
 			s._simulation_step(s._clock.step_seconds())
 			var c: Dictionary = s._ches[QC_ID]
-			if s._active_commands.has(QC_ID) and str(c.get("spreader_phase", "")) == SpreaderModel.PHASE_HOIST_UP_LOADED:
+			var h = float(c.get("hoist_height_m", 0.0))
+			var phase = str(c.get("spreader_phase", ""))
+			if held_high and prev_h >= 0.0:
+				max_dh = maxf(max_dh, absf(h - prev_h))
+			if s._active_commands.has(QC_ID) and phase == SpreaderModel.PHASE_HOIST_UP_LOADED:
 				held_high = true
-			if c.has("spreader_return"):
-				var h = float(c.get("hoist_height_m", 0.0))
+			if held_high and phase == SpreaderModel.PHASE_LOWER:
+				lowered = true
+			if _qc_final_clear(s):
 				if not in_clear:
 					in_clear = true
 					first_clear_h = h
-					clear_from = float(c.spreader_return.get("clear_from_height_m", -1.0))
+					var sp: Dictionary = s._active_commands[QC_ID].spreader
+					clear_from = float(sp.get("clear_from_height_m", sp.get("drop_height_m", SpreaderModel.TT_CHASSIS_TOP_M)))
 				elif h < prev_h - 0.001:
 					monotonic = false
-				prev_h = h
-				min_clear_h = minf(min_clear_h, h)
 			elif in_clear:
 				break
+			prev_h = h
 		_assert(held_high, "M12: %s late-TT QC held the container at hoist_up_loaded" % profile)
-		_assert(_events_of(_results(s), "QC01").has("waiting_for_handoff"),
-			"M12: %s late-TT QC reported waiting_for_handoff" % profile)
-		_assert(in_clear, "M12: %s late-TT QC ran the post-release hoist_up_clear" % profile)
-		_assert(is_equal_approx(clear_from, SpreaderModel.QC_CLEAR_HEIGHT_M),
-			"M12: %s late-TT clear_from_height_m is the held height 19.6 m (got %s)" % [profile, clear_from])
-		_assert(first_clear_h >= SpreaderModel.QC_CLEAR_HEIGHT_M - 0.001,
-			"M12: %s late-TT clear starts at the current height ~19.6 m, not the 4.1 m drop height (got %s)" % [profile, first_clear_h])
-		_assert(min_clear_h >= SpreaderModel.QC_CLEAR_HEIGHT_M - 0.001,
-			"M12: %s late-TT clear never drops back to the TT drop height (min %s)" % [profile, min_clear_h])
+		_assert(_events_of(_results(s), "QC01").has("waiting_for_handoff"), "M12: %s late-TT QC reported waiting_for_handoff" % profile)
+		_assert(lowered, "M12: %s late-TT QC lowered the container after the TT arrived" % profile)
+		_assert(in_clear, "M12: %s late-TT QC ran the final hoist_up_clear" % profile)
+		_assert(is_equal_approx(clear_from, SpreaderModel.TT_CHASSIS_TOP_M) and is_equal_approx(first_clear_h, SpreaderModel.TT_CHASSIS_TOP_M),
+			"M12: %s late-TT final clear starts at the 4.1 m drop height (got %s / %s)" % [profile, clear_from, first_clear_h])
+		var speeds = SpreaderModel.speeds_for(profile)
+		var limit := 0.0
+		for k in ["qc_hoist_empty_up_mps", "qc_hoist_empty_down_mps", "qc_hoist_laden_up_mps", "qc_hoist_laden_down_mps"]:
+			limit = maxf(limit, float(speeds.get(k, 0.0)) * 0.1)
+		_assert(max_dh <= limit + 0.01, "M12: %s late-TT hoist is continuous (max step %s, limit %s)" % [profile, max_dh, limit])
 		_assert(monotonic, "M12: %s late-TT clear rises monotonically" % profile)
-		_assert(str(s._ches[QC_ID].get("spreader_phase", "")) == SpreaderModel.PHASE_IDLE \
-				and is_equal_approx(float(s._ches[QC_ID].get("hoist_height_m", 0.0)), SpreaderModel.QC_TOP_HEIGHT_M),
+		_assert(str(s._ches[QC_ID].get("spreader_phase", "")) == SpreaderModel.PHASE_IDLE and is_equal_approx(float(s._ches[QC_ID].get("hoist_height_m", 0.0)), SpreaderModel.QC_TOP_HEIGHT_M),
 			"M12: %s late-TT clear ends parked at h_top 21.6 m" % profile)
 		_free_simulator(s)
 
@@ -1190,13 +1215,16 @@ func _test_qa192_skip_does_not_start_post_release_clear():
 		sp["laden"] = true
 		sp["hoist_height_m"] = 19.6
 		var cmd := {"spreader": sp, "skip_force_deposit": skip, "transfer_position_id": 1}
-		QcDischarge._deposit(cmd, TT_ID, 1000)
-		var post: Dictionary = cmd.get("post_release_spreader", {})
+		QcDischarge._deposit(cmd, TT_ID)
+		var active: Dictionary = cmd.get("spreader", {})
 		if skip:
-			_assert(post.is_empty(), "M15: QC skip leaves post_release_spreader empty (got %s)" % [post.get("phase", "")])
+			var end_event = QcDischarge._complete(cmd, true)
+			_assert(str(end_event.event) == "completed" and (cmd.get("post_release_spreader", {}) as Dictionary).is_empty() 				and (cmd.get("spreader", {}) as Dictionary).is_empty() and not cmd.has("final_park_height_m"),
+				"M15: QC skip completes at once and parks without a final clear")
 		else:
-			_assert(str(post.get("phase", "")) == SpreaderModel.PHASE_HOIST_UP_CLEAR,
-				"M15 control: normal QC release builds the post-release hoist_up_clear")
+			var released = SpreaderModel.begin_post_release_clear(active, 1000)
+			_assert(not QcDischarge.is_finished(cmd) and not active.is_empty() and not cmd.has("post_release_spreader") 				and str(released.get("phase", "")) == SpreaderModel.PHASE_HOIST_UP_CLEAR,
+				"M15 control: normal QC release keeps the final clear in the active command")
 		var rp = SpreaderModel.new_rtg_state("realistic", 0, "BLOCK01.5.3.02")
 		rp["phase"] = SpreaderModel.PHASE_HOIST_UP_CLEAR
 		rp["twistlock_closed"] = false

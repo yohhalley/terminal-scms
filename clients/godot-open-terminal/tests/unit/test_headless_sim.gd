@@ -305,15 +305,22 @@ func _test_qc_state_machine_tt_early():
 	_assert(_names(events) == ["acknowledged", "started"], "D-135: start emits ack + started only (no pickup before lock)")
 	_assert(str(events[0].work_state) == QcDischarge.COMMANDED, "Acknowledged is reported in commanded")
 	_assert(command.work_state == QcDischarge.HOLDING and int(command.load_container_visit_id) == 0, "QC not carrying before twistlock lock")
-	_assert(int(command.wait_until_ms) == 16000, "Hold wait starts from command receipt")
-	var lock_events = QcDischarge.step(command, 1900, 7)
+	_assert(int(command.wait_until_ms) == 0, "D-152: no fixed hold deadline")
+	_assert(QcDischarge.step(command, 2000, 7).is_empty(), "No pickup before the landing and lock end")
+	var lock_events = QcDischarge.step(command, 2100, 7)
 	_assert(_names(lock_events) == ["container_picked_up"] and int(command.load_container_visit_id) == 101, "D-135: container_picked_up fires on twistlock lock")
-	_assert(QcDischarge.step(command, 15400, 7).is_empty(), "A ready TT must not shorten the hold wait")
-	_assert(QcDischarge.step(command, 15900, 7).is_empty(), "Lower/unlock runs inside hold window before deposit")
-	events = QcDischarge.step(command, 16400, 7)
-	_assert(_names(events) == ["handoff_completed", "completed"], "Deposit at hold end after unlock when TT is ready (no giver drop)")
-	_assert(int(events[0].position_id) == 112 and int(events[1].counterpart_che_id) == 7, "Deposit reports position and TT")
-	_assert(str(events[0].get("handoff_role", "")) == "giver", "QC is the giver in discharge")
+	_assert(QcDischarge.step(command, 3200, 7).is_empty(), "No deposit before unlock")
+	events = QcDischarge.step(command, 3300, 7)
+	_assert(_names(events) == ["handoff_completed"] and not QcDischarge.is_finished(command), "D-152: deposit at unlock; QC stays active for the final clear")
+	events = QcDischarge.step(command, 3600, 0)
+	_assert(_names(events) == ["completed"], "D-152: completed at the end of the final clear")
+	_assert(int(command.get("final_park_height_m", 0) * 10) == 216, "Normal completion parks at h_top")
+	var position_events = _qc_command()
+	QcDischarge.start(position_events, 0, 0, QcDischarge.DEFAULT_TT_NO_SHOW_TIMEOUT_MS, "fast")
+	events = QcDischarge.step(position_events, 2600, 7)
+	_assert(_names(events) == ["container_picked_up", "handoff_completed", "completed"], "One long step keeps the event order")
+	_assert(int(events[1].position_id) == 112 and int(events[2].counterpart_che_id) == 7, "Deposit reports position and TT")
+	_assert(str(events[1].get("handoff_role", "")) == "giver", "QC is the giver in discharge")
 	_assert(QcDischarge.is_finished(command) and int(command.load_container_visit_id) == 0, "QC ends empty in done")
 	_assert(not QcDischarge.new().has_method("picking"), "No picking phase exists")
 
@@ -321,20 +328,28 @@ func _test_qc_state_machine_tt_early():
 func _test_qc_state_machine_tt_late():
 	var command = _qc_command()
 	QcDischarge.start(command, 0, 10000)
-	_assert(QcDischarge.step(command, 9900, 0).is_empty(), "Nothing happens during the hold wait")
-	var events = QcDischarge.step(command, 10000, 0)
-	_assert(_names(events) == ["container_picked_up", "waiting_for_handoff"], "Hold end without a TT emits pickup (if not yet locked) and waits for TT")
+	var d: Dictionary = command.spreader.durations_ms
+	var lane := 0
+	for phase in ["trolley_to_source", "hoist_down_source", "locking", "clear_up", "traverse"]:
+		lane += int(d[phase])
+	_assert(_names(QcDischarge.step(command, lane - 100, 0)) == ["container_picked_up"], "Pickup at lock before the lane")
+	var events = QcDischarge.step(command, lane, 0)
+	_assert(_names(events) == ["waiting_for_handoff"], "QC reaches the lane without a TT and waits")
 	_assert(command.work_state == QcDischarge.WAITING_FOR_TT and int(command.wait_until_ms) == 0, "QC enters waiting_for_tt")
-	_assert(QcDischarge.step(command, 45000, 0).is_empty(), "QC keeps waiting while no TT is ready")
-	events = QcDischarge.step(command, 45100, 9)
-	_assert(_names(events) == ["handoff_completed", "completed"], "Deposit as soon as the late TT is ready")
-	_assert(int(events[1].counterpart_che_id) == 9, "Completion names the TT")
+	_assert(QcDischarge.step(command, lane + 20000, 0).is_empty(), "QC keeps waiting while no TT is ready")
+	var arrival = lane + 20100
+	events = QcDischarge.step(command, arrival, 9)
+	_assert(_names(events) == ["handoff_resumed"], "Late TT resumes lowering")
+	events = QcDischarge.step(command, arrival + int(d["lower"]) + int(d["unlocking"]), 9)
+	_assert(_names(events) == ["handoff_completed"], "Deposit after lowering and unlocking onto the late TT")
+	events = QcDischarge.step(command, arrival + int(d["lower"]) + int(d["unlocking"]) + int(d["hoist_up_clear"]), 9)
+	_assert(_names(events) == ["completed"] and int(events[0].counterpart_che_id) == 9, "Completion names the TT")
 
 
 func _test_qc_state_machine_no_show_and_cancel():
 	var command = _qc_command()
-	QcDischarge.start(command, 0, 10000, 300000)
-	_assert(_names(QcDischarge.step(command, 10000, 0)) == ["container_picked_up", "waiting_for_handoff"], "QC emits pickup (if not yet locked) and waits for the TT after the hold")
+	QcDischarge.start(command, 0, 10000, 300000, "fast")
+	_assert(_names(QcDischarge.step(command, 10000, 0)) == ["container_picked_up", "waiting_for_handoff"], "QC emits pickup and waits for the TT")
 	_assert(QcDischarge.step(command, 309900, 0).is_empty(), "No time-out before 300 s of waiting")
 	var events = QcDischarge.step(command, 310000, 0)
 	_assert(_names(events) == ["handoff_timed_out"], "D-013: handoff_timed_out after 300 s sim time in waiting_for_tt")
@@ -345,9 +360,9 @@ func _test_qc_state_machine_no_show_and_cancel():
 	_assert(_names(events) == ["cancelled"] and str(events[0].work_state) == QcDischarge.IDLE, "Cancel emits cancelled in idle")
 	_assert(command.work_state == QcDischarge.IDLE and int(command.load_container_visit_id) == 0, "Cancel clears the container from the QC")
 	var disabled = _qc_command()
-	QcDischarge.start(disabled, 0, 1000, 60000)
-	QcDischarge.step(disabled, 1000, 0)
-	_assert(_names(QcDischarge.step(disabled, 61000, 0)) == ["handoff_timed_out"], "The no-show timeout is configurable")
+	QcDischarge.start(disabled, 0, 1000, 60000, "fast")
+	QcDischarge.step(disabled, 1800, 0)
+	_assert(_names(QcDischarge.step(disabled, 61800, 0)) == ["handoff_timed_out"], "The no-show timeout is configurable")
 
 
 # --- simulator end to end ------------------------------------------------------
@@ -497,7 +512,7 @@ func _test_sim_qc_tt_late_end_to_end():
 	var results = _results(simulator)
 	var qc_events = _events_of(results, "QC01")
 	_assert(qc_events == [
-		"acknowledged", "started", "container_picked_up", "waiting_for_handoff",
+		"acknowledged", "started", "container_picked_up", "waiting_for_handoff", "handoff_resumed",
 		"handoff_completed", "completed",
 	], "Late TT: QC event order: %s" % [qc_events])
 	var tt_events = _events_of(results, "TT01")
@@ -512,11 +527,11 @@ func _test_sim_qc_tt_late_end_to_end():
 	var dropped = _find(results, "QC01", "handoff_completed")
 	var pick_ms = int(picked["Sim/TimeMs"])
 	var started_ms = int(_find(results, "QC01", "started")["Sim/TimeMs"])
-	var hold_s = SimRandom.new(42).draw_wait_s("QC01", "leg:4101", 0, 2, 5)
+
 	_assert(pick_ms > started_ms and pick_ms <= 1200, "D-135: container_picked_up fires after twistlock lock (%s ms)" % pick_ms)
 	_assert(str(picked.get("Command/Result/Source", "")) == "VESSEL", "T-007: the container appears from source VESSEL")
-	_assert(int(waiting["Sim/TimeMs"]) == started_ms + maxi(hold_s * 1000, 2100), "QC waits for the TT at seeded hold-wait end from started")
-	_assert(int(dropped["Sim/TimeMs"]) == int(arrived["Sim/TimeMs"]), "Deposit must happen when the late TT is ready")
+	_assert(int(waiting["Sim/TimeMs"]) == started_ms + 1800, "QC waits for the TT when the loaded spreader reaches the lane")
+	_assert(int(dropped["Sim/TimeMs"]) == int(arrived["Sim/TimeMs"]) + 500, "Deposit must happen after lowering and unlocking onto the late TT")
 	_assert(int(dropped["Command/Result/PositionId"]) == 112, "handoff_completed must carry the transfer PositionId")
 	_assert(int(dropped["Command/Result/ContainerVisitId"]) == 101, "Results must carry ContainerVisitId")
 	_assert(int(dropped["Command/Result/CounterpartCheId"]) == TT_ID, "QC deposit must name the TT")
@@ -553,8 +568,8 @@ func _test_sim_qc_tt_early_end_to_end():
 	_assert(not _events_of(results, "QC01").has("waiting_for_handoff"), "Early TT: QC must not wait")
 	var started = _find(results, "QC01", "started")
 	var dropped = _find(results, "QC01", "handoff_completed")
-	var hold_s = SimRandom.new(7).draw_wait_s("QC01", "leg:4101", 0, 2, 5)
-	_assert(int(dropped["Sim/TimeMs"]) == int(started["Sim/TimeMs"]) + maxi(hold_s * 1000, 2100), "Early TT: deposit at hold-wait end from started")
+	_assert(int(dropped["Sim/TimeMs"]) == int(started["Sim/TimeMs"]) + 2300, "Early TT: deposit at unlock from started")
+	_assert(int(_find(results, "QC01", "completed").get("Sim/TimeMs", -1)) == int(started["Sim/TimeMs"]) + 2600, "Early TT: completed after the final clear")
 	_assert(not simulator._active_commands.has(QC_ID), "Early TT: the QC command finishes")
 	_free_simulator(simulator)
 
@@ -577,7 +592,7 @@ func _test_sim_replay_same_seed():
 	var second = _trace(1234)
 	var other = _trace(4321)
 	_assert(not first.is_empty() and first == second, "Same seed and inputs must replay the same events, times and ids")
-	_assert(first != other, "A different seed must change the run")
+	_assert(first == other, "D-152: QC timing and result ids do not depend on the seed")
 
 
 # --- command routing and validation ---------------------------------------------
@@ -762,7 +777,7 @@ func _test_sim_tt_no_show_then_cancel():
 	_assert(simulator._tt_no_show_timeout_s == 300, "Default Sim/Timing/TtNoShowTimeoutS is 300")
 	var qc = _command(QC_ID, _qc_metrics())
 	_send(simulator, QC_ID, qc)
-	var hold_s = SimRandom.new(11).draw_wait_s("QC01", "leg:4101", 0, 2, 5)
+	var lane_ms = 1800  # D-152: fast placeholder move reaches the QC lane
 	for _i in range(3500):
 		simulator._clock.step()
 		simulator._simulation_step(simulator._clock.step_seconds())
@@ -771,7 +786,7 @@ func _test_sim_tt_no_show_then_cancel():
 		"acknowledged", "started", "container_picked_up", "waiting_for_handoff", "handoff_timed_out",
 	], "No-show: QC event order: %s" % [_events_of(results, "QC01")])
 	var timed_out = _find(results, "QC01", "handoff_timed_out")
-	_assert(int(timed_out["Sim/TimeMs"]) == hold_s * 1000 + 300000, "Time-out fires 300 s sim time after the hold end")
+	_assert(int(timed_out["Sim/TimeMs"]) == lane_ms + 300000, "Time-out fires 300 s sim time after the QC reaches the lane")
 	_assert(str(timed_out["Command/Result/HandoffId"]) == HANDOFF_ID, "handoff_timed_out carries the HandoffId")
 	_assert(str(timed_out["Work/State"]) == "waiting_for_tt" and int(timed_out["Carrying/ContainerVisitId"]) == 101, "QC still holds the container until OES cancels")
 	# A TT that shows up after the time-out but before the cancel gets no transfer.
@@ -796,14 +811,14 @@ func _test_sim_tt_no_show_then_cancel():
 
 func _test_configurable_qc_waits():
 	var simulator = _new_simulator(5, QC_LAT)
-	_assert(simulator.configure_qc_wait("hold", "4", "4"), "A valid hold range must apply")
+	_assert(not simulator.configure_qc_wait("hold", "4", "4"), "D-152: QC hold overrides are ignored")
 	_assert(not simulator.configure_qc_wait("hold", "9", "2"), "min > max must be rejected")
 	_assert(not simulator.configure_qc_wait("hold", "x", "3"), "Non-integer bounds must be rejected")
 	_assert(not simulator.configure_qc_wait("pick", "3", "3"), "D-012: there is no pick wait to configure")
-	_assert(simulator._qc_wait_s.keys() == ["hold"] and simulator._qc_wait_s.hold == [4, 4], "Rejected ranges keep the last valid range")
+	_assert(simulator._qc_wait_s.keys() == ["hold"] and simulator._qc_wait_s.hold == SimTiming.hold_range(simulator._timing_profile, "qc"), "Ignored ranges keep the cycle bounds")
 	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
 	var command = simulator._active_commands[QC_ID]
-	_assert(int(command.hold_wait_ms) == 4000 and int(command.wait_until_ms) == 4000, "Configured hold wait applies from receipt")
+	_assert(not command.has("hold_wait_ms") and int(command.wait_until_ms) == 0, "D-152: QC command has no hold")
 	var defaults = HeadlessSimulator.new()
 	_assert(defaults._qc_wait_s.hold == _realistic_hold("qc") and defaults._rtg_wait_s.hold == [24, 70], "TCL-034/D-152: built-in default profile realistic (missing-layout RTG bounds [24, 70])")
 	defaults._mqtt.free()
@@ -1346,8 +1361,9 @@ func _test_chain_happy_path_d016():
 		"TT01 acknowledged driving_to_source", "TT01 started driving_to_source",
 		"TT01 arrived_at_source at_source_waiting", "TT01 waiting_for_handoff at_source_waiting",
 		"QC01 container_picked_up holding",
-		"QC01 handoff_completed done", "QC01 completed done",
+		"QC01 handoff_completed holding",
 		"TT01 handoff_completed driving_to_destination",
+		"QC01 completed done",
 		"TT01 arrived_at_destination at_destination_waiting", "TT01 waiting_for_handoff at_destination_waiting",
 		"RTG01 acknowledged gantry_to_bay", "RTG01 started gantry_to_bay",
 		"TT01 handoff_completed idle", "TT01 completed idle",
@@ -2077,22 +2093,22 @@ func _realistic_hold(che_kind: String) -> Array:
 	return SimTiming.hold_range("realistic", che_kind)
 
 
-## TCL-034e (D-051): realistic is a full cycle; hold = max(0, cycle - motion).
+## D-152: realistic QC bounds come from the representative moves; the RTG fallback range is still cycle - motion.
 func _test_hold_derived_from_cycle():
-	_assert(SimTiming.PROFILES.realistic.has("qc_cycle") and SimTiming.PROFILES.realistic.has("rtg_cycle"), "realistic stores the crane cycle (D-051)")
-	_assert(SimTiming.QC_SIMULATED_MOTION_S == 0, "No QC motion is simulated today")
+	_assert(SimTiming.PROFILES.realistic.has("rtg_cycle"), "realistic stores the crane cycle (D-051)")
+	_assert(SimTiming.QC_REPRESENTATIVE_MOVES.size() == 5, "D-152: QC bounds use five representative moves")
 	_assert(SimTiming.RTG_SIMULATED_MOTION_S == SimTiming.REALISTIC_RTG_POSITIONING_S and SimTiming.REALISTIC_RTG_POSITIONING_S == 30, "D-058: the RTG's simulated motion is its ~30 s positioning")
-	_assert(SimTiming.hold_range("realistic", "qc") == SimTiming.hold_from_cycle(SimTiming.REALISTIC_QC_CYCLE_S, SimTiming.QC_SIMULATED_MOTION_S), "QC hold = cycle - motion")
+	_assert(SimTiming.hold_range("realistic", "qc") == [48, 132], "D-152: realistic QC cycle bounds")
 	_assert(SimTiming.hold_range("realistic", "rtg") == SimTiming.hold_from_cycle(SimTiming.REALISTIC_RTG_CYCLE_S, SimTiming.RTG_SIMULATED_MOTION_S), "RTG hold = cycle - motion")
-	_assert(SimTiming.REALISTIC_QC_CYCLE_S == [60, 60] and SimTiming.REALISTIC_RTG_CYCLE_S == [60, 60], "Realistic cycle is 60 s for QC and RTG (D-054)")
+	_assert(SimTiming.REALISTIC_RTG_CYCLE_S == [60, 60], "Realistic RTG cycle is 60 s (D-054)")
 	_assert(SimTiming.hold_from_cycle([60, 70], 15) == [45, 55], "Simulated motion shrinks the hold")
 	_assert(SimTiming.hold_from_cycle([60, 70], 65) == [0, 5], "The hold never goes below 0")
-	_assert(SimTiming.hold_range("fast", "qc") == [2, 5] and SimTiming.hold_range("fast", "rtg") == [2, 5], "fast keeps its 2..5 s holds as is")
+	_assert(SimTiming.hold_range("fast", "qc") == [3, 4] and SimTiming.hold_range("fast", "rtg") == [2, 5], "fast: QC cycle bounds 3..4 s; RTG fallback range 2..5 s")
 
 
 ## TCL-034e drift check: docs/scenarios/import_v1.md states the realistic
-## cycle as "`SimTiming.REALISTIC_{QC,RTG}_CYCLE_S` ..., currently N s" (or
-## "N–M s"); every such figure must equal the constant. Skipped (with a note)
+## cycle as "SimTiming.qc_cycle_bounds ..." or "SimTiming.REALISTIC_RTG_CYCLE_S ..., currently N s" (or
+## "N–M s"); every such figure must equal SimTiming. Skipped (with a note)
 ## when the repo docs are not next to the project (e.g. the Docker image).
 func _test_import_spec_cycle_matches_constants():
 	var path = ProjectSettings.globalize_path("res://").path_join("../../docs/scenarios/import_v1.md").simplify_path()
@@ -2108,12 +2124,13 @@ func _test_import_spec_cycle_matches_constants():
 		var low = int(found.get_string(1))
 		var high = int(found.get_string(2)) if not found.get_string(2).is_empty() else low
 		for kind in ["QC", "RTG"]:
-			if not window.contains("REALISTIC_%s_CYCLE_S" % kind):
+			var token = "SimTiming.qc_cycle_bounds" if kind == "QC" else "REALISTIC_RTG_CYCLE_S"
+			if not window.contains(token):
 				continue
-			var cycle: Array = SimTiming.REALISTIC_QC_CYCLE_S if kind == "QC" else SimTiming.REALISTIC_RTG_CYCLE_S
+			var cycle: Array = SimTiming.qc_cycle_bounds("realistic") if kind == "QC" else SimTiming.REALISTIC_RTG_CYCLE_S
 			_assert([low, high] == [int(cycle[0]), int(cycle[1])], "import_v1.md says the realistic %s cycle is %s..%s s but SimTiming has %s" % [kind, low, high, cycle])
 			checked[kind] += 1
-	_assert(checked.QC >= 1 and checked.RTG >= 1, "import_v1.md names both realistic cycle constants with their figure (%s)" % [checked])
+	_assert(checked.QC >= 1 and checked.RTG >= 1, "import_v1.md names both realistic cycle sources with their figures (%s)" % [checked])
 
 
 func _test_timing_profiles_and_precedence():
@@ -2129,20 +2146,21 @@ func _test_timing_profiles_and_precedence():
 		_assert(_birth_metric(simulator, name) == 300, "NBIRTH %s defaults to 300" % name)
 	_assert(_birth_metric(simulator, "Sim/Timing/LegStallTimeoutS") == 600, "NBIRTH LegStallTimeoutS defaults to 600")
 	_assert(simulator.configure_timing_profile("REALISTIC"), "realistic profile applies (case-insensitive)")
-	_assert(simulator._qc_wait_s.hold == _realistic_hold("qc") and simulator._rtg_wait_s.hold == [24, 70], "realistic: QC hold = cycle - motion; RTG uses D-152 missing-layout bounds [24, 70]")
-	_assert(simulator._qc_wait_s.hold == [60, 60], "realistic: QC 60 s cycle, 0 s motion -> 60 s hold (D-054)")
+	_assert(simulator._qc_wait_s.hold == _realistic_hold("qc") and simulator._rtg_wait_s.hold == [24, 70], "realistic: QC cycle bounds; RTG uses D-152 missing-layout bounds [24, 70]")
+	_assert(simulator._qc_wait_s.hold == [48, 132], "realistic: D-152 QC cycle bounds 48..132 s")
 	_assert(simulator._rtg_wait_s.hold == [24, 70] and simulator._rtg_positioning_s == 140, "realistic missing-layout fallback: RtgPositioningS=140, RtgHold=[24, 70] (D-152)")
 	_assert(_birth_metric(simulator, "Sim/Timing/RtgPositioningS") == 140, "NBIRTH reports Sim/Timing/RtgPositioningS (missing-layout fallback 140)")
-	_assert(_birth_metric(simulator, "Sim/Timing/QcHoldMinS") == _realistic_hold("qc")[0] and _birth_metric(simulator, "Sim/Timing/RtgHoldMaxS") == 70, "NBIRTH reports the actual (effective) hold values")
+	_assert(_birth_metric(simulator, "Sim/Timing/QcCycleMinS") == 48 and _birth_metric(simulator, "Sim/Timing/QcCycleMaxS") == 132, "NBIRTH reports QC cycle bounds")
+	_assert(_birth_metric(simulator, "Sim/Timing/QcHoldMinS") == _realistic_hold("qc")[0] and _birth_metric(simulator, "Sim/Timing/RtgHoldMaxS") == 70, "NBIRTH reports the effective QC cycle and RTG timing values")
 	_assert(not simulator.configure_timing_profile("turbo") and simulator._timing_profile == "realistic", "Unknown profile keeps the current one")
-	_assert(simulator.configure_timing_profile("fast") and simulator._qc_wait_s.hold == [2, 5], "fast: QC hold 2..5 s")
+	_assert(simulator.configure_timing_profile("fast") and simulator._qc_wait_s.hold == [3, 4], "fast: QC cycle bounds 3..4 s")
 	_assert(simulator._rtg_positioning_s == 1 and _birth_metric(simulator, "Sim/Timing/RtgPositioningS") == 1, "fast: RTG positioning bound 1 s (0 s gantry + 0.2 s return floor, D-152)")
 	_assert(not simulator.configure_qc_no_show_timeout("0") and not simulator.configure_rtg_no_show_timeout("x") and not simulator.configure_leg_stall_timeout("-5"), "Invalid time-outs are refused")
 	_assert(simulator._qc_no_show_timeout_s == 300 and simulator._rtg_no_show_timeout_s == 300 and simulator._leg_stall_timeout_s == 600, "Refused values keep the defaults")
 	_free_simulator(simulator)
 
 
-## env > profile > default, through the real _configure_timing().
+## D-152: crane timing ignores env overrides; time-outs use env, through the real _configure_timing().
 func _test_timing_env_precedence():
 	_clear_timing_env()
 	var simulator = _new_chain_simulator(42, QC_LAT)
@@ -2152,12 +2170,12 @@ func _test_timing_env_precedence():
 	_assert(simulator._timing_profile == "realistic" and simulator._qc_wait_s.hold == qc_real, "No env: built-in default profile realistic")
 	OS.set_environment("SIMULATOR_TIMING_PROFILE", "fast")
 	simulator._configure_timing()
-	_assert(simulator._timing_profile == "fast" and simulator._qc_wait_s.hold == [2, 5] and simulator._rtg_wait_s.hold == [2, 3], "env fast beats the default (D-152 fast RTG bounds [2, 3])")
+	_assert(simulator._timing_profile == "fast" and simulator._qc_wait_s.hold == [3, 4] and simulator._rtg_wait_s.hold == [2, 3], "env fast beats the default (D-152 fast RTG bounds [2, 3])")
 	OS.set_environment("SIMULATOR_TIMING_PROFILE", "realistic")
 	OS.set_environment("SIMULATOR_RTG_HOLD_WAIT_MAX_S", str(rtg_real[1] + 40))
 	OS.set_environment("SIMULATOR_QC_WAIT_MIN_S", str(qc_real[1] - 5))
 	simulator._configure_timing()
-	_assert(simulator._qc_wait_s.hold == [qc_real[1] - 5, qc_real[1]], "Generic QC wait key overrides the profile (%s)" % [simulator._qc_wait_s.hold])
+	_assert(simulator._qc_wait_s.hold == qc_real, "D-152: generic QC wait key is ignored (%s)" % [simulator._qc_wait_s.hold])
 	_assert(simulator._rtg_wait_s.hold == [24, 70], "D-152: RTG hold env override is ignored (%s)" % [simulator._rtg_wait_s.hold])
 	OS.set_environment("SIMULATOR_QC_HOLD_WAIT_MIN_S", str(qc_real[1] - 1))
 	OS.set_environment("SIMULATOR_QC_NO_SHOW_TIMEOUT_S", "301")
@@ -2165,7 +2183,7 @@ func _test_timing_env_precedence():
 	OS.set_environment("SIMULATOR_TT_NO_SHOW_TIMEOUT_S", "303")
 	OS.set_environment("SIMULATOR_LEG_STALL_TIMEOUT_S", "900")
 	simulator._configure_timing()
-	_assert(simulator._qc_wait_s.hold == [qc_real[1] - 1, qc_real[1]], "The hold key wins over the generic key")
+	_assert(simulator._qc_wait_s.hold == qc_real, "D-152: QC hold key is ignored")
 	_assert(simulator._qc_no_show_timeout_s == 301 and simulator._rtg_no_show_timeout_s == 302 and simulator._tt_no_show_timeout_s == 303, "No-show time-outs come from env")
 	_assert(simulator._leg_stall_timeout_s == 900 and _birth_metric(simulator, "Sim/Timing/LegStallTimeoutS") == 900, "Leg stall time-out comes from env and is on NBIRTH")
 	_clear_timing_env()
@@ -2173,7 +2191,7 @@ func _test_timing_env_precedence():
 	var fresh = _new_chain_simulator(42, QC_LAT)
 	OS.set_environment("SIMULATOR_TIMING_PROFILE", "turbo")
 	fresh._configure_timing()
-	_assert(fresh._timing_profile == "fast" and fresh._qc_wait_s.hold == [2, 5], "Unknown env profile keeps the current one")
+	_assert(fresh._timing_profile == "fast" and fresh._qc_wait_s.hold == [3, 4], "Unknown env profile keeps the current one")
 	_clear_timing_env()
 	OS.set_environment("SIMULATOR_TIMING_PROFILE", _saved_profile)
 	_free_simulator(fresh)
@@ -2187,9 +2205,9 @@ func _test_fast_profile_steps_capped():
 	for run_seed in range(1, 41):
 		simulator._random = SimRandom.new(run_seed, "test-run")
 		for leg in range(1, 26):
-			worst = maxi(worst, simulator._draw_qc_wait_s(simulator._ches[QC_ID], "leg:%d" % leg, 0, "hold"))
+			worst = maxi(worst, int(simulator._qc_wait_s.hold[1]))
 			worst = maxi(worst, simulator._draw_rtg_wait_s(simulator._ches[RTG_ID], "rtg:leg:%d" % leg, 0, "hold"))
-	_assert(worst <= SimTiming.FAST_STEP_CAP_S and worst >= 2, "fast: every drawn hold is 2..5 s (max %s)" % worst)
+	_assert(worst <= SimTiming.FAST_STEP_CAP_S and worst >= 2, "fast: QC cycle maximum and RTG drawn value are at most 5 s (max %s)" % worst)
 	_free_simulator(simulator)
 	for run_seed in [3, 42, 2024]:
 		var chain = _new_chain_simulator(run_seed, QC_LAT)
@@ -2224,13 +2242,9 @@ func _test_profile_determinism():
 	_assert(not fast_a.is_empty() and fast_a == fast_b, "fast: deterministic per seed")
 	_assert(not real_a.is_empty() and real_a == real_b, "realistic: deterministic per seed")
 	_assert(fast_a != real_a, "The profile changes the run")
-	# A fixed realistic cycle (TCL-034e default [60, 60]) draws no randomness, so
-	# another seed only changes the run when the cycle is a range (D-054 fixed it at 60 s).
-	if _realistic_hold("qc")[0] < _realistic_hold("qc")[1] or _realistic_hold("rtg")[0] < _realistic_hold("rtg")[1]:
-		_assert(_profile_trace(77, "realistic") != real_a, "realistic: another seed changes the run")
-	else:
-		_assert(_profile_trace(77, "realistic") == real_a, "realistic with a fixed cycle: the seed does not change the hold")
-	_assert(_profile_trace(1, "fast") != fast_a or _profile_trace(3, "fast") != fast_a, "fast: another seed changes the run")
+	# D-152: crane timing is position-based; other seeds give the same crane cycles.
+	_assert(_profile_trace(77, "realistic") == real_a, "realistic: D-152 position-based cycles do not depend on the seed")
+	_assert(_profile_trace(1, "fast") == fast_a and _profile_trace(3, "fast") == fast_a, "fast: D-152 position-based cycles do not depend on the seed")
 	var qc_hold := 0
 	var picked := -1
 	for row in real_a:
@@ -2238,7 +2252,7 @@ func _test_profile_determinism():
 			picked = row[3]
 		if row[0] == "QC01" and row[1] == "handoff_completed":
 			qc_hold = row[3] - picked
-	_assert(qc_hold >= _realistic_hold("qc")[0] * 1000, "realistic: the QC holds >= the cycle minimum (%s ms)" % qc_hold)
+	_assert(qc_hold >= _realistic_hold("qc")[0] * 1000, "realistic: QC pickup to deposit >= the cycle minimum (%s ms)" % qc_hold)
 
 
 ## TCL-011 §8(g): every time-out >= 2 x the profile's worst normal wait.
@@ -2259,7 +2273,7 @@ func _test_timing_margins_both_profiles():
 	var tight = _new_chain_simulator(42, QC_LAT)
 	_apply_4x3_layout(tight)
 	tight.configure_timing_profile("realistic")
-	# W2 worst = realistic QC hold max; one second under 2 x that must be reported.
+	# W2 worst = realistic QC cycle maximum; one second under 2 x that must be reported.
 	tight.configure_qc_no_show_timeout(str(2 * _realistic_hold("qc")[1] - 1))
 	_assert(tight.timing_margin_violations().size() == 1, "A too-short W2 time-out is reported (%s)" % [tight.timing_margin_violations()])
 	_free_simulator(tight)
@@ -2583,10 +2597,21 @@ func _test_stall_fires_while_moving():
 ## D-056 GD-2 (§2.2, qc_cycle): the cycle ends at the stall instead of a
 ## `failed`; with no TT command the QC keeps the box and W1 opens with its
 ## own clock, later today's §2.5 report. GD-2 rewrite (was: failed).
+func _extend_qc_phase(simulator: HeadlessSimulator, phase: String, ms: int):
+	if not simulator._active_commands.has(QC_ID):
+		return
+	var sp: Dictionary = simulator._active_commands[QC_ID].get("spreader", {})
+	if sp.is_empty():
+		return
+	sp["durations_ms"][phase] = ms
+	if str(sp.get("phase", "")) == phase:
+		sp["phase_end_ms"] = int(sp.phase_start_ms) + ms
+
+
 func _test_stall_fires_while_working():
 	var simulator = _new_simulator(5, QC_LAT - 0.0036)
-	_assert(simulator.configure_qc_wait("hold", "700", "700"), "Test-only 700 s QC hold")
 	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
+	_extend_qc_phase(simulator, "clear_up", 700000)
 	_run_steps(simulator, 6200)
 	var results = _results(simulator)
 	var skip = _synthetic(results)
@@ -2812,16 +2837,16 @@ func _test_no_show_clock_restarts_per_period():
 	_assert(timed_out.device == "TT01" and int(timed_out.m["Sim/TimeMs"]) == assign_ms + 30000, "Periods: W3 fires 30 s after the assign, not after the arrival or W2 (%s)" % timed_out.m["Sim/TimeMs"])
 	_free_simulator(simulator)
 	var first = _qc_command()
-	QcDischarge.start(first, 0, 5000, 30000)
+	QcDischarge.start(first, 0, 5000, 30000, "fast")
 	QcDischarge.step(first, 5000, 0)
 	_assert(int(first.waiting_since_ms) == 5000, "Periods: W1 starts at the hold end")
 	QcDischarge.step(first, 20000, TT_ID)
 	var second = _qc_command()
-	QcDischarge.start(second, 100000, 5000, 30000)
+	QcDischarge.start(second, 100000, 5000, 30000, "fast")
 	_assert(int(second.waiting_since_ms) == 0, "Periods: a new QC leg starts with no clock")
 	QcDischarge.step(second, 105000, 0)
-	_assert(QcDischarge.step(second, 134999, 0).is_empty(), "Periods: second W1 not due before its own hold end + 30 s")
-	_assert(_names(QcDischarge.step(second, 135000, 0)) == ["handoff_timed_out"], "Periods: second W1 times out 30 s after its own hold end")
+	_assert(QcDischarge.step(second, 134999, 0).is_empty(), "Periods: second W1 not due before its own lane arrival + 30 s")
+	_assert(_names(QcDischarge.step(second, 135000, 0)) == ["handoff_timed_out"], "Periods: second W1 times out 30 s after its own lane arrival")
 
 
 ## D-059 (replaces "one report per hand-off"): after handoff_timed_out the
@@ -2921,11 +2946,10 @@ func _d102_new_state(run_seed: int, profile: String, qc_hold: Array) -> Dictiona
 	simulator._ches[TT2_ID] = _che(TT2_ID, "TT02", BLOCK_LAT, QC_LON)
 	simulator.configure_timing_profile(profile)
 	simulator._configuration_revision = D102_REVISION
-	if not qc_hold.is_empty():
-		simulator.configure_qc_wait("hold", str(qc_hold[0]), str(qc_hold[1]))
 	_command_counter = 1000
 	return {
 		"sim": simulator, "boxes": [], "next_box": 0, "qc_free": true, "rtg_free": true,
+		"short_qc": not qc_hold.is_empty(),
 		"tt_free": {TT_ID: true, TT2_ID: true}, "tt_idle_since": {TT_ID: 0, TT2_ID: 0},
 		"h2_queue": [], "cmd_to_box": {}, "seen": 0, "trace": [], "bad": [],
 		"deferred_h2": 0, "tt_waiting_no_h2": 0, "rtg_busy_while_tt_waits": 0,
@@ -2970,6 +2994,12 @@ func _d102_send_h1(st: Dictionary, tt_id: int):
 		"Command/DestinationLatitude": BLOCK_LAT, "Command/DestinationLongitude": QC_LON,
 		"Command/DestinationInventoryPositionId": 900,
 	})
+	if st.get("short_qc", false):
+		qc["Command/PickHeightM"] = 16.59
+		qc["Command/TrolleyOffsetM"] = 5.0
+		qc["Command/BelowDeck"] = false
+		qc["Command/CoamingTopM"] = 14.0
+		qc["Command/NeighbourTopM"] = 14.0
 	st.cmd_to_box[str(qc["Command/Id"])] = [i, "qc"]
 	st.cmd_to_box[str(tt["Command/Id"])] = [i, "tt"]
 	st.qc_free = false
@@ -3082,6 +3112,11 @@ func _d102_all_done(st: Dictionary) -> bool:
 func _d102_run(run_seed: int, profile: String, qc_hold := []) -> Dictionary:
 	var st = _d102_new_state(run_seed, profile, qc_hold)
 	var simulator: HeadlessSimulator = st.sim
+	if st.get("short_qc", false):
+		simulator._ches[QC_ID]["equipment_type_details"] = {
+			"lifting_speed_empty_m_per_min": 600.0,
+			"lifting_speed_full_load_m_per_min": 600.0,
+		}
 	var started_us = Time.get_ticks_usec()
 	_d102_dispatch(st)
 	var steps := 0
@@ -3141,23 +3176,21 @@ func _d102_summary(st: Dictionary) -> String:
 
 ## POL-14 groundwork (D-102): 10 import moves, 1 QC, 2 TTs, 1 RTG, auto-dispatch
 ## style. Duration formulas (vault Design/POL-14-sim-bounds.md):
-## fast      T = (N + 1) x drive + last RTG hold (QC hold 2..5 s < drive: the QC
-##           waits for the TT each box; the RTG is ready when the TT arrives)
-## realistic T = N x QC cycle (60 s) + RTG positioning (30 s) + RTG hold (30 s)
-##           (QC and RTG cycles are both 60 s; drive ~27.9 s < 30 s positioning)
+## fast      T = (N + 1) x drive + QC lowering and unlocking after each late TT
+##           arrival + last RTG cycle (the QC waits for the TT each box)
+## realistic T is set by N position-based QC cycles, each ending with the final
+##           clear, plus the last box's RTG work (D-152; no fixed holds)
 func _test_d102_ten_moves_two_tts():
 	var drive_ms = _d102_drive_ms()
 	var n = D102_BOXES
 	var expected := {
-		"fast": [(n + 1) * drive_ms + 2000, (n + 1) * drive_ms + 5000],
-		# #192 m-1 Option A (Yael, Board 7, 25 Dec 2026): each back-to-back QC
-		# command lands right after the previous release and the empty spreader
-		# now climbs from the TT set-down height (4.1 m) to h_clear before
-		# trolleying out, instead of teleporting to h_top. That adds ~6.9 s per
-		# chained box (9 gaps), 665000 -> 727100 ms.
-		"realistic": [727100, 727100],
-		# D-087 preview (D-152): first H1 after 30 s QC, then realistic RTG spreader + empty return per box.
-		"preview": [474200, 474200],
+		# D-152: fast late TT -> the QC still lowers and unlocks after arrival.
+		"fast": [(n + 1) * drive_ms + 2000, 316500],
+		# D-152: each QC command completes after its final clear; the next one
+		# starts at its own h_top. Measured realistic duration.
+		"realistic": [756000, 756000],
+		# D-087 preview (D-152): fast-moving QC lift speeds, then realistic RTG spreader + empty return per box.
+		"preview": [475500, 475500],
 	}
 	for profile in ["fast", "realistic"]:
 		var a = _d102_run(42, profile)
@@ -3172,7 +3205,7 @@ func _test_d102_ten_moves_two_tts():
 		# Both profiles: each H1 after the first transfers before RTG01's
 		# `completed` for the previous box (realistic: in the same fixed step, the
 		# QC steps before the RTG, HS _simulation_step), so every chained H2 after
-		# the first must wait for RTG01 `completed` (retry path). With one 60 s
+		# the first must wait for RTG01 `completed` (retry path). With the realistic placeholder
 		# QC a TT never reaches BLOCK01-TL before its H2 is sent.
 		if profile == "fast":
 			_assert(a.deferred_h2 == n - 1 and a.tt_waiting_no_h2 == 0, "%s: H2 retried on RTG01 completed %s x, no TT waits for H2 (%s)" % [label, a.deferred_h2, a.tt_waiting_no_h2])
@@ -3366,8 +3399,7 @@ func _test_fault_inject_freeze_tt_w1():
 		_send(simulator, TT_ID, _command(TT_ID, _tt_metrics()))
 		_assert(simulator._active_commands.size() == 2, "A frozen CHE still receives its DCMD")
 		var tt_ddata_at_accept = _ddata_count(simulator, "TT01")
-		var hold_s = SimRandom.new(11).draw_wait_s("QC01", "leg:4101", 0, 2, 5)
-		var skip_ms = hold_s * 1000 + 30000
+		var skip_ms = 1800 + 30000  # D-152: W1 starts when the QC reaches the lane
 		# Until the skip the TT is genuinely absent: no move, no telemetry.
 		_assert(_run_until(simulator, func(): return simulator._clock.now_ms >= skip_ms - 100, 1500), "Run up to the no-show tick")
 		_assert(float(simulator._ches[TT_ID].latitude) == start_lat and float(simulator._ches[TT_ID].get("speed_mps", 0.0)) == 0.0, "The frozen TT never moves")
@@ -3562,12 +3594,12 @@ func _test_fault_inject_frozen_che_skip_is_not_applicable_keeps_no_show():
 ## without the freeze completes the transfer in the same window. No-show clocks
 ## are left at 300 s so a skip cannot fire here.
 func _test_fault_inject_normal_pairing_excludes_frozen_che():
-	# QC lookup: TT is already at_source_waiting when it freezes; the QC hold
-	# then ends. Neither side hands off; the QC enters waiting_for_tt.
+	# QC lookup: TT is already at_source_waiting when it freezes; the QC then
+	# reaches the truck lane. Neither side hands off; the QC enters waiting_for_tt.
 	_command_counter = 900
 	var simulator = _new_simulator(7, QC_LAT)
 	simulator.configure_timing_profile("fast")
-	_assert(simulator.configure_qc_wait("hold", "20", "20"), "QC hold 20 s")
+	# D-152: the QC reaches the lane by its spreader path.
 	simulator.configure_tt_no_show_timeout("300")
 	simulator.configure_qc_no_show_timeout("300")
 	_send(simulator, QC_ID, _command(QC_ID, _qc_metrics()))
@@ -3577,7 +3609,7 @@ func _test_fault_inject_normal_pairing_excludes_frozen_che():
 	_assert(simulator.configure_fault_inject("freeze:TT01") and simulator._fault_frozen(TT_ID), "QC path: TT frozen at the lane")
 	_assert(simulator._ready_counterpart_for(QC_ID, simulator._active_commands[QC_ID], false) == 0, "QC lookup (normal pairing) does not see the frozen TT")
 	_assert(simulator._ready_counterpart_for(QC_ID, simulator._active_commands[QC_ID], true) == TT_ID, "QC skip-applicability lookup still sees the frozen TT")
-	var hold_end = int(simulator._active_commands[QC_ID].wait_until_ms)
+	var hold_end = int(simulator._clock.now_ms) + 5000
 	_tick(simulator, maxi(1, int((hold_end + 2000 - int(simulator._clock.now_ms)) / simulator._clock.step_ms)))
 	var results = _results(simulator)
 	_assert(_find(results, "QC01", "handoff_completed").is_empty() and _find(results, "TT01", "handoff_completed").is_empty(), "QC path: no transfer to the frozen TT")
@@ -3590,7 +3622,6 @@ func _test_fault_inject_normal_pairing_excludes_frozen_che():
 	_command_counter = 900
 	var control = _new_simulator(7, QC_LAT)
 	control.configure_timing_profile("fast")
-	_assert(control.configure_qc_wait("hold", "20", "20"), "QC control: 20 s hold")
 	control.configure_tt_no_show_timeout("300")
 	control.configure_qc_no_show_timeout("300")
 	_send(control, QC_ID, _command(QC_ID, _qc_metrics()))
@@ -3844,6 +3875,7 @@ func _test_checkpoint_restart_after_throttling():
 	var tt = _command(TT_ID, _tt_metrics())
 	_send(simulator, TT_ID, tt)
 	_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 3000), "H1 completes")
+	_run_until(simulator, func(): return not simulator._active_commands.has(QC_ID), 3000)
 	_ack_all(simulator)
 	# Cross the cadence while the TT drives: the PUBACKs reach the checkpoint.
 	_run_steps(simulator, 12)
@@ -4066,7 +4098,7 @@ func _rtg_skip_metrics() -> Dictionary:
 
 
 ## Builds an applicable W1..W4 skip setup (D-056 GD-1 prep §3.3): the absent
-## CHE is genuinely absent (crawling TT, 700 s QC hold, 120 s RTG positioning)
+## CHE is genuinely absent (crawling TT, QC clear_up set to 700 s, 120 s RTG positioning)
 ## and the counterpart names match. Options: switch_off (D-053 off, stall 60 s),
 ## tie (the absent CHE's own stall clock due in the same tick, switch off),
 ## no_absent (no counterpart command), tt_no_source (TT leg without Source
@@ -4119,7 +4151,6 @@ func _skip_setup(wait: String, opts := {}) -> Dictionary:
 			],
 		})
 	elif wait == "W2":
-		_assert(simulator.configure_qc_wait("hold", "700", "700"), "W2 setup: 700 s QC hold")
 		if not off:
 			simulator.configure_qc_no_show_timeout("30")
 		var tt = _command(TT_ID, _tt_metrics())
@@ -4129,6 +4160,7 @@ func _skip_setup(wait: String, opts := {}) -> Dictionary:
 		var qc = _command(QC_ID, _qc_metrics())
 		if not no_absent:
 			_send(simulator, QC_ID, qc)
+			_extend_qc_phase(simulator, "clear_up", 700000)
 		s.merge({
 			"qc": str(qc["Command/Id"]), "tt": str(tt["Command/Id"]),
 			"stuck": int(simulator._active_commands[TT_ID].handoff_wait_since_ms),
@@ -4736,12 +4768,12 @@ func _stall_setup(step: String, opts := {}) -> Dictionary:
 		]
 	elif step == "qc_cycle":
 		# W2 open: the TT waits at the QC lane; the QC cycle (700 s) outlasts the clock.
-		_assert(simulator.configure_qc_wait("hold", "700", "700"), "%s setup: 700 s QC hold" % s.label)
 		if not alone:
 			_send(simulator, TT_ID, tt)
 			_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "at_source_waiting", 50), "%s setup: TT in W2" % s.label)
 			_tick(simulator, 1)
 		_send(simulator, QC_ID, qc)
+		_extend_qc_phase(simulator, "clear_up", 700000)
 		s.merge({"stuck": QC_ID, "device": "QC01", "handoff": HANDOFF_ID, "skip_id": SKIP_ID_H1_QC_CYCLE, "skipped_command": s.qc})
 		s["expected"] = [["QC01", "waiting_for_handoff", s.qc]] if alone else [
 			["QC01", "handoff_completed", s.qc],
@@ -4774,6 +4806,8 @@ func _stall_setup(step: String, opts := {}) -> Dictionary:
 		_send(simulator, TT_ID, tt)
 		_assert(_run_until(simulator, func(): return _tt_phase(simulator) == "driving_to_destination", 2000), "%s setup: H1 completes" % s.label)
 		simulator._default_speed_mps = 0.1
+		# D-152: let the QC finish its final clear before freezing everything.
+		_assert(_run_until(simulator, func(): return not simulator._active_commands.has(QC_ID), 2000), "%s setup: QC completed its final clear" % s.label)
 		_send(simulator, TT_ID, assign)
 		if not alone:
 			_send(simulator, RTG_ID, rtg)

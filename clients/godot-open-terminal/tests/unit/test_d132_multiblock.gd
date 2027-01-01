@@ -389,7 +389,7 @@ func _test_d132_same_seed_determinism():
 	var c = _d132_run(43, "fast", D132_BOXES)
 	_assert(a.trace == b.trace and a.trace.size() > 0, "D-132: same seed -> identical result sequence (%s vs %s results)" % [a.trace.size(), b.trace.size()])
 	_assert(_d132_outcome(a) == _d132_outcome(b), "D-132: same seed -> identical outcome")
-	_assert(a.trace != c.trace, "D-132: another seed changes the sequence")
+	_assert(a.trace == c.trace, "D-132: D-152 position-based cycles do not depend on the seed")
 	_d132_finish(a)
 	_d132_finish(b)
 	_d132_finish(c)

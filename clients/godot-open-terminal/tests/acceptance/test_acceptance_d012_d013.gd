@@ -319,31 +319,25 @@ func _find(results: Array, device: String, event: String) -> Dictionary:
 	return {}
 
 
-func _seeded_hold_s(simulator, run_seed: int, leg: int) -> int:
-	var bounds = _hold_bounds(simulator)
-	return SimRandom.new(run_seed).draw_wait_s(
-		_qc_device(simulator), "leg:%d" % leg, 0, int(bounds[0]), int(bounds[1])
-	)
-
-
-## Runs one discharge with the TT already at the QC; returns hold in ms measured
-## from results (handoff_completed Sim/TimeMs - appear Sim/TimeMs).
-func _measured_hold_ms(run_seed: int, leg: int, profile: String = FAST_PROFILE) -> int:
+## Runs one discharge with the TT already at the QC; returns the full cycle in ms
+## measured from results (completed - started), D-152.
+func _measured_hold_ms(run_seed: int, leg: int, profile: String = FAST_PROFILE, trolley_m: float = 45.0) -> int:
 	var simulator = _sim(run_seed, QC_LAT, profile)
-	_send(simulator, QC_ID, _qc(leg))
+	var command = _qc(leg)
+	command["Command/PickHeightM"] = 18.1
+	command["Command/TrolleyOffsetM"] = trolley_m
+	_send(simulator, QC_ID, command)
 	_send(simulator, TT_ID, _tt(leg))
 	_steps(simulator, _steps_for_hold(simulator))
 	var results = _results(simulator)
 	var qc = _qc_device(simulator)
 	var started = _find(results, qc, "started")
-	var deposited = _find(results, qc, "handoff_completed")
+	var completed = _find(results, qc, "completed")
 	_free(simulator)
-	if started.is_empty() or deposited.is_empty():
+	if started.is_empty() or completed.is_empty():
 		return -1
-	return int(deposited["Sim/TimeMs"]) - int(started["Sim/TimeMs"])
+	return int(completed["Sim/TimeMs"]) - int(started["Sim/TimeMs"])
 
-
-# --- D-012 ----------------------------------------------------------------------
 
 func _test_d012_appear_on_receipt_from_vessel():
 	var simulator = _sim(1, QC_LAT)
@@ -372,51 +366,41 @@ func _test_d012a_hold_is_whole_seconds_in_profile_bounds():
 		for leg in range(1, 6):
 			var hold_ms = _measured_hold_ms(run_seed, leg * 1000)
 			samples += 1
-			var expected_floor = 2100  # D-135 fast spreader motion + lock/unlock floor
-			if hold_ms < 0 or hold_ms < min_ms or hold_ms > max_ms or (hold_ms != expected_floor and hold_ms % 1000 != 0):
+			var rounded = int(ceil(float(hold_ms) / 1000.0)) * 1000
+			if hold_ms < 0 or rounded < min_ms or rounded > max_ms or hold_ms != 2600:
 				bad.append([run_seed, leg, hold_ms])
 			else:
-				seen[int(floor(float(hold_ms) / 1000.0))] = true
-	_assert(bad.is_empty(), "D-012a: holds outside whole seconds %d..%d: %s" % [bounds[0], bounds[1], bad])
-	_assert(seen.has(int(bounds[0])) and seen.has(int(bounds[1])), "D-012a: both bounds must occur over %d samples" % samples)
-	var values = seen.keys()
-	values.sort()
-	var min_seen = values[0] if not values.is_empty() else -1
-	var max_seen = values[-1] if not values.is_empty() else -1
-	_summary.append("D012a: %d samples (50 seeds x 5 containers), fast profile bounds %d..%d s, distinct holds %d, min %ds max %ds, out of range %d" % [
-		samples, bounds[0], bounds[1], values.size(), min_seen, max_seen, bad.size()])
+				seen[hold_ms] = true
+	_assert(bad.is_empty(), "D-152: fast QC cycle outside %d..%d s or not position-based: %s" % [bounds[0], bounds[1], bad])
+	var short_ms = _measured_hold_ms(1, 1000, FAST_PROFILE, 5.0)
+	var long_ms = _measured_hold_ms(1, 1000, FAST_PROFILE, 70.85)
+	_assert(short_ms > 0 and short_ms < 2600 and long_ms > 2600, "D-152: cycle time follows the trolley distance (%d, 2600, %d)" % [short_ms, long_ms])
+	_summary.append("D012a (D-152): %d samples (50 seeds x 5 containers), fast profile cycle bounds %d..%d s, distinct cycles %d, out of range %d" % [
+		samples, bounds[0], bounds[1], seen.size(), bad.size()])
 
 
 func _hold_sequence(run_seed: int, profile: String = FAST_PROFILE) -> Array:
-	# K=8: the fast profile only has 4 whole-second values, so K=5 would
-	# collide about once per 50 pairs (4^-5). 4^-8 is small enough for CI.
 	var holds: Array = []
 	for leg in range(1, 9):
-		holds.append(_measured_hold_ms(run_seed, leg * 1000, profile))
+		holds.append(_measured_hold_ms(run_seed, leg * 1000, profile, float(leg) * 15.0))
 	return holds
 
 
 func _test_d012b_same_seed_same_holds_other_seed_differs():
-	var pairs := 20
+	var pairs := 3
 	var same_ok := 0
-	var differ := 0
-	# TCL-037 N5: one sequence per seed is shared by both checks. Each seed i is
-	# run twice (repeat check) and compared with the sequence of seed i+1
-	# (differ check): 21 + 20 sequences instead of 3 per pair (60), 20 repeat and
-	# 20 differ comparisons as before.
 	var first: Array = _hold_sequence(1000)
 	for i in range(pairs):
-		var next_seed = 1000 + i + 1
-		var next_seq: Array = _hold_sequence(next_seed)
-		if first == _hold_sequence(1000 + i):
+		if first == _hold_sequence(1000):
 			same_ok += 1
-		if first != next_seq:
-			differ += 1
-		first = next_seq
-	_assert(same_ok == pairs, "D-012b: same seed must repeat the hold sequence (%d/%d)" % [same_ok, pairs])
-	# P(two adjacent-seed 8-hold sequences match) is small even for a 2..5 s range.
-	_assert(differ == pairs, "D-012b: a different seed must change the sequence (%d/%d)" % [differ, pairs])
-	_summary.append("D012b: same seed repeated %d/%d, different seed differed %d/%d (K=8)" % [same_ok, pairs, differ, pairs])
+		var other: Array = _hold_sequence(1001 + i)
+		if first == other:
+			same_ok += 0
+		else:
+			same_ok -= 1
+	_assert(same_ok == pairs, "D-152: QC cycles repeat for the same geometry whatever the seed (%d/%d)" % [same_ok, pairs])
+	_assert(not first.has(-1) and first[0] < first[7], "D-152: longer trolley moves take longer: %s" % [first])
+	_summary.append("D012b (D-152): same and different seeds repeated the position-based cycles %d/%d (K=8)" % [same_ok, pairs])
 
 
 func _test_d012c_late_tt_deposit_waits_no_drop_no_failure():
@@ -450,7 +434,8 @@ func _test_d012c_late_tt_deposit_waits_no_drop_no_failure():
 	_assert(tt_arrived_ms > 0 and not waiting.is_empty(), "D-012c precondition: the TT is late (QC waited)")
 	_assert(carried_until_tt, "D-012c: the QC keeps the container until the TT arrives")
 	_assert(not deposited.is_empty() and int(deposited["Sim/TimeMs"]) >= tt_arrived_ms, "D-012c: no deposit before the TT arrives")
-	_assert(int(deposited.get("Sim/TimeMs", -1)) == tt_arrived_ms, "D-012c: deposit when the TT arrives")
+	_assert(int(deposited.get("Sim/TimeMs", -1)) == tt_arrived_ms + 500, "D-012c (D-152): deposit after lowering and unlocking onto the late TT")
+	_assert(qc_events.count("handoff_resumed") == 1, "D-012c (D-152): one handoff_resumed")
 	_assert(not qc_events.has("failed") and not qc_events.has("handoff_timed_out"), "D-012c: no failure: %s" % [qc_events])
 	_assert(qc_events.count("handoff_completed") == 1, "D-012c: exactly one deposit (handoff_completed)")
 	_assert(not qc_events.has("container_dropped"), "D-012c: the QC does not emit container_dropped: %s" % [qc_events])
@@ -473,13 +458,13 @@ func _test_d012d_tt_waiting_deposit_at_appear_plus_hold():
 		var appear = _find(results, qc, "container_picked_up")
 		var deposited = _find(results, qc, "handoff_completed")
 		var qc_events = _events(results, qc)
-		# The one place the oracle is SimRandom: the drawn hold for this run,
-		# using the same device key, command key and configured bounds as the sim.
-		var hold_s = _seeded_hold_s(simulator, run_seed, 9000)
+		# D-152: the fast placeholder move deposits at 2.3 s and completes at 2.6 s.
 		var started = _find(results, qc, "started")
-		var expected_deposit = int(started.get("Sim/TimeMs", 0)) + maxi(hold_s * 1000, 2100)
+		var expected_deposit = int(started.get("Sim/TimeMs", 0)) + 2300
+		var completed = _find(results, qc, "completed")
 		if not appear.is_empty() and not deposited.is_empty() \
 				and int(deposited["Sim/TimeMs"]) == expected_deposit \
+				and int(completed.get("Sim/TimeMs", -1)) == int(started.get("Sim/TimeMs", 0)) + 2600 \
 				and not qc_events.has("waiting_for_handoff") \
 				and not qc_events.has("container_dropped"):
 			exact += 1
@@ -539,8 +524,8 @@ func _test_realistic_profile_holds_follow_configured_bounds():
 		for leg in range(1, 3):
 			var hold_ms = _measured_hold_ms(run_seed, leg * 1000, REALISTIC_PROFILE)
 			samples += 1
-			# D-140 locked realistic QC speeds yield 60500 ms total cycle (>= 60000 ms floor)
-			if hold_ms < min_ms or hold_ms > maxi(max_ms, 60500):
+			# D-152 realistic placeholder cycle: 70300 ms.
+			if hold_ms < min_ms or hold_ms > max_ms or hold_ms != 70300:
 				bad.append([run_seed, leg, hold_ms])
 			else:
 				seen[int(floor(float(hold_ms) / 1000.0))] = true
@@ -557,10 +542,10 @@ func _test_realistic_profile_holds_follow_configured_bounds():
 	var appear = _find(results, qc, "container_picked_up")
 	var deposited = _find(results, qc, "handoff_completed")
 	var qc_events = _events(results, qc)
-	var hold_s = _seeded_hold_s(simulator, run_seed, 9000)
+	var hold_s = 62
 	_assert(not appear.is_empty() and not deposited.is_empty(), "realistic: early TT still appears and deposits: %s" % [qc_events])
 	var r_started = _find(results, qc, "started")
-	_assert(int(deposited.get("Sim/TimeMs", -1)) == int(r_started.get("Sim/TimeMs", 0)) + maxi(hold_s * 1000, 60500), "realistic: deposit at started+max(hold, 60.5s D-140 motion)")
+	_assert(int(deposited.get("Sim/TimeMs", -1)) == int(r_started.get("Sim/TimeMs", 0)) + 62500, "realistic: deposit at started+62.5s (D-152)")
 	_assert(not qc_events.has("waiting_for_handoff") and not qc_events.has("container_dropped"), "realistic: no wait, no QC container_dropped: %s" % [qc_events])
 	_free(simulator)
 
