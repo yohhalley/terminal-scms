@@ -52,8 +52,8 @@ class S9BaselineTests(unittest.TestCase):
         a = self.driver.args
         self.assertEqual((a.profile, a.seed, a.time_scale), ("realistic", 1, 10))
         self.assertEqual(s9.SCENARIOS, (("import_100_v1", 100), ("import_v1", 10)))
-        self.assertEqual(self.driver.timeout_for(100), 1006)
-        self.assertEqual(self.driver.timeout_for(10), 376)
+        self.assertEqual(self.driver.timeout_for(100), 1726)
+        self.assertEqual(self.driver.timeout_for(10), 448)
 
     def test_timeout_cap_leaves_room_in_job(self):
         self.assertEqual(s9.parse_args(["--timeout", "2700"]).timeout, 2700)
@@ -287,6 +287,105 @@ class S9BaselineTests(unittest.TestCase):
         self.driver.command = mock.Mock(return_value="no result\n")
         with self.assertRaisesRegex(s9.RunError, "printed no"):
             self.driver.probe(self.dir, "terminal-oes", "export_oes.py")
+
+    def test_realistic_100_box_timeout_covers_qc_cycle_bound(self):
+        """#232 QA m-3: 100 deck boxes took about 10122 simulated seconds."""
+        timeout = self.driver.timeout_for(100)
+        observed_wall_s = 10122 / self.driver.args.time_scale
+        self.assertGreater(timeout, observed_wall_s)
+        self.assertGreater(timeout, 1006)
+
+    def test_timeout_uses_qc_cycle_bound_plus_slack(self):
+        realistic = s9.parse_args(["--profile", "realistic"])
+        fast = s9.parse_args(["--profile", "fast"])
+        self.assertEqual(s9.scenario_timeout(realistic, 100), 1726)
+        self.assertEqual(s9.scenario_timeout(realistic, 10), 448)
+        self.assertEqual(s9.scenario_timeout(fast, 100), 656)
+        self.assertEqual(s9.scenario_timeout(fast, 10), 341)
+
+    def test_fast_timeout_keeps_the_previous_allowance(self):
+        """TL #234 m-1: fast must not drop below the previous 35 sim s per box."""
+        for scale in (10, 2, 1):
+            fast = s9.parse_args(["--profile", "fast", "--time-scale", str(scale), "--timeout", "1"])
+            fast.timeout = 0
+            for count in (10, 100):
+                old = int((count * 35 + 60) / scale + 300)
+                with self.subTest(scale=scale, count=count):
+                    self.assertGreaterEqual(s9.scenario_timeout(fast, count), old)
+        realistic = s9.parse_args(["--profile", "realistic"])
+        # Realistic uses the QC-derived allowance, 132 + 10 sim s per box.
+        self.assertEqual(s9.scenario_timeout(realistic, 100), int((100 * (132 + 10) + 60) / 10 + 300))
+        self.assertEqual(s9.scenario_timeout(realistic, 10), int((10 * (132 + 10) + 60) / 10 + 300))
+
+    def test_published_qc_cycle_max_raises_the_timeout(self):
+        args = s9.parse_args([])
+        base = s9.scenario_timeout(args, 100)
+        raised = s9.scenario_timeout(args, 100, published_qc_cycle_max_s=200)
+        self.assertGreater(raised, base)
+        # max(published 200, profile 132) + 10 s slack, times 100, plus 60, / 10, + 300
+        self.assertEqual(raised, 2406)
+        lower = s9.scenario_timeout(args, 100, published_qc_cycle_max_s=40)
+        self.assertEqual(lower, base)
+
+    def test_unavailable_qc_cycle_bound_uses_profile_fallback(self):
+        args = s9.parse_args([])
+        self.assertEqual(
+            s9.scenario_timeout(args, 100, published_qc_cycle_max_s=None),
+            s9.scenario_timeout(args, 100),
+        )
+        self.assertEqual(s9.qc_cycle_max_s("realistic"), 132)
+        self.assertEqual(s9.qc_cycle_max_s("fast"), 4)
+        self.assertEqual(s9.qc_cycle_max_s("realistic", published=180), 180)
+
+    def test_invalid_published_qc_cycle_max_falls_back(self):
+        args = s9.parse_args([])
+        base = s9.scenario_timeout(args, 100)
+        for published in (0, -5, float("nan"), float("inf"), "nope"):
+            with self.subTest(published=published):
+                self.assertEqual(s9.qc_cycle_max_s("realistic", published), 132)
+                self.assertEqual(
+                    s9.scenario_timeout(args, 100, published_qc_cycle_max_s=published),
+                    base,
+                )
+
+    def test_export_default_action_is_spreader_full(self):
+        """#225 n-6: the default S9_EXPORT must be an accepted action."""
+        import os
+        import types
+        source = (Path(s9.__file__).resolve().parent / "export_oes.py").read_text(encoding="utf-8")
+        names = [
+            "django", "django.contrib", "django.contrib.auth", "django.test", "django.urls",
+            "execution", "execution.models", "execution.services", "execution.services.spreader_profile",
+        ]
+        saved = {name: sys.modules.get(name) for name in names}
+        try:
+            for name in names:
+                sys.modules[name] = types.ModuleType(name)
+            sys.modules["django.contrib.auth"].get_user_model = lambda: (lambda **kwargs: object())
+            sys.modules["django.test"].RequestFactory = object
+            sys.modules["django.urls"].resolve = lambda path: None
+            class _Equipment:
+                objects = types.SimpleNamespace(select_related=lambda *a, **k: types.SimpleNamespace(order_by=lambda *a, **k: []))
+            sys.modules["execution.models"].EquipmentState = _Equipment
+            sys.modules["execution.services.spreader_profile"].spreader_kind = lambda item: None
+            env = os.environ.pop("S9_EXPORT", None)
+            try:
+                ns = {"__name__": "export_oes_under_test"}
+                try:
+                    exec(compile(source, "export_oes.py", "exec"), ns)
+                except SystemExit as exc:
+                    self.fail(f"default S9_EXPORT was rejected: {exc}")
+            finally:
+                if env is not None:
+                    os.environ["S9_EXPORT"] = env
+            self.assertEqual(ns["action"], "spreader-full")
+        finally:
+            for name, module in saved.items():
+                if module is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = module
+
 
 
 if __name__ == "__main__":

@@ -1027,11 +1027,88 @@ class D016RerunComparisonTests(unittest.TestCase):
             return run.results[-1]
 
     def test_swapped_tt_start_and_qc_pick_in_step_3d_match(self):
-        """CI run 52490442098 attempt 1: the first run saw TT start first; the rerun saw QC pick first."""
+        """The first run saw the TT start first; the rerun saw the QC pick first."""
         current = dict(self.first)
         current["3d"] = [self.PICK, self.TT_START, self.TRANSFER, self.COMPLETE]
         result = self.compare(current)
         self.assertTrue(result.passed, result.error)
+
+    def test_ci_order_qc_pick_first_then_tt_start_matches(self):
+        """CI failure order: the first run saw the QC pick first; the rerun saw the TT start first."""
+        self.first["3d"] = [self.PICK, self.TT_START, self.TRANSFER, self.COMPLETE]
+        current = dict(self.first)
+        current["3d"] = [self.TT_START, self.PICK, self.TRANSFER, self.COMPLETE]
+        result = self.compare(current)
+        self.assertTrue(result.passed, result.error)
+
+    def test_rerun_comparison_keeps_recorded_arrival_order(self):
+        self.first["3d"] = [self.PICK, self.TT_START, self.TRANSFER, self.COMPLETE]
+        current = dict(self.first)
+        current["3d"] = [self.TT_START, self.PICK, self.TRANSFER, self.COMPLETE]
+        before_first = list(self.first["3d"])
+        import argparse
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "s1_slice.json"
+            path.write_text(json.dumps({
+                "steps": [{"step": k, "observed": v} for k, v in self.first.items()],
+            }))
+            run = s1.SliceRun.__new__(s1.SliceRun)
+            run.args = argparse.Namespace(compare_with=str(path), step_limit=5)
+            run.results = [
+                s1.StepResult(k, k, "simulator", [], observed=list(v), passed=True)
+                for k, v in current.items()
+            ]
+            recorded = [list(r.observed) for r in run.results]
+            run.compare_with_previous()
+            self.assertTrue(run.results[-1].passed, run.results[-1].error)
+            self.assertEqual([list(r.observed) for r in run.results[:-1]], recorded)
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["steps"][1]["observed"], before_first)
+
+    def test_comparator_does_not_reorder_an_incomplete_group(self):
+        incomplete = [self.PICK, self.TRANSFER, self.COMPLETE]
+        self.assertEqual(s1.rerun_comparison_sequence("3d", incomplete), incomplete)
+        extra = [self.PICK, self.TT_START, self.TRANSFER, self.COMPLETE, self.COMPLETE]
+        self.assertEqual(s1.rerun_comparison_sequence("3d", extra), extra)
+        not_strings = [self.PICK, None, self.TRANSFER, self.COMPLETE]
+        self.assertEqual(s1.rerun_comparison_sequence("3d", not_strings), not_strings)
+        wrong_pair = [self.TRANSFER, self.PICK, self.TT_START, self.COMPLETE]
+        self.assertEqual(s1.rerun_comparison_sequence("3d", wrong_pair), wrong_pair)
+
+    def test_matcher_accepts_descriptions_produced_by_describe(self):
+        expectations = None
+        for plan_step, _title, _trigger, items in s1.s1_plan(include_step4=True):
+            if plan_step == "3d":
+                expectations = items
+                break
+        self.assertIsNotNone(expectations)
+        group = [item for item in expectations if item.unordered_group == "d135_pick_and_tt_start"]
+        self.assertEqual(len(group), 2)
+        messages = [
+            s1.UnsMessage(
+                "scms/v2/e/s/execution",
+                {"schema": "scms.execution.event.v1", "data": {"event": "leg_started", "leg_id": 20, "che_name": "TT02"}},
+                0.0,
+            ),
+            s1.UnsMessage(
+                "scms/v2/e/s/execution",
+                {"schema": "scms.execution.event.v1", "data": {"event": "container_picked_up", "leg_id": 10, "che_name": "QC01"}},
+                0.0,
+            ),
+        ]
+        leg_seq = {20: 2, 10: 1}
+        described = [message.describe(leg_seq) for message in messages]
+        self.assertEqual(described, [self.TT_START, self.PICK])
+        for expect, text in zip(group, described):
+            self.assertTrue(s1._observed_matches_expect(expect, text), (expect.label(), text))
+        swapped = [described[1], described[0], self.TRANSFER, self.COMPLETE]
+        self.assertEqual(
+            s1.rerun_comparison_sequence("3d", swapped),
+            sorted(swapped[:2]) + swapped[2:],
+        )
+
 
     def test_identical_rerun_matches(self):
         result = self.compare(self.first)
