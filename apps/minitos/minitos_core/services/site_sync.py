@@ -183,6 +183,15 @@ def _stored_hoist_lift_speed(equipment_type, key):
     return configuration.get(_HOIST_LIFT_SPEED_KEYS[key])
 
 
+def _equipment_lift_speed(equipment_type, key):
+    """The sanitised lift speed shared by the snapshot and the RTG execution context."""
+    stored = _stored_hoist_lift_speed(equipment_type, key)
+    if isinstance(stored, (bool, list, dict)):
+        return 0.0
+    # Read the property only when the stored value is usable.
+    return _published_lift_speed(getattr(equipment_type, key))
+
+
 def _equipment_type_rows(queryset):
     """``equipment.types`` rows plus the two lift-speed properties (D-152 T-QC).
 
@@ -194,12 +203,7 @@ def _equipment_type_rows(queryset):
     for equipment_type in queryset:
         row = _rows([equipment_type])[0]
         for key in (LIFT_SPEED_EMPTY_KEY, LIFT_SPEED_LADEN_KEY):
-            stored = _stored_hoist_lift_speed(equipment_type, key)
-            if isinstance(stored, (bool, list, dict)):
-                row[key] = 0.0
-            else:
-                # Read the property only when the stored value is usable.
-                row[key] = _published_lift_speed(getattr(equipment_type, key))
+            row[key] = _equipment_lift_speed(equipment_type, key)
         rows.append(row)
     return rows
 
@@ -404,8 +408,8 @@ def build_execution_context_data(site, layout, revision, checksum, snapshot_payl
         {
             'che_id': che.pk,
             'che_name': che.name,
-            'lift_empty_m_per_min': float(che.equipment_type.lifting_speed_empty_m_per_min or 0.0),
-            'lift_laden_m_per_min': float(che.equipment_type.lifting_speed_full_load_m_per_min or 0.0),
+            'lift_empty_m_per_min': _equipment_lift_speed(che.equipment_type, LIFT_SPEED_EMPTY_KEY),
+            'lift_laden_m_per_min': _equipment_lift_speed(che.equipment_type, LIFT_SPEED_LADEN_KEY),
         }
         for che in rtgs
     ]
