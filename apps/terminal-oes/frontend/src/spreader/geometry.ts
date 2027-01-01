@@ -182,7 +182,7 @@ export function guidesFor(kind: SpreaderKind, ref: SpreaderReference, mode: Deck
 }
 
 /** Reference truck in the lane: chassis from the ground to the deck, box from the deck to laden top. */
-export function truckShapes(kind: SpreaderKind, ref: SpreaderReference, plot: Plot): string {
+export function truckShapes(kind: SpreaderKind, ref: SpreaderReference, plot: Plot, outline = false): string {
   const base = refNum(ref, kind === "QC" ? "quay_datum_m" : "yard_ground_m");
   const deck = refNum(ref, "tt_chassis_deck_m");
   const top = refNum(ref, "tt_laden_top_m");
@@ -195,8 +195,11 @@ export function truckShapes(kind: SpreaderKind, ref: SpreaderReference, plot: Pl
     if (upper <= lower) return "";
     const y = Math.round(plot.y(upper) * 10) / 10;
     const bottom = Math.round(plot.y(lower) * 10) / 10;
+    const style = outline
+      ? '" fill="none" stroke="' + stroke + '" stroke-opacity="0.55" stroke-dasharray="3 2'
+      : '" fill="' + fill + '" fill-opacity="0.35" stroke="' + stroke;
     return '<rect data-role="' + role + '" x="' + n(x) + '" y="' + n(y) + '" width="' + n(width)
-      + '" height="' + n(bottom - y) + '" fill="' + fill + '" fill-opacity="0.35" stroke="' + stroke
+      + '" height="' + n(bottom - y) + style
       + '"><title>' + name + " " + fmt(lower) + "–" + fmt(upper) + " m</title></rect>";
   };
   let out = "";

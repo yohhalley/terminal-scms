@@ -726,11 +726,17 @@ def latch_rtg_transfer(equipment, metrics):
             giver_operation=leg, giver_equipment=equipment,
             receiver_equipment__equipment_type_code__iexact="TT",
         )
-    Handoff.objects.filter(
+    matching = Handoff.objects.filter(
         roles,
         simulation_session_id=equipment.simulation_session_id,
         status=Handoff.PENDING,
         rtg_transfer_started=False,
+    ).order_by().values("pk")
+    # The role filters join equipment, so their conditions stay in a subquery.
+    # Repeat the pending condition on the updated row: PostgreSQL rechecks only
+    # outer conditions after the UPDATE waits for another transaction's row lock.
+    Handoff.objects.filter(
+        pk__in=matching, status=Handoff.PENDING,
     ).update(rtg_transfer_started=True)
 
 

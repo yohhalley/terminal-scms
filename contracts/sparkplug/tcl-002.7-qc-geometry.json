@@ -1,0 +1,30 @@
+{
+  "contract_version": "tcl-002.7",
+  "meaning": "tcl-002.7 plus the additive QC discharge geometry metrics of D-152 T-QC / S6; Contract/Version stays tcl-002.7",
+  "decision": "D-152",
+  "design": "vault Dev Team Notes/Design/GD-D-152-T-QC-S6-design-2026-12-29.md sections 6.2 and 6.3; vault Dev Team Notes/Design/BE-T-QC-S6-S7-contract-2026-12-29.md section 3",
+  "bump": "none: the metrics are optional and additive, as for Command/BlockMaxTier",
+  "topic": "spBv1.0/{group}/DCMD/{node}/{device}, QoS 1, not retained",
+  "producer": "apps/terminal-oes: execution.services.dispatch._issue_leg_command, qc_discharge only",
+  "consumers": [
+    "clients/godot-open-terminal: QC discharge motion to the real vessel slot (PR #229)",
+    "apps/terminal-oes: stores the same geometry as command.payload.data.qc_geometry and copies it to leg_started"
+  ],
+  "command_metrics": [
+    {"name": "Command/PickHeightM", "type": "Double", "unit": "m above quay apron, up positive; may be negative", "real_geometry": "S2 pick_height_m", "fallback": 18.1},
+    {"name": "Command/TrolleyOffsetM", "type": "Double", "unit": "m from quay truck lane centre, positive toward the vessel", "real_geometry": "S2 trolley_offset_m", "fallback": 45.0},
+    {"name": "Command/BelowDeck", "type": "Boolean", "real_geometry": "S2 below_deck; always sent, including false", "fallback": "omitted"},
+    {"name": "Command/CoamingTopM", "type": "Double", "unit": "m above quay apron", "real_geometry": "cross_section.coaming_top_m", "fallback": "omitted"},
+    {"name": "Command/NeighbourTopM", "type": "Double", "unit": "m above quay apron", "real_geometry": "deck: highest deck tier if a deck row lies between the pick and the quay, else coaming; hold: coaming", "fallback": "omitted"},
+    {"name": "Command/QcGeometryFallback", "type": "String", "real_geometry": "omitted", "fallback": "non-empty comma-separated S2 flags that caused the fallback, without reach flags, in S2 order, no spaces"}
+  ],
+  "rules": [
+    "All of one mode's metrics go together on every qc_discharge. OES never sends null, NaN, infinite or partial sets. Metres are rounded to 3 decimals.",
+    "Not sent on qc_load, RTG or TT commands, assign_handoff or cancel.",
+    "No lift-speed command metric: lift speeds reach Godot through the bootstrap snapshot.",
+    "Reach-only flags (beyond_outreach, above_lift_limit, below_lift_limit, reach_unknown) keep real geometry."
+  ],
+  "result_metrics": [
+    {"name": "Command/Result/QcGeometryFallback", "type": "String", "event": "started", "required": false, "notes": "On the QC started result only, when Godot used fallback geometry: the value OES sent, invalid_command_metrics, or vessel_slot_missing for a legacy command missing either existing metric. Informational; kept in CommandResultReceipt.raw_metrics. invalid_command_metrics makes the leg_started event copy of qc_geometry a fallback record."}
+  ]
+}
