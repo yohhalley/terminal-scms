@@ -216,6 +216,12 @@ file preserves active commands and recent CHE state across process restart.
   `Command/DestinationLatitude`/`Longitude`. These are the names Godot
   TCL-014b reads (contract rev 9.3); Godot prefers the inventory id, then the
   position id, and uses a seeded dummy slot only when none is sent (O6).
+- **RTG block height.** An RTG `execute_order_leg` DCMD carries
+  `Command/BlockMaxTier` (Int64, ≥ 1): the design `max_tier` of the leg's
+  yard-slot block, else of the RTG's block, read from the session's frozen
+  snapshot (or the site snapshot when the session has none). It is omitted
+  when unknown or when the snapshot is malformed, and Godot then uses 3. QC,
+  TT, `assign_handoff` and `cancel` commands do not carry it.
 - **Cancel.** `Command/Type=cancel`, `Command/CancelCommandId` = the command to
   cancel, `Command/Reason`, plus the normal envelope (`Command/AssignmentId` of
   the target, `Command/ExpiresAtMs`). The cancel's own `Command/Id` is derived
@@ -228,7 +234,11 @@ file preserves active commands and recent CHE state across process restart.
 - **Results.** Every result carries `Command/Result/Id` (applied once),
   `Session/Id`, `Sim/TimeMs`,
   `Event/TimeMs` and `Sim/EventSeq`. `arrived_at_source`,
-  `arrived_at_destination` and `waiting_for_handoff` are informational. One
+  `arrived_at_destination` and `waiting_for_handoff` are informational.
+  `handoff_resumed` (D-152 T-QC: the QC leaves `waiting_for_tt` because the
+  truck arrived late, `Work/State = holding`) is informational too: it changes
+  no command, leg or hand-off, but its `Work/State` is recorded, which ends the
+  `waiting_for_tt` span. One
   `handoff_completed` per side; the first emits `container_transferred`.
   `handoff_timed_out` from either side (QC or TT at H1, TT or RTG at
   H2) raises `handoff_exception` with `reason` `SIMULATOR_FAILURE` and

@@ -384,6 +384,12 @@ class UnreadableVesselSlotTests(VesselSlotReleaseTestBase):
                 self.set_slot(**changes)
                 self.assert_released_without_vessel_slot(order)
 
+    def test_stow_longer_than_seven_digits_is_omitted(self):
+        # QA re-check PR #214 a1bcf0b n-1: only exactly 7 ASCII digits are published.
+        self.set_slot(stow='03306820')
+        order = Order.objects.get(status=Order.PLANNED)
+        self.assert_released_without_vessel_slot(order)
+
     def test_seven_character_non_digit_stow_is_omitted(self):
         order = Order.objects.get(status=Order.PLANNED)
         self.set_slot(stow='033068A')

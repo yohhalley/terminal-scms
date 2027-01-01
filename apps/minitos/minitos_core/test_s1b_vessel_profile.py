@@ -13,6 +13,7 @@ from minitos_core.models import (
     CarrierService,
     CarrierVisit,
     IntegrationOutbox,
+    Location,
     Order,
     QuayProfile,
     Site,
@@ -24,7 +25,7 @@ from minitos_core.scenarios.export import scenario_events
 from minitos_core.services.discharge_planning import DECK_FIRST_TIER, DEFAULT_SIDE_ALONGSIDE
 from minitos_core.services.layout import publish_layout
 from minitos_core.services.site_sync import snapshot_checksum
-from minitos_core.services.vessel_profiles import bow_direction
+from minitos_core.services.vessel_profiles import bow_direction, vessel_profiles_section
 
 TV_PIONEER = {
     'vessel_name': 'TV PIONEER',
@@ -434,3 +435,143 @@ class UnchangedBehaviourTests(TestCase):
                 released = after_doc['events']['scms.order.released.v1']['payload']
                 self.assertNotIn('vessel_profiles', json.dumps(released))
                 self.assertEqual(set(after_snapshot) - {'vessel_profiles'}, EXISTING_SNAPSHOT_KEYS)
+
+
+class FollowUpBowAndSiteTests(TestCase):
+    """QA PR #216 n-4 and n-5."""
+
+    def test_compass_sector_boundaries(self):
+        # Starboard alongside on a left-water berth: the bow points along the axis heading.
+        cases = [
+            (112.4, 'east'),
+            (112.5, 'south-east'),
+            (157.5, 'south'),
+            (22.4, 'north'),
+            (22.5, 'north-east'),
+            (337.5, 'north'),
+        ]
+        for heading, compass in cases:
+            with self.subTest(heading=heading):
+                self.assertEqual(bow_direction('left', 'starboard', heading), {
+                    'along_axis': 'increasing_chainage', 'heading_deg': heading, 'compass': compass,
+                })
+
+    def test_heading_outside_0_to_360_is_normalised(self):
+        cases = [
+            ('starboard', 450.0, 'increasing_chainage', 90.0, 'east'),
+            ('starboard', -90.0, 'increasing_chainage', 270.0, 'west'),
+            ('starboard', 360.0, 'increasing_chainage', 0.0, 'north'),
+            ('port', 450.0, 'decreasing_chainage', 270.0, 'west'),
+            ('port', -90.0, 'decreasing_chainage', 90.0, 'east'),
+        ]
+        for side, heading, along, expected, compass in cases:
+            with self.subTest(side=side, heading=heading):
+                self.assertEqual(bow_direction('left', side, heading), {
+                    'along_axis': along, 'heading_deg': expected, 'compass': compass,
+                })
+
+class SiteIsolationTests(TestCase):
+    def _site(self, original, code):
+        location = Location.objects.create(name=code, location_type=Location.TL)
+        return Site.objects.create(enterprise=original.enterprise, location=location, code=code)
+
+    def test_each_site_lists_only_its_own_visits_and_quay(self):
+        reset_scenario('import_v1')
+        first = Site.objects.get()
+        second = self._site(first, 'second-site')
+        empty = self._site(first, 'site-without-quay')
+        other_visit = CarrierVisit.objects.create(
+            name='V002', location=second.location, visit_type=CarrierVisit.VESSEL,
+            status=CarrierVisit.ARRIVED, vessel_name='TV PIONEER',
+        )
+        other_quay = {**QUAY, 'quay_height_above_water_m': 4.25, 'lane_centre_to_quay_face_m': 21.0}
+        QuayProfile.objects.create(site=second, **other_quay)
+
+        first_section = vessel_profiles_section(first)
+        second_section = vessel_profiles_section(second)
+        empty_section = vessel_profiles_section(empty)
+
+        self.assertEqual([v['visit_name'] for v in first_section['visits']], ['V001'])
+        self.assertEqual([v['carrier_visit_id'] for v in second_section['visits']], [other_visit.pk])
+        self.assertEqual([v['visit_name'] for v in second_section['visits']], ['V002'])
+        self.assertEqual(empty_section['visits'], [])
+
+        self.assertIsNotNone(first_section['quay'])
+        self.assertIsNotNone(second_section['quay'])
+        self.assertEqual(first_section['quay']['quay_height_above_water_m'], 3.5)
+        self.assertEqual(first_section['quay']['lane_centre_to_quay_face_m'], 20.0)
+        self.assertEqual(second_section['quay']['quay_height_above_water_m'], 4.25)
+        self.assertEqual(second_section['quay']['lane_centre_to_quay_face_m'], 21.0)
+        self.assertIsNone(empty_section['quay'])
+
+        # Republishing the first site keeps the other site's data out of its snapshot.
+        published = republish()
+        self.assertEqual(published.payload['vessel_profiles'], first_section)
+
+
+class FollowUpValidationBoundaryTests(TestCase):
+    """QA PR #216 n-6."""
+
+    FLOAT_FIELDS = (
+        'loa_m', 'beam_m', 'draft_m', 'main_deck_above_keel_m', 'hatch_coaming_height_m',
+        'tank_top_above_keel_m', 'tier_pitch_m', 'row_pitch_m', 'bay_pitch_20ft_m',
+    )
+
+    def setUp(self):
+        reset_scenario('import_v1')
+        self.site = Site.objects.get()
+
+    def assertProfileInvalid(self, field, **changes):
+        with self.assertRaises(ValidationError) as caught:
+            VesselProfile(**{**TV_PIONEER, **changes}).full_clean(validate_unique=False)
+        self.assertIn(field, caught.exception.error_dict)
+
+    def assertValid(self, obj):
+        try:
+            obj.full_clean(validate_unique=False)
+        except ValidationError as exc:
+            self.fail(f'Expected a valid profile, got {exc.message_dict}')
+
+    def assertProfileValid(self, **changes):
+        self.assertValid(VesselProfile(**{**TV_PIONEER, **changes}))
+
+    def assertQuayInvalid(self, field, **changes):
+        with self.assertRaises(ValidationError) as caught:
+            QuayProfile(site=self.site, **{**QUAY, **changes}).full_clean(validate_unique=False)
+        self.assertIn(field, caught.exception.error_dict)
+
+    def test_non_finite_vessel_profile_floats_are_rejected(self):
+        for field in self.FLOAT_FIELDS:
+            for value in (float('inf'), float('-inf'), float('nan')):
+                with self.subTest(field=field, value=value):
+                    self.assertProfileInvalid(field, **{field: value})
+
+    def test_tank_top_equal_to_main_deck_is_rejected(self):
+        self.assertProfileInvalid('tank_top_above_keel_m', tank_top_above_keel_m=30.5, draft_m=1.0)
+        self.assertProfileValid(tank_top_above_keel_m=30.49, draft_m=1.0)
+
+    def test_draft_equal_to_main_deck_is_rejected(self):
+        self.assertProfileInvalid('draft_m', draft_m=30.5)
+        self.assertProfileValid(draft_m=30.49)
+
+    def test_hold_rows_may_equal_deck_rows(self):
+        self.assertProfileValid(deck_rows=20, hold_rows=20)
+        self.assertProfileInvalid('hold_rows', deck_rows=20, hold_rows=22)
+
+    def test_bay_min_may_equal_bay_max(self):
+        self.assertProfileValid(bay_min=33, bay_max=33)
+        self.assertProfileInvalid('bay_min', bay_min=34, bay_max=33)
+
+    def test_outer_rows_must_be_inside_the_beam(self):
+        # (20 - 1) * 2.5 = 47.5: the outer row centres lie on the hull sides.
+        self.assertProfileInvalid('beam_m', beam_m=47.5)
+        self.assertProfileValid(beam_m=47.52)
+
+    def test_lift_below_rail_may_be_zero(self):
+        self.assertValid(QuayProfile(site=self.site, **{**QUAY, 'qc_lift_below_rail_m': 0.0}))
+        self.assertQuayInvalid('qc_lift_below_rail_m', qc_lift_below_rail_m=-0.01)
+
+    def test_outreach_must_extend_beyond_the_quay_face(self):
+        # 20 - 3 + 3 = 20, exactly the lane offset.
+        self.assertQuayInvalid('qc_outreach_m', qc_outreach_m=3.0)
+        self.assertValid(QuayProfile(site=self.site, **{**QUAY, 'qc_outreach_m': 3.01}))

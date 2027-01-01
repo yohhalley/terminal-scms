@@ -266,6 +266,10 @@ def _is_rtg(equipment):
     return (equipment.equipment_type_code or "").upper() in RTG_EQUIPMENT_TYPE_CODES
 
 
+class _MalformedLiveSnapshot(dict):
+    """Empty stand-in for a non-object live snapshot; dispatch still reads a dict."""
+
+
 @dataclass
 class SweepContext:
     """Per-sweep cache shared across orders in one ``auto_dispatch_sweep``.
@@ -308,7 +312,12 @@ def _load_session_site_snapshot(session, site):
     if isinstance(projection, dict) and projection:
         return projection
     snapshot = getattr(site, "snapshot_payload", None)
-    return snapshot if isinstance(snapshot, dict) else {}
+    if isinstance(snapshot, dict):
+        return snapshot
+    if site is None:
+        return {}
+    # Keep the marker in the sweep cache without changing other dispatch readers.
+    return _MalformedLiveSnapshot()
 
 
 def _session_site_snapshot(session, site, *, sweep_context=None):
@@ -832,6 +841,14 @@ def _issue_leg_command(
         for name, data_type, value in optional_metrics
         if value is not None
     )
+    if _is_rtg(equipment) and command.command_type == COMMAND_EXECUTE_ORDER_LEG:
+        from execution.services.spreader_profile import command_block_max_tier  # circular at import
+
+        max_tier = command_block_max_tier(
+            session, order, operation, equipment, sweep_context=sweep_context,
+        )
+        if max_tier is not None:
+            metrics.append({"name": "Command/BlockMaxTier", "type": "Int64", "value": max_tier})
     metrics.extend(_handoff_metrics(handoff_data))
     if qc_geometry_record is not None:
         from execution.services.qc_geometry import qc_geometry_metrics
