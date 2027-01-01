@@ -248,6 +248,33 @@ wait ends (OES cancel of the waiting leg, or, once built, a D-056 skip)
 its repeats use the same command id as its first report (for the TT at
 H2, the `assign_handoff` id).
 
+## Sparkplug: QC real-slot discharge and position-based timing (D-152 T-QC / S6)
+
+Pin: `contracts/sparkplug/tcl-002.7-qc-discharge.json`. `Contract/Version` stays `tcl-002.7`; the metrics are additive. **Backend parts pending S6/S7:** Godot implements this section; today's OES still sends legacy commands without these metrics. Pending S6: OES will resolve the geometry once at dispatch from the session-frozen snapshot and send one complete set on every `qc_discharge` DCMD (QoS 1, not retained), rounding metres to 3 decimals. Godot ignores these metrics on every other command type.
+
+| Metric | Sparkplug type | Unit | Real geometry | Fallback |
+|---|---|---|---|---|
+| `Command/PickHeightM` | Double | m above quay apron, up positive; may be negative | S2 pick_height_m | 18.1 |
+| `Command/TrolleyOffsetM` | Double | m from quay truck lane centre, positive toward the vessel | S2 trolley_offset_m | 45.0 |
+| `Command/BelowDeck` | Boolean | none | S2 below_deck; always sent, including false | omitted |
+| `Command/CoamingTopM` | Double | m above quay apron | cross_section coaming_top_m | omitted |
+| `Command/NeighbourTopM` | Double | m above quay apron | deck: highest deck tier if a deck row lies between the pick and the quay, else coaming; hold: coaming | omitted |
+| `Command/QcGeometryFallback` | String | none | omitted | non-empty comma-separated S2 flags that caused the fallback, without reach flags, in S2 order, no spaces |
+
+| Result | Sparkplug type | Rule |
+|---|---|---|
+| `Command/Result/QcGeometryFallback` | String | On the QC started result only, when Godot used fallback geometry: the value OES sent, invalid_command_metrics, or vessel_slot_missing for a legacy command missing either existing geometry metric. Informational; OES keeps it in CommandResultReceipt.raw_metrics. |
+| `Command/Result/Event = handoff_resumed` | String | Once, with Work/State = holding, when the QC leaves waiting_for_tt because the TT normally arrived. Informational; OES adds handoff_resumed to INFORMATIONAL_EVENTS. It ends the waiting_for_tt span and creates no new execution event type. |
+
+- **Legacy:** a command with none of the four new metrics keeps the previous geometry inference from the two existing metrics (absent ones default to 18.1 m and 45.0 m), with the new timing.
+- **Invalid:** null, a wrong type (numeric strings and booleans are not numbers), a non-finite value, a negative trolley offset, a partial set, or a fallback flag together with real-geometry metrics makes Godot warn and use the whole placeholder move: 18.1 m pick, 45.0 m trolley, above deck, `h_clear` 19.6 m, `h_top` 21.6 m, reported as `invalid_command_metrics`. The command is not rejected.
+- **Clearance:** `h_obstacle = max(pick, 4.1, coaming, neighbour_top)`, `h_clear = h_obstacle + 1.5`, `h_top = h_clear + 2.0`.
+- **Stored geometry (pending S6/S7):** OES stores `command.payload.data.qc_geometry` and copies it to `leg_started.data.qc_geometry` (optional, `scms.execution.event.v1`; also to be added to the execution event schema). S7 identifies a QC discharge leg by that stored geometry. If Godot reports `invalid_command_metrics`, the event copy records the placeholder fallback; the command keeps its original record.
+- **Cycle:** no fixed QC hold in realistic or fast. Order: `acknowledged`, `started`, `container_picked_up`, optional `waiting_for_handoff` and `handoff_resumed`, `handoff_completed`, `completed`. The QC waits for a late TT above the lane; the TT is released at unlock, and the QC stays busy until `hoist_up_clear` ends. `Work/WaitUntilSimMs` is 0 for the QC. No `handoff_resumed` is sent on a W1 skip or a TT stall skip, which force the deposit and complete in the same tick. Start a fresh session after deploying.
+- **Lift speeds:** the bootstrap snapshot's `projection.equipment.types[]` carries `lifting_speed_empty_m_per_min` and `lifting_speed_full_load_m_per_min` (numbers, m/min) for every equipment type. `0.0` means not configured; missing keys on older snapshots and invalid values also use the defaults, independently for each speed. Overrides apply in realistic only. Lift speeds are not command metrics.
+- **Bounds:** NBIRTH `Sim/Timing/QcCycleMinS` and `Sim/Timing/QcCycleMaxS` (`Int64`, whole seconds, rounded up) are the shortest and longest full QC cycle, `started` to `completed` without a truck wait, over five fixed representative moves and every loaded QC's lift speeds. Defaults: realistic 48 and 132 s, fast 3 and 4 s. They are reference bounds for warnings and tests, not typical productivity; no move is cut short by them. Recomputed at bootstrap, on profile change and after checkpoint restore.
+- **Migration:** during the transition, `Sim/Timing/QcHoldMinS` and `Sim/Timing/QcHoldMaxS` are deprecated aliases with the same type and values. Before D-152 they were the fixed hold range. The s1-slice reader prefers the new pair, reads the old pair only when neither new key is present, and fails if only one new key is present. `SIMULATOR_QC_[HOLD_]WAIT_*` and their aliases are ignored with a warning.
+
 ## `golden/scms.execution.event.v1/skip/*.json` and `golden/scms.visit.status_changed.v1/`
 
 D-056 CT-1 goldens, **added** next to the existing ones (the 002.4

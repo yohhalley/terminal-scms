@@ -56,6 +56,7 @@ here; anything not covered by an explicit decision is listed as open.
   transfer. OES cancels both legs and Godot clears the QC through the cancel handler.
   NBIRTH also publishes `Sim/Timing/QcHoldMinS`, `Sim/Timing/QcHoldMaxS` and
   `Sim/Timing/TtNoShowTimeoutS`.
+  Since D-152 (T-QC), Godot publishes `Sim/Timing/QcCycleMinS` and `Sim/Timing/QcCycleMaxS`; the two `QcHold` keys are deprecated aliases.
 - **Command expiry in sim time (Tech Lead)**: `Command/ExpiresAtMs` is a
   **Sim/TimeMs** value, not wall-clock epoch ms. A DCMD is rejected with
   `command_expired` when `ExpiresAtMs <= Sim/TimeMs` on receipt. A DCMD with no

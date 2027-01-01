@@ -258,57 +258,111 @@ static func new_rtg_empty_return_state(
 	return state
 
 
-## Builds the initial serialisable spreader state for a QC discharge move.
-## `pick_height_m` can be negative for below-deck vessel slots.
-static func new_qc_state(
+## D-152 / T-QC: QC-only rounding, identical to the OES ideal cycle.
+## RTG durations keep segment_ms unchanged.
+static func qc_segment_ms(raw_s: float, profile: String) -> int:
+	var steps = int(ceil(maxf(raw_s, 0.0) / 0.1 - 1e-9))
+	var ms = steps * STEP_MS
+	if profile == PROFILE_FAST:
+		return maxi(ms, FAST_MIN_PHASE_MS)
+	return maxi(ms, STEP_MS)
+
+
+## Valid lift-speed override in m/min; missing, null or invalid -> 0.0 (default).
+static func lift_override(value) -> float:
+	if typeof(value) != TYPE_INT and typeof(value) != TYPE_FLOAT:
+		return 0.0
+	var v = float(value)
+	if not is_finite(v) or v <= 0.0:
+		return 0.0
+	return v
+
+
+## Pure QC phase durations (ms), including the landing dwell at the end of
+## hoist_down_source and the below-deck cell-guide allowances. Shared by the
+## move itself and the published cycle bounds.
+static func qc_durations_ms(
 	profile: String,
-	now_ms: int,
-	pick_height_m: float = QC_DECK_TIER1_TOP_M,
-	slot_offset_m: float = QC_DEFAULT_TROLLEY_M,
+	pick_height_m: float,
+	slot_offset_m: float,
+	h_clear: float,
+	h_top: float,
+	below_deck: bool,
 	lift_empty_m_per_min: float = 0.0,
 	lift_laden_m_per_min: float = 0.0
 ) -> Dictionary:
-	# SME ruling (Rabbid, 24 Dec) aligning with oee_ideal_cycle.py / SME-D-139 §4.3b:
-	# below-deck picks (pick < coaming 16.0 m) clear the hatch coaming, not deck
-	# tier 1; above-deck picks keep the deck tier 1 baseline.
-	# h_obstacle = max(coaming, pick, set-down) below deck, max(deck tier 1, pick,
-	# set-down) above deck; h_clear = h_obstacle + 1.5; h_top = h_clear + 2.0.
-	var below_deck = pick_height_m < QC_COAMING_TOP_M
-	var h_obstacle = maxf(pick_height_m, TT_CHASSIS_TOP_M)
-	h_obstacle = maxf(h_obstacle, QC_COAMING_TOP_M if below_deck else QC_DECK_TIER1_TOP_M)
-	var h_clear = h_obstacle + QC_CLEARANCE_MARGIN_M
-	var h_top = h_clear + QC_ARC_RISE_M
 	var v_trolley = _profile_speed(profile, "qc_trolley_mps")
 	var v_he_up = _profile_speed(profile, "qc_hoist_empty_up_mps", lift_empty_m_per_min)
 	var v_he_dn = _profile_speed(profile, "qc_hoist_empty_down_mps", lift_empty_m_per_min)
 	var v_hl_up = _profile_speed(profile, "qc_hoist_laden_up_mps", lift_laden_m_per_min)
 	var v_hl_dn = _profile_speed(profile, "qc_hoist_laden_down_mps", lift_laden_m_per_min)
 	var sp = speeds_for(profile)
-
-	# Approach reverse half-parabola: (0, h_top) -> (slot_offset_m, h_clear)
-	var t_approach_ms = segment_ms(maxf(
+	var guide_ms = 0
+	if below_deck:
+		guide_ms = qc_segment_ms(0.2 if profile == PROFILE_FAST else 5.0, profile)
+	var t_approach_ms = qc_segment_ms(maxf(
 		absf(slot_offset_m) / maxf(v_trolley, 0.01),
 		absf(h_top - h_clear) / maxf(v_he_dn, 0.01)
 	), profile)
-	var t_down_src_ms = segment_ms(absf(h_clear - pick_height_m) / maxf(v_he_dn, 0.01), profile)
-	var t_lock_ms = segment_ms(float(sp.lock_dwell_s), profile)
-	var t_clear_up_ms = segment_ms(absf(h_clear - pick_height_m) / maxf(v_hl_up, 0.01), profile)
-	# Parabolic arc: (slot_offset_m, h_clear) -> (0, h_clear), peak at h_top (u=0.5)
+	var t_down_src_ms = qc_segment_ms(absf(h_clear - pick_height_m) / maxf(v_he_dn, 0.01), profile)
+	t_down_src_ms += guide_ms + qc_segment_ms(float(sp.landing_dwell_s), profile)
+	var t_lock_ms = qc_segment_ms(float(sp.lock_dwell_s), profile)
+	var t_clear_up_ms = qc_segment_ms(absf(h_clear - pick_height_m) / maxf(v_hl_up, 0.01), profile) + guide_ms
 	var arc_hoist_s = absf(h_top - h_clear) / maxf(v_hl_up, 0.01) + absf(h_top - h_clear) / maxf(v_hl_dn, 0.01)
-	var t_traverse_ms = segment_ms(maxf(
+	var t_traverse_ms = qc_segment_ms(maxf(
 		absf(slot_offset_m) / maxf(v_trolley, 0.01),
 		arc_hoist_s
 	), profile)
-	var t_lower_ms = segment_ms(absf(h_clear - TT_CHASSIS_TOP_M) / maxf(v_hl_dn, 0.01), profile)
-	var t_unlock_ms = segment_ms(float(sp.unlock_dwell_s), profile)
-	var t_hoist_clear_ms = segment_ms(absf(h_top - TT_CHASSIS_TOP_M) / maxf(v_he_up, 0.01), profile)
+	var t_lower_ms = qc_segment_ms(absf(h_clear - TT_CHASSIS_TOP_M) / maxf(v_hl_dn, 0.01), profile)
+	var t_unlock_ms = qc_segment_ms(float(sp.unlock_dwell_s), profile)
+	var t_hoist_clear_ms = qc_segment_ms(absf(h_top - TT_CHASSIS_TOP_M) / maxf(v_he_up, 0.01), profile)
+	return {
+		PHASE_TROLLEY_TO_SOURCE: t_approach_ms,
+		PHASE_HOIST_DOWN_SOURCE: t_down_src_ms,
+		PHASE_LOCKING: t_lock_ms,
+		PHASE_CLEAR_UP: t_clear_up_ms,
+		PHASE_TRAVERSE: t_traverse_ms,
+		PHASE_LOWER: t_lower_ms,
+		PHASE_UNLOCKING: t_unlock_ms,
+		PHASE_HOIST_UP_CLEAR: t_hoist_clear_ms,
+	}
 
+
+## Builds the initial serialisable spreader state for a QC discharge move.
+## pick_height_m can be negative for below-deck vessel slots.
+## An explicit geometry (source vessel_slot) gives below_deck and obstacle
+## heights; without one, the legacy inference from the pick height applies.
+static func new_qc_state(
+	profile: String,
+	now_ms: int,
+	pick_height_m: float = QC_DECK_TIER1_TOP_M,
+	slot_offset_m: float = QC_DEFAULT_TROLLEY_M,
+	lift_empty_m_per_min: float = 0.0,
+	lift_laden_m_per_min: float = 0.0,
+	geometry: Dictionary = {}
+) -> Dictionary:
+	var below_deck = pick_height_m < QC_COAMING_TOP_M
+	var h_obstacle = maxf(pick_height_m, TT_CHASSIS_TOP_M)
+	if str(geometry.get("source", "")) == "vessel_slot":
+		below_deck = bool(geometry.get("below_deck", false))
+		h_obstacle = maxf(h_obstacle, float(geometry.get("coaming_top_m", QC_COAMING_TOP_M)))
+		h_obstacle = maxf(h_obstacle, float(geometry.get("neighbour_top_m", QC_COAMING_TOP_M)))
+	else:
+		h_obstacle = maxf(h_obstacle, QC_COAMING_TOP_M if below_deck else QC_DECK_TIER1_TOP_M)
+	var h_clear = h_obstacle + QC_CLEARANCE_MARGIN_M
+	var h_top = h_clear + QC_ARC_RISE_M
+	var d = qc_durations_ms(
+		profile, pick_height_m, slot_offset_m, h_clear, h_top, below_deck,
+		lift_empty_m_per_min, lift_laden_m_per_min
+	)
 	return {
 		"kind": "qc",
 		"profile": profile,
 		"phase": PHASE_TROLLEY_TO_SOURCE,
 		"phase_start_ms": now_ms,
-		"phase_end_ms": now_ms + t_approach_ms,
+		"phase_end_ms": now_ms + int(d[PHASE_TROLLEY_TO_SOURCE]),
+		"landing_dwell_ms": qc_segment_ms(float(speeds_for(profile).landing_dwell_s), profile),
+		"below_deck": below_deck,
 		"twistlock_closed": false,
 		"laden": false,
 		"hoist_height_m": h_top,
@@ -321,16 +375,7 @@ static func new_qc_state(
 		"drop_height_m": TT_CHASSIS_TOP_M,
 		"source_offset_m": slot_offset_m,
 		"target_offset_m": 0.0,
-		"durations_ms": {
-			PHASE_TROLLEY_TO_SOURCE: t_approach_ms,
-			PHASE_HOIST_DOWN_SOURCE: t_down_src_ms,
-			PHASE_LOCKING: t_lock_ms,
-			PHASE_CLEAR_UP: t_clear_up_ms,
-			PHASE_TRAVERSE: t_traverse_ms,
-			PHASE_LOWER: t_lower_ms,
-			PHASE_UNLOCKING: t_unlock_ms,
-			PHASE_HOIST_UP_CLEAR: t_hoist_clear_ms,
-		},
+		"durations_ms": d,
 	}
 
 
@@ -658,7 +703,7 @@ static func _sample_position(state: Dictionary, now_ms: int):
 	elif phase == PHASE_HOIST_DOWN_SOURCE:
 		var from_h = h_clear if str(state.get("kind", "qc")) == "qc" else h_top
 		x = src_x
-		var land_ms = int(state.get("landing_dwell_ms", 0)) if str(state.get("kind", "qc")) == "rtg" else 0
+		var land_ms = int(state.get("landing_dwell_ms", 0))
 		if land_ms > 0 and dur_ms > 0:
 			var move_ms = maxi(dur_ms - land_ms, 0)
 			var elapsed_ms = clampi(now_ms - start_ms, 0, dur_ms)
@@ -884,7 +929,8 @@ static func _resume_begin(state: Dictionary, stage: String, now_ms: int, x0: flo
 	state["resume_x1"] = x1
 	state["resume_h1"] = h1
 	var phase = PHASE_TROLLEY_TO_SOURCE if stage == RESUME_SHIFT else PHASE_HOIST_UP_CLEAR
-	_enter_phase(state, phase, now_ms, segment_ms(raw_s, profile))
+	var resume_ms = qc_segment_ms(raw_s, profile) if str(state.get("kind", "qc")) == "qc" else segment_ms(raw_s, profile)
+	_enter_phase(state, phase, now_ms, resume_ms)
 
 
 static func _resume_after_climb(state: Dictionary, now_ms: int, x: float, h: float):
