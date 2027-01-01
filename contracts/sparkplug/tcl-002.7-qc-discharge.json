@@ -1,0 +1,140 @@
+{
+  "contract_version": "tcl-002.7",
+  "decision": "D-152",
+  "design": "vault Dev Team Notes/Design/GD-D-152-T-QC-S6-design-2026-12-29.md; BE-T-QC-S6-S7-contract-2026-12-29.md",
+  "meaning": "Additive QC real-slot geometry and position-based QC timing; Contract/Version stays tcl-002.7",
+  "command": {
+    "type": "qc_discharge",
+    "topic": "spBv1.0/{group}/DCMD/{node}/{device}",
+    "qos": 1,
+    "retain": false,
+    "metrics": [
+      {
+        "name": "Command/PickHeightM",
+        "type": "Double",
+        "unit": "m above quay apron, up positive; may be negative",
+        "real_geometry": "S2 pick_height_m",
+        "fallback": "18.1"
+      },
+      {
+        "name": "Command/TrolleyOffsetM",
+        "type": "Double",
+        "unit": "m from quay truck lane centre, positive toward the vessel",
+        "real_geometry": "S2 trolley_offset_m",
+        "fallback": "45.0"
+      },
+      {
+        "name": "Command/BelowDeck",
+        "type": "Boolean",
+        "unit": "none",
+        "real_geometry": "S2 below_deck; always sent, including false",
+        "fallback": "omitted"
+      },
+      {
+        "name": "Command/CoamingTopM",
+        "type": "Double",
+        "unit": "m above quay apron",
+        "real_geometry": "cross_section coaming_top_m",
+        "fallback": "omitted"
+      },
+      {
+        "name": "Command/NeighbourTopM",
+        "type": "Double",
+        "unit": "m above quay apron",
+        "real_geometry": "deck: highest deck tier if a deck row lies between the pick and the quay, else coaming; hold: coaming",
+        "fallback": "omitted"
+      },
+      {
+        "name": "Command/QcGeometryFallback",
+        "type": "String",
+        "unit": "none",
+        "real_geometry": "omitted",
+        "fallback": "non-empty comma-separated S2 flags that caused the fallback, without reach flags, in S2 order, no spaces"
+      }
+    ],
+    "ignored_on": [
+      "qc_load",
+      "RTG commands",
+      "TT commands",
+      "assign_handoff",
+      "cancel"
+    ]
+  },
+  "fallback": {
+    "pick_height_m": 18.1,
+    "trolley_offset_m": 45.0,
+    "below_deck": false,
+    "clear_height_m": 19.6,
+    "top_height_m": 21.6
+  },
+  "result_metrics": [
+    {
+      "name": "Command/Result/QcGeometryFallback",
+      "type": "String",
+      "notes": "On the QC started result only, when Godot used fallback geometry: the value OES sent, invalid_command_metrics, or vessel_slot_missing for a legacy command missing either existing geometry metric. Informational; OES keeps it in CommandResultReceipt.raw_metrics."
+    },
+    {
+      "name": "Command/Result/Event = handoff_resumed",
+      "type": "String",
+      "notes": "Once, with Work/State = holding, when the QC leaves waiting_for_tt because the TT normally arrived. Informational; OES adds handoff_resumed to INFORMATIONAL_EVENTS. It ends the waiting_for_tt span and creates no new execution event type."
+    }
+  ],
+  "event_order": [
+    "acknowledged",
+    "started",
+    "container_picked_up",
+    "[waiting_for_handoff, handoff_resumed]",
+    "handoff_completed",
+    "completed"
+  ],
+  "nbirth_metrics": [
+    {
+      "name": "Sim/Timing/QcCycleMinS",
+      "type": "Int64",
+      "unit": "s",
+      "label": "QC cycle minimum",
+      "default_realistic": 48,
+      "default_fast": 3
+    },
+    {
+      "name": "Sim/Timing/QcCycleMaxS",
+      "type": "Int64",
+      "unit": "s",
+      "label": "QC cycle maximum",
+      "default_realistic": 132,
+      "default_fast": 4
+    },
+    {
+      "name": "Sim/Timing/QcHoldMinS",
+      "type": "Int64",
+      "unit": "s",
+      "deprecated_alias_of": "Sim/Timing/QcCycleMinS"
+    },
+    {
+      "name": "Sim/Timing/QcHoldMaxS",
+      "type": "Int64",
+      "unit": "s",
+      "deprecated_alias_of": "Sim/Timing/QcCycleMaxS"
+    }
+  ],
+  "snapshot": {
+    "contract": "scms.site.execution-snapshot.v1",
+    "location": "projection.equipment.types[]",
+    "fields": {
+      "lifting_speed_empty_m_per_min": {
+        "type": "number",
+        "unit": "m/min",
+        "default": "missing, null, non-finite or <= 0 uses the default; 0.0 = not configured; ignored on fast"
+      },
+      "lifting_speed_full_load_m_per_min": {
+        "type": "number",
+        "unit": "m/min",
+        "default": "missing, null, non-finite or <= 0 uses the default; 0.0 = not configured; ignored on fast"
+      }
+    }
+  },
+  "stored_geometry": {
+    "command": "command.payload.data.qc_geometry",
+    "event": "leg_started.data.qc_geometry"
+  }
+}

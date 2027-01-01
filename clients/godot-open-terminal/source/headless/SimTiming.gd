@@ -2,48 +2,48 @@ extends RefCounted
 
 ## TCL-034: simulation timing profiles and the time-out margin rule.
 ##
-## Precedence for every timing value: explicit env key > profile > built-in
-## default. A profile only sets the crane hold ranges; the no-show and stall
-## time-outs have one default for both profiles (TCL-011 hand-off design §6.1).
+## D-152: QC and RTG cycles are position-based in both profiles. There are no
+## fixed crane holds; the old crane wait environment keys are ignored with a
+## warning. The no-show and stall time-outs have one default for both profiles
+## (TCL-011 hand-off design §6.1).
 ##
 ## Default profile: `realistic` (D-039: the testing server is the demo). CI,
 ## the unit tests and the broker job set SIMULATOR_TIMING_PROFILE=fast explicitly.
-##
-## D-051 (closes E3/Q22): the realistic timings are the FULL crane cycle, and
-## hold = max(0, cycle - simulated motion). Today the sim models no crane motion
-## (QC: the box appears at command, D-012, and the deposit is instant; RTG:
-## gantry_to_bay, pick and drop take 0 s), so hold = cycle. When hoist/trolley
-## or gantry motion is modelled (D-039, post-MVP), raise *_SIMULATED_MOTION_S
-## and the hold shrinks; the cycle stays the user-facing number.
-## - `realistic`: QC and RTG cycle REALISTIC_*_CYCLE_S, 60 s each (D-054).
-##   QC: no motion is simulated, so hold = 60 s.
-##   RTG (D-058): the cycle is ~30 s positioning before the truck arrives
-##   (REALISTIC_RTG_POSITIONING_S, simulated in gantry_to_bay, from the RTG
-##   command) + the rest after the pick (hold = 60 - 30 = 30 s). The RTG
-##   no-show clock (W4) starts only when positioning ends (D-052 ready to pick).
-## - `fast`: QC and RTG hold 2..5 s per step, used directly (test profile,
-##   D-037 / D-050 cap a step at <= 5 s), and no RTG positioning (0 s, so
-##   fast runs are unchanged by D-058). CI uses these values.
+## - `realistic`: QC and RTG lifts use the lift speeds from the bootstrap
+##   snapshot, or the defaults when none are configured. QC cycle bounds come
+##   from the representative moves; RTG bounds come from the yard layout.
+##   The RTG no-show clock (W4) starts only when positioning ends (D-052).
+## - `fast`: the same paths at fast speeds; lift-speed overrides are ignored
+##   (test profile used by CI).
 
-## D-054: realistic cycle, inclusive whole seconds [min, max].
-const REALISTIC_QC_CYCLE_S := [60, 60]
+const SpreaderModel = preload("res://source/headless/SpreaderModel.gd")
+
+## D-152 / T-QC: fixed representative QC moves [pick, trolley, below deck,
+## obstacle top], in metres. TV PIONEER extremes and the placeholder; these are
+## machine-only reference bounds, not typical productivity.
+const QC_REPRESENTATIVE_MOVES := [
+	[16.59, 23.35, false, 16.59],
+	[18.1, 45.0, false, 18.1],
+	[16.59, 70.85, false, 32.13],
+	[11.99, 25.85, true, 14.0],
+	[-13.91, 68.35, true, 14.0],
+]
+## D-054: realistic RTG cycle, inclusive whole seconds [min, max]; RTG fallback only.
 const REALISTIC_RTG_CYCLE_S := [60, 60]
 ## D-058: RTG positioning before the truck arrives (whole seconds, realistic).
 const REALISTIC_RTG_POSITIONING_S := 30
-## Crane motion the sim simulates inside one realistic cycle (whole seconds).
-## QC: none. RTG: the D-058 positioning.
+## Legacy values used by the RTG fallback range and its helper functions.
 const QC_SIMULATED_MOTION_S := 0
 const RTG_SIMULATED_MOTION_S := REALISTIC_RTG_POSITIONING_S
 
 const PROFILE_FAST := "fast"
 const PROFILE_REALISTIC := "realistic"
 const DEFAULT_PROFILE := PROFILE_REALISTIC
-## A profile gives either a `<kind>_hold` range (used as is) or a
-## `<kind>_cycle` range (hold derived with hold_from_cycle).
+## RTG fallback range; QC bounds are computed by qc_cycle_bounds.
 const PROFILES := {
-	PROFILE_FAST: {"qc_hold": [2, 5], "rtg_hold": [2, 5], "rtg_positioning_s": 0},
+	PROFILE_FAST: {"rtg_hold": [2, 5], "rtg_positioning_s": 0},
 	PROFILE_REALISTIC: {
-		"qc_cycle": REALISTIC_QC_CYCLE_S, "rtg_cycle": REALISTIC_RTG_CYCLE_S,
+		"rtg_cycle": REALISTIC_RTG_CYCLE_S,
 		"rtg_positioning_s": REALISTIC_RTG_POSITIONING_S,
 	},
 }
@@ -87,14 +87,36 @@ static func profile_names() -> Array:
 	return PROFILES.keys()
 
 
-## Effective hold range [min, max] (whole seconds) of `che_kind` (qc | rtg)
-## in `profile`: the profile's hold range, or its cycle range minus the
-## simulated motion (D-051).
+## Default crane range [min, max] (whole seconds) of che_kind (qc | rtg)
+## in profile: QC cycle bounds, or the RTG fallback range.
 static func hold_range(profile: String, che_kind: String) -> Array:
+	if che_kind == "qc":
+		return qc_cycle_bounds(profile)
 	var values: Dictionary = PROFILES.get(profile, PROFILES[DEFAULT_PROFILE])
 	if values.has(che_kind + "_hold"):
 		return (values[che_kind + "_hold"] as Array).duplicate()
 	return hold_from_cycle(values[che_kind + "_cycle"], int(SIMULATED_MOTION_S.get(che_kind, 0)))
+
+
+## Shortest and longest full QC cycle (started -> completed, no truck wait),
+## rounded up to whole seconds, for each QC's [empty, laden] lift speeds.
+static func qc_cycle_bounds(profile: String, lifts: Array = []) -> Array:
+	var pairs: Array = lifts if not lifts.is_empty() else [[0.0, 0.0]]
+	var low := 2147483647
+	var high := 0
+	for pair in pairs:
+		for mv in QC_REPRESENTATIVE_MOVES:
+			var h_clear = maxf(maxf(float(mv[0]), SpreaderModel.TT_CHASSIS_TOP_M), float(mv[3])) + SpreaderModel.QC_CLEARANCE_MARGIN_M
+			var d = SpreaderModel.qc_durations_ms(
+				profile, float(mv[0]), float(mv[1]), h_clear, h_clear + SpreaderModel.QC_ARC_RISE_M,
+				bool(mv[2]), float(pair[0]), float(pair[1])
+			)
+			var total := 0
+			for k in d:
+				total += int(d[k])
+			low = mini(low, total)
+			high = maxi(high, total)
+	return [(low + 999) / 1000, (high + 999) / 1000]
 
 
 ## D-152 / T-RTG: fallback RTG positioning and spreader-path bounds when no
@@ -128,8 +150,8 @@ static func hold_from_cycle(cycle_s: Array, motion_s: int) -> Array:
 
 ## Worst normal waits (whole seconds) per wait of TCL-011 §4 / §8(g):
 ## W1 QC waits for TT ~ one TT cycle, bounded by one RTG cycle (H2 frees the
-## TT); W2 TT waits for QC = the rest of a QC hold; W3 TT waits for RTG = one
-## RTG cycle (D-058: positioning + hold); W4 RTG waits for TT = the TT drive
+## TT); W2 TT waits for QC = a QC cycle; W3 TT waits for RTG = one
+## RTG cycle (positioning + post-pick phase); W4 RTG waits for TT = the TT drive
 ## (D-052: the clock starts at ready-to-pick, which can be before the TT arrives).
 static func worst_normal_waits_s(qc_hold: Array, rtg_hold: Array, speed_mps: float, rtg_positioning_s := 0) -> Dictionary:
 	var drive_s = int(ceil(DEMO_MAX_TT_DRIVE_M / max(speed_mps, 0.1)))
