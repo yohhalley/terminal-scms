@@ -34,3 +34,27 @@ The per-box allowance is the larger of that QC-derived value and the previous al
 OES does not store the published QcCycleMaxS, and the timeout is checked before the stack starts, so the profile defaults are used. If a caller passes a published maximum, the larger of that value and the profile default is used. An unavailable or invalid published value falls back to the profile default.
 
 At the default time scale of 10, the realistic 100-box timeout is 1726 wall seconds and the 10-box timeout is 448 wall seconds. The previous formula used about 70 simulated seconds per box and gave 1006 seconds for 100 boxes, which was shorter than the roughly 10122 simulated seconds of the deck scenario after real QC geometry.
+
+
+## Hold-container coverage
+
+The workflow has no scenario input, so the harness runs a third scenario by default: import_v1_hold. It resets the unchanged import_v1 seed, then, after the simulation is running and before visit-in-operation, moves three row-06 deck containers into mixed hold tiers:
+
+- 0330690 to 0330618
+- 0330688 to 0330610
+- 0330686 to 0330602
+
+The lower deck containers on row 06, 0330684 and 0330682, stay on deck for comparison. import_v1 and import_100_v1 are still run unchanged, so their summaries stay comparable with earlier runs. The extra scenario is stored under import_v1_hold.
+
+The rewrite is embedded in run_baseline.py because the workflow copies only that harness file and the existing probe scripts. It does not change MiniTOS seed data.
+
+For the hold scenario the harness writes hold-coverage.json and fails the run unless:
+
+- hold QC times vary by slot (spread greater than 0.2 s);
+- each hold move is slower than every deck move at the same row, by more than 0.2 s;
+- each hold move has ideal_source computed, no fallback warning, and p within 0.02 of 1.0;
+- hold QC performance, sum of ideal time divided by sum of actual time, is within 0.02 of 1.0.
+
+Hold and deck times use crane_controlled_s, or t_actual_s if that field is missing.
+
+The completion timeout is unchanged. At the default realistic profile and time scale 10, a 10-box scenario gets 448 wall seconds. The per-box allowance is 142 simulated seconds, above the realistic QC cycle maximum of 132 s.

@@ -23,7 +23,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SCENARIOS = (("import_100_v1", 100), ("import_v1", 10))
+SCENARIOS = (("import_100_v1", 100), ("import_v1", 10), ("import_v1_hold", 10))
+# The hold run resets the unchanged import_v1 seed, then moves three row-06
+# containers into mixed hold tiers before discharge planning. The seed files
+# themselves are not changed. Output is stored under import_v1_hold.
+SEED_SCENARIO = {"import_v1_hold": "import_v1"}
+# (bay, row, from_tier, to_tier). Top of the row-06 deck stack moves into the
+# hold so the lower deck tiers on the same row stay for comparison.
+HOLD_REWRITES = (
+    (33, 6, 90, 18),
+    (33, 6, 88, 10),
+    (33, 6, 86, 2),
+)
+HOLD_TIME_TOLERANCE_S = 0.2
+HOLD_PERFORMANCE_TOLERANCE = 0.02
+
 # Job limit is 120 minutes. Two 45-minute completion timeouts leave 30 minutes
 # for building and starting the stack, resets, exports, logs and cleanup.
 MAX_SCENARIO_TIMEOUT_S = 2700
@@ -83,15 +97,17 @@ class Driver:
         return proc.stdout
 
     def probe(self, directory: Path, service: str, script: str, env: dict | None = None, prefix="S9_JSON "):
+        return self.probe_source(directory, service, (HERE / script).read_text(encoding="utf-8"), env, prefix)
+
+    def probe_source(self, directory: Path, service: str, source: str, env: dict | None = None, prefix="S9_JSON "):
         cmd = self.compose + ["exec", "-T"]
         for key, value in (env or {}).items():
             cmd += ["-e", f"{key}={value}"]
         cmd += [service, "python", "manage.py", "shell"]
-        source = (HERE / script).read_text(encoding="utf-8")
         stdout = self.command(cmd, directory=directory, stdin=source, timeout=120)
         lines = [line for line in stdout.splitlines() if line.startswith(prefix)]
         if not lines:
-            raise RunError(f"{script} printed no {prefix.strip()} line:\n{stdout[-2000:]}")
+            raise RunError(f"{service} probe printed no {prefix.strip()} line:\n{stdout[-2000:]}")
         return json.loads(lines[-1][len(prefix):])
 
     def oes(self, directory: Path, action: str):
@@ -219,7 +235,9 @@ class Driver:
         try:
             log(f"{scenario}: resetting ({count} containers, {self.args.profile}, "
                 f"seed {self.args.seed}, x{self.args.time_scale:g})")
-            self.make(directory, "scenario-reset", f"SCENARIO={scenario}", f"SEED={self.args.seed}",
+            seed_scenario = SEED_SCENARIO.get(scenario, scenario)
+            meta["seed_scenario"] = seed_scenario
+            self.make(directory, "scenario-reset", f"SCENARIO={seed_scenario}", f"SEED={self.args.seed}",
                       f"CONTAINERS={count}", "SIM=1", f"TIME_SCALE={self.args.time_scale:g}",
                       f"RESET_EPOCH={epoch}")
 
@@ -234,7 +252,13 @@ class Driver:
             meta["session_start"] = session
             verify_session(scenario, session, self.args)
 
-            self.make(directory, "scenario-step", f"SCENARIO={scenario}", "STEP=visit-in-operation")
+            if scenario in SEED_SCENARIO:
+                slots = self.probe_source(directory, "minitos", hold_rewrite_script(), prefix="S9_JSON ")
+                save(directory / "vessel-slots.json", slots)
+                meta["hold_rewrite"] = slots
+                if not slots.get("ok"):
+                    raise RunError(f"{scenario}: hold slot rewrite failed: {slots}")
+            self.make(directory, "scenario-step", f"SCENARIO={seed_scenario}", "STEP=visit-in-operation")
             released = self.probe(directory, "minitos", "minitos_release_all.py", prefix="POL14_JSON ")
             save(directory / "release.json", released)
             if not released.get("ok") or released.get("released_count") != count:
@@ -300,6 +324,15 @@ class Driver:
             kpis = list(data["kpis"].values())
             verify_kpis(scenario, kpis, epoch, self.args.profile)
             summary = summarize(kpis, collected.get("orders") or [])
+            if scenario in SEED_SCENARIO:
+                slots = json.loads((directory / "vessel-slots.json").read_text(encoding="utf-8"))
+                hold = evaluate_hold_coverage(kpis, slots)
+                summary["hold_coverage"] = hold
+                save(directory / "hold-coverage.json", hold)
+                if not hold["ok"]:
+                    save(directory / "summary.json", summary)
+                    write_summary_md(directory / "summary.md", meta, summary)
+                    raise RunError(f"{scenario}: hold coverage failed: {hold['failures']}")
             save(directory / "summary.json", summary)
             write_summary_md(directory / "summary.md", meta, summary)
             meta["spreader_samples"] = {
@@ -396,6 +429,188 @@ def stats(values):
 
 def numeric(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+
+def hold_rewrite_script() -> str:
+    """Django shell source that moves selected import_v1 deck slots into the hold."""
+    rewrites = repr(list(HOLD_REWRITES))
+    return f"""
+import json
+from minitos_core.models import OperationalPosition
+
+rewrites = {rewrites}
+changed = []
+errors = []
+for bay, row, from_tier, to_tier in rewrites:
+    old = f"{{bay:03d}}{{row:02d}}{{from_tier:02d}}"
+    new = f"{{bay:03d}}{{row:02d}}{{to_tier:02d}}"
+    matches = list(OperationalPosition.objects.filter(
+        position_kind=OperationalPosition.VESSEL_SLOT,
+        logical_address__stow=old,
+    ))
+    if len(matches) != 1:
+        errors.append(f"expected one slot {{old}}, found {{len(matches)}}")
+        continue
+    if OperationalPosition.objects.filter(
+        position_kind=OperationalPosition.VESSEL_SLOT,
+        logical_address__stow=new,
+    ).exists():
+        errors.append(f"target slot {{new}} is already occupied")
+        continue
+    pos = matches[0]
+    address = dict(pos.logical_address or {{}})
+    address["bay"] = bay
+    address["row"] = row
+    address["tier"] = to_tier
+    address["stow"] = new
+    pos.logical_address = address
+    pos.code = f"V001.{{new}}"
+    pos.name = f"V001 slot {{new}}"
+    pos.save(update_fields=["logical_address", "code", "name"])
+    changed.append({{
+        "container_visit_id": address.get("container_visit_id"),
+        "from_stow": old,
+        "stow": new,
+        "bay": bay,
+        "row": row,
+        "tier": to_tier,
+    }})
+
+slots = []
+for pos in OperationalPosition.objects.filter(position_kind=OperationalPosition.VESSEL_SLOT):
+    address = pos.logical_address or {{}}
+    if address.get("container_visit_id") is None or address.get("stow") is None:
+        continue
+    tier = int(address["tier"])
+    slots.append({{
+        "container_visit_id": address.get("container_visit_id"),
+        "bay": int(address["bay"]),
+        "row": int(address["row"]),
+        "tier": tier,
+        "stow": address["stow"],
+        "deck_or_hold": "deck" if tier >= 80 else "hold",
+    }})
+print("S9_JSON " + json.dumps({{
+    "ok": not errors and len(changed) == len(rewrites),
+    "changed": changed,
+    "errors": errors,
+    "slots": slots,
+}}))
+"""
+
+
+def _move_time(move: dict):
+    value = move.get("crane_controlled_s")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    value = move.get("t_actual_s")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def evaluate_hold_coverage(kpis: list[dict], slot_export: dict) -> dict:
+    """Check hold QC times against deck times and the S7 position-based ideal."""
+    slots = {}
+    for slot in slot_export.get("slots") or []:
+        if slot.get("container_visit_id") is not None:
+            slots[slot["container_visit_id"]] = slot
+    moves = []
+    for payload in kpis:
+        for move in payload.get("qc_moves") or []:
+            if move.get("excluded"):
+                continue
+            slot = slots.get(move.get("container_visit_id"))
+            moves.append({
+                "container_visit_id": move.get("container_visit_id"),
+                "order_id": move.get("order_id"),
+                "stow": None if slot is None else slot.get("stow"),
+                "row": None if slot is None else slot.get("row"),
+                "tier": None if slot is None else slot.get("tier"),
+                "deck_or_hold": None if slot is None else slot.get("deck_or_hold"),
+                "time_s": _move_time(move),
+                "t_actual_s": move.get("t_actual_s"),
+                "t_ideal_s": move.get("t_ideal_s"),
+                "p": move.get("p"),
+                "ideal_source": move.get("ideal_source"),
+                "fallback_warning": bool(move.get("fallback_warning")),
+            })
+    holds = [m for m in moves if m["deck_or_hold"] == "hold"]
+    decks = [m for m in moves if m["deck_or_hold"] == "deck"]
+    failures = []
+    if len(holds) < 2:
+        failures.append(f"expected at least 2 hold moves, found {len(holds)}")
+    if any(m["stow"] is None for m in moves):
+        failures.append("a QC move has no vessel slot")
+
+    hold_times = [m["time_s"] for m in holds if m["time_s"] is not None]
+    varies = len(hold_times) >= 2 and (max(hold_times) - min(hold_times)) > HOLD_TIME_TOLERANCE_S
+    if not varies:
+        failures.append("hold QC times do not vary by slot")
+
+    comparisons = []
+    for hold in holds:
+        same_row = [d for d in decks if d["row"] == hold["row"] and d["time_s"] is not None]
+        slower = bool(same_row) and hold["time_s"] is not None and all(
+            hold["time_s"] > d["time_s"] + HOLD_TIME_TOLERANCE_S for d in same_row
+        )
+        comparisons.append({
+            "hold_stow": hold["stow"],
+            "row": hold["row"],
+            "hold_time_s": hold["time_s"],
+            "deck_times_s": [
+                {"stow": d["stow"], "time_s": d["time_s"]} for d in same_row
+            ],
+            "slower_than_deck": slower,
+        })
+        if not same_row:
+            failures.append(f"hold {hold['stow']} has no deck container at row {hold['row']}")
+        elif not slower:
+            failures.append(f"hold {hold['stow']} is not slower than deck at row {hold['row']}")
+
+    ideals = []
+    for hold in holds:
+        computed = hold["ideal_source"] == "computed" and not hold["fallback_warning"]
+        performance_ok = (
+            isinstance(hold["p"], (int, float))
+            and not isinstance(hold["p"], bool)
+            and abs(float(hold["p"]) - 1.0) <= HOLD_PERFORMANCE_TOLERANCE
+        )
+        ideals.append({
+            "stow": hold["stow"],
+            "t_ideal_s": hold["t_ideal_s"],
+            "t_actual_s": hold["t_actual_s"],
+            "p": hold["p"],
+            "ideal_source": hold["ideal_source"],
+            "fallback_warning": hold["fallback_warning"],
+            "computed": computed,
+            "performance_ok": performance_ok,
+        })
+        if not computed:
+            failures.append(f"hold {hold['stow']} ideal is not computed")
+        if not performance_ok:
+            failures.append(f"hold {hold['stow']} performance {hold['p']} is not about 1.0")
+        if hold["ideal_source"] == "fallback" or hold["t_ideal_s"] == 60 and hold["ideal_source"] != "computed":
+            failures.append(f"hold {hold['stow']} used the 60 s fallback")
+
+    ideal_sum = sum(float(m["t_ideal_s"]) for m in holds if isinstance(m["t_ideal_s"], (int, float)))
+    actual_sum = sum(float(m["t_actual_s"]) for m in holds if isinstance(m["t_actual_s"], (int, float)))
+    hold_performance = None if actual_sum == 0 else round(ideal_sum / actual_sum, 4)
+    if hold_performance is None or abs(hold_performance - 1.0) > HOLD_PERFORMANCE_TOLERANCE:
+        failures.append(f"hold QC performance {hold_performance} is not about 1.0")
+
+    return {
+        "ok": not failures,
+        "failures": failures,
+        "hold_moves": holds,
+        "deck_moves": decks,
+        "hold_times_vary": varies,
+        "comparisons": comparisons,
+        "ideals": ideals,
+        "hold_performance": hold_performance,
+        "time_basis": "crane_controlled_s, falling back to t_actual_s",
+    }
 
 
 def slot_code(move: dict):
@@ -637,6 +852,29 @@ def write_summary_md(path: Path, meta: dict, summary: dict) -> None:
             f"{fmt(m['actual_informational_s'])} | {fmt(m['wait_informational_s'])} | "
             f"{'yes' if m['excluded'] else 'no'} |"
         )
+    hold = summary.get("hold_coverage")
+    if hold:
+        lines += [
+            "",
+            f"### {meta['scenario']}: hold coverage",
+            "",
+            f"Hold performance {hold.get('hold_performance')}, hold times vary: {hold.get('hold_times_vary')}, ok: {hold.get('ok')}.",
+            f"Time basis: {hold.get('time_basis')}.",
+            "",
+            "| Hold stow | Row | Hold time s | Deck times at same row | Slower than deck | Ideal s | p | Ideal source |",
+            "| --- | ---: | ---: | --- | --- | ---: | ---: | --- |",
+        ]
+        ideals = {item["stow"]: item for item in hold.get("ideals") or []}
+        for row in hold.get("comparisons") or []:
+            ideal = ideals.get(row["hold_stow"]) or {}
+            decks = ", ".join(f"{d['stow']}={fmt(d['time_s'])}" for d in row.get("deck_times_s") or [])
+            lines.append(
+                f"| {row['hold_stow']} | {row['row']} | {fmt(row['hold_time_s'])} | {decks} | "
+                f"{'yes' if row['slower_than_deck'] else 'no'} | {fmt(ideal.get('t_ideal_s'))} | "
+                f"{fmt(ideal.get('p'))} | {ideal.get('ideal_source')} |"
+            )
+        if hold.get("failures"):
+            lines += ["", "Failures: " + "; ".join(hold["failures"])]
     lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8")
 
