@@ -250,7 +250,7 @@ H2, the `assign_handoff` id).
 
 ## Sparkplug: QC real-slot discharge and position-based timing (D-152 T-QC / S6)
 
-Pin: `contracts/sparkplug/tcl-002.7-qc-discharge.json`. `Contract/Version` stays `tcl-002.7`; the metrics are additive. **S6 delivered by #232; QC ideal pending S7:** #232 sends the `qc_discharge` geometry metrics and stores `qc_geometry`, which is copied to `leg_started`. Godot implements this section. OES resolves the geometry once at dispatch from the session-frozen snapshot and sends one complete set on every `qc_discharge` DCMD (QoS 1, not retained), rounding metres to 3 decimals. Godot ignores these metrics on every other command type.
+Pin: `contracts/sparkplug/tcl-002.7-qc-discharge.json`. `Contract/Version` stays `tcl-002.7`; the metrics are additive. **S6 delivered by #232; S7 computes the QC ideal from the stored geometry:** #232 sends the `qc_discharge` geometry metrics and stores `qc_geometry`, which is copied to `leg_started`. Godot implements this section. OES resolves the geometry once at dispatch from the session-frozen snapshot and sends one complete set on every `qc_discharge` DCMD (QoS 1, not retained), rounding metres to 3 decimals. Godot ignores these metrics on every other command type.
 
 | Metric | Sparkplug type | Unit | Real geometry | Fallback |
 |---|---|---|---|---|
