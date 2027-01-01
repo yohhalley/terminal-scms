@@ -381,3 +381,20 @@ The stored execution snapshot gains one additive top-level key, `vessel_profiles
 - `bow_direction`: `water_side` is left or right looking toward increasing chainage. With water on the left, port alongside points the bow opposite to increasing chainage and starboard the same way; water on the right reverses that. `bollard_direction` is not used. Null if `water_side`, `side_alongside` or the berth is missing.
 
 Producer: MiniTOS `services/site_sync.build_execution_snapshot` via `services/vessel_profiles.py`. The OES replay fixture `apps/terminal-oes/execution/fixtures/scenario_import_v1_events.json` includes the seeded section.
+
+## Sparkplug: QC discharge geometry on `qc_discharge` (D-152 T-QC / S6, additive, still `tcl-002.7`)
+
+OES sends the real vessel-slot geometry on every `qc_discharge` DCMD. Pin: `contracts/sparkplug/tcl-002.7-qc-geometry.json`.
+
+| Metric | Type | Real geometry | Fallback |
+|---|---|---|---|
+| `Command/PickHeightM` | Double | S2 `pick_height_m` (m above the quay apron, may be negative) | 18.1 |
+| `Command/TrolleyOffsetM` | Double | S2 `trolley_offset_m` | 45.0 |
+| `Command/BelowDeck` | Boolean | S2 `below_deck`, always sent, including `false` | omitted |
+| `Command/CoamingTopM` | Double | `cross_section.coaming_top_m` | omitted |
+| `Command/NeighbourTopM` | Double | deck: highest deck tier if a deck row lies between the pick and the quay, else the coaming; hold: the coaming | omitted |
+| `Command/QcGeometryFallback` | String | omitted | comma-separated S2 flags that caused the fallback, without reach flags, S2 order, no spaces |
+
+Metres are rounded to 3 decimals. The metrics are not sent on `qc_load`, RTG or TT commands, `assign_handoff` or `cancel`. Godot reports `Command/Result/QcGeometryFallback` on the QC `started` result when it used fallback geometry; OES keeps it in `CommandResultReceipt.raw_metrics`.
+
+Dispatch stores the same geometry, with the QC lift speeds from the session-frozen snapshot, as `command.payload.data.qc_geometry`, and `leg_started` carries a deep copy as `data.qc_geometry` (see the execution event schema). If `started` reports `invalid_command_metrics`, the event copy becomes a fallback record with that flag added; the command keeps its record.

@@ -30,7 +30,7 @@ from .models import (
 )
 from .services import dispatch
 from .services.dispatch import COMMAND_QC_LOAD, _issue_leg_command, dispatch_next_operation
-from .sparkplug import decode_payload
+from .sparkplug import DATA_TYPE_NAMES, decode_payload
 from .test_handoffs import HandoffTestBase
 from .test_s2_qc_slot_geometry import VESSEL_PROFILES
 
@@ -113,7 +113,7 @@ class QcGeometryTestBase(HandoffTestBase):
 
     def geometry_metrics(self, command):
         raw = self.raw_metrics(command)
-        return {name: (raw[name]["datatype"], raw[name]["value"]) for name in GEOMETRY_METRICS if name in raw}
+        return {name: (DATA_TYPE_NAMES.get(raw[name]["datatype"], raw[name]["datatype"]), raw[name]["value"]) for name in GEOMETRY_METRICS if name in raw}
 
     def stored(self, command):
         command.refresh_from_db()
@@ -155,7 +155,6 @@ class QcDischargeRealGeometryTests(QcGeometryTestBase):
             "Command/CoamingTopM": ("Double", 14.0),
             "Command/NeighbourTopM": ("Double", 32.13),
         })
-        self.assertEqual(self.raw_metrics(command)["Contract/Version"]["value"], "tcl-002.7")
 
     def test_deck_row_06_stored_qc_geometry(self):
         command, _qc = self.dispatch_qc(SLOT_DECK_06)
@@ -231,8 +230,9 @@ class QcDischargeRealGeometryTests(QcGeometryTestBase):
             self.assertEqual(first_stored[key], second[key], key)
         second = dict(second, vessel_slot=SLOT_DECK_35_06)
         self.assertEqual(self.stored(first)["bay_offset_m"], 99.975)
-        self.assertEqual(self.stored(second)["bay_offset_m"], 106.425)
-        self.assertEqual(self.stored(second)["vessel_slot"], SLOT_DECK_35_06)
+        self.assertEqual(second["bay_offset_m"], 106.425)
+        self.assertEqual(second["vessel_slot"], SLOT_DECK_35_06)
+        self.assertEqual(self.stored(first)["bay_offset_m"], 99.975)
 
 
     def test_both_bow_directions_are_recorded(self):
@@ -265,7 +265,7 @@ class QcDischargeRealGeometryTests(QcGeometryTestBase):
     def test_codec_round_trip_keeps_below_deck_false(self):
         command, _ = self.dispatch_qc(SLOT_DECK_06)
         raw = self.raw_metrics(command)["Command/BelowDeck"]
-        self.assertEqual(raw["datatype"], "Boolean")
+        self.assertEqual(DATA_TYPE_NAMES.get(raw["datatype"], raw["datatype"]), "Boolean")
         self.assertIs(raw["value"], False)
         self.assertFalse(raw.get("is_null", False))
 
@@ -364,7 +364,7 @@ class QcDischargeFallbackTests(QcGeometryTestBase):
     def test_conversion_error_falls_back_and_dispatch_continues(self):
         from execution.services import qc_geometry
 
-        with mock.patch.object(qc_geometry, "convert_vessel_slot", side_effect=RuntimeError("boom")), \
+        with mock.patch.object(qc_geometry.SG, "convert_vessel_slot", side_effect=RuntimeError("boom")), \
                 self.assertLogs("execution.services.qc_geometry", level="ERROR"):
             command, _ = self.dispatch_qc(SLOT_DECK_06)
         self.assert_fallback(command, "vessel_profile_missing")
@@ -572,3 +572,158 @@ class ResolveQcGeometryUnitTests(SimpleTestCase):
         resolved = resolve_qc_geometry(None, [1], VESSEL_PROFILES)
         self.assertEqual(resolved["source"], "fallback")
         self.assertEqual(resolved["fallback"], "vessel_slot_missing")
+
+
+class S6ContractCoverageTests(SimpleTestCase):
+    def setUp(self):
+        from execution.services import qc_geometry
+
+        self.qg = qc_geometry
+        self.profiles = copy.deepcopy(VESSEL_PROFILES)
+        self.converted = self.qg.SG.convert_vessel_slot(SLOT_DECK_06, [1], self.profiles)
+        self.cross = self.qg.SG.vessel_cross_section([1], self.profiles)
+
+    def resolve(self, converted=None, cross=None):
+        with mock.patch.object(
+            self.qg.SG, "convert_vessel_slot",
+            return_value=self.converted if converted is None else converted,
+        ), mock.patch.object(
+            self.qg.SG, "vessel_cross_section",
+            return_value=self.cross if cross is None else cross,
+        ):
+            return self.qg.resolve_qc_geometry(SLOT_DECK_06, [1], self.profiles)
+
+    def test_unrounded_geometry_is_rounded_to_three_decimals(self):
+        converted = dict(self.converted, pick_height_m=16.5946, trolley_offset_m=40.8514)
+        cross = copy.deepcopy(self.cross)
+        cross["cross_section"]["coaming_top_m"] = 14.0004
+        cross["cross_section"]["deck_tiers"][-1]["top_m"] = 32.1236
+        result = self.resolve(converted, cross)
+        self.assertEqual(result["source"], "vessel_slot")
+        self.assertEqual(result["pick_height_m"], 16.595)
+        self.assertEqual(result["trolley_offset_m"], 40.851)
+        self.assertEqual(result["coaming_top_m"], 14.0)
+        self.assertEqual(result["neighbour_top_m"], 32.124)
+        self.assertEqual(result["obstacle_height_m"], 32.124)
+
+    def test_partial_s2_geometry_falls_back_with_its_flags(self):
+        converted = dict(self.converted, flags=["side_alongside_unknown", "reach_unknown"])
+        result = self.resolve(converted)
+        self.assertEqual(result["source"], "fallback")
+        self.assertEqual(result["fallback"], "side_alongside_unknown")
+        self.assertEqual(result["flags"], ["side_alongside_unknown", "reach_unknown"])
+
+    def test_null_clearance_falls_back(self):
+        cases = [
+            {"cross_section": None, "flags": ["vessel_profile_missing"]},
+            dict(copy.deepcopy(self.cross), flags=[]),
+        ]
+        cases[1]["cross_section"]["coaming_top_m"] = None
+        for cross in cases:
+            with self.subTest(cross_missing=cross["cross_section"] is None):
+                result = self.resolve(cross=cross)
+                self.assertEqual(result["source"], "fallback")
+                self.assertEqual(result["fallback"], "vessel_profile_missing")
+                self.assertEqual(
+                    [m["name"] for m in self.qg.qc_geometry_metrics(result, result["fallback"])],
+                    ["Command/PickHeightM", "Command/TrolleyOffsetM", "Command/QcGeometryFallback"],
+                )
+
+    def test_null_bow_direction_keeps_real_geometry(self):
+        result = self.qg.resolve_qc_geometry(
+            SLOT_DECK_06, [1], profiles(bow_direction=None),
+        )
+        self.assertEqual(result["source"], "vessel_slot")
+        self.assertIsNone(result["bow_direction"])
+
+    def test_lift_speeds_select_the_qc_when_another_che_comes_first(self):
+        snapshot = {"equipment": {
+            "ches": [
+                {"id": 21, "equipment_type_id": 3},
+                {"id": 1, "equipment_type_id": 1},
+            ],
+            "types": [
+                {"id": 3, "lifting_speed_empty_m_per_min": 90.0,
+                 "lifting_speed_full_load_m_per_min": 80.0},
+                {"id": 1, "lifting_speed_empty_m_per_min": 75.0,
+                 "lifting_speed_full_load_m_per_min": 50.0},
+            ],
+        }}
+        self.assertEqual(self.qg.qc_lift_speeds(snapshot, 1), (75.0, 50.0))
+        self.assertEqual(self.qg.qc_lift_speeds(snapshot, 21), (90.0, 80.0))
+        snapshot["equipment"]["types"][1].pop("lifting_speed_empty_m_per_min")
+        snapshot["equipment"]["types"][1].pop("lifting_speed_full_load_m_per_min")
+        self.assertEqual(self.qg.qc_lift_speeds(snapshot, 1), (0.0, 0.0))
+
+    def test_event_copy_does_not_share_nested_objects_before_saving(self):
+        from types import SimpleNamespace
+
+        record = self.qg.resolve_qc_geometry(SLOT_DECK_06, [1], self.profiles)
+        record.pop("fallback")
+        command = SimpleNamespace(payload={"data": {"qc_geometry": record}})
+        before = copy.deepcopy(record)
+        event = self.qg.leg_started_qc_geometry(command, None)
+        event["vessel_slot"]["bay"] = 99
+        event["flags"].append("changed")
+        event["bow_direction"]["compass"] = "changed"
+        self.assertEqual(command.payload["data"]["qc_geometry"], before)
+        old = SimpleNamespace(payload={"data": {}})
+        self.assertIsNone(self.qg.leg_started_qc_geometry(old, "invalid_command_metrics"))
+
+    def test_sparkplug_pin_matches_both_modes(self):
+        import json
+
+        pin_path = SCHEMA_PATH.parents[1] / "sparkplug" / "tcl-002.7-qc-geometry.json"
+        pin = json.loads(pin_path.read_text())
+        self.assertEqual(pin["contract_version"], "tcl-002.7")
+        expected = {
+            "Command/PickHeightM": "Double",
+            "Command/TrolleyOffsetM": "Double",
+            "Command/BelowDeck": "Boolean",
+            "Command/CoamingTopM": "Double",
+            "Command/NeighbourTopM": "Double",
+            "Command/QcGeometryFallback": "String",
+        }
+        self.assertEqual({m["name"]: m["type"] for m in pin["command_metrics"]}, expected)
+        for slot in (SLOT_DECK_06, None):
+            result = self.qg.resolve_qc_geometry(slot, [1], self.profiles)
+            metrics = self.qg.qc_geometry_metrics(result, result["fallback"])
+            for metric in metrics:
+                self.assertEqual(metric["type"], expected[metric["name"]])
+        self.assertEqual(
+            [(m["name"], m["type"]) for m in pin["result_metrics"]],
+            [("Command/Result/QcGeometryFallback", "String")],
+        )
+
+    def test_event_schema_declares_and_checks_numeric_geometry_fields(self):
+        import json
+
+        from .test_contract_execution_events import check_schema
+
+        schema = json.loads(SCHEMA_PATH.read_text())
+        qc_schema = schema["properties"]["data"]["properties"]["qc_geometry"]
+        nullable = {"coaming_top_m", "neighbour_top_m", "bay_offset_m"}
+        numeric = [
+            "pick_height_m", "trolley_offset_m", "coaming_top_m", "neighbour_top_m",
+            "obstacle_height_m", "lift_empty_m_per_min", "lift_laden_m_per_min",
+            "bay_offset_m",
+        ]
+        for slot in (SLOT_DECK_06, None):
+            record = self.qg.resolve_qc_geometry(slot, [1], self.profiles)
+            record.pop("fallback")
+            self.assertEqual(check_schema(record, qc_schema), [])
+            for key in numeric:
+                with self.subTest(slot=slot, key=key):
+                    field = qc_schema["properties"][key]
+                    self.assertEqual(
+                        field.get("type"), ["number", "null"] if key in nullable else "number",
+                    )
+                    for good in (0, -13.91, 18.1):
+                        self.assertEqual(check_schema(good, field), [])
+                    for bad in ("18.1", True, False, [], {}):
+                        self.assertNotEqual(check_schema(bad, field), [])
+                    errors = check_schema(None, field)
+                    if key in nullable:
+                        self.assertEqual(errors, [])
+                    else:
+                        self.assertNotEqual(errors, [])

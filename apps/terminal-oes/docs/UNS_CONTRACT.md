@@ -393,3 +393,16 @@ high-frequency series.
 - Snapshot/reconciliation APIs repair projections; direct database access does not.
 - Site configuration revisions only move forward; stale events are acknowledged
   idempotently and cannot replace a newer projection.
+
+### QC discharge geometry (D-152 T-QC / S6)
+
+| Metric | Type | Real geometry | Fallback |
+|---|---|---|---|
+| `Command/PickHeightM` | Double | S2 `pick_height_m` (m above the quay apron, may be negative) | 18.1 |
+| `Command/TrolleyOffsetM` | Double | S2 `trolley_offset_m` | 45.0 |
+| `Command/BelowDeck` | Boolean | S2 `below_deck`, always sent, including `false` | omitted |
+| `Command/CoamingTopM` | Double | `cross_section.coaming_top_m` | omitted |
+| `Command/NeighbourTopM` | Double | deck: highest deck tier if a deck row lies between the pick and the quay, else the coaming; hold: the coaming | omitted |
+| `Command/QcGeometryFallback` | String | omitted | comma-separated S2 flags that caused the fallback, without reach flags, S2 order, no spaces |
+
+Every `qc_discharge` carries `Command/PickHeightM` and `Command/TrolleyOffsetM` (Double). Real geometry also carries `Command/BelowDeck` (Boolean, also `false`), `Command/CoamingTopM` and `Command/NeighbourTopM` (Double). Fallback geometry carries `Command/QcGeometryFallback` (String: the S2 flags that caused the fallback, without reach flags, comma-separated) with 18.1 m and 45.0 m instead. `Contract/Version` stays `tcl-002.7`. The geometry is stored as `command.payload.data.qc_geometry` and copied to `leg_started.data.qc_geometry`. `Command/Result/QcGeometryFallback` on the QC `started` result is informational and stays in `CommandResultReceipt.raw_metrics`; `invalid_command_metrics` makes the `leg_started` copy a fallback record.

@@ -266,6 +266,8 @@ def _route_result(command, event, metrics, result_id, skip=None):
         event_ms=event_ms,
         source=metrics.get("Command/Result/Source") or None,
         skip_flags=skip.flags() if skip is not None else None,
+        # S6: Command/Result/QcGeometryFallback on started (invalid_command_metrics).
+        qc_geometry_fallback=metrics.get("Command/Result/QcGeometryFallback"),
     )
     return CommandResultReceipt.APPLIED
 

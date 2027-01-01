@@ -232,6 +232,96 @@
             "type": "integer"
           },
           "description": "D-056 F2: TOS CHE ids of the machines in the skipped step (§2.6; both parties of a hand-off wait). Required on step_skipped."
+        },
+        "qc_geometry": {
+          "type": "object",
+          "description": "S6 (D-152 T-QC): optional deep copy of command.payload.data.qc_geometry on the QC discharge leg_started. source is vessel_slot or fallback. For a fallback, pick_height_m is 18.1, trolley_offset_m 45.0, obstacle_height_m 18.1, and below_deck, coaming_top_m and neighbour_top_m are null. If Godot reported Command/Result/QcGeometryFallback = invalid_command_metrics on started, the copy is the fallback record with invalid_command_metrics added to flags; the command keeps its original record. Lift speeds are metres per minute; 0.0 = default. Omitted on every other leg_started. Additive, still v1.",
+          "properties": {
+            "source": {
+              "type": "string",
+              "enum": [
+                "vessel_slot",
+                "fallback"
+              ]
+            },
+            "configuration_revision": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "vessel_slot": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "pick_height_m": {
+              "type": "number",
+              "description": "number."
+            },
+            "trolley_offset_m": {
+              "type": "number",
+              "description": "number."
+            },
+            "below_deck": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "coaming_top_m": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "number or null."
+            },
+            "neighbour_top_m": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "number or null."
+            },
+            "obstacle_height_m": {
+              "type": "number",
+              "description": "number."
+            },
+            "lift_empty_m_per_min": {
+              "type": "number",
+              "description": "number."
+            },
+            "lift_laden_m_per_min": {
+              "type": "number",
+              "description": "number."
+            },
+            "bay_size": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "bay_offset_m": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "number or null."
+            },
+            "bow_direction": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "flags": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
         }
       }
     }
