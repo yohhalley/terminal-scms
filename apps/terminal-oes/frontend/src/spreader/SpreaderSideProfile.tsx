@@ -6,7 +6,7 @@ import { useEnv } from "../env";
 import { createPoller } from "../poller";
 import { applyPayload, isReset, sinceOf, type SpreaderBuffer } from "./buffer";
 import { caveatFor, headerChips, phaseLabel } from "./chips";
-import { computeRanges, deckMode, fmt, growRanges, guidesFor, makePlot, refNum, SVG_H, SVG_W, type Ranges } from "./geometry";
+import { computeRanges, deckMode, truckShapes, fmt, growRanges, guidesFor, makePlot, refNum, SVG_H, SVG_W, type Ranges } from "./geometry";
 import { directions, displayTime, positionAt, steppedPosition, toPoints, trailSegments, unmovedForCadence, type Anchor } from "./motion";
 import { isSpreaderPayload, type SpreaderPayload } from "./types";
 import { rowPitch, rtgContextOf } from "./rtgContext";
@@ -212,6 +212,7 @@ export function SpreaderSideProfile({ equipmentId, detailUrl }: { equipmentId: n
     const bay = bayContext ? rtgBayView(bayContext, plot, payload.reference, SVG_H) : null;
     if (bay) parts.push(bay.back);
     bayNotes = bay ? bay.notes : [];
+    if (!bay) parts.push(truckShapes(payload.kind, payload.reference, plot, payload.kind === "RTG"));
     for (const g of bay ? [] : guidesFor(payload.kind, payload.reference, mode)) {
       const tip = tag("title", [], esc(g.title));
       let inner: string;

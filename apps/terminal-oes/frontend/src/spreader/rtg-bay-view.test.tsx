@@ -276,7 +276,7 @@ describe("RTG truck heights after SME pre-merge review", () => {
     await show(6, "RTG");
     const guide = q("[data-guide='tt_laden_top_m']")!;
     expect(guide.querySelector("text")!.textContent).toBe("TT box top 4.1 m");
-    expect(guide.querySelector("title")!.textContent).toBe("TT box top 4.1 m");
+    expect(guide.querySelector("title")!.textContent).toBe("TT laden top 4.1 m");
     const p = rtgPayload(null, { reference });
     const plot = makePlot(computeRanges("RTG", reference, p.samples)!);
     expect(Math.abs(num(guide.querySelector("line")!, "y1") - plot.y(4.1))).toBeLessThanOrEqual(0.1);
@@ -385,18 +385,57 @@ describe("RTG wait labels after SME pre-merge review", () => {
     p.chips = { ...p.chips, waiting_for: "TT", wait_cause_che: "TT01" };
     spreaderBody = { ...p, context: rtgContext({ truck: { present: true, che: "TT01", laden: true, wait_state: "waiting_for_crane" } }) };
     await show(7, "QC");
-    expect(q("[data-label='tt_laden_top_m']")!.textContent).toBe("TT 4.1 m");
-    expect(q("[data-guide='tt_laden_top_m'] title")!.textContent).toBe("TT chassis top 4.1 m");
+    expect(q("[data-label='tt_chassis_deck_m']")!.textContent).toBe("TT deck 1.5 m");
+    expect(q("[data-guide='tt_laden_top_m'] title")!.textContent).toBe("Top of the container on the truck 4.1 m");
     expect(q("[data-chip='wait']")!.textContent).toBe("Waiting for TT01");
     expect(q("[data-chip='truck-wait']")).toBeNull();
   });
 
   it("keeps the existing QC truck guide from the laden top", () => {
-    const guide = guidesFor("QC", QC_REF, "above").find((x) => x.key === "tt_laden_top_m")!;
+    const guides = guidesFor("QC", QC_REF, "above");
+    const deck = guides.find((x) => x.key === "tt_chassis_deck_m")!;
+    expect(deck.value).toBe(1.51);
+    expect(deck.label).toBe("TT deck 1.5 m");
+    const guide = guides.find((x) => x.key === "tt_laden_top_m")!;
     expect(guide.value).toBe(4.1);
-    expect(guide.label).toBe("TT 4.1 m");
-    expect(guide.title).toBe("TT chassis top 4.1 m");
+    expect(guide.label).toBeNull();
+    expect(guide.title).toBe("Top of the container on the truck 4.1 m");
     const missing = guidesFor("QC", { ...QC_REF, tt_laden_top_m: null }, "above");
     expect(missing.find((x) => x.key === "tt_laden_top_m")).toBeUndefined();
+  });
+});
+
+describe("reference truck after merging #227", () => {
+  it("draws no reference truck while the RTG context view is shown", async () => {
+    spreaderBody = truckBody(RTG_REF);
+    await show(6, "RTG");
+    expect(q("[data-role='rtg-bay-view']")).not.toBeNull();
+    expect(q("[data-role='rtg-truck']")).not.toBeNull();
+    expect(q("[data-role='tt-chassis']")).toBeNull();
+    expect(q("[data-role='tt-box']")).toBeNull();
+  });
+
+  it("draws the reference truck in the RTG fallback as a dashed faded outline with no fill", async () => {
+    spreaderBody = rtgPayload(null, { reference: RTG_REF });
+    await show(6, "RTG");
+    expect(q("[data-role='rtg-bay-view']")).toBeNull();
+    const shapes = qa("[data-role='tt-chassis'], [data-role='tt-box']");
+    expect(shapes.length).toBe(2);
+    for (const el of shapes) {
+      expect(el.getAttribute("fill")).toBe("none");
+      expect(el.getAttribute("stroke-dasharray")).toBeTruthy();
+      expect(Number(el.getAttribute("stroke-opacity"))).toBeLessThan(1);
+    }
+  });
+
+  it("keeps the filled QC reference truck", async () => {
+    spreaderBody = payload({ reference: QC_REF });
+    await show(7, "QC");
+    const shapes = qa("[data-role='tt-chassis'], [data-role='tt-box']");
+    expect(shapes.length).toBe(2);
+    for (const el of shapes) {
+      expect(el.getAttribute("fill")).not.toBe("none");
+      expect(el.getAttribute("stroke-dasharray")).toBeNull();
+    }
   });
 });

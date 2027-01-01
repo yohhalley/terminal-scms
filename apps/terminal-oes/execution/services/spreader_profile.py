@@ -6,10 +6,13 @@ with Design/FE-spreader-side-profile-2026-12-24.md v0.2.
 
 import hashlib
 import json
+import logging
 import math
+import re
 import uuid
+from types import SimpleNamespace
 
-from django.db.models import Max
+from django.db.models import Max, Q
 from django.utils import timezone
 
 from execution.models import (
@@ -25,6 +28,8 @@ from execution.services.live_equipment import (
     is_equipment_stale,
 )
 from execution.services.simulations import che_block_codes
+
+logger = logging.getLogger(__name__)
 
 CONTRACT_VERSION = "tcl-002.7"
 KIND_QC = "QC"
@@ -163,11 +168,13 @@ def _round(value, digits=3):
     return None if value is None else round(float(value), digits)
 
 
-def reference_for(kind):
+def reference_for(kind, *, max_rows=4, max_tier=3):
     """Side-profile guide anchors from OEE_IDEAL_CYCLE_CONFIG (single source of truth)."""
     cfg = oee_ideal_cycle.OEE_IDEAL_CYCLE_CONFIG
     common = {
-        "tt_chassis_top_m": _round(cfg.tt_set_down_height_m),
+        # The spreader's truck set-down height is the top of a box on the chassis.
+        "tt_chassis_deck_m": _round(cfg.tt_set_down_height_m - cfg.container_height_m),
+        "tt_laden_top_m": _round(cfg.tt_set_down_height_m),
         "container_height_m": _round(cfg.container_height_m),
     }
     if kind == KIND_QC:
@@ -188,22 +195,22 @@ def reference_for(kind):
             "trolley_default_m": _round(cfg.qc_default_trolley_m),
             "trolley_far_label": "seaside",
         }
-    tier_tops = [_round(cfg.container_height_m * tier) for tier in (1, 2, 3)]
-    clear = cfg.container_height_m * 3 + cfg.rtg_clearance_m
+    tier_tops = [_round(cfg.container_height_m * tier) for tier in range(1, max_tier + 1)]
+    clear = cfg.container_height_m * max_tier + cfg.rtg_clearance_m
     return {
         "yard_ground_m": 0.0,
         **common,
         "tier_tops_m": tier_tops,
         "max_tier_height_m": tier_tops[-1],
         "row_offsets_m": [
-            _round(cfg.rtg_lane_to_row1_m + i * cfg.rtg_row_pitch_m) for i in range(4)
+            _round(cfg.rtg_lane_to_row1_m + i * cfg.rtg_row_pitch_m) for i in range(max_rows)
         ],
         "h_clear_m": _round(clear),
         "h_top_m": _round(clear + cfg.rtg_arc_rise_m),
         "trolley_home_m": 0.0,
         "trolley_home_label": "truck lane",
-        "trolley_max_m": _round(cfg.rtg_lane_to_row1_m + 3 * cfg.rtg_row_pitch_m),
-        "trolley_far_label": "rows 1..4",
+        "trolley_max_m": _round(cfg.rtg_lane_to_row1_m + (max_rows - 1) * cfg.rtg_row_pitch_m),
+        "trolley_far_label": f"rows 1..{max_rows}",
     }
 
 
@@ -270,19 +277,168 @@ def _position_row(snapshot, position_id):
     return None
 
 
-def _slot_block_bay(snapshot, position_id):
-    row = _position_row(snapshot, position_id)
+TT_WORK_STATES = (
+    "driving_to_source", "at_source_waiting", "driving_to_destination",
+    "at_destination_waiting", "idle",
+)
+
+
+def _dicts(layout, key):
+    return [row for row in layout.get(key) or () if isinstance(row, dict)]
+
+
+def _positive_int(value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 1 else None
+
+
+def block_grid(snapshot, block):
+    """The block's storage grid, matched by grid name, else by its layout asset code."""
+    if not block or not isinstance(snapshot, dict):
+        return None
+    layout = snapshot.get("layout") or {}
+    if not isinstance(layout, dict):
+        return None
+    grids = _dicts(layout, "storage_grids")
+    for grid in grids:
+        if str(grid.get("name") or "") == block:
+            return grid
+    asset_ids = {
+        asset.get("id")
+        for asset in _dicts(layout, "assets")
+        if asset.get("asset_kind") == "yard_block" and str(asset.get("code") or "") == block
+        and asset.get("id") is not None
+    }
+    for grid in grids:
+        if grid.get("layout_asset_id") is not None and grid.get("layout_asset_id") in asset_ids:
+            return grid
+    return None
+
+
+def _is_lane_or_dummy(code):
+    return isinstance(code, str) and ("-TL" in code or "-DUMMY-" in code)
+
+
+def _yard_slot_block(row):
+    """Block of a yard-slot position, else None."""
     if row is None or row.get("position_kind") != "yard_slot":
-        return None, None
+        return None
     address = row.get("logical_address")
-    if not isinstance(address, dict):
-        return None, None
-    block = address.get("block")
-    bay = address.get("bay")
-    return (
-        str(block) if block not in (None, "") else None,
-        str(bay) if bay not in (None, "") else None,
-    )
+    if isinstance(address, dict) and address.get("block") not in (None, ""):
+        return str(address["block"])
+    code = row.get("code")
+    if isinstance(code, str) and "." in code:
+        return code.split(".")[0] or None
+    return None
+
+
+def _slot_bay_label(row):
+    """Bay label as the operator reads it: the second part of the slot code."""
+    code = row.get("code")
+    if not isinstance(code, str):
+        return None
+    parts = code.split(".")
+    if len(parts) >= 2 and parts[1]:
+        return parts[1]
+    return None
+
+
+def _block_yard_slots(layout, block):
+    return [
+        row for row in _dicts(layout, "operational_positions")
+        if _yard_slot_block(row) == block
+    ]
+
+
+def _even_bays(layout, block):
+    grid = block_grid({"layout": layout}, block)
+    if grid is None:
+        return []
+    return [
+        row for row in _dicts(layout, "even_bays")
+        if row.get("storage_grid_id") == grid.get("id")
+    ]
+
+
+def _anchor_bay_label(row):
+    label = _slot_bay_label(row)
+    if label is not None:
+        return label
+    code = row.get("code")
+    # Legacy snapshots without a dotted slot code stored the same label here.
+    if not code or (isinstance(code, str) and "." not in code):
+        address = row.get("logical_address")
+        if isinstance(address, dict) and address.get("bay") not in (None, ""):
+            return str(address["bay"])
+    return None
+
+
+def _generated_bay_labels(grid):
+    """20 ft bay labels from the grid definition (MiniTOS Pile._grid_label)."""
+    return _generated_axis_labels(grid, "bay")
+
+
+def _generated_axis_labels(grid, axis):
+    """Labels of one axis from the grid definition (MiniTOS Pile._grid_label)."""
+    count = _positive_int(grid.get(f"max_{axis}s"))
+    if count is None:
+        return set()
+    naming = grid.get(f"{axis}_naming")
+    initial = str(grid.get(f"initial_{axis}") or "1").strip()
+    labels = set()
+    if naming == "A,B,C...":
+        start = 0
+        for char in initial.upper():
+            if not ("A" <= char <= "Z"):
+                start = 1
+                break
+            start = start * 26 + ord(char) - 64
+        start = max(1, start)
+        for i in range(count):
+            number = start + i
+            label = ""
+            while number:
+                number -= 1
+                label = chr(65 + number % 26) + label
+                number //= 26
+            labels.add(label)
+        return labels
+    try:
+        start = int(initial)
+    except ValueError:
+        start = 1
+    step = 2 if naming == "1,3,5..." else 1
+    return {str(start + i * step) for i in range(count)}
+
+
+def _block_bay_labels(layout, block):
+    """Bay labels defined by the block's grid, independent of any one slot code."""
+    labels = set()
+    grid = block_grid({"layout": layout}, block)
+    if grid is not None:
+        for pile in _dicts(layout, "piles"):
+            if pile.get("storage_grid_id") == grid.get("id") and pile.get("bay_name") not in (None, ""):
+                labels.add(str(pile["bay_name"]))
+        if not labels:
+            labels = _generated_bay_labels(grid)
+    if labels:
+        for row in _even_bays(layout, block):
+            bay = row.get("bay_name")
+            if bay not in (None, ""):
+                labels.add(str(bay))
+        return labels
+    for row in _block_yard_slots(layout, block):
+        if _is_lane_or_dummy(row.get("code")):
+            continue
+        label = _anchor_bay_label(row)
+        if label is not None:
+            labels.add(label)
+    for row in _even_bays(layout, block):
+        bay = row.get("bay_name")
+        if bay not in (None, ""):
+            labels.add(str(bay))
+    return labels
 
 
 def _rtg_block(equipment, assignment, snapshot):
@@ -315,29 +471,23 @@ def _rtg_block(equipment, assignment, snapshot):
 
 
 def _bay_anchors(snapshot, block):
-    """Return [(label, lat, lon)] mean position per bay label of block."""
+    """Return [(label, lat, lon)] mean position per bay label of block.
+
+    Both 20 ft cells and 40 ft addresses use operator bay labels, never
+    physical indexes.
+    """
     layout = snapshot.get("layout") or {}
     grouped = {}
-    for row in layout.get("operational_positions") or ():
-        if not isinstance(row, dict) or row.get("position_kind") != "yard_slot":
+    for row in _block_yard_slots(layout, block):
+        if _is_lane_or_dummy(row.get("code")):
             continue
-        address = row.get("logical_address")
-        if not isinstance(address, dict) or str(address.get("block") or "") != block:
-            continue
-        bay = address.get("bay")
+        bay = _anchor_bay_label(row)
         lat, lon = _finite(row.get("latitude")), _finite(row.get("longitude"))
         if bay in (None, "") or lat is None or lon is None:
             continue
-        grouped.setdefault(str(bay), []).append((lat, lon))
-    grid_ids = {
-        grid.get("id")
-        for grid in layout.get("storage_grids") or ()
-        if isinstance(grid, dict) and str(grid.get("name") or "") == block
-    }
-    for row in layout.get("even_bays") or ():
-        if not isinstance(row, dict) or row.get("storage_grid_id") not in grid_ids:
-            continue
-        bay = row.get("bay_name", row.get("label"))
+        grouped.setdefault(bay, []).append((lat, lon))
+    for row in _even_bays(layout, block):
+        bay = row.get("bay_name")
         lat, lon = _finite(row.get("latitude")), _finite(row.get("longitude"))
         if bay in (None, "") or lat is None or lon is None:
             continue
@@ -378,15 +528,370 @@ def _project_bay(anchors, lat, lon):
     return best[1]
 
 
-def _fallback_bay(assignment, snapshot, block):
-    if assignment is None:
+def _leg_yard_slot(operation, snapshot, block=None):
+    """(position, role): the leg's destination yard slot, else its source yard slot."""
+    excluded = None
+    for position_id, role in (
+        (operation.destination_position_id, "set_down"),
+        (operation.source_position_id, "pick"),
+    ):
+        row = _position_row(snapshot, position_id)
+        slot_block = _yard_slot_block(row)
+        if slot_block is None or (block is not None and slot_block != block):
+            continue
+        if _is_lane_or_dummy(row.get("code")):
+            if excluded is None:
+                excluded = (row, role)
+            continue
+        return row, role
+    return excluded if excluded is not None else (None, None)
+
+
+def _active_leg_slot(assignment, snapshot, block):
+    if assignment is None or not block:
+        return None, None
+    return _leg_yard_slot(assignment.operation, snapshot, block)
+
+
+def _active_leg_bay(slot, snapshot, block):
+    if slot is None or not block or _is_lane_or_dummy(slot.get("code")):
         return None
-    operation = assignment.operation
-    for position_id in (operation.destination_position_id, operation.source_position_id):
-        slot_block, bay = _slot_block_bay(snapshot, position_id)
-        if bay is not None and (block is None or slot_block is None or slot_block == block):
-            return bay
+    label = _slot_bay_label(slot)
+    if label is not None and label in _block_bay_labels(snapshot.get("layout") or {}, block):
+        return label
     return None
+
+
+def _grid_rows(layout, grid, block, max_rows):
+    """Row labels as stored, from the grid's piles, else from its yard slots."""
+    labels = []
+    for pile in _dicts(layout, "piles"):
+        if pile.get("storage_grid_id") == grid.get("id") and pile.get("row_name") is not None:
+            labels.append(str(pile["row_name"]))
+    if not labels:
+        for row in _block_yard_slots(layout, block):
+            if _is_lane_or_dummy(row.get("code")):
+                continue
+            code = row.get("code")
+            parts = code.split(".") if isinstance(code, str) else []
+            address = row.get("logical_address")
+            if len(parts) == 4:
+                labels.append(parts[2])
+            elif isinstance(address, dict) and address.get("row") is not None:
+                labels.append(str(address["row"]))
+    if not labels:
+        if str(grid.get("row_naming") or "").upper() in ("A,B,C...", "LETTERS"):
+            return None
+        labels = list(_generated_axis_labels(grid, "row"))
+    unique = list(dict.fromkeys(labels))
+    if any(re.fullmatch(r"[0-9]+", label) is None for label in unique):
+        return None
+    return sorted(unique, key=lambda label: (int(label), label))
+
+
+def _grid_context(snapshot, block):
+    """(grid, max_rows, max_tier, rows) or None when the RTG context is null."""
+    grid = block_grid(snapshot, block)
+    if grid is None:
+        return None
+    max_rows = _positive_int(grid.get("max_rows"))
+    max_tier = _positive_int(grid.get("max_tier"))
+    if max_rows is None or max_tier is None:
+        return None
+    layout = snapshot.get("layout") or {}
+    labels = _grid_rows(layout, grid, block, max_rows)
+    if labels is None:
+        return None
+    cfg = oee_ideal_cycle.OEE_IDEAL_CYCLE_CONFIG
+    rows = [
+        {"label": label, "offset_m": _round(cfg.rtg_lane_to_row1_m + i * cfg.rtg_row_pitch_m)}
+        for i, label in enumerate(labels)
+    ]
+    return grid, max_rows, max_tier, rows
+
+
+MAX_TIER_DIGITS = 9
+
+
+def _target_slot(slot, role, snapshot, block, max_tier, rows):
+    if slot is None:
+        return None
+    code = slot.get("code")
+    if not isinstance(code, str) or _is_lane_or_dummy(code):
+        return None
+    parts = code.split(".")
+    if len(parts) != 4:
+        return None
+    code_block, bay_label, row_label, tier_text = parts
+    if code_block != block or re.fullmatch(r"[0-9]+", row_label) is None:
+        return None
+    if re.fullmatch(r"[0-9]+", tier_text) is None:
+        return None
+    # Bound conversion while preserving tiers written with leading zeroes.
+    significant_tier = tier_text.lstrip("0") or "0"
+    if len(significant_tier) > MAX_TIER_DIGITS:
+        return None
+    tier = int(significant_tier)
+    offsets = {row["label"]: row["offset_m"] for row in rows}
+    if row_label not in offsets or not 1 <= tier <= max_tier:
+        return None
+    if bay_label not in _block_bay_labels(snapshot.get("layout") or {}, block):
+        return None
+    cfg = oee_ideal_cycle.OEE_IDEAL_CYCLE_CONFIG
+    return {
+        "code": code,
+        "bay_label": bay_label,
+        "row_label": row_label,
+        "tier": tier,
+        "row_offset_m": offsets[row_label],
+        "top_m": _round(cfg.container_height_m * tier),
+        "role": role,
+    }
+
+
+def _lane_side(layout, grid):
+    lanes = [
+        t for t in _dicts(layout, "transfer_interfaces")
+        if t.get("interface_kind") == "vehicle_lane"
+    ]
+    matched = [
+        t for t in lanes
+        if t.get("storage_grid_id") is not None and t.get("storage_grid_id") == grid.get("id")
+    ]
+    if not matched:
+        matched = [
+            t for t in lanes
+            if t.get("asset_id") is not None and t.get("asset_id") == grid.get("layout_asset_id")
+        ]
+    if not matched:
+        return None
+    side = matched[0].get("side")
+    return side if side not in (None, "") else None
+
+
+def _truck_laden(present, giver, status):
+    """Whether the box is on the chassis (D-057); None if absent or unknown."""
+    if present is not True:
+        return None
+    if status == Handoff.PENDING:
+        return giver
+    if status == Handoff.TRANSFERRED:
+        return not giver
+    return None
+
+
+# Godot marks an RTG leg working when the RTG starts positioning, before the
+# physical transfer. Like S8 Addendum 2, the transfer starts when the spreader
+# lowers for the hand-off.
+RTG_TRANSFER_PHASES_PICK_FROM_TT = frozenset({
+    "hoist_down_source", "locking", "clear_up", "hoist_up_loaded",
+    "traverse", "lower", "unlocking", "hoist_up_clear",
+})
+RTG_TRANSFER_PHASES_SET_ON_TT = frozenset({"lower", "unlocking", "hoist_up_clear"})
+RTG_OPEN_LEG_STATES = ("planned", "dispatched", "working")
+
+
+def _transfer_started(equipment, raw, giver):
+    if not isinstance(raw, dict) or _raw_state_from_other_session(equipment, raw):
+        return False
+    phases = RTG_TRANSFER_PHASES_PICK_FROM_TT if giver else RTG_TRANSFER_PHASES_SET_ON_TT
+    phase = raw.get("Spreader/Phase")
+    if phase is not None and str(phase) in phases:
+        return True
+    return bool(giver and raw.get("State/TwistlockClosed"))
+
+
+def latch_rtg_transfer(equipment, metrics):
+    """Remember a started transfer on the RTG's active leg as telemetry arrives."""
+    if spreader_kind(equipment) != KIND_RTG:
+        return
+    pick = _transfer_started(equipment, metrics, True)
+    set_down = _transfer_started(equipment, metrics, False)
+    if not pick and not set_down:
+        return
+    assignment = _active_assignment(equipment)
+    if assignment is None:
+        return
+    leg = assignment.operation
+    if leg.status in ("complete", "failed", "cancelled"):
+        return
+    roles = Q(pk__in=[])
+    if pick:
+        roles |= Q(
+            receiver_operation=leg, receiver_equipment=equipment,
+            giver_equipment__equipment_type_code__iexact="TT",
+        )
+    if set_down:
+        roles |= Q(
+            giver_operation=leg, giver_equipment=equipment,
+            receiver_equipment__equipment_type_code__iexact="TT",
+        )
+    Handoff.objects.filter(
+        roles,
+        simulation_session_id=equipment.simulation_session_id,
+        status=Handoff.PENDING,
+        rtg_transfer_started=False,
+    ).update(rtg_transfer_started=True)
+
+
+def _truck_wait_state(equipment, handoff, partner, giver):
+    """"waiting_for_crane" while the truck waits in the lane for this RTG hand-off."""
+    lane_state = "at_destination_waiting" if giver else "at_source_waiting"
+    if partner.work_state != lane_state:
+        return None
+    if handoff.status != Handoff.PENDING:
+        return None
+    leg = handoff.receiver_operation if giver else handoff.giver_operation
+    if leg.status not in RTG_OPEN_LEG_STATES:
+        return None
+    if handoff.rtg_transfer_started:
+        return None
+    if _transfer_started(equipment, equipment.raw_state, giver):
+        return None
+    return "waiting_for_crane"
+
+
+def _truck_context(equipment, assignment):
+    absent = {"present": False, "che": None, "laden": None, "wait_state": None}
+    if assignment is None:
+        return absent
+    operation = assignment.operation
+    handoffs = list(
+        Handoff.objects.filter(giver_operation=operation).select_related(
+            "giver_equipment", "receiver_equipment",
+        )
+    ) + list(
+        Handoff.objects.filter(receiver_operation=operation).select_related(
+            "giver_equipment", "receiver_equipment",
+        )
+    )
+    trucks = []
+    for h in handoffs:
+        if h.giver_equipment_id == equipment.pk:
+            partner, giver = h.receiver_equipment, False
+        elif h.receiver_equipment_id == equipment.pk:
+            partner, giver = h.giver_equipment, True
+        else:
+            continue
+        if partner is not None and (partner.equipment_type_code or "").upper() == "TT":
+            trucks.append((h, partner, giver))
+    if not trucks:
+        return absent
+    pending = [item for item in trucks if item[0].status == Handoff.PENDING]
+    h, partner, giver = pending[0] if pending else trucks[-1]
+    state = partner.work_state
+    if h.status in (Handoff.CANCELLED, Handoff.EXCEPTION):
+        present = False
+    elif giver and h.status == Handoff.TRANSFERRED:
+        present = False
+    elif state not in TT_WORK_STATES:
+        present = None
+    elif h.status not in (Handoff.PENDING, Handoff.TRANSFERRED):
+        present = None
+    elif giver:
+        present = state == "at_destination_waiting"
+    else:
+        present = state == "at_source_waiting"
+    laden = _truck_laden(present, giver, h.status)
+    return {
+        "present": present, "che": partner.name, "laden": laden,
+        "wait_state": _truck_wait_state(equipment, h, partner, giver),
+    }
+
+
+def _rtg_context(equipment, assignment, snapshot, block, bay, bay_source, slot, role,
+                 geometry, reference):
+    grid, max_rows, max_tier, rows = geometry
+    layout = snapshot.get("layout") or {}
+    if bay is None:
+        span = []
+    else:
+        even = next(
+            (e for e in _even_bays(layout, block)
+             if e.get("bay_name") is not None and str(e.get("bay_name")) == bay),
+            None,
+        )
+        span = [str(label) for label in even.get("spans") or ()] if even is not None else [bay]
+    side = _lane_side(layout, grid)
+    target = _target_slot(slot, role, snapshot, block, max_tier, rows)
+    truck = _truck_context(equipment, assignment)
+    missing = []
+    if bay is None:
+        missing.append("no_bay")
+    if assignment is None:
+        missing.append("no_active_leg")
+    elif target is None:
+        missing.append("target_slot_unreadable")
+    if truck["present"] is None:
+        missing.append("truck_state_unknown")
+    if side is None:
+        missing.append("lane_side_unknown")
+    return {
+        "kind": "rtg",
+        "block": block,
+        "bay_label": bay,
+        "bay_label_source": bay_source,
+        "bay_span_labels": span,
+        "max_rows": max_rows,
+        "max_tier": max_tier,
+        "rows": rows,
+        "tiers": [
+            {"tier": tier, "top_m": top}
+            for tier, top in enumerate(reference["tier_tops_m"], start=1)
+        ],
+        "h_clear_m": reference["h_clear_m"],
+        "h_top_m": reference["h_top_m"],
+        "truck_lane": {"offset_m": 0.0, "side": side, "label": "truck lane"},
+        "target_slot": target,
+        "truck": truck,
+        "missing": missing,
+    }
+
+
+def command_block_max_tier(session, order, operation, equipment, *, sweep_context=None):
+    """Design max tier of the block an RTG leg works, else None (metric omitted).
+
+    Reads the session's frozen snapshot, else the live site, like dispatch's
+    RTG block rule. A malformed snapshot omits the metric instead of failing
+    dispatch.
+    """
+    from execution.services.dispatch import (  # circular at import
+        _MalformedLiveSnapshot, _session_site_snapshot,
+    )
+
+    try:
+        snapshot = _session_site_snapshot(session, order.site, sweep_context=sweep_context)
+        if isinstance(snapshot, _MalformedLiveSnapshot):
+            raise ValueError("Live site snapshot is not an object")
+        return _snapshot_block_max_tier(snapshot, operation, equipment)
+    except (AttributeError, TypeError, ValueError, KeyError):
+        logger.warning(
+            "Omitting Command/BlockMaxTier: malformed site snapshot for RTG %s",
+            equipment.name,
+        )
+        return None
+
+
+def _snapshot_block_max_tier(snapshot, operation, equipment):
+    if not isinstance(snapshot, dict):
+        raise ValueError("Site snapshot is not an object")
+    layout = snapshot.get("layout", {})
+    if not isinstance(layout, dict):
+        raise ValueError("Site snapshot layout is not an object")
+    slot, _role = _leg_yard_slot(operation, snapshot)
+    if slot is not None and _is_lane_or_dummy(slot.get("code")):
+        slot = None
+    block = _yard_slot_block(slot)
+    if not block:
+        block = che_block_codes(snapshot).get(equipment.tos_che_id)
+        if not block:
+            block = _rtg_block(
+                equipment, SimpleNamespace(operation=operation), snapshot,
+            )
+    grid = block_grid(snapshot, block)
+    if grid is None:
+        return None
+    return _positive_int(grid.get("max_tier"))
 
 
 def _representative(session):
@@ -480,18 +985,35 @@ def build_spreader_payload(equipment, *, since_sim_ms=None, now=None):
         container = assignment.operation.order.container_number or None
     waiting_for, wait_cause = _wait_chips(equipment, assignment)
 
-    block = bay = None
+    block = bay = bay_source = None
+    context = None
+    snapshot = {}
+    slot = role = None
     if kind == KIND_RTG:
         snapshot = _snapshot(equipment)
         block = _rtg_block(equipment, assignment, snapshot)
         if block:
-            bay = _project_bay(
-                _bay_anchors(snapshot, block),
-                _finite(equipment.latitude),
-                _finite(equipment.longitude),
+            slot, role = _active_leg_slot(assignment, snapshot, block)
+            bay = _active_leg_bay(slot, snapshot, block)
+            if bay is not None:
+                bay_source = "active_leg"
+            else:
+                bay = _project_bay(
+                    _bay_anchors(snapshot, block),
+                    _finite(equipment.latitude),
+                    _finite(equipment.longitude),
+                )
+                if bay is not None:
+                    bay_source = "standing_position"
+    reference = reference_for(kind)
+    if kind == KIND_RTG and block:
+        geometry = _grid_context(snapshot, block)
+        if geometry is not None:
+            reference = reference_for(kind, max_rows=geometry[1], max_tier=geometry[2])
+            context = _rtg_context(
+                equipment, assignment, snapshot, block, bay, bay_source, slot, role,
+                geometry, reference,
             )
-        if bay is None:
-            bay = _fallback_bay(assignment, snapshot, block)
 
     speed = _finite(equipment.speed_mps)
     energy_source = raw.get("Equipment/EnergySource")
@@ -521,7 +1043,8 @@ def build_spreader_payload(equipment, *, since_sim_ms=None, now=None):
         "latest": latest,
         "samples": samples,
         "chips": chips,
-        "reference": reference_for(kind),
+        "reference": reference,
+        "context": context,
         "cadence": {
             "working_ms": CADENCE_WORKING_MS,
             "idle_ms": CADENCE_IDLE_MS,

@@ -146,7 +146,7 @@ export function guidesFor(kind: SpreaderKind, ref: SpreaderReference, mode: Deck
   if (kind === "QC") {
     const below = mode === "below";
     const rows: Row[] = [
-      ["quay_datum_m", "Quay", "Quay", 1], ["tt_laden_top_m", "TT chassis top", "TT"],
+      ["quay_datum_m", "Quay", "Quay", 1], ["tt_chassis_deck_m", "TT chassis deck", "TT deck"], ["tt_laden_top_m", "Top of the container on the truck", null, 2],
       ["deck_top_m", "Deck top", null, 2], ["hatch_coaming_top_m", "Hatch coaming top", "Coaming"],
       ["deck_tier1_top_m", "Deck tier 1 top", null, 2],
       ["h_clear_baseline_m", "Below-deck clearance", null, below ? 0 : 2], ["h_top_baseline_m", "Below-deck travel", null, below ? 0 : 2],
@@ -167,7 +167,7 @@ export function guidesFor(kind: SpreaderKind, ref: SpreaderReference, mode: Deck
     add("v", "trolley_default_m", refNum(ref, "trolley_default_m"), refText(ref, "trolley_far_label") || "far", null);
   } else {
     const rows: Row[] = [
-      ["yard_ground_m", "Yard ground", "Ground", 1], ["tt_laden_top_m", "TT box top", "TT box top"],
+      ["yard_ground_m", "Yard ground", "Ground", 1], ["tt_chassis_deck_m", "TT chassis deck", "TT deck"], ["tt_laden_top_m", "TT laden top", "TT box top"],
       ["h_clear_m", "Clearance", "Clear"], ["h_top_m", "Travel / parked", "Top"],
     ];
     for (const [key, name, label, flags] of rows) {
@@ -178,5 +178,32 @@ export function guidesFor(kind: SpreaderKind, ref: SpreaderReference, mode: Deck
     add("v", "trolley_home_m", refNum(ref, "trolley_home_m"), homeLabel, null);
     refList(ref, "row_offsets_m").forEach((v, i) => add("v", `row_${i + 1}`, v, `Row ${i + 1}`, `R${i + 1}`));
   }
+  return out;
+}
+
+/** Reference truck in the lane: chassis from the ground to the deck, box from the deck to laden top. */
+export function truckShapes(kind: SpreaderKind, ref: SpreaderReference, plot: Plot, outline = false): string {
+  const base = refNum(ref, kind === "QC" ? "quay_datum_m" : "yard_ground_m");
+  const deck = refNum(ref, "tt_chassis_deck_m");
+  const top = refNum(ref, "tt_laden_top_m");
+  const lane = refNum(ref, "trolley_home_m");
+  if (deck === null || lane === null) return "";
+  const width = Math.min(24, plot.plotW);
+  const x = Math.max(plot.x0, Math.min(plot.x(lane) - width / 2, plot.x0 + plot.plotW - width));
+  const n = (v: number) => String(Math.round(v * 10) / 10);
+  const rect = (role: string, lower: number, upper: number, fill: string, stroke: string, name: string) => {
+    if (upper <= lower) return "";
+    const y = Math.round(plot.y(upper) * 10) / 10;
+    const bottom = Math.round(plot.y(lower) * 10) / 10;
+    const style = outline
+      ? '" fill="none" stroke="' + stroke + '" stroke-opacity="0.55" stroke-dasharray="3 2'
+      : '" fill="' + fill + '" fill-opacity="0.35" stroke="' + stroke;
+    return '<rect data-role="' + role + '" x="' + n(x) + '" y="' + n(y) + '" width="' + n(width)
+      + '" height="' + n(bottom - y) + style
+      + '"><title>' + name + " " + fmt(lower) + "–" + fmt(upper) + " m</title></rect>";
+  };
+  let out = "";
+  if (base !== null) out += rect("tt-chassis", base, deck, "#8a9491", "#4a5553", "TT chassis");
+  if (top !== null) out += rect("tt-box", deck, top, "#1f6fb2", "#1f4e79", "TT box");
   return out;
 }

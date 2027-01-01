@@ -960,3 +960,99 @@ class Slice0EquipmentStateMessagesTest(unittest.TestCase):
         self.assertFalse(stream.relevant(message))
         stream.order_id = 1
         self.assertFalse(stream.relevant(message))
+
+
+class D016RerunComparisonTests(unittest.TestCase):
+    TT_START = "leg_started(leg 2, TT02)"
+    PICK = "container_picked_up(leg 1, QC01)"
+    TRANSFER = "container_transferred(QC01->TT02)"
+    COMPLETE = "leg_completed(leg 1, QC01)"
+    STEP4 = [
+        "leg_dispatched(leg 3, RTG01)",
+        "leg_started(leg 3, RTG01)",
+        "container_transferred(TT02->RTG01)",
+        "leg_completed(leg 2, TT02)",
+        "container_dropped(leg 3, RTG01)",
+        "leg_completed(leg 3, RTG01)",
+    ]
+
+    def setUp(self):
+        self.first = {
+            "3c": ["leg_started(leg 1, QC01)"],
+            "3d": [self.TT_START, self.PICK, self.TRANSFER, self.COMPLETE],
+            "4": list(self.STEP4),
+        }
+
+    def compare(self, current):
+        import argparse
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "s1_slice.json"
+            path.write_text(json.dumps({
+                "steps": [{"step": k, "observed": v} for k, v in self.first.items()],
+            }))
+            run = s1.SliceRun.__new__(s1.SliceRun)
+            run.args = argparse.Namespace(compare_with=str(path), step_limit=5)
+            run.results = [
+                s1.StepResult(k, k, "simulator", [], observed=list(v), passed=True)
+                for k, v in current.items()
+            ]
+            run.compare_with_previous()
+            return run.results[-1]
+
+    def test_swapped_tt_start_and_qc_pick_in_step_3d_match(self):
+        """CI run 52490442098 attempt 1: the first run saw TT start first; the rerun saw QC pick first."""
+        current = dict(self.first)
+        current["3d"] = [self.PICK, self.TT_START, self.TRANSFER, self.COMPLETE]
+        result = self.compare(current)
+        self.assertTrue(result.passed, result.error)
+
+    def test_identical_rerun_matches(self):
+        result = self.compare(self.first)
+        self.assertTrue(result.passed, result.error)
+
+    def test_transfer_before_pickup_in_step_3d_still_fails(self):
+        current = dict(self.first)
+        current["3d"] = [self.TRANSFER, self.PICK, self.TT_START, self.COMPLETE]
+        result = self.compare(current)
+        self.assertFalse(result.passed)
+        self.assertIn("step 3d:", result.error)
+
+    def test_swapped_step_4_events_still_fail(self):
+        current = dict(self.first)
+        step4 = list(self.STEP4)
+        step4[2], step4[3] = step4[3], step4[2]
+        current["4"] = step4
+        result = self.compare(current)
+        self.assertFalse(result.passed)
+        self.assertIn("step 4:", result.error)
+
+    def test_different_or_missing_step_3d_event_still_fails(self):
+        for changed in (
+            [self.PICK, "leg_started(leg 2, TT01)", self.TRANSFER, self.COMPLETE],
+            [self.PICK, self.TRANSFER, self.COMPLETE],
+            [self.PICK, self.PICK, self.TRANSFER, self.COMPLETE],
+            [self.TT_START, self.PICK, self.COMPLETE, self.TRANSFER],
+        ):
+            with self.subTest(changed=changed):
+                current = dict(self.first)
+                current["3d"] = changed
+                result = self.compare(current)
+                self.assertFalse(result.passed)
+                self.assertIn("step 3d:", result.error)
+
+    def test_missing_step_still_fails(self):
+        current = {k: v for k, v in self.first.items() if k != "3d"}
+        result = self.compare(current)
+        self.assertFalse(result.passed)
+        self.assertIn("step 3d:", result.error)
+
+    def test_step_4_does_not_allow_the_step_3d_swap(self):
+        self.first["4"] = [self.TT_START, self.PICK]
+        current = dict(self.first)
+        current["4"] = [self.PICK, self.TT_START]
+        result = self.compare(current)
+        self.assertFalse(result.passed)
+        self.assertIn("step 4:", result.error)
