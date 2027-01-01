@@ -138,7 +138,7 @@ class QcWorkedExamplesTests(SimpleTestCase):
         self.assertIsNone(res.fallback_warning_text)
         self.assertEqual(res.assumption_flags, ())
         self.assertAlmostEqual(res.h_top_m, 21.6, places=1)
-        self.assertAlmostEqual(res.t_ideal_s, 73.5, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 70.3, delta=0.1)
         segs = self._seg_map(res)
         self.assertEqual(segs["cell_guide"], 0.0)
         self.assertEqual(segs["land"], 2.0)
@@ -162,7 +162,7 @@ class QcWorkedExamplesTests(SimpleTestCase):
         )
         res = compute_ideal_cycle(ctx)
         self.assertAlmostEqual(res.h_top_m, 29.4, places=1)
-        self.assertAlmostEqual(res.t_ideal_s, 90.9, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 87.5, delta=0.1)
         labels = {item["label"]: item["seconds"] for item in res.deltas["items"]}
         self.assertIn("obstacle", labels)
         self.assertGreater(labels["obstacle"], 15.0)
@@ -181,7 +181,7 @@ class QcWorkedExamplesTests(SimpleTestCase):
         )
         res = compute_ideal_cycle(ctx)
         self.assertAlmostEqual(res.h_top_m, 29.4, places=1)
-        self.assertAlmostEqual(res.t_ideal_s, 81.7, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 78.4, delta=0.1)
 
     def test_q4_below_deck_upper_hold(self):
         ctx = MoveGeometryContext(
@@ -196,7 +196,7 @@ class QcWorkedExamplesTests(SimpleTestCase):
         )
         res = compute_ideal_cycle(ctx)
         self.assertAlmostEqual(res.h_top_m, 19.5, places=1)
-        self.assertAlmostEqual(res.t_ideal_s, 90.7, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 87.4, delta=0.1)
         self.assertEqual(self._seg_map(res)["cell_guide"], 10.0)
 
     def test_q5_below_deck_deep_hold_with_high_deck_stack(self):
@@ -212,7 +212,7 @@ class QcWorkedExamplesTests(SimpleTestCase):
         )
         res = compute_ideal_cycle(ctx)
         self.assertAlmostEqual(res.h_top_m, 29.4, places=1)
-        self.assertAlmostEqual(res.t_ideal_s, 127.0, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 123.6, delta=0.1)
         self.assertEqual(self._seg_map(res)["cell_guide"], 10.0)
 
     def test_q6_above_deck_seaside_row_65m(self):
@@ -228,7 +228,7 @@ class QcWorkedExamplesTests(SimpleTestCase):
         )
         res = compute_ideal_cycle(ctx)
         self.assertAlmostEqual(res.h_top_m, 21.6, places=1)
-        self.assertAlmostEqual(res.t_ideal_s, 93.0, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 89.9, delta=0.1)
 
     def test_qc_deck_tier_derivation_and_assumed_inputs_not_fallback(self):
         # Provide deck/tier only (no obstacle height, no approach distance, no trolley distance)
@@ -244,7 +244,7 @@ class QcWorkedExamplesTests(SimpleTestCase):
         self.assertIn("spreader_start_assumed", res.assumption_flags)
         self.assertIn("obstacle_estimated", res.assumption_flags)
         self.assertIn("trolley_distance_assumed", res.assumption_flags)
-        self.assertAlmostEqual(res.t_ideal_s, 73.5, delta=0.6)
+        self.assertAlmostEqual(res.t_ideal_s, 70.3, delta=0.1)
 
     def test_qc_step_rounding_rounds_up_to_100ms(self):
         # Every segment must be an exact multiple of 0.1 s

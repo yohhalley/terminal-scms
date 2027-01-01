@@ -175,8 +175,8 @@ class TRtgIdealFormulaTests(SimpleTestCase):
         # hoist_clear = ceil_0.1((10.27-2.59)/1.5) = 5.2
         self.assertEqual(segs["hoist_clear"], 5.2)
 
-    def test_qc_ideal_output_is_unchanged_regression(self):
-        # Regression guard: D-152 T-RTG arc change must not alter QC ideal outputs.
+    def test_qc_ideal_output_uses_s7_aligned_arc_rule(self):
+        # D-152 T-QC / S7 aligns QC segments with the h_clear + arc rule.
         above = compute_ideal_cycle(
             MoveGeometryContext(
                 crane_type="QC",
@@ -193,18 +193,18 @@ class TRtgIdealFormulaTests(SimpleTestCase):
         self.assertEqual(
             self._seg_map(above),
             {
-                "approach": 28.0,
+                "approach": 26.6,
                 "land": 2.0,
                 "lock": 3.0,
-                "clear_up": 4.2,
+                "clear_up": 3.2,
                 "traverse": 22.0,
-                "lower": 15.0,
+                "lower": 13.8,
                 "unlock": 2.0,
                 "hoist_clear": 10.8,
                 "cell_guide": 0.0,
             },
         )
-        self.assertAlmostEqual(above.t_ideal_s, 87.0, places=1)
+        self.assertAlmostEqual(above.t_ideal_s, 83.4, places=1)
 
         below = compute_ideal_cycle(
             MoveGeometryContext(
@@ -217,7 +217,7 @@ class TRtgIdealFormulaTests(SimpleTestCase):
                 below_deck=True,
             )
         )
-        self.assertAlmostEqual(below.t_ideal_s, 111.1, places=1)
+        self.assertAlmostEqual(below.t_ideal_s, 107.5, places=1)
 
 
 class TRtgBayNamingAndContextSelectionTests(SimpleTestCase):
