@@ -166,6 +166,20 @@ class SnapshotStoredMalformedLiftSpeedTests(SnapshotLiftSpeedTestBase):
         self.assertEqual(row[EMPTY], 90.0)
         self.assertEqual(row[LADEN], 0.0)
 
+    def test_stored_numeric_and_unreadable_strings(self):
+        # Existing conversion: a numeric string is read as m/min without * 60.
+        for empty, laden, expected_empty, expected_laden in (
+            ("90", "abc", 90.0, 0.0),
+            ("abc", "90", 0.0, 90.0),
+        ):
+            with self.subTest(empty=empty, laden=laden):
+                row = self.publish_with(empty=empty, laden=laden)
+                self.assertIsInstance(row[EMPTY], float)
+                self.assertIsInstance(row[LADEN], float)
+                self.assertEqual(row[EMPTY], expected_empty)
+                self.assertEqual(row[LADEN], expected_laden)
+
+
 
 class SnapshotLiftSpeedPrecisionTests(SnapshotLiftSpeedTestBase):
     """QA #230 m-1: kill S12 (fractional speeds truncated) and S14 (positive

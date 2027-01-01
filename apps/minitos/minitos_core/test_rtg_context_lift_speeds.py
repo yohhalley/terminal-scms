@@ -96,3 +96,15 @@ class RtgExecutionContextLiftSpeedTests(TestCase):
     def test_valid_and_unset_speeds_agree_with_the_snapshot(self):
         self.assert_published(empty=1.234, laden=0.25, expected_empty=74.04, expected_laden=15.0)
         self.assert_published(empty=None, laden=None, expected_empty=0.0, expected_laden=0.0)
+
+    def test_stored_numeric_and_unreadable_strings(self):
+        # Existing conversion: a numeric string is read as m/min without * 60.
+        for empty, laden, expected_empty, expected_laden in (
+            ("90", "abc", 90.0, 0.0),
+            ("abc", "90", 0.0, 90.0),
+        ):
+            with self.subTest(empty=empty, laden=laden):
+                self.assert_published(
+                    empty=empty, laden=laden,
+                    expected_empty=expected_empty, expected_laden=expected_laden,
+                )
