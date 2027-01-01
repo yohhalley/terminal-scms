@@ -26,7 +26,9 @@ LADEN = "lifting_speed_full_load_m_per_min"
 
 
 class SnapshotLiftSpeedTestBase(TestCase):
-    def setUp(self):
+    @classmethod
+    def setUpTestData(cls):
+        # Seed once per class; each test runs in a rolled-back transaction.
         reset_scenario("import_v1", containers=1, reset_epoch="20261229T120000Z-lift01")
 
     def republish(self):

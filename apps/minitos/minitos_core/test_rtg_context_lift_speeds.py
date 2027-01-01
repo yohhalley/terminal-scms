@@ -26,8 +26,12 @@ LADEN = ("maximum_speed_loaded_m_s", "lifting_speed_full_load_m_per_min", "lift_
 
 
 class RtgExecutionContextLiftSpeedTests(TestCase):
-    def setUp(self):
+    @classmethod
+    def setUpTestData(cls):
+        # Seed once per class; each test runs in a rolled-back transaction.
         reset_scenario("import_v1", containers=1, reset_epoch="20270101T082000Z-rtg01")
+
+    def setUp(self):
         self.rtgs = list(
             Che.objects.filter(equipment_type__equipment_type="RTG").select_related("equipment_type")
         )
