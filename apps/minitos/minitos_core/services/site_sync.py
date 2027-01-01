@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
@@ -133,6 +134,78 @@ def _rows(queryset):
             row[field.attname] = _json_value(getattr(instance, field.attname))
         result.append(row)
     return result
+
+
+LIFT_SPEED_EMPTY_KEY = 'lifting_speed_empty_m_per_min'
+LIFT_SPEED_LADEN_KEY = 'lifting_speed_full_load_m_per_min'
+
+
+def _published_lift_speed(value):
+    """A lift speed for the snapshot: metres per minute, ``0.0`` = not configured.
+
+    Non-finite, negative, boolean, missing or unreadable values are published
+    as ``0.0`` so the canonical JSON (which rejects NaN) and every consumer
+    see a finite, non-negative number.
+    """
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(number) or number < 0.0:
+        return 0.0
+    return number
+
+
+# The hoist profile keys behind the two lift-speed properties
+# (``che_components.get_equipment_type_legacy_value``).
+_HOIST_LIFT_SPEED_KEYS = {
+    LIFT_SPEED_EMPTY_KEY: 'maximum_speed_empty_m_s',
+    LIFT_SPEED_LADEN_KEY: 'maximum_speed_loaded_m_s',
+}
+
+
+def _stored_hoist_lift_speed(equipment_type, key):
+    """The raw value stored in the active hoist profile, or ``None`` if absent.
+
+    The ``EquipmentType`` property converts the stored value before the
+    snapshot sees it: a stored boolean ``true`` becomes ``60.0`` m/min
+    (``float(True) * 60``), and a stored list or dict raises ``TypeError``.
+    Reading the raw value lets the snapshot publish ``0.0`` for those.
+    """
+    if not equipment_type.pk:
+        return None
+    profile = equipment_type.component_profiles.filter(role='hoist', is_active=True).first()
+    configuration = getattr(profile, 'default_configuration', None)
+    if not isinstance(configuration, dict):
+        return None
+    return configuration.get(_HOIST_LIFT_SPEED_KEYS[key])
+
+
+def _equipment_lift_speed(equipment_type, key):
+    """The sanitised lift speed shared by the snapshot and the RTG execution context."""
+    stored = _stored_hoist_lift_speed(equipment_type, key)
+    if isinstance(stored, (bool, list, dict)):
+        return 0.0
+    # Read the property only when the stored value is usable.
+    return _published_lift_speed(getattr(equipment_type, key))
+
+
+def _equipment_type_rows(queryset):
+    """``equipment.types`` rows plus the two lift-speed properties (D-152 T-QC).
+
+    The lift speeds are properties over the hoist component profile, so
+    ``_rows`` (concrete fields only) leaves them out. Godot reads them from
+    the bootstrap projection's ``equipment.types``.
+    """
+    rows = []
+    for equipment_type in queryset:
+        row = _rows([equipment_type])[0]
+        for key in (LIFT_SPEED_EMPTY_KEY, LIFT_SPEED_LADEN_KEY):
+            row[key] = _equipment_lift_speed(equipment_type, key)
+        rows.append(row)
+    return rows
 
 
 def _yard_geometry_rows(grids):
@@ -270,7 +343,7 @@ def build_execution_snapshot(site, layout, revision):
             ),
         },
         'equipment': {
-            'types': _rows(equipment_types),
+            'types': _equipment_type_rows(equipment_types),
             'component_types': _rows(
                 domain.ComponentType.objects.filter(pk__in=component_type_ids).order_by('pk')
             ),
@@ -335,8 +408,8 @@ def build_execution_context_data(site, layout, revision, checksum, snapshot_payl
         {
             'che_id': che.pk,
             'che_name': che.name,
-            'lift_empty_m_per_min': float(che.equipment_type.lifting_speed_empty_m_per_min or 0.0),
-            'lift_laden_m_per_min': float(che.equipment_type.lifting_speed_full_load_m_per_min or 0.0),
+            'lift_empty_m_per_min': _equipment_lift_speed(che.equipment_type, LIFT_SPEED_EMPTY_KEY),
+            'lift_laden_m_per_min': _equipment_lift_speed(che.equipment_type, LIFT_SPEED_LADEN_KEY),
         }
         for che in rtgs
     ]

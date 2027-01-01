@@ -234,7 +234,11 @@ file preserves active commands and recent CHE state across process restart.
 - **Results.** Every result carries `Command/Result/Id` (applied once),
   `Session/Id`, `Sim/TimeMs`,
   `Event/TimeMs` and `Sim/EventSeq`. `arrived_at_source`,
-  `arrived_at_destination` and `waiting_for_handoff` are informational. One
+  `arrived_at_destination` and `waiting_for_handoff` are informational.
+  `handoff_resumed` (D-152 T-QC: the QC leaves `waiting_for_tt` because the
+  truck arrived late, `Work/State = holding`) is informational too: it changes
+  no command, leg or hand-off, but its `Work/State` is recorded, which ends the
+  `waiting_for_tt` span. One
   `handoff_completed` per side; the first emits `container_transferred`.
   `handoff_timed_out` from either side (QC or TT at H1, TT or RTG at
   H2) raises `handoff_exception` with `reason` `SIMULATOR_FAILURE` and
