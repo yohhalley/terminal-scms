@@ -15,7 +15,7 @@ from .models import (
     Handoff,
     OutboxEvent,
 )
-from .services.dispatch import TERMINAL_COMMAND_STATES, apply_command_event
+from .services.dispatch import TERMINAL_COMMAND_STATES, apply_command_event, dispatch_next_operation
 from .services.sparkplug_runtime import INFORMATIONAL_EVENTS, _apply_command_result
 from .test_handoffs import HandoffTestBase
 
@@ -219,3 +219,113 @@ class LateHandoffResumedTests(HandoffTestBase):
         self.assert_informational(late)
         self.assertEqual(self.work_state(), "idle")
         self.assertEqual(self.snapshot(), before)
+
+    def test_late_result_for_old_command_does_not_change_next_command_on_same_crane(self):
+        """QA #233 m-2 (M18, M19): the guard looks at the command the result names."""
+        old_cmd, tt, tt_cmd = self.run_h1()
+        self.result(old_cmd, "handoff_completed", 10_000, **{"Work/State": "holding"})
+        done = self.result(old_cmd, "completed", 50_000, **{"Work/State": "done"})
+        self.assertEqual(done.status, CommandResultReceipt.APPLIED, done.reason)
+        self.result(tt_cmd, "container_picked_up", 10_000)
+        self.result(tt_cmd, "handoff_completed", 10_000)
+        self.assertEqual(self.work_state(), "done")
+
+        second = self.release(42)
+        dispatch_next_operation(second.pk)
+        new_cmd = EquipmentCommand.objects.get(
+            assignment__operation__order=second, assignment__equipment=self.qc,
+        )
+        new_tt = EquipmentCommand.objects.get(
+            assignment__operation__order=second, assignment__operation__sequence=2,
+        )
+        self.assertNotEqual(new_cmd.pk, old_cmd.pk)
+        for command in (new_cmd, new_tt):
+            for event in ("acknowledged", "started"):
+                receipt = self.result(command, event, 60_000)
+                self.assertEqual(receipt.status, CommandResultReceipt.APPLIED, receipt.reason)
+        picked = self.result(
+            new_cmd, "container_picked_up", 61_000,
+            **{"Command/Result/Source": "VESSEL", "Work/State": "moving"},
+        )
+        self.assertEqual(picked.status, CommandResultReceipt.APPLIED, picked.reason)
+        self.assertEqual(self.work_state(), "moving")
+        self.result(new_tt, "arrived_at_source", 62_000)
+        self.result(new_tt, "waiting_for_handoff", 62_000)
+        waiting = self.result(new_cmd, "waiting_for_handoff", 63_000, **{"Work/State": "waiting_for_tt"})
+        self.assert_informational(waiting)
+        self.assertEqual(self.work_state(), "waiting_for_tt")
+        before = self.snapshot()
+        events_before = self.state_events()
+
+        late = self.result(old_cmd, "handoff_resumed", 64_000, **{"Work/State": "holding"})
+
+        self.assert_informational(late)
+        self.assertEqual(late.command_id, old_cmd.pk)
+        self.assertEqual(self.work_state(), "waiting_for_tt")
+        self.assertEqual(self.state_events(), events_before)
+        self.assertEqual(self.snapshot(), before)
+        old_cmd.refresh_from_db()
+        self.assertEqual(old_cmd.status, EquipmentCommand.COMPLETE)
+
+        resumed = self.result(new_cmd, "handoff_resumed", 65_000, **{"Work/State": "holding"})
+        self.assert_informational(resumed)
+        self.assertEqual(self.work_state(), "holding")
+
+        transfer = self.result(new_cmd, "handoff_completed", 70_000, **{"Work/State": "holding"})
+        self.assertEqual(transfer.status, CommandResultReceipt.APPLIED, transfer.reason)
+        completed = self.result(new_cmd, "completed", 75_000, **{"Work/State": "done"})
+        self.assertEqual(completed.status, CommandResultReceipt.APPLIED, completed.reason)
+        new_cmd.refresh_from_db()
+        self.assertEqual(new_cmd.status, EquipmentCommand.COMPLETE)
+        self.assertEqual(self.work_state(), "done")
+        self.assertEqual(
+            self.state_events()[-4:],
+            [
+                ("done", "moving", 61_000),
+                ("moving", "waiting_for_tt", 63_000),
+                ("waiting_for_tt", "holding", 65_000),
+                ("holding", "done", 75_000),
+            ],
+        )
+
+    def test_completed_truck_and_rtg_commands_ignore_late_informational_work_state(self):
+        """QA #233 m-3 (M17): the guard applies to every equipment type."""
+        self.run_h1()
+        qc_cmd = self.command_for(self.qc)
+        tt = self.chosen_tt()
+        tt_cmd = self.command_for(tt)
+        self.transfer_h1(qc_cmd, tt_cmd)
+        dispatch_next_operation(self.order.pk)
+        h2_cmd = self.command_for(tt, "assign_handoff")
+        rtg_cmd = self.command_for(self.rtg)
+        self.result(rtg_cmd, "acknowledged", 20_000)
+        self.result(rtg_cmd, "started", 20_000)
+        self.result(tt_cmd, "arrived_at_destination", 80_000)
+        self.result(h2_cmd, "handoff_completed", 95_000)
+        self.result(rtg_cmd, "handoff_completed", 95_000)
+
+        def complete_and_send_late(equipment, command, at_ms):
+            waiting = self.result(command, "wait_started", at_ms, **{"Work/State": "waiting_for_tt"})
+            self.assert_informational(waiting)
+            equipment.refresh_from_db()
+            self.assertEqual(equipment.work_state, "waiting_for_tt")
+            done = self.result(command, "completed", at_ms + 1_000, **{"Work/State": "done"})
+            self.assertEqual(done.status, CommandResultReceipt.APPLIED, done.reason)
+            command.refresh_from_db()
+            self.assertEqual(command.status, EquipmentCommand.COMPLETE)
+            equipment.refresh_from_db()
+            self.assertEqual(equipment.work_state, "done")
+            before = self.snapshot()
+
+            for event in ("handoff_resumed", "arrived_at_destination"):
+                late = self.result(command, event, at_ms + 2_000, **{"Work/State": "holding"})
+                self.assert_informational(late)
+                equipment.refresh_from_db()
+                self.assertEqual(equipment.work_state, "done", equipment.name)
+                self.assertEqual(self.snapshot(), before)
+
+        with self.subTest(equipment="TT"):
+            complete_and_send_late(tt, tt_cmd, 100_000)
+        self.result(rtg_cmd, "container_dropped", 130_000, **{"Command/Result/PositionId": 112})
+        with self.subTest(equipment="RTG"):
+            complete_and_send_late(self.rtg, rtg_cmd, 131_000)
