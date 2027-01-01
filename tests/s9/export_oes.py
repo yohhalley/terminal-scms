@@ -53,7 +53,7 @@ def analytics():
     return out
 
 
-action = os.environ.get("S9_EXPORT", "spreader")
+action = os.environ.get("S9_EXPORT", "spreader-full")
 if action == "spreader-full":
     result = spreader()
 elif action == "analytics":

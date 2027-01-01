@@ -524,11 +524,37 @@ def required_spreader_cranes(summary: dict) -> list[str]:
     return sorted(summary["cranes"])
 
 
-def scenario_timeout(args, count: int) -> int:
+# Documented defaults of SimTiming.qc_cycle_bounds / NBIRTH Sim/Timing/QcCycleMaxS.
+# OES does not store the published value, and the timeout is validated before the
+# stack starts, so these profile defaults are the reliable source. A published
+# value, when a caller has one, is used if it is larger.
+QC_CYCLE_MAX_S = {"realistic": 132, "fast": 4}
+# Per-box slack above the reference cycle bound: truck waits, and moves that
+# fall outside the five representative moves. The longest observed deck cycle
+# on import_100_v1 was 104.1 s, below 132 s.
+QC_CYCLE_SLACK_S = 10
+
+
+def qc_cycle_max_s(profile: str, published=None) -> float:
+    fallback = QC_CYCLE_MAX_S.get(profile, QC_CYCLE_MAX_S["realistic"])
+    if published is None:
+        return fallback
+    try:
+        value = float(published)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(value) or value <= 0:
+        return fallback
+    return max(fallback, value)
+
+
+def scenario_timeout(args, count: int, published_qc_cycle_max_s=None) -> int:
     if args.timeout:
         return args.timeout
-    # Same bound as tests/live/pol14_live.sh: realistic 60+10 sim s per box.
-    sim = count * 70 + 60 if args.profile == "realistic" else count * 35 + 60
+    # Completion timeout: (QC cycle maximum + slack) per box, plus the existing
+    # 60 simulated seconds and 300 wall seconds of start-up slack.
+    per_box = qc_cycle_max_s(args.profile, published_qc_cycle_max_s) + QC_CYCLE_SLACK_S
+    sim = count * per_box + 60
     return int(sim / args.time_scale + 300)
 
 
