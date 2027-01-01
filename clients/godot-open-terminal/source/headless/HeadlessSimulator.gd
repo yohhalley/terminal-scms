@@ -10,6 +10,12 @@ const RtgStack = preload("res://source/headless/RtgStack.gd")
 const RtgLayout = preload("res://source/headless/RtgLayout.gd")
 const SpreaderModel = preload("res://source/headless/SpreaderModel.gd")
 const SimTiming = preload("res://source/headless/SimTiming.gd")
+const RouteContract = preload("res://source/headless/RouteContract.gd")
+## D-157 TL m4: once backend T2 seeds truck_routing, a missing flag on import_2qc_v1 fails startup.
+## Before T2 the stub fixture sets the flag itself, so a missing flag only leaves road-following off.
+const ROAD_FLAG_REQUIRED := false
+const RoadGraph = preload("res://source/headless/RoadGraph.gd")
+const RoadRoute = preload("res://source/headless/RoadRoute.gd")
 const FaultInject = preload("res://source/headless/FaultInject.gd")
 const COMMAND_EXECUTE_ORDER_LEG := "execute_order_leg"
 const COMMAND_QC_DISCHARGE := "qc_discharge"
@@ -193,6 +199,14 @@ var _event_seq := 0
 var _start_epoch_ms := 0
 ## NBIRTH Sim/ScenarioId: OES bootstrap session.scenario_id, else SIMULATOR_SCENARIO_ID.
 var _scenario_id := ""
+## D-157 §5 dual gate. _bootstrap_scenario_id is session.scenario_id only
+## (never SIMULATOR_SCENARIO_ID). Road-following is on only when that id is
+## the gated scenario and projection.layout.truck_routing.enabled is Boolean true.
+var _bootstrap_scenario_id := ""
+var _road_following := false
+var _road_allow_missing := false
+var _road_graph = null
+var _road_gate_error := ""
 var _last_checkpoint_sim_ms := 0
 ## Checkpoint write statistics (S6; tests and the run summary, not persisted).
 var _checkpoint_writes := 0
@@ -700,6 +714,11 @@ func _on_bootstrap_loaded(ok: bool, document: Dictionary, message: String):
 	var scenario_id = session.get("scenario_id")
 	if scenario_id != null and not str(scenario_id).strip_edges().is_empty():
 		_scenario_id = str(scenario_id).strip_edges()
+	_bootstrap_scenario_id = "" if scenario_id == null else str(scenario_id).strip_edges()
+	var gate_error = _configure_road_following(document)
+	if not gate_error.is_empty():
+		_fail_bootstrap(gate_error)
+		return
 	if session.has("seed") and session.get("seed") != null:
 		_random.run_seed = SimRandom.parse_seed(str(session.get("seed")), _random.run_seed)
 	_load_equipment(document)
@@ -880,7 +899,8 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 	var command_type = str(metrics.get("Command/Type", "")).strip_edges()
 	if command_type.is_empty():
 		command_type = COMMAND_EXECUTE_ORDER_LEG
-	if not command_type in SUPPORTED_COMMAND_TYPES:
+	var reposition = command_type == RouteContract.COMMAND_REPOSITION_TT and _road_following
+	if not command_type in SUPPORTED_COMMAND_TYPES and not reposition:
 		_fail(che_id, command_id, REASON_UNSUPPORTED_COMMAND_TYPE, "Unsupported command type: %s" % command_type)
 		return
 	if command_type == COMMAND_CANCEL:
@@ -912,7 +932,7 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 		if not rtg_reason.is_empty():
 			_fail(che_id, command_id, rtg_reason[0], rtg_reason[1])
 			return
-	elif command_type == COMMAND_EXECUTE_ORDER_LEG:
+	elif command_type == COMMAND_EXECUTE_ORDER_LEG or reposition:
 		if not metrics.has("Command/DestinationLatitude") or not metrics.has("Command/DestinationLongitude"):
 			_fail(che_id, command_id, REASON_DESTINATION_MISSING, "Command has no destination coordinates")
 			return
@@ -934,6 +954,13 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 		return
 	var command = _build_command(command_type, command_id, metrics, che)
 	command["container_number"] = container_number
+	# D-157 S1: validate the whole truck command, both routes, before moving.
+	if _road_following and _is_tt_che(che) and (command_type == COMMAND_EXECUTE_ORDER_LEG or reposition):
+		var planned = _plan_road_routes(che, command, metrics, reposition)
+		if not bool(planned.get("ok", false)):
+			_fail(che_id, command_id, str(planned.reason), str(planned.detail))
+			return
+		command["road"] = planned.road
 	if not handoff_id.is_empty():
 		command["handoff_side"] = side
 	if rtg_leg:
@@ -1447,6 +1474,8 @@ func _complete_tt_handoff(tt_id: int, qc_id: int):
 		return
 	var command: Dictionary = _active_commands[tt_id]
 	command["tt_phase"] = TT_DRIVING_TO_DESTINATION
+	if command.get("road") is Dictionary:
+		_road_begin_leg(command, "destination")
 	# D-053: W2 is over; nothing carries into the manual-dispatch gap or W3.
 	command.erase("handoff_wait_since_ms")
 	command["picked_up"] = true
@@ -1654,6 +1683,9 @@ func _publish_events(che_id: int, command: Dictionary, events: Array):
 
 
 func _step_command(che_id: int, che: Dictionary, command: Dictionary, delta: float):
+	if command.get("road") is Dictionary:
+		_step_road_command(che_id, che, command, delta)
+		return
 	var phase = str(command.get("tt_phase", ""))
 	if phase == TT_DRIVING_TO_SOURCE:
 		if _drive_towards(che_id, che, float(command.source_latitude), float(command.source_longitude), delta):
@@ -2730,6 +2762,8 @@ func _publish_command_result(
 	if event == "started" and not str(context.get("block_check", "")).is_empty():
 		# D-128 B (tcl-002.6): a passed RTG block check, on `started` only.
 		metrics.append({"name": METRIC_BLOCK_CHECK, "type": "String", "value": str(context.block_check)})
+	if context.get("road") is Dictionary:
+		metrics.append_array(_road_result_metrics(context.road, event))
 	if event == "started" and _is_qc_command(context) and context.get("qc_geometry") is Dictionary:
 		var fallback = str(context.qc_geometry.get("fallback", ""))
 		if not fallback.is_empty():
@@ -3215,3 +3249,314 @@ func _env_any(names: Array, fallback: String) -> String:
 		if not value.is_empty():
 			return value
 	return fallback
+
+
+func _is_tt_che(che: Dictionary) -> bool:
+	return str(che.get("equipment_type_code", "")).to_upper() == "TT"
+
+
+## D-157 §5. Returns an error message when bootstrap must fail, else "".
+## Malformed truck_routing always fails. For the gated scenario, a missing flag
+## fails only once backend T2 seeds it (RouteContract documents the staged rule);
+## before that a missing flag leaves road-following off.
+func _configure_road_following(document: Dictionary) -> String:
+	_road_following = false
+	_road_allow_missing = false
+	_road_graph = null
+	_road_gate_error = ""
+	var projection = document.get("projection", {})
+	var layout = projection.get("layout", {}) if projection is Dictionary else {}
+	if not layout is Dictionary:
+		layout = {}
+	var scenario_is_road = _bootstrap_scenario_id == RouteContract.ROAD_SCENARIO_ID
+	if not layout.has(RouteContract.BOOTSTRAP_TRUCK_ROUTING):
+		if scenario_is_road and ROAD_FLAG_REQUIRED:
+			return "D-157: %s bootstrap is missing projection.layout.%s" % [
+				RouteContract.ROAD_SCENARIO_ID, RouteContract.BOOTSTRAP_TRUCK_ROUTING
+			]
+		return ""
+	var flag = layout.get(RouteContract.BOOTSTRAP_TRUCK_ROUTING)
+	if not flag is Dictionary:
+		return "D-157: projection.layout.%s is malformed (not an object)" % RouteContract.BOOTSTRAP_TRUCK_ROUTING
+	var enabled = flag.get(RouteContract.FLAG_ENABLED)
+	if typeof(enabled) != TYPE_BOOL:
+		return "D-157: projection.layout.%s.%s is malformed (not a Boolean)" % [
+			RouteContract.BOOTSTRAP_TRUCK_ROUTING, RouteContract.FLAG_ENABLED
+		]
+	if flag.has(RouteContract.FLAG_MODE) and str(flag.get(RouteContract.FLAG_MODE)) != RouteContract.FLAG_MODE_ROAD:
+		return "D-157: projection.layout.%s.%s is malformed" % [RouteContract.BOOTSTRAP_TRUCK_ROUTING, RouteContract.FLAG_MODE]
+	if flag.has(RouteContract.FLAG_VERSION):
+		var version = flag.get(RouteContract.FLAG_VERSION)
+		if not (typeof(version) == TYPE_INT or typeof(version) == TYPE_FLOAT) or int(version) != RouteContract.FLAG_VERSION_SUPPORTED:
+			return "D-157: projection.layout.%s.%s is malformed" % [RouteContract.BOOTSTRAP_TRUCK_ROUTING, RouteContract.FLAG_VERSION]
+	if flag.has(RouteContract.FLAG_ALLOW_MISSING_ROUTES) and typeof(flag.get(RouteContract.FLAG_ALLOW_MISSING_ROUTES)) != TYPE_BOOL:
+		return "D-157: projection.layout.%s.%s is malformed (not a Boolean)" % [
+			RouteContract.BOOTSTRAP_TRUCK_ROUTING, RouteContract.FLAG_ALLOW_MISSING_ROUTES
+		]
+	if not scenario_is_road or not bool(enabled):
+		return ""
+	var graph = RoadGraph.new()
+	if not graph.load_layout(layout):
+		return "D-157: road-following is enabled but %s" % graph.load_error
+	_road_graph = graph
+	_road_following = true
+	for che_id in _ches.keys():
+		var road_che: Dictionary = _ches[che_id]
+		if _is_tt_che(road_che) and not road_che.has("rotation"):
+			# Stub trucks start in the westbound parking line facing west.
+			road_che["rotation"] = 270.0
+			_ches[che_id] = road_che
+	_road_allow_missing = bool(flag.get(RouteContract.FLAG_ALLOW_MISSING_ROUTES, false))
+	print("HEADLESS D-157 road-following enabled for scenario %s" % _bootstrap_scenario_id)
+	return ""
+
+
+func _road_node_code(latitude, longitude) -> String:
+	if _road_graph == null:
+		return ""
+	var node: Dictionary = _road_graph.nearest_node(float(latitude), float(longitude))
+	return str(node.get("code", ""))
+
+
+## Resolve one route of a truck command. leg is "source" or "destination".
+## Returns {"ok": true, "edges": [...], "nodes": [...], "origin": ..., "fallback": bool}
+## or {"ok": false, "reason": ..., "detail": ...}.
+func _road_invalid(detail: String) -> Dictionary:
+	return {"ok": false, "reason": RouteContract.REASON_ROUTE_INVALID, "detail": detail}
+
+
+## Heading the truck has when a route starts, or -1 when unknown.
+func _road_che_heading(che: Dictionary) -> float:
+	if not che.has("rotation") or che.get("rotation") == null:
+		return -1.0
+	return float(che.rotation)
+
+
+func _road_route_end_heading(nodes: Array) -> float:
+	if nodes.size() < 2:
+		return -1.0
+	var a: Dictionary = _road_graph.node_by_code(str(nodes[nodes.size() - 2]))
+	var b: Dictionary = _road_graph.node_by_code(str(nodes[nodes.size() - 1]))
+	if a.is_empty() or b.is_empty():
+		return -1.0
+	return RoadGraph.heading_deg(float(a.latitude), float(a.longitude), float(b.latitude), float(b.longitude))
+
+
+## Resolve one route of a truck command. leg is "source" or "destination".
+func _resolve_road_leg(metrics: Dictionary, metric_name: String, leg: String, start_code: String, end_code: String, entry_heading: float) -> Dictionary:
+	if metrics.has(metric_name):
+		var checked: Dictionary = _road_graph.validate_route(
+			metrics.get(metric_name), start_code, end_code,
+			metrics.has(RouteContract.CMD_ROUTE_GRAPH_REVISION),
+			metrics.get(RouteContract.CMD_ROUTE_GRAPH_REVISION),
+			_configuration_revision,
+			int(metrics.get("Command/ConfigurationRevision", -1)),
+			entry_heading
+		)
+		if not bool(checked.ok):
+			return _road_invalid("%s route invalid: %s" % [leg, str(checked["class"])])
+		return {
+			"ok": true, "edges": checked.edges,
+			"nodes": _road_graph.route_nodes(checked.edges, start_code),
+			"origin": RouteContract.SOURCE_MINITOS, "fallback": false,
+		}
+	if not _road_allow_missing:
+		return {
+			"ok": false, "reason": RouteContract.REASON_ROUTE_MISSING,
+			"detail": "%s route absent" % leg,
+		}
+	if start_code.is_empty() or end_code.is_empty():
+		return {
+			"ok": false, "reason": RouteContract.REASON_ROUTE_UNAVAILABLE,
+			"detail": "%s route absent and its start or end is not a road node" % leg,
+		}
+	var computed = _road_graph.shortest_route(start_code, end_code)
+	if computed == null:
+		return {
+			"ok": false, "reason": RouteContract.REASON_ROUTE_UNAVAILABLE,
+			"detail": "%s route absent and no road path exists" % leg,
+		}
+	return {
+		"ok": true, "edges": computed,
+		"nodes": _road_graph.route_nodes(computed, start_code),
+		"origin": RouteContract.SOURCE_GRAPH_FALLBACK, "fallback": true,
+	}
+
+
+## Plan both routes of a TT command before it is accepted. Never falls back to a straight line.
+## Present routes are validated first, so an invalid route wins over a missing one.
+func _plan_road_routes(che: Dictionary, command: Dictionary, metrics: Dictionary, reposition: bool) -> Dictionary:
+	if _road_graph == null:
+		return {"ok": false, "reason": RouteContract.REASON_ROUTE_UNAVAILABLE, "detail": "road graph not loaded"}
+	var src_present = metrics.has(RouteContract.CMD_SOURCE_ROUTE_EDGES)
+	var dst_present = metrics.has(RouteContract.CMD_DESTINATION_ROUTE_EDGES)
+	var rev_present = metrics.has(RouteContract.CMD_ROUTE_GRAPH_REVISION)
+	if reposition and src_present:
+		return _road_invalid("reposition_tt must not carry %s" % RouteContract.CMD_SOURCE_ROUTE_EDGES)
+	if rev_present and not src_present and not dst_present:
+		return _road_invalid("%s supplied without a route" % RouteContract.CMD_ROUTE_GRAPH_REVISION)
+	var here = _road_node_code(che.get("latitude", 0.0), che.get("longitude", 0.0))
+	var dest_end = _road_node_code(command.destination_latitude, command.destination_longitude)
+	var road := {
+		"distance_m": 0.0,
+		"sources": {},
+		"fallbacks": [],
+		"routes": {},
+		"leg": "",
+		"reposition": reposition,
+	}
+	var legs: Array = []
+	var heading = _road_che_heading(che)
+	if reposition or not command.has("source_latitude") or str(command.get("handoff_id", "")).is_empty():
+		if reposition:
+			var code = str(metrics.get("Command/DestinationPositionCode", "")).strip_edges()
+			if code.is_empty() or _road_graph.node_by_code(code).is_empty():
+				return _road_invalid("reposition_tt destination node code missing or unknown")
+			if not dest_end.is_empty() and dest_end != code:
+				return _road_invalid("reposition_tt destination coordinates do not match Command/DestinationPositionCode")
+			dest_end = code
+		legs.append(["destination", RouteContract.CMD_DESTINATION_ROUTE_EDGES, here, dest_end, heading])
+	else:
+		var source_end = _road_node_code(command.source_latitude, command.source_longitude)
+		legs.append(["source", RouteContract.CMD_SOURCE_ROUTE_EDGES, here, source_end, heading])
+		legs.append(["destination", RouteContract.CMD_DESTINATION_ROUTE_EDGES, source_end, dest_end, -1.0])
+	# Validate every present route before any absence decision.
+	for leg in legs:
+		if metrics.has(str(leg[1])):
+			var checked = _resolve_road_leg(metrics, str(leg[1]), str(leg[0]), str(leg[2]), str(leg[3]), float(leg[4]))
+			if not bool(checked.ok):
+				return checked
+	var resolved_legs: Array = []
+	for i in range(legs.size()):
+		var leg: Array = legs[i]
+		var entry = float(leg[4])
+		if str(leg[0]) == "destination" and legs.size() == 2:
+			var src_nodes: Array = resolved_legs[0].nodes
+			var h = _road_route_end_heading(src_nodes)
+			entry = h if h >= 0.0 else heading
+		var resolved = _resolve_road_leg(metrics, str(leg[1]), str(leg[0]), str(leg[2]), str(leg[3]), entry)
+		if not bool(resolved.ok):
+			return resolved
+		resolved_legs.append(resolved)
+		road.routes[str(leg[0])] = resolved.nodes
+		road.sources[str(leg[0])] = str(resolved.origin)
+		if bool(resolved.fallback):
+			road.fallbacks.append(str(leg[0]))
+	road.leg = str(legs[0][0])
+	_road_begin_leg(road_command_view(command, road), str(legs[0][0]))
+	return {"ok": true, "road": road}
+
+
+func road_command_view(command: Dictionary, road: Dictionary) -> Dictionary:
+	command["road"] = road
+	return command
+
+
+func _road_begin_leg(command: Dictionary, leg: String) -> void:
+	var road: Dictionary = command.road
+	var follower = RoadRoute.new()
+	var nodes: Array = road.routes.get(leg, [])
+	follower.build(_road_graph, nodes)
+	road.leg = leg
+	road.follower = follower.to_dict()
+	command["road"] = road
+
+
+func _step_road_command(che_id: int, che: Dictionary, command: Dictionary, delta: float) -> void:
+	var road: Dictionary = command.road
+	var phase = str(command.get("tt_phase", ""))
+	if phase == TT_AT_SOURCE_WAITING or phase == TT_AT_DESTINATION_WAITING:
+		che["speed_mps"] = 0.0
+		_consume_idle_energy(che, delta)
+		_ches[che_id] = che
+		_publish_when_due(che)
+		return
+	var follower = RoadRoute.new()
+	follower.from_dict(road.get("follower", {}))
+	var arrived = follower.is_arrived()
+	if not arrived:
+		var speed_mps = _che_speed_mps(che)
+		var driven = follower.advance(speed_mps * delta)
+		road.distance_m = float(road.get("distance_m", 0.0)) + driven
+		var pose: Dictionary = follower.pose()
+		che["latitude"] = float(pose.latitude)
+		che["longitude"] = float(pose.longitude)
+		if float(pose.heading) >= 0.0:
+			che["rotation"] = float(pose.heading)
+		arrived = follower.is_arrived()
+		if arrived:
+			che["speed_mps"] = 0.0
+		else:
+			che["speed_mps"] = speed_mps
+			var drive_rate = SpreaderModel.fuel_rate_lph(che, true)
+			che["fuel_consumption_rate_lph"] = drive_rate
+			_consume_fuel(che, drive_rate, delta)
+		road.follower = follower.to_dict()
+		command["road"] = road
+		_ches[che_id] = che
+		_active_commands[che_id] = command
+		if not arrived:
+			_publish_when_due(che)
+			return
+	else:
+		var end_pose: Dictionary = follower.pose()
+		if not end_pose.is_empty():
+			che["latitude"] = float(end_pose.latitude)
+			che["longitude"] = float(end_pose.longitude)
+		che["speed_mps"] = 0.0
+		_ches[che_id] = che
+	# Arrived at the final transfer point of this leg.
+	if phase == TT_DRIVING_TO_SOURCE:
+		command["tt_phase"] = TT_AT_SOURCE_WAITING
+		_start_tt_wait_period(command)
+		_active_commands[che_id] = command
+		_mark_checkpoint_dirty()
+		_publish_command_result(che_id, str(command.command_id), "arrived_at_source", 0, "", "", command)
+		_publish_command_result(che_id, str(command.command_id), "waiting_for_handoff", 0, "", "", command)
+		_publish_equipment_state(che, true)
+		return
+	if phase == TT_DRIVING_TO_DESTINATION:
+		command["tt_phase"] = TT_AT_DESTINATION_WAITING
+		if _handoff_side(command) == "giver":
+			_start_tt_wait_period(command)
+		_active_commands[che_id] = command
+		_mark_checkpoint_dirty()
+		_publish_command_result(che_id, str(command.command_id), "arrived_at_destination", 0, "", "", command)
+		if _handoff_side(command) == "giver":
+			_publish_command_result(che_id, str(command.command_id), "waiting_for_handoff", 0, "", "", command)
+		_publish_equipment_state(che, true)
+		return
+	_complete_command(che_id, che, command)
+
+
+func _road_result_metrics(road: Dictionary, event: String) -> Array:
+	var metrics: Array = []
+	if event == "started":
+		var parts: Array = []
+		var legs: Array = []
+		if road.sources.has("source"):
+			legs.append("source")
+		if road.sources.has("destination"):
+			legs.append("destination")
+		for leg in legs:
+			if legs.size() == 1 and str(leg) == "destination":
+				parts.append("destination=%s" % str(road.sources[leg]))
+			else:
+				parts.append("%s=%s" % [str(leg), str(road.sources[leg])])
+		metrics.append({"name": RouteContract.RESULT_ROUTE_SOURCE, "type": "String", "value": ",".join(parts)})
+		var fallbacks: Array = road.get("fallbacks", [])
+		if not fallbacks.is_empty():
+			var fb: Array = []
+			for leg in fallbacks:
+				fb.append("%s:%s" % [str(leg), RouteContract.FALLBACK_ROUTE_MISSING])
+			metrics.append({"name": RouteContract.RESULT_ROUTE_FALLBACK, "type": "String", "value": ",".join(fb)})
+	if event == "completed" or event == "cancelled":
+		var driven = float(road.get("distance_m", 0.0))
+		if not is_finite(driven) or driven < 0.0:
+			driven = 0.0
+		driven = snapped(driven, 0.001)
+		metrics.append({
+			"name": RouteContract.RESULT_ROUTE_DISTANCE_M, "type": "Double",
+			"value": driven,
+		})
+	return metrics
