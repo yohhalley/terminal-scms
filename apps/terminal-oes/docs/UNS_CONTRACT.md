@@ -240,6 +240,7 @@ file preserves active commands and recent CHE state across process restart.
   no command, leg or hand-off, but its `Work/State` is recorded, which ends the
   `waiting_for_tt` span. One
   `handoff_completed` per side; the first emits `container_transferred`.
+  Once the command is closed (complete, failed or cancelled), a late `handoff_resumed` or other informational result does not change `Work/State`; its receipt is still informational and is not rejected.
   `handoff_timed_out` from either side (QC or TT at H1, TT or RTG at
   H2) raises `handoff_exception` with `reason` `SIMULATOR_FAILURE` and
   `detail` `"no <QC|TT|RTG> within <N> s"`. The absent type is the
