@@ -372,3 +372,47 @@ describe("truck guide wording", () => {
     expect(guides.find((g) => g.key === "tt_laden_top_m")?.title).toBe("Top of the container on the truck 4.1 m");
   });
 });
+
+describe("QA #227 m-4 truck drawing limits", () => {
+  const rects = (svg: string) => {
+    const doc = new DOMParser().parseFromString('<svg xmlns="http://www.w3.org/2000/svg">' + svg + "</svg>", "image/svg+xml");
+    return Array.from(doc.querySelectorAll("rect"));
+  };
+
+  it.each([["QC", QC_REF], ["RTG", RTG_REF]] as const)("%s keeps the whole truck inside the left and right plot edges", (kind, ref) => {
+    const plot = makePlot({ xMin: 0, xMax: 10, hMin: 0, hMax: 10 });
+    const cases = [
+      { lane: -5, x: plot.x0 },
+      { lane: 0, x: plot.x0 },
+      { lane: 5, x: plot.x(5) - 12 },
+      { lane: 10, x: plot.x0 + plot.plotW - 24 },
+      { lane: 15, x: plot.x0 + plot.plotW - 24 },
+    ];
+    for (const { lane, x } of cases) {
+      const drawn = rects(truckShapes(kind, { ...ref, trolley_home_m: lane }, plot));
+      expect(drawn.map((el) => el.getAttribute("data-role"))).toEqual(["tt-chassis", "tt-box"]);
+      for (const el of drawn) {
+        const left = Number(el.getAttribute("x"));
+        const width = Number(el.getAttribute("width"));
+        expect(Math.abs(left - x)).toBeLessThanOrEqual(0.11);
+        expect(left).toBeGreaterThanOrEqual(plot.x0 - 0.11);
+        expect(left + width).toBeLessThanOrEqual(plot.x0 + plot.plotW + 0.11);
+      }
+    }
+  });
+
+  it.each([
+    ["QC", "quay_datum_m", QC_REF],
+    ["RTG", "yard_ground_m", RTG_REF],
+  ] as const)("%s omits a chassis whose ground is at or above the deck", (kind, ground, ref) => {
+    const plot = makePlot({ xMin: -5, xMax: 5, hMin: 0, hMax: 10 });
+    for (const base of [1.51, 2.0, 3.5]) {
+      const drawn = rects(truckShapes(kind, { ...ref, [ground]: base }, plot));
+      expect(drawn.map((el) => el.getAttribute("data-role"))).toEqual(["tt-box"]);
+    }
+    const drawn = rects(truckShapes(kind, { ...ref, [ground]: 0.5 }, plot));
+    expect(drawn.map((el) => el.getAttribute("data-role"))).toEqual(["tt-chassis", "tt-box"]);
+    expect(Number(drawn[0].getAttribute("height"))).toBeGreaterThan(0);
+    expect(Math.abs(Number(drawn[0].getAttribute("y")) - plot.y(1.51))).toBeLessThanOrEqual(0.11);
+  });
+});
