@@ -722,6 +722,13 @@ func _on_bootstrap_loaded(ok: bool, document: Dictionary, message: String):
 	if session.has("seed") and session.get("seed") != null:
 		_random.run_seed = SimRandom.parse_seed(str(session.get("seed")), _random.run_seed)
 	_load_equipment(document)
+	if _road_following:
+		for che_id in _ches.keys():
+			var road_che: Dictionary = _ches[che_id]
+			if _is_tt_che(road_che) and (not road_che.has("rotation") or road_che.get("rotation") == null):
+				# Trucks start in the westbound parking line facing west.
+				road_che["rotation"] = 270.0
+				_ches[che_id] = road_che
 	_restore_runtime_state()
 	_rtg_layout_known = true
 	_recompute_qc_timing_bounds()
@@ -903,6 +910,11 @@ func _handle_sparkplug_command(topic: String, message_type: String, device_id: S
 	if not command_type in SUPPORTED_COMMAND_TYPES and not reposition:
 		_fail(che_id, command_id, REASON_UNSUPPORTED_COMMAND_TYPE, "Unsupported command type: %s" % command_type)
 		return
+	if reposition:
+		var reposition_error = _reposition_envelope_error(_ches[che_id], metrics)
+		if not reposition_error.is_empty():
+			_fail(che_id, command_id, RouteContract.REASON_ROUTE_INVALID, reposition_error)
+			return
 	if command_type == COMMAND_CANCEL:
 		_handle_cancel(che_id, command_id, metrics)
 		return
@@ -2692,13 +2704,23 @@ func _mark_che_idle(che: Dictionary, trolley_offset_m: float = 0.0, park_height:
 func _complete_command(che_id: int, che: Dictionary, command: Dictionary):
 	che["latitude"] = float(command.destination_latitude)
 	che["longitude"] = float(command.destination_longitude)
+	var is_reposition = str(command.get("command_type", "")) == RouteContract.COMMAND_REPOSITION_TT
+	if command.get("road") is Dictionary:
+		var road_end: Dictionary = command.road
+		is_reposition = is_reposition or bool(road_end.get("reposition", false))
+		var follower_data = road_end.get("follower", {})
+		var end_points = follower_data.get("points", []) if follower_data is Dictionary else []
+		if end_points is Array and not end_points.is_empty():
+			var end_point: Array = end_points[end_points.size() - 1]
+			che["latitude"] = float(end_point[0])
+			che["longitude"] = float(end_point[1])
 	_mark_che_idle(che)
 	_ches[che_id] = che
 	_active_commands.erase(che_id)
 	_mark_checkpoint_dirty()
 	var command_id = str(command.command_id)
 	var destination_position_id = int(command.destination_inventory_position_id)
-	if destination_position_id > 0:
+	if destination_position_id > 0 and not is_reposition:
 		_publish_command_result(che_id, command_id, "container_dropped", destination_position_id, "", "", command)
 	_publish_command_result(che_id, command_id, "completed", destination_position_id, "", "", command)
 	_publish_equipment_state(che, true)
@@ -3283,12 +3305,12 @@ func _configure_road_following(document: Dictionary) -> String:
 		return "D-157: projection.layout.%s.%s is malformed (not a Boolean)" % [
 			RouteContract.BOOTSTRAP_TRUCK_ROUTING, RouteContract.FLAG_ENABLED
 		]
-	if flag.has(RouteContract.FLAG_MODE) and str(flag.get(RouteContract.FLAG_MODE)) != RouteContract.FLAG_MODE_ROAD:
-		return "D-157: projection.layout.%s.%s is malformed" % [RouteContract.BOOTSTRAP_TRUCK_ROUTING, RouteContract.FLAG_MODE]
-	if flag.has(RouteContract.FLAG_VERSION):
-		var version = flag.get(RouteContract.FLAG_VERSION)
-		if not (typeof(version) == TYPE_INT or typeof(version) == TYPE_FLOAT) or int(version) != RouteContract.FLAG_VERSION_SUPPORTED:
-			return "D-157: projection.layout.%s.%s is malformed" % [RouteContract.BOOTSTRAP_TRUCK_ROUTING, RouteContract.FLAG_VERSION]
+	var mode = flag.get(RouteContract.FLAG_MODE)
+	if typeof(mode) != TYPE_STRING or str(mode) != RouteContract.FLAG_MODE_ROAD:
+		return "D-157: projection.layout.%s.%s is malformed or missing" % [RouteContract.BOOTSTRAP_TRUCK_ROUTING, RouteContract.FLAG_MODE]
+	var version = flag.get(RouteContract.FLAG_VERSION)
+	if not (typeof(version) == TYPE_INT or typeof(version) == TYPE_FLOAT) or float(version) != float(RouteContract.FLAG_VERSION_SUPPORTED):
+		return "D-157: projection.layout.%s.%s is malformed or missing" % [RouteContract.BOOTSTRAP_TRUCK_ROUTING, RouteContract.FLAG_VERSION]
 	if flag.has(RouteContract.FLAG_ALLOW_MISSING_ROUTES) and typeof(flag.get(RouteContract.FLAG_ALLOW_MISSING_ROUTES)) != TYPE_BOOL:
 		return "D-157: projection.layout.%s.%s is malformed (not a Boolean)" % [
 			RouteContract.BOOTSTRAP_TRUCK_ROUTING, RouteContract.FLAG_ALLOW_MISSING_ROUTES
@@ -3300,12 +3322,6 @@ func _configure_road_following(document: Dictionary) -> String:
 		return "D-157: road-following is enabled but %s" % graph.load_error
 	_road_graph = graph
 	_road_following = true
-	for che_id in _ches.keys():
-		var road_che: Dictionary = _ches[che_id]
-		if _is_tt_che(road_che) and not road_che.has("rotation"):
-			# Stub trucks start in the westbound parking line facing west.
-			road_che["rotation"] = 270.0
-			_ches[che_id] = road_che
 	_road_allow_missing = bool(flag.get(RouteContract.FLAG_ALLOW_MISSING_ROUTES, false))
 	print("HEADLESS D-157 road-following enabled for scenario %s" % _bootstrap_scenario_id)
 	return ""
@@ -3376,11 +3392,65 @@ func _resolve_road_leg(metrics: Dictionary, metric_name: String, leg: String, st
 			"ok": false, "reason": RouteContract.REASON_ROUTE_UNAVAILABLE,
 			"detail": "%s route absent and no road path exists" % leg,
 		}
+	var computed_parts: Array = []
+	for edge_code in computed:
+		computed_parts.append(str(edge_code))
+	var fallback_checked: Dictionary = _road_graph.validate_route(
+		",".join(computed_parts), start_code, end_code,
+		true, _configuration_revision, _configuration_revision, _configuration_revision,
+		entry_heading
+	)
+	if not bool(fallback_checked.ok):
+		return {
+			"ok": false, "reason": RouteContract.REASON_ROUTE_UNAVAILABLE,
+			"detail": "%s fallback route unusable: %s" % [leg, str(fallback_checked["class"])],
+		}
 	return {
 		"ok": true, "edges": computed,
 		"nodes": _road_graph.route_nodes(computed, start_code),
 		"origin": RouteContract.SOURCE_GRAPH_FALLBACK, "fallback": true,
 	}
+
+
+## PR #236 M-1: an empty-truck move to parking. Returns an error detail or "".
+func _reposition_envelope_error(che: Dictionary, metrics: Dictionary) -> String:
+	if not _is_tt_che(che):
+		return "reposition_tt target is not a truck"
+	for key in metrics.keys():
+		var name = str(key)
+		if not name.begins_with("Command/"):
+			continue
+		var field = name.substr(len("Command/"))
+		if (
+			field.begins_with("Container") or field.contains("Inventory")
+			or field.begins_with("Handoff") or field.begins_with("Transfer")
+			or field == "CounterpartCheId" or field.begins_with("Source")
+			or field == "MoveKind"
+		):
+			return "reposition_tt must not carry %s" % name
+	if _road_graph == null:
+		return "reposition_tt road graph not loaded"
+	var raw_code = metrics.get("Command/DestinationPositionCode", null)
+	if typeof(raw_code) != TYPE_STRING or str(raw_code).is_empty():
+		return "reposition_tt destination node code missing or unknown"
+	var code: String = raw_code
+	var node: Dictionary = _road_graph.node_by_code(code)
+	if node.is_empty():
+		return "reposition_tt destination node code missing or unknown"
+	var parking = str(node.get("lane_role", "")) == RouteContract.LANE_ROLE_PARKING or code in RouteContract.STUB_PARKING_NODES
+	if not parking or not bool(node.get("enabled", false)) or bool(node.get("hub", false)):
+		return "reposition_tt destination is not a parking node"
+	for key in ["Command/DestinationLatitude", "Command/DestinationLongitude"]:
+		var value = metrics.get(key, null)
+		if not (typeof(value) == TYPE_FLOAT or typeof(value) == TYPE_INT) or not is_finite(float(value)):
+			return "reposition_tt destination coordinates do not match Command/DestinationPositionCode"
+	var offset = RoadGraph.distance_m(
+		float(node.latitude), float(node.longitude),
+		float(metrics["Command/DestinationLatitude"]), float(metrics["Command/DestinationLongitude"])
+	)
+	if offset > RouteContract.NODE_MATCH_TOLERANCE_M:
+		return "reposition_tt destination coordinates do not match Command/DestinationPositionCode"
+	return ""
 
 
 ## Plan both routes of a TT command before it is accepted. Never falls back to a straight line.
@@ -3407,14 +3477,16 @@ func _plan_road_routes(che: Dictionary, command: Dictionary, metrics: Dictionary
 	}
 	var legs: Array = []
 	var heading = _road_che_heading(che)
+	if not reposition and not str(command.get("handoff_id", "")).is_empty() and not command.has("source_latitude"):
+		return _road_invalid("hand-off command has no source coordinates")
 	if reposition or not command.has("source_latitude") or str(command.get("handoff_id", "")).is_empty():
+		if src_present:
+			return _road_invalid("destination-only command must not carry %s" % RouteContract.CMD_SOURCE_ROUTE_EDGES)
 		if reposition:
-			var code = str(metrics.get("Command/DestinationPositionCode", "")).strip_edges()
-			if code.is_empty() or _road_graph.node_by_code(code).is_empty():
-				return _road_invalid("reposition_tt destination node code missing or unknown")
-			if not dest_end.is_empty() and dest_end != code:
-				return _road_invalid("reposition_tt destination coordinates do not match Command/DestinationPositionCode")
-			dest_end = code
+			var reposition_error = _reposition_envelope_error(che, metrics)
+			if not reposition_error.is_empty():
+				return _road_invalid(reposition_error)
+			dest_end = str(metrics.get("Command/DestinationPositionCode", ""))
 		legs.append(["destination", RouteContract.CMD_DESTINATION_ROUTE_EDGES, here, dest_end, heading])
 	else:
 		var source_end = _road_node_code(command.source_latitude, command.source_longitude)

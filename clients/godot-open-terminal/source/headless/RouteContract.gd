@@ -3,8 +3,8 @@ extends RefCounted
 ## D-157 road-following contract names and codes (design note rev 3, §4, §4.1, §5).
 ##
 ## THE ONLY PLACE that spells the D-157 metric names, the bootstrap flag keys,
-## the gated scenario id, the command type and the failure reasons. The names
-## are not yet agreed in writing with the Backend Engineer; to rename one,
+## the gated scenario id, the command type and the failure reasons. The Backend
+## Engineer agreed these names in writing (vault fe45c8e). To rename one,
 ## change it here only. Nothing else in the simulator spells these strings.
 
 # Scenario gate (§5): bootstrap session.scenario_id, never SIMULATOR_SCENARIO_ID.
@@ -30,8 +30,10 @@ const RESULT_ROUTE_SOURCE := "Command/Result/RouteSource"
 const RESULT_ROUTE_FALLBACK := "Command/Result/RouteFallback"
 const RESULT_ROUTE_DISTANCE_M := "Command/Result/RouteDistanceM"
 
-# Parking repositioning command (proposed envelope, to agree).
+# Parking repositioning command (agreed envelope, vault fe45c8e section 5).
 const COMMAND_REPOSITION_TT := "reposition_tt"
+const LANE_ROLE_PARKING := "parking"
+const STUB_PARKING_NODES := ["PARK.01", "PARK.02", "PARK.03", "PARK.04", "PARK.05", "PARK.06"]
 
 # Failure reasons (Command/Result/Reason on failed).
 const REASON_ROUTE_INVALID := "route_invalid"

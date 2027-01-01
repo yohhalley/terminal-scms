@@ -63,6 +63,10 @@ func _initialize():
 	_test_gate_and_regression()
 	_test_contract_agreement()
 	_test_deployed_fallback_is_failure()
+	_test_review_reposition()
+	_test_review_destination_only()
+	_test_review_heading_flags_restore()
+	_test_qa_review()
 	if _failures > 0:
 		push_error("D-157 S1 checks failed: %d failure(s)" % _failures)
 		quit(1)
@@ -130,7 +134,7 @@ func _check_no_fallback(s: HeadlessSimulator, label: String):
 		return
 	for row in _results(s):
 		if row.has(RouteContract.RESULT_ROUTE_FALLBACK):
-			_assert(false, "%s: fallback in full deployment: %s %s" % [label, str(row.get(RouteContract.RESULT_ROUTE_FALLBACK))])
+			_assert(false, "%s: fallback in full deployment: %s" % [label, str(row.get(RouteContract.RESULT_ROUTE_FALLBACK))])
 			return
 		var src = str(row.get(RouteContract.RESULT_ROUTE_SOURCE, ""))
 		if src.contains(RouteContract.SOURCE_GRAPH_FALLBACK):
@@ -805,6 +809,9 @@ func _test_contract_agreement():
 		ticks += 1
 	var done = _find(s, "completed", "TT06")
 	_assert(not done.is_empty(), "parking completed")
+	var parking_events = _events(s, "TT06")
+	for parking_event in parking_events:
+		_assert(str(parking_event) in ["acknowledged", "started", "completed"], "valid reposition emits only movement lifecycle events: %s" % str(parking_events))
 	var dist = float(done.get(RouteContract.RESULT_ROUTE_DISTANCE_M, -1.0))
 	var want = _path_length(g, _route_between(g, "BLOCK01-TL.BAY17", "PARK.03"), "BLOCK01-TL.BAY17")
 	_assert(_near(dist, snapped(want, 0.001), 0.002), "parking distance %.3f want %.3f" % [dist, want])
@@ -901,3 +908,301 @@ func _test_deployed_fallback_is_failure():
 	started = _find(s, "started", "TT06")
 	_assert(str(started.get(RouteContract.RESULT_ROUTE_SOURCE, "")) == "destination=minitos", "no-hand-off command uses destination route: %s" % str(started))
 	_free(s)
+
+
+func _place_at(s: HeadlessSimulator, che_id: int, code: String, heading: float):
+	var p = _node_ll(_graph(), code)
+	s._ches[che_id]["latitude"] = p[0]
+	s._ches[che_id]["longitude"] = p[1]
+	s._ches[che_id]["rotation"] = heading
+
+
+func _expect_rejected(s: HeadlessSimulator, che_id: int, lat: float, lon: float, label: String):
+	var device = str(s._ches[che_id].name)
+	var failed = _find(s, "failed", device)
+	_assert(str(failed.get("Command/Result/Reason", "")) == RouteContract.REASON_ROUTE_INVALID, "%s fails route_invalid: %s" % [label, str(_results(s, device))])
+	_assert(not s._active_commands.has(che_id), label + " is not active")
+	_step(s, 5)
+	_assert(float(s._ches[che_id].latitude) == lat and float(s._ches[che_id].longitude) == lon, label + " does not move")
+	var ev = _events(s, device)
+	_assert(not ev.has("container_dropped") and not ev.has("container_picked_up") and not ev.has("started"), "%s emits no start or container event: %s" % [label, str(ev)])
+
+
+func _test_review_reposition():
+	var g = _graph()
+	var tt = TT01 + 5
+	var off = _ll(300.0, 100.0)
+	var cases: Array = [
+		["off-graph coordinates with inventory", "PARK.03", {
+			"Command/DestinationLatitude": off[0], "Command/DestinationLongitude": off[1],
+			"Command/DestinationInventoryPositionId": 900,
+		}],
+		["off-graph coordinates", "PARK.03", {"Command/DestinationLatitude": off[0], "Command/DestinationLongitude": off[1]}],
+		["other node coordinates", "PARK.03", {"Command/DestinationLatitude": _node_ll(g, "PARK.04")[0], "Command/DestinationLongitude": _node_ll(g, "PARK.04")[1]}],
+		["non-parking target", "QC01-L1.01", {}],
+		["handoff", "PARK.03", {"Command/HandoffId": HANDOFF}],
+		["inventory only", "PARK.03", {"Command/DestinationInventoryPositionId": 900}],
+		["source inventory", "PARK.03", {"Command/SourceInventoryPositionId": 900}],
+		["container number", "PARK.03", {"Command/ContainerNumber": "MSCU1234565"}],
+		["container visit", "PARK.03", {"Command/ContainerVisitId": 101}],
+		["transfer", "PARK.03", {"Command/TransferPositionId": 5}],
+		["source coordinates", "PARK.03", {"Command/SourceLatitude": _node_ll(g, "QC01-L1.01")[0], "Command/SourceLongitude": _node_ll(g, "QC01-L1.01")[1]}],
+	]
+	for c in cases:
+		var s = _deployed(_sim())
+		_place_at(s, tt, "BLOCK01-TL.BAY17", 90.0)
+		var lat = float(s._ches[tt].latitude)
+		var lon = float(s._ches[tt].longitude)
+		_park(s, tt, str(c[1]), c[2])
+		_expect_rejected(s, tt, lat, lon, "reposition " + str(c[0]))
+		_free(s)
+
+	for crane in [QC01, 2, RTG01, 4]:
+		var s = _deployed(_sim())
+		# Put the crane on a road node too, so only the equipment check can refuse it.
+		for on_road in [false, true]:
+			if on_road:
+				_place_at(s, crane, "BLOCK01-TL.BAY17", 90.0)
+			var p = _node_ll(g, "PARK.03")
+			var lat = float(s._ches[crane].latitude)
+			var lon = float(s._ches[crane].longitude)
+			_send(s, crane, {
+				"Command/Type": RouteContract.COMMAND_REPOSITION_TT,
+				"Command/DestinationLatitude": p[0], "Command/DestinationLongitude": p[1],
+				"Command/DestinationPositionCode": "PARK.03",
+				RouteContract.CMD_DESTINATION_ROUTE_EDGES: _route_between(g, "BLOCK01-TL.BAY17", "PARK.03"),
+				RouteContract.CMD_ROUTE_GRAPH_REVISION: 1,
+			})
+			_expect_rejected(s, crane, lat, lon, "reposition to " + str(s._ches[crane].name))
+			if not on_road:
+				s._mqtt._manager.calls.clear()
+		_free(s)
+
+	# A valid reposition whose coordinates are within tolerance ends on the route end node.
+	var s2 = _deployed(_sim())
+	_place_at(s2, tt, "PARK.03", 270.0)
+	var end = _node_ll(g, "PARK.03")
+	var near = _ll(290.0, 240.2)
+	_park(s2, tt, "PARK.03", {"Command/DestinationLatitude": near[0], "Command/DestinationLongitude": near[1]})
+	_step(s2, 2)
+	_assert(not _find(s2, "completed", "TT06").is_empty(), "reposition within tolerance completes")
+	_assert(_near(float(s2._ches[tt].latitude), end[0], 1e-10) and _near(float(s2._ches[tt].longitude), end[1], 1e-10), "road command completes at the validated route end node")
+	_free(s2)
+
+	# Defence in depth: completion of a reposition never publishes container_dropped.
+	var s3 = _deployed(_sim())
+	_place_at(s3, tt, "PARK.03", 270.0)
+	_park(s3, tt, "PARK.03")
+	if s3._active_commands.has(tt):
+		s3._active_commands[tt]["destination_inventory_position_id"] = 900
+		_step(s3, 2)
+	_assert(not _events(s3, "TT06").has("container_dropped"), "reposition completion never drops a container")
+	_assert(not _find(s3, "completed", "TT06").is_empty(), "defensive reposition still completes")
+	_free(s3)
+
+
+func _test_review_destination_only():
+	var g = _graph()
+	var tt = TT01 + 5
+	var dst = _node_ll(g, "BLOCK01-TL.BAY17")
+	for staged in [false, true]:
+		_staged_mode = staged
+		for kind in ["handoff without source coordinates", "handoff without source coordinates, no source route", "no handoff with source route", "partial source coordinates"]:
+			var s = _sim()
+			if not staged:
+				_deployed(s)
+			var m := {
+				"Command/Type": "execute_order_leg",
+				"Command/DestinationLatitude": dst[0], "Command/DestinationLongitude": dst[1],
+				RouteContract.CMD_DESTINATION_ROUTE_EDGES: _route_between(g, "PARK.06", "BLOCK01-TL.BAY17"),
+				RouteContract.CMD_ROUTE_GRAPH_REVISION: 1,
+			}
+			if str(kind).begins_with("handoff") or kind == "partial source coordinates":
+				m["Command/HandoffId"] = HANDOFF
+			if kind != "handoff without source coordinates, no source route" and kind != "partial source coordinates":
+				m[RouteContract.CMD_SOURCE_ROUTE_EDGES] = "NO.SUCH.EDGE"
+			if kind == "partial source coordinates":
+				m["Command/SourceLatitude"] = _node_ll(g, "QC01-L1.01")[0]
+			var lat = float(s._ches[tt].latitude)
+			var lon = float(s._ches[tt].longitude)
+			_send(s, tt, m)
+			_expect_rejected(s, tt, lat, lon, "%s (staged=%s)" % [kind, str(staged)])
+			_free(s)
+	_staged_mode = false
+
+
+func _restore_boot(s: HeadlessSimulator, profile := "realistic") -> HeadlessSimulator:
+	var saved = s._runtime_state_json()
+	var b = HeadlessSimulator.new()
+	b._session_id = s._session_id
+	b._site_id = s._site_id
+	b._mqtt._manager = FakeMqttManager.new()
+	b._mqtt._connected = true
+	b._mqtt_connected = true
+	b.configure_timing_profile(profile)
+	b._persisted_runtime_state = JSON.parse_string(saved)
+	b._on_bootstrap_loaded(true, _doc(), "")
+	return b
+
+
+func _test_review_heading_flags_restore():
+	var g = _graph()
+	var tt = TT01 + 5
+	var s = _deployed(_sim())
+	for i in range(6):
+		var che: Dictionary = s._ches[TT01 + i]
+		_assert(che.has("rotation") and _near(float(che.get("rotation", -1.0)), 270.0, 1e-9), "TT%02d faces west after bootstrap" % (i + 1))
+	_assert(not s._ches[QC01].has("rotation"), "initial heading applies only to trucks")
+
+	# Mid-route checkpoint restore.
+	_tt_leg(s, tt, "QC01-L1.01", "BLOCK01-TL.BAY17")
+	var ticks := 0
+	while ticks < 2000:
+		_step(s)
+		ticks += 1
+		var xy = _xy(float(s._ches[tt].latitude), float(s._ches[tt].longitude))
+		if abs(float(xy[0]) - 250.0) < 0.05 and float(xy[1]) < 232.0 and float(xy[1]) > 220.0:
+			break
+	var saved_heading = float(s._ches[tt].rotation)
+	_assert(_near(saved_heading, 180.0, 0.5), "mid-route truck heading south: %s" % str(saved_heading))
+	var travelled = float(s._active_commands[tt].road.follower.travelled_m)
+	_assert(travelled > 0.0, "mid-route progress saved")
+	var b = _restore_boot(s)
+	_assert(_near(float(b._ches[tt].get("rotation", -1.0)), saved_heading, 1e-9), "restore keeps the saved heading")
+	_assert(b._active_commands.has(tt) and b._active_commands[tt].get("road") is Dictionary, "restore keeps the road route")
+	if b._active_commands.has(tt):
+		_assert(_near(float(b._active_commands[tt].road.follower.travelled_m), travelled, 1e-6), "restore keeps route progress")
+	var ta := 0
+	var tb := 0
+	var same := true
+	while ta < 3000 and str(s._active_commands[tt].get("tt_phase", "")) == "driving_to_source":
+		_step(s)
+		ta += 1
+	while tb < 3000 and b._active_commands.has(tt) and str(b._active_commands[tt].get("tt_phase", "")) == "driving_to_source":
+		_step(b)
+		tb += 1
+	same = (
+		_near(float(s._ches[tt].latitude), float(b._ches[tt].latitude), 1e-10)
+		and _near(float(s._ches[tt].longitude), float(b._ches[tt].longitude), 1e-10)
+	)
+	_assert(ta == tb and ta > 0, "restored truck arrives after the same ticks: %d vs %d" % [ta, tb])
+	_assert(same and _events(b, "TT06").has("arrived_at_source"), "restored truck reaches the source")
+	if b._active_commands.has(tt):
+		_assert(_near(float(b._active_commands[tt].road.distance_m), float(s._active_commands[tt].road.distance_m), 1e-6), "restored distance matches")
+	_free(b)
+	_free(s)
+
+	# Supplied and fallback routes apply the same heading check.
+	_staged_mode = true
+	for supplied in [true, false]:
+		s = _sim()
+		s._ches[tt]["rotation"] = 90.0
+		var lat = float(s._ches[tt].latitude)
+		var lon = float(s._ches[tt].longitude)
+		_tt_leg(s, tt, "QC01-L1.01", "BLOCK01-TL.BAY17", supplied)
+		var failed = _find(s, "failed", "TT06")
+		var want = RouteContract.REASON_ROUTE_INVALID if supplied else RouteContract.REASON_ROUTE_UNAVAILABLE
+		_assert(str(failed.get("Command/Result/Reason", "")) == want, "east-facing truck reversal refused (supplied=%s): %s" % [str(supplied), str(failed)])
+		_assert(str(failed.get("Command/Result/Detail", "")).contains("forbidden_reversal"), "reversal detail (supplied=%s): %s" % [str(supplied), str(failed)])
+		_step(s, 5)
+		_assert(float(s._ches[tt].latitude) == lat and float(s._ches[tt].longitude) == lon, "reversed route does not move")
+		_free(s)
+	_staged_mode = false
+
+	s = _sim()
+	for version in [1, 1.0]:
+		var err = s._configure_road_following(_doc("import_2qc_v1", {"enabled": true, "mode": "road", "version": version}))
+		_assert(err.is_empty() and s._road_following, "integral version %s accepted: %s" % [str(version), err])
+	for version in [1.9, 1.0000001, 0.0, 2, "1", true]:
+		var err = s._configure_road_following(_doc("import_2qc_v1", {"enabled": true, "mode": "road", "version": version}))
+		_assert(not err.is_empty(), "non-integral or unsupported version %s fails startup" % str(version))
+	_free(s)
+
+	# Other scenarios ignore an enabled road flag.
+	for scenario in ["import_v1", "import_100_v1"]:
+		s = _sim("fast", scenario)
+		_assert(not s._road_following, scenario + " ignores enabled road flag")
+		_assert(not s._ches[TT01].has("rotation"), scenario + " does not set the road heading")
+		_free(s)
+
+
+func _test_qa_review():
+	var g = _graph()
+	var tt = TT01 + 5
+
+	# Missing mode or version: a present flag is malformed and road-following stays off.
+	var s = _deployed(_sim())
+	for missing in [["mode"], ["version"], ["mode", "version"]]:
+		var flag := {"enabled": true, "mode": "road", "version": 1}
+		for key in missing:
+			flag.erase(key)
+		var err = s._configure_road_following(_doc("import_2qc_v1", flag))
+		_assert(not err.is_empty() and not s._road_following, "flag without %s does not enable road-following" % str(missing))
+	var nulls = s._configure_road_following(_doc("import_2qc_v1", {"enabled": true, "mode": null, "version": 1}))
+	_assert(not nulls.is_empty() and not s._road_following, "null mode does not enable road-following")
+	nulls = s._configure_road_following(_doc("import_2qc_v1", {"enabled": true, "mode": "road", "version": null}))
+	_assert(not nulls.is_empty() and not s._road_following, "null version does not enable road-following")
+	_free(s)
+
+	# G2: an omitted allow_missing_routes defaults to false.
+	s = _sim("realistic", "import_2qc_v1", {"enabled": true, "mode": "road", "version": 1})
+	_assert(s._road_following and not s._road_allow_missing, "omitted allow_missing_routes defaults to false")
+	var lat = float(s._ches[tt].latitude)
+	var lon = float(s._ches[tt].longitude)
+	_tt_leg(s, tt, "QC01-L1.01", "BLOCK01-TL.BAY17", false)
+	_assert(str(_find(s, "failed", "TT06").get("Command/Result/Reason", "")) == RouteContract.REASON_ROUTE_MISSING, "omitted allow_missing_routes and absent routes fail route_missing: %s" % str(_results(s, "TT06")))
+	_step(s, 5)
+	_assert(float(s._ches[tt].latitude) == lat and float(s._ches[tt].longitude) == lon, "omitted allow_missing_routes: truck does not move")
+	_free(s)
+
+	# V6: an invalid destination route wins over an absent source route, staged or deployed.
+	for staged in [false, true]:
+		_staged_mode = staged
+		for bad in [null, "NO.SUCH.EDGE"]:
+			s = _sim()
+			if not staged:
+				_deployed(s)
+			lat = float(s._ches[tt].latitude)
+			lon = float(s._ches[tt].longitude)
+			_tt_leg(s, tt, "QC01-L1.01", "BLOCK01-TL.BAY17", false, {
+				RouteContract.CMD_DESTINATION_ROUTE_EDGES: bad,
+				RouteContract.CMD_ROUTE_GRAPH_REVISION: 1,
+			})
+			_expect_rejected(s, tt, lat, lon, "absent source route and invalid destination route (staged=%s)" % str(staged))
+			_assert(str(_find(s, "failed", "TT06").get("Command/Result/Detail", "")).begins_with("destination route invalid"), "invalid destination route is reported before the missing source route")
+			_free(s)
+	_staged_mode = false
+
+	# V4: entry heading also applies to the destination route after H1.
+	s = _deployed(_sim())
+	var check: Dictionary = g.validate_route(_route_between(g, "PARK.06", "QC01-L1.01"), "PARK.06", "QC01-L1.01", true, 1, 1, 1, 90.0)
+	_assert(not bool(check.ok) and str(check.get("class", "")) == "forbidden_reversal", "entry heading opposite to the first edge is a reversal: %s" % str(check))
+	check = g.validate_route(_route_between(g, "PARK.06", "QC01-L1.01"), "PARK.06", "QC01-L1.01", true, 1, 1, 1, 270.0)
+	_assert(bool(check.ok), "entry heading along the first edge is valid")
+	_free(s)
+
+	# R4: unknown or missing parking code.
+	for code in ["PARK.99", ""]:
+		s = _deployed(_sim())
+		_place_at(s, tt, "BLOCK01-TL.BAY17", 90.0)
+		lat = float(s._ches[tt].latitude)
+		lon = float(s._ches[tt].longitude)
+		_park(s, tt, "PARK.03", {"Command/DestinationPositionCode": code})
+		_expect_rejected(s, tt, lat, lon, "reposition with parking code '%s'" % code)
+		_assert(_find(s, "failed", "TT06").get("Command/Result/Detail", "") == "reposition_tt destination node code missing or unknown", "unknown or missing parking code '%s' detail" % code)
+		_free(s)
+
+	# R6: a crane's own execute_order_leg is not given road planning.
+	for crane in [QC01, RTG01]:
+		s = _deployed(_sim())
+		var dst = _node_ll(g, "PARK.03")
+		_send(s, crane, {
+			"Command/Type": "execute_order_leg",
+			"Command/DestinationLatitude": dst[0], "Command/DestinationLongitude": dst[1],
+		})
+		var device = str(s._ches[crane].name)
+		_assert(s._active_commands.has(crane), "%s execute_order_leg keeps its existing behaviour: %s" % [device, str(_results(s, device))])
+		if s._active_commands.has(crane):
+			_assert(not s._active_commands[crane].has("road"), "%s execute_order_leg has no road plan" % device)
+		_assert(not _find(s, "started", device).has(RouteContract.RESULT_ROUTE_SOURCE), "%s execute_order_leg reports no route" % device)
+		_free(s)

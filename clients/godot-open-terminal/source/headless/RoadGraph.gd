@@ -65,6 +65,7 @@ func load_layout(layout) -> bool:
 			"latitude": float(coords[1]),
 			"enabled": bool(item.get("is_enabled", true)),
 			"hub": _is_hub_metadata(item.get("metadata", {})),
+			"lane_role": str(item.metadata.get("lane_role", "")) if item.get("metadata") is Dictionary else "",
 		}
 		nodes_by_id[node.id] = node
 		nodes_by_code[node.code] = node
