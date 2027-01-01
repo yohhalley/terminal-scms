@@ -1,0 +1,3032 @@
+{
+ "_comment": "D-157 S1 stub scenario import_2qc_v1 (design note rev 3 section 1). Terminal-local metres in node metadata x_m/y_m; WGS-84 from the import_v1 map origin. Test fixture only.",
+ "session": {
+  "id": "11111111-2222-4333-8444-555555555555",
+  "site_id": "site-1",
+  "scenario_id": "import_2qc_v1",
+  "configuration_revision": 1,
+  "configuration_checksum": "stub",
+  "sparkplug_group_id": "G",
+  "sparkplug_node_id": "N",
+  "seed": 7
+ },
+ "projection": {
+  "location": {
+   "map_origin_latitude": 17.9680731,
+   "map_origin_longitude": -102.1677284,
+   "latitude": 17.9680731,
+   "longitude": -102.1677284
+  },
+  "layout": {
+   "version": 1,
+   "truck_routing": {
+    "enabled": true,
+    "mode": "road",
+    "version": 1,
+    "allow_missing_routes": true
+   },
+   "route_nodes": [
+    {
+     "id": 1,
+     "code": "ROAD-Q.X027",
+     "name": "ROAD-Q.X027",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16747341908753,
+       17.970004477860858
+      ]
+     },
+     "metadata": {
+      "lane_role": "through",
+      "x_m": 27,
+      "y_m": 215
+     }
+    },
+    {
+     "id": 2,
+     "code": "ROAD-Q.X135",
+     "name": "ROAD-Q.X135",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16645349543765,
+       17.970004477860858
+      ]
+     },
+     "metadata": {
+      "lane_role": "through",
+      "x_m": 135,
+      "y_m": 215
+     }
+    },
+    {
+     "id": 3,
+     "code": "ROAD-Q.X175",
+     "name": "ROAD-Q.X175",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.1660757459377,
+       17.970004477860858
+      ]
+     },
+     "metadata": {
+      "lane_role": "through",
+      "x_m": 175,
+      "y_m": 215
+     }
+    },
+    {
+     "id": 4,
+     "code": "ROAD-Q.X184",
+     "name": "ROAD-Q.X184",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.1659907523002,
+       17.970004477860858
+      ]
+     },
+     "metadata": {
+      "lane_role": "through",
+      "x_m": 184,
+      "y_m": 215
+     }
+    },
+    {
+     "id": 5,
+     "code": "ROAD-Q.X224",
+     "name": "ROAD-Q.X224",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16561300280026,
+       17.970004477860858
+      ]
+     },
+     "metadata": {
+      "lane_role": "through",
+      "x_m": 224,
+      "y_m": 215
+     }
+    },
+    {
+     "id": 6,
+     "code": "ROAD-Q.X250",
+     "name": "ROAD-Q.X250",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16536746562528,
+       17.970004477860858
+      ]
+     },
+     "metadata": {
+      "lane_role": "through",
+      "x_m": 250,
+      "y_m": 215
+     }
+    },
+    {
+     "id": 7,
+     "code": "ROAD-Q.X350",
+     "name": "ROAD-Q.X350",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16442309187539,
+       17.970004477860858
+      ]
+     },
+     "metadata": {
+      "lane_role": "through",
+      "x_m": 350,
+      "y_m": 215
+     }
+    },
+    {
+     "id": 8,
+     "code": "ROAD-Q.X373",
+     "name": "ROAD-Q.X373",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16420588591292,
+       17.970004477860858
+      ]
+     },
+     "metadata": {
+      "lane_role": "through",
+      "x_m": 373,
+      "y_m": 215
+     }
+    },
+    {
+     "id": 9,
+     "code": "ROAD-W.Y157",
+     "name": "ROAD-W.Y157",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16747341908753,
+       17.96948345499607
+      ]
+     },
+     "metadata": {
+      "lane_role": "through",
+      "x_m": 27,
+      "y_m": 157
+     }
+    },
+    {
+     "id": 10,
+     "code": "ROAD-E.Y157",
+     "name": "ROAD-E.Y157",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16420588591292,
+       17.96948345499607
+      ]
+     },
+     "metadata": {
+      "lane_role": "through",
+      "x_m": 373,
+      "y_m": 157
+     }
+    },
+    {
+     "id": 11,
+     "code": "ROAD-M.X074",
+     "name": "ROAD-M.X074",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16702956342509,
+       17.96948345499607
+      ]
+     },
+     "metadata": {
+      "lane_role": "through",
+      "x_m": 74,
+      "y_m": 157
+     }
+    },
+    {
+     "id": 12,
+     "code": "ROAD-M.X306",
+     "name": "ROAD-M.X306",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16483861632534,
+       17.96948345499607
+      ]
+     },
+     "metadata": {
+      "lane_role": "through",
+      "x_m": 306,
+      "y_m": 157
+     }
+    },
+    {
+     "id": 13,
+     "code": "QC01-L1.WEST",
+     "name": "QC01-L1.WEST",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16645349543765,
+       17.970229056681887
+      ]
+     },
+     "metadata": {
+      "lane_role": "qc_working",
+      "x_m": 135,
+      "y_m": 240
+     }
+    },
+    {
+     "id": 14,
+     "code": "QC01-L1.01",
+     "name": "QC01-L1.01",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16635905806267,
+       17.970229056681887
+      ]
+     },
+     "metadata": {
+      "lane_role": "qc_working",
+      "x_m": 145,
+      "y_m": 240,
+      "position_code": "QC01-L1.01"
+     }
+    },
+    {
+     "id": 15,
+     "code": "QC01-L1.02",
+     "name": "QC01-L1.02",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16617018331269,
+       17.970229056681887
+      ]
+     },
+     "metadata": {
+      "lane_role": "qc_working",
+      "x_m": 165,
+      "y_m": 240,
+      "position_code": "QC01-L1.02"
+     }
+    },
+    {
+     "id": 16,
+     "code": "QC01-L1.EAST",
+     "name": "QC01-L1.EAST",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.1660757459377,
+       17.970229056681887
+      ]
+     },
+     "metadata": {
+      "lane_role": "qc_working",
+      "x_m": 175,
+      "y_m": 240
+     }
+    },
+    {
+     "id": 17,
+     "code": "QC02-L1.WEST",
+     "name": "QC02-L1.WEST",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.1659907523002,
+       17.970229056681887
+      ]
+     },
+     "metadata": {
+      "lane_role": "qc_working",
+      "x_m": 184,
+      "y_m": 240
+     }
+    },
+    {
+     "id": 18,
+     "code": "QC02-L1.01",
+     "name": "QC02-L1.01",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16589631492522,
+       17.970229056681887
+      ]
+     },
+     "metadata": {
+      "lane_role": "qc_working",
+      "x_m": 194,
+      "y_m": 240,
+      "position_code": "QC02-L1.01"
+     }
+    },
+    {
+     "id": 19,
+     "code": "QC02-L1.02",
+     "name": "QC02-L1.02",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16570744017524,
+       17.970229056681887
+      ]
+     },
+     "metadata": {
+      "lane_role": "qc_working",
+      "x_m": 214,
+      "y_m": 240,
+      "position_code": "QC02-L1.02"
+     }
+    },
+    {
+     "id": 20,
+     "code": "QC02-L1.EAST",
+     "name": "QC02-L1.EAST",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16561300280026,
+       17.970229056681887
+      ]
+     },
+     "metadata": {
+      "lane_role": "qc_working",
+      "x_m": 224,
+      "y_m": 240
+     }
+    },
+    {
+     "id": 21,
+     "code": "PARK.01",
+     "name": "PARK.01",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16536746562528,
+       17.970229056681887
+      ]
+     },
+     "metadata": {
+      "lane_role": "parking",
+      "x_m": 250,
+      "y_m": 240,
+      "position_code": "PARK.01"
+     }
+    },
+    {
+     "id": 22,
+     "code": "PARK.02",
+     "name": "PARK.02",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.1651785908753,
+       17.970229056681887
+      ]
+     },
+     "metadata": {
+      "lane_role": "parking",
+      "x_m": 270,
+      "y_m": 240,
+      "position_code": "PARK.02"
+     }
+    },
+    {
+     "id": 23,
+     "code": "PARK.03",
+     "name": "PARK.03",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16498971612533,
+       17.970229056681887
+      ]
+     },
+     "metadata": {
+      "lane_role": "parking",
+      "x_m": 290,
+      "y_m": 240,
+      "position_code": "PARK.03"
+     }
+    },
+    {
+     "id": 24,
+     "code": "PARK.04",
+     "name": "PARK.04",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16480084137535,
+       17.970229056681887
+      ]
+     },
+     "metadata": {
+      "lane_role": "parking",
+      "x_m": 310,
+      "y_m": 240,
+      "position_code": "PARK.04"
+     }
+    },
+    {
+     "id": 25,
+     "code": "PARK.05",
+     "name": "PARK.05",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16461196662537,
+       17.970229056681887
+      ]
+     },
+     "metadata": {
+      "lane_role": "parking",
+      "x_m": 330,
+      "y_m": 240,
+      "position_code": "PARK.05"
+     }
+    },
+    {
+     "id": 26,
+     "code": "PARK.06",
+     "name": "PARK.06",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16442309187539,
+       17.970229056681887
+      ]
+     },
+     "metadata": {
+      "lane_role": "parking",
+      "x_m": 350,
+      "y_m": 240,
+      "position_code": "PARK.06"
+     }
+    },
+    {
+     "id": 27,
+     "code": "BLOCK01-TL.WEST",
+     "name": "BLOCK01-TL.WEST",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16702956342509,
+       17.969618202288686
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 74.0,
+      "y_m": 172
+     }
+    },
+    {
+     "id": 28,
+     "code": "BLOCK01-TL.BAY09",
+     "name": "BLOCK01-TL.BAY09",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16675701716086,
+       17.969618202288686
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 102.86,
+      "y_m": 172,
+      "position_code": "BLOCK01-TL.BAY09"
+     }
+    },
+    {
+     "id": 29,
+     "code": "BLOCK01-TL.BAY11",
+     "name": "BLOCK01-TL.BAY11",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.1666960295041,
+       17.969618202288686
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 109.318,
+      "y_m": 172,
+      "position_code": "BLOCK01-TL.BAY11"
+     }
+    },
+    {
+     "id": 30,
+     "code": "BLOCK01-TL.BAY13",
+     "name": "BLOCK01-TL.BAY13",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16663504184733,
+       17.969618202288686
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 115.776,
+      "y_m": 172,
+      "position_code": "BLOCK01-TL.BAY13"
+     }
+    },
+    {
+     "id": 31,
+     "code": "BLOCK01-TL.BAY15",
+     "name": "BLOCK01-TL.BAY15",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16657405419056,
+       17.969618202288686
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 122.23400000000001,
+      "y_m": 172,
+      "position_code": "BLOCK01-TL.BAY15"
+     }
+    },
+    {
+     "id": 32,
+     "code": "BLOCK01-TL.BAY17",
+     "name": "BLOCK01-TL.BAY17",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.1665130665338,
+       17.969618202288686
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 128.692,
+      "y_m": 172,
+      "position_code": "BLOCK01-TL.BAY17"
+     }
+    },
+    {
+     "id": 33,
+     "code": "BLOCK01-TL.01",
+     "name": "BLOCK01-TL.01",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16648182665016,
+       17.969618202288686
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 132.0,
+      "y_m": 172,
+      "position_code": "BLOCK01-TL.01"
+     }
+    },
+    {
+     "id": 34,
+     "code": "BLOCK01-TL.BAY19",
+     "name": "BLOCK01-TL.BAY19",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16645207887703,
+       17.969618202288686
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 135.15,
+      "y_m": 172,
+      "position_code": "BLOCK01-TL.BAY19"
+     }
+    },
+    {
+     "id": 35,
+     "code": "BLOCK01-TL.BAY21",
+     "name": "BLOCK01-TL.BAY21",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16639109122026,
+       17.969618202288686
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 141.608,
+      "y_m": 172,
+      "position_code": "BLOCK01-TL.BAY21"
+     }
+    },
+    {
+     "id": 36,
+     "code": "BLOCK01-TL.BAY23",
+     "name": "BLOCK01-TL.BAY23",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.1663301035635,
+       17.969618202288686
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 148.066,
+      "y_m": 172,
+      "position_code": "BLOCK01-TL.BAY23"
+     }
+    },
+    {
+     "id": 37,
+     "code": "BLOCK01-TL.BAY25",
+     "name": "BLOCK01-TL.BAY25",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16626911590673,
+       17.969618202288686
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 154.524,
+      "y_m": 172,
+      "position_code": "BLOCK01-TL.BAY25"
+     }
+    },
+    {
+     "id": 38,
+     "code": "BLOCK01-TL.02",
+     "name": "BLOCK01-TL.02",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16538635310029,
+       17.969618202288686
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 248.0,
+      "y_m": 172,
+      "position_code": "BLOCK01-TL.02"
+     }
+    },
+    {
+     "id": 39,
+     "code": "BLOCK01-TL.EAST",
+     "name": "BLOCK01-TL.EAST",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16483861632534,
+       17.969618202288686
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 306.0,
+      "y_m": 172
+     }
+    },
+    {
+     "id": 40,
+     "code": "BLOCK02-TL.WEST",
+     "name": "BLOCK02-TL.WEST",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16702956342509,
+       17.96934870770345
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 74.0,
+      "y_m": 142
+     }
+    },
+    {
+     "id": 41,
+     "code": "BLOCK02-TL.BAY09",
+     "name": "BLOCK02-TL.BAY09",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16675701716086,
+       17.96934870770345
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 102.86,
+      "y_m": 142,
+      "position_code": "BLOCK02-TL.BAY09"
+     }
+    },
+    {
+     "id": 42,
+     "code": "BLOCK02-TL.BAY11",
+     "name": "BLOCK02-TL.BAY11",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.1666960295041,
+       17.96934870770345
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 109.318,
+      "y_m": 142,
+      "position_code": "BLOCK02-TL.BAY11"
+     }
+    },
+    {
+     "id": 43,
+     "code": "BLOCK02-TL.BAY13",
+     "name": "BLOCK02-TL.BAY13",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16663504184733,
+       17.96934870770345
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 115.776,
+      "y_m": 142,
+      "position_code": "BLOCK02-TL.BAY13"
+     }
+    },
+    {
+     "id": 44,
+     "code": "BLOCK02-TL.BAY15",
+     "name": "BLOCK02-TL.BAY15",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16657405419056,
+       17.96934870770345
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 122.23400000000001,
+      "y_m": 142,
+      "position_code": "BLOCK02-TL.BAY15"
+     }
+    },
+    {
+     "id": 45,
+     "code": "BLOCK02-TL.BAY17",
+     "name": "BLOCK02-TL.BAY17",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.1665130665338,
+       17.96934870770345
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 128.692,
+      "y_m": 142,
+      "position_code": "BLOCK02-TL.BAY17"
+     }
+    },
+    {
+     "id": 46,
+     "code": "BLOCK02-TL.01",
+     "name": "BLOCK02-TL.01",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16648182665016,
+       17.96934870770345
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 132.0,
+      "y_m": 142,
+      "position_code": "BLOCK02-TL.01"
+     }
+    },
+    {
+     "id": 47,
+     "code": "BLOCK02-TL.BAY19",
+     "name": "BLOCK02-TL.BAY19",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16645207887703,
+       17.96934870770345
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 135.15,
+      "y_m": 142,
+      "position_code": "BLOCK02-TL.BAY19"
+     }
+    },
+    {
+     "id": 48,
+     "code": "BLOCK02-TL.BAY21",
+     "name": "BLOCK02-TL.BAY21",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16639109122026,
+       17.96934870770345
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 141.608,
+      "y_m": 142,
+      "position_code": "BLOCK02-TL.BAY21"
+     }
+    },
+    {
+     "id": 49,
+     "code": "BLOCK02-TL.BAY23",
+     "name": "BLOCK02-TL.BAY23",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.1663301035635,
+       17.96934870770345
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 148.066,
+      "y_m": 142,
+      "position_code": "BLOCK02-TL.BAY23"
+     }
+    },
+    {
+     "id": 50,
+     "code": "BLOCK02-TL.BAY25",
+     "name": "BLOCK02-TL.BAY25",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16626911590673,
+       17.96934870770345
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 154.524,
+      "y_m": 142,
+      "position_code": "BLOCK02-TL.BAY25"
+     }
+    },
+    {
+     "id": 51,
+     "code": "BLOCK02-TL.02",
+     "name": "BLOCK02-TL.02",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16538635310029,
+       17.96934870770345
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 248.0,
+      "y_m": 142,
+      "position_code": "BLOCK02-TL.02"
+     }
+    },
+    {
+     "id": 52,
+     "code": "BLOCK02-TL.EAST",
+     "name": "BLOCK02-TL.EAST",
+     "node_kind": "junction",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16483861632534,
+       17.96934870770345
+      ]
+     },
+     "metadata": {
+      "lane_role": "block_working",
+      "x_m": 306.0,
+      "y_m": 142
+     }
+    },
+    {
+     "id": 53,
+     "code": "A5.NODE",
+     "name": "A5.NODE",
+     "node_kind": "operational",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "asset_id": null,
+     "operational_position_id": null,
+     "transfer_interface_id": null,
+     "point": {
+      "type": "Point",
+      "coordinates": [
+       -102.16583965250022,
+       17.97025151456399
+      ]
+     },
+     "metadata": {
+      "lane_role": "hub",
+      "x_m": 200,
+      "y_m": 242.5,
+      "aggregate_kind": "asset"
+     }
+    }
+   ],
+   "route_edges": [
+    {
+     "id": 1,
+     "code": "ROAD-Q.E001.F",
+     "name": "ROAD-Q.E001.F",
+     "from_node_id": 1,
+     "to_node_id": 2,
+     "base_cost": 107.99881929074962,
+     "distance_m": 107.99881929074962,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 2,
+     "code": "ROAD-Q.E001.R",
+     "name": "ROAD-Q.E001.R",
+     "from_node_id": 2,
+     "to_node_id": 1,
+     "base_cost": 107.99881929074962,
+     "distance_m": 107.99881929074962,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 3,
+     "code": "ROAD-Q.E002.F",
+     "name": "ROAD-Q.E002.F",
+     "from_node_id": 2,
+     "to_node_id": 3,
+     "base_cost": 39.999562699485026,
+     "distance_m": 39.999562699485026,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 4,
+     "code": "ROAD-Q.E002.R",
+     "name": "ROAD-Q.E002.R",
+     "from_node_id": 3,
+     "to_node_id": 2,
+     "base_cost": 39.999562699485026,
+     "distance_m": 39.999562699485026,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 5,
+     "code": "ROAD-Q.E003.F",
+     "name": "ROAD-Q.E003.F",
+     "from_node_id": 3,
+     "to_node_id": 4,
+     "base_cost": 8.999901608702283,
+     "distance_m": 8.999901608702283,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 6,
+     "code": "ROAD-Q.E003.R",
+     "name": "ROAD-Q.E003.R",
+     "from_node_id": 4,
+     "to_node_id": 3,
+     "base_cost": 8.999901608702283,
+     "distance_m": 8.999901608702283,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 7,
+     "code": "ROAD-Q.E004.F",
+     "name": "ROAD-Q.E004.F",
+     "from_node_id": 4,
+     "to_node_id": 5,
+     "base_cost": 39.999562699485026,
+     "distance_m": 39.999562699485026,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 8,
+     "code": "ROAD-Q.E004.R",
+     "name": "ROAD-Q.E004.R",
+     "from_node_id": 5,
+     "to_node_id": 4,
+     "base_cost": 39.999562699485026,
+     "distance_m": 39.999562699485026,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 9,
+     "code": "ROAD-Q.E005.F",
+     "name": "ROAD-Q.E005.F",
+     "from_node_id": 5,
+     "to_node_id": 6,
+     "base_cost": 25.999715755796437,
+     "distance_m": 25.999715755796437,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 10,
+     "code": "ROAD-Q.E005.R",
+     "name": "ROAD-Q.E005.R",
+     "from_node_id": 6,
+     "to_node_id": 5,
+     "base_cost": 25.999715755796437,
+     "distance_m": 25.999715755796437,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 11,
+     "code": "ROAD-Q.E006.F",
+     "name": "ROAD-Q.E006.F",
+     "from_node_id": 6,
+     "to_node_id": 7,
+     "base_cost": 99.99890675087923,
+     "distance_m": 99.99890675087923,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 12,
+     "code": "ROAD-Q.E006.R",
+     "name": "ROAD-Q.E006.R",
+     "from_node_id": 7,
+     "to_node_id": 6,
+     "base_cost": 99.99890675087923,
+     "distance_m": 99.99890675087923,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 13,
+     "code": "ROAD-Q.E007.F",
+     "name": "ROAD-Q.E007.F",
+     "from_node_id": 7,
+     "to_node_id": 8,
+     "base_cost": 22.99974855239464,
+     "distance_m": 22.99974855239464,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 14,
+     "code": "ROAD-Q.E007.R",
+     "name": "ROAD-Q.E007.R",
+     "from_node_id": 8,
+     "to_node_id": 7,
+     "base_cost": 22.99974855239464,
+     "distance_m": 22.99974855239464,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 15,
+     "code": "ROAD-W.E001.F",
+     "name": "ROAD-W.E001.F",
+     "from_node_id": 1,
+     "to_node_id": 9,
+     "base_cost": 58.000000000115904,
+     "distance_m": 58.000000000115904,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 16,
+     "code": "ROAD-W.E001.R",
+     "name": "ROAD-W.E001.R",
+     "from_node_id": 9,
+     "to_node_id": 1,
+     "base_cost": 58.000000000115904,
+     "distance_m": 58.000000000115904,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 17,
+     "code": "ROAD-E.E001.F",
+     "name": "ROAD-E.E001.F",
+     "from_node_id": 8,
+     "to_node_id": 10,
+     "base_cost": 58.000000000115904,
+     "distance_m": 58.000000000115904,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 18,
+     "code": "ROAD-E.E001.R",
+     "name": "ROAD-E.E001.R",
+     "from_node_id": 10,
+     "to_node_id": 8,
+     "base_cost": 58.000000000115904,
+     "distance_m": 58.000000000115904,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 19,
+     "code": "ROAD-M.E001.F",
+     "name": "ROAD-M.E001.F",
+     "from_node_id": 9,
+     "to_node_id": 11,
+     "base_cost": 46.99962479116535,
+     "distance_m": 46.99962479116535,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 20,
+     "code": "ROAD-M.E001.R",
+     "name": "ROAD-M.E001.R",
+     "from_node_id": 11,
+     "to_node_id": 9,
+     "base_cost": 46.99962479116535,
+     "distance_m": 46.99962479116535,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 21,
+     "code": "ROAD-M.E002.F",
+     "name": "ROAD-M.E002.F",
+     "from_node_id": 11,
+     "to_node_id": 12,
+     "base_cost": 231.9981479091273,
+     "distance_m": 231.9981479091273,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 22,
+     "code": "ROAD-M.E002.R",
+     "name": "ROAD-M.E002.R",
+     "from_node_id": 12,
+     "to_node_id": 11,
+     "base_cost": 231.9981479091273,
+     "distance_m": 231.9981479091273,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 23,
+     "code": "ROAD-M.E003.F",
+     "name": "ROAD-M.E003.F",
+     "from_node_id": 12,
+     "to_node_id": 10,
+     "base_cost": 66.99946512848736,
+     "distance_m": 66.99946512848736,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 24,
+     "code": "ROAD-M.E003.R",
+     "name": "ROAD-M.E003.R",
+     "from_node_id": 10,
+     "to_node_id": 12,
+     "base_cost": 66.99946512848736,
+     "distance_m": 66.99946512848736,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "through",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 25,
+     "code": "QC01-L1.ENTER",
+     "name": "QC01-L1.ENTER",
+     "from_node_id": 3,
+     "to_node_id": 16,
+     "base_cost": 24.999999999793573,
+     "distance_m": 24.999999999793573,
+     "edge_kind": "handoff",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "qc_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 26,
+     "code": "QC01-L1.E01",
+     "name": "QC01-L1.E01",
+     "from_node_id": 16,
+     "to_node_id": 15,
+     "base_cost": 9.999877961559564,
+     "distance_m": 9.999877961559564,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "qc_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 27,
+     "code": "QC01-L1.E02",
+     "name": "QC01-L1.E02",
+     "from_node_id": 15,
+     "to_node_id": 14,
+     "base_cost": 19.999755924623255,
+     "distance_m": 19.999755924623255,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "qc_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 28,
+     "code": "QC01-L1.E03",
+     "name": "QC01-L1.E03",
+     "from_node_id": 14,
+     "to_node_id": 13,
+     "base_cost": 9.999877961559564,
+     "distance_m": 9.999877961559564,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "qc_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 29,
+     "code": "QC01-L1.EXIT",
+     "name": "QC01-L1.EXIT",
+     "from_node_id": 13,
+     "to_node_id": 2,
+     "base_cost": 24.999999999793573,
+     "distance_m": 24.999999999793573,
+     "edge_kind": "handoff",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "qc_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 30,
+     "code": "QC02-L1.ENTER",
+     "name": "QC02-L1.ENTER",
+     "from_node_id": 5,
+     "to_node_id": 20,
+     "base_cost": 24.999999999793573,
+     "distance_m": 24.999999999793573,
+     "edge_kind": "handoff",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "qc_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 31,
+     "code": "QC02-L1.E01",
+     "name": "QC02-L1.E01",
+     "from_node_id": 20,
+     "to_node_id": 19,
+     "base_cost": 9.999877961559564,
+     "distance_m": 9.999877961559564,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "qc_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 32,
+     "code": "QC02-L1.E02",
+     "name": "QC02-L1.E02",
+     "from_node_id": 19,
+     "to_node_id": 18,
+     "base_cost": 19.999755924623255,
+     "distance_m": 19.999755924623255,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "qc_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 33,
+     "code": "QC02-L1.E03",
+     "name": "QC02-L1.E03",
+     "from_node_id": 18,
+     "to_node_id": 17,
+     "base_cost": 9.999877961559564,
+     "distance_m": 9.999877961559564,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "qc_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 34,
+     "code": "QC02-L1.EXIT",
+     "name": "QC02-L1.EXIT",
+     "from_node_id": 17,
+     "to_node_id": 4,
+     "base_cost": 24.999999999793573,
+     "distance_m": 24.999999999793573,
+     "edge_kind": "handoff",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "qc_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 35,
+     "code": "PARK.ENTER",
+     "name": "PARK.ENTER",
+     "from_node_id": 7,
+     "to_node_id": 26,
+     "base_cost": 24.999999999793573,
+     "distance_m": 24.999999999793573,
+     "edge_kind": "handoff",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "parking",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 36,
+     "code": "PARK.E02",
+     "name": "PARK.E02",
+     "from_node_id": 26,
+     "to_node_id": 25,
+     "base_cost": 19.999755924623255,
+     "distance_m": 19.999755924623255,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "parking",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 37,
+     "code": "PARK.E03",
+     "name": "PARK.E03",
+     "from_node_id": 25,
+     "to_node_id": 24,
+     "base_cost": 19.999755924623255,
+     "distance_m": 19.999755924623255,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "parking",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 38,
+     "code": "PARK.E04",
+     "name": "PARK.E04",
+     "from_node_id": 24,
+     "to_node_id": 23,
+     "base_cost": 19.999755924623255,
+     "distance_m": 19.999755924623255,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "parking",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 39,
+     "code": "PARK.E05",
+     "name": "PARK.E05",
+     "from_node_id": 23,
+     "to_node_id": 22,
+     "base_cost": 19.99975592311848,
+     "distance_m": 19.99975592311848,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "parking",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 40,
+     "code": "PARK.E06",
+     "name": "PARK.E06",
+     "from_node_id": 22,
+     "to_node_id": 21,
+     "base_cost": 19.999755924623255,
+     "distance_m": 19.999755924623255,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "parking",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 41,
+     "code": "PARK.EXIT",
+     "name": "PARK.EXIT",
+     "from_node_id": 21,
+     "to_node_id": 6,
+     "base_cost": 24.999999999793573,
+     "distance_m": 24.999999999793573,
+     "edge_kind": "handoff",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "parking",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 42,
+     "code": "BLOCK01-TL.ENTER",
+     "name": "BLOCK01-TL.ENTER",
+     "from_node_id": 11,
+     "to_node_id": 27,
+     "base_cost": 15.000000000017767,
+     "distance_m": 15.000000000017767,
+     "edge_kind": "handoff",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 43,
+     "code": "BLOCK01-TL.E01",
+     "name": "BLOCK01-TL.E01",
+     "from_node_id": 27,
+     "to_node_id": 28,
+     "base_cost": 28.859747594320527,
+     "distance_m": 28.859747594320527,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 44,
+     "code": "BLOCK01-TL.E02",
+     "name": "BLOCK01-TL.E02",
+     "from_node_id": 28,
+     "to_node_id": 29,
+     "base_cost": 6.457943518839459,
+     "distance_m": 6.457943518839459,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 45,
+     "code": "BLOCK01-TL.E03",
+     "name": "BLOCK01-TL.E03",
+     "from_node_id": 29,
+     "to_node_id": 30,
+     "base_cost": 6.457943518839459,
+     "distance_m": 6.457943518839459,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 46,
+     "code": "BLOCK01-TL.E04",
+     "name": "BLOCK01-TL.E04",
+     "from_node_id": 30,
+     "to_node_id": 31,
+     "base_cost": 6.457943518839459,
+     "distance_m": 6.457943518839459,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 47,
+     "code": "BLOCK01-TL.E05",
+     "name": "BLOCK01-TL.E05",
+     "from_node_id": 31,
+     "to_node_id": 32,
+     "base_cost": 6.457943518839459,
+     "distance_m": 6.457943518839459,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 48,
+     "code": "BLOCK01-TL.E06",
+     "name": "BLOCK01-TL.E06",
+     "from_node_id": 32,
+     "to_node_id": 33,
+     "base_cost": 3.3079710678870535,
+     "distance_m": 3.3079710678870535,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 49,
+     "code": "BLOCK01-TL.E07",
+     "name": "BLOCK01-TL.E07",
+     "from_node_id": 33,
+     "to_node_id": 34,
+     "base_cost": 3.149972450952426,
+     "distance_m": 3.149972450952426,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 50,
+     "code": "BLOCK01-TL.E08",
+     "name": "BLOCK01-TL.E08",
+     "from_node_id": 34,
+     "to_node_id": 35,
+     "base_cost": 6.457943518839459,
+     "distance_m": 6.457943518839459,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 51,
+     "code": "BLOCK01-TL.E09",
+     "name": "BLOCK01-TL.E09",
+     "from_node_id": 35,
+     "to_node_id": 36,
+     "base_cost": 6.457943518839459,
+     "distance_m": 6.457943518839459,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 52,
+     "code": "BLOCK01-TL.E10",
+     "name": "BLOCK01-TL.E10",
+     "from_node_id": 36,
+     "to_node_id": 37,
+     "base_cost": 6.457943518839459,
+     "distance_m": 6.457943518839459,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 53,
+     "code": "BLOCK01-TL.E11",
+     "name": "BLOCK01-TL.E11",
+     "from_node_id": 37,
+     "to_node_id": 38,
+     "base_cost": 93.47518246757737,
+     "distance_m": 93.47518246757737,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 54,
+     "code": "BLOCK01-TL.E12",
+     "name": "BLOCK01-TL.E12",
+     "from_node_id": 38,
+     "to_node_id": 39,
+     "base_cost": 57.999492739051874,
+     "distance_m": 57.999492739051874,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 55,
+     "code": "BLOCK01-TL.EXIT",
+     "name": "BLOCK01-TL.EXIT",
+     "from_node_id": 39,
+     "to_node_id": 12,
+     "base_cost": 15.000000000017767,
+     "distance_m": 15.000000000017767,
+     "edge_kind": "handoff",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 56,
+     "code": "BLOCK02-TL.ENTER",
+     "name": "BLOCK02-TL.ENTER",
+     "from_node_id": 11,
+     "to_node_id": 40,
+     "base_cost": 15.000000000017767,
+     "distance_m": 15.000000000017767,
+     "edge_kind": "handoff",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 57,
+     "code": "BLOCK02-TL.E01",
+     "name": "BLOCK02-TL.E01",
+     "from_node_id": 40,
+     "to_node_id": 41,
+     "base_cost": 28.859791620263927,
+     "distance_m": 28.859791620263927,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 58,
+     "code": "BLOCK02-TL.E02",
+     "name": "BLOCK02-TL.E02",
+     "from_node_id": 41,
+     "to_node_id": 42,
+     "base_cost": 6.457953370521455,
+     "distance_m": 6.457953370521455,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 59,
+     "code": "BLOCK02-TL.E03",
+     "name": "BLOCK02-TL.E03",
+     "from_node_id": 42,
+     "to_node_id": 43,
+     "base_cost": 6.457953370521455,
+     "distance_m": 6.457953370521455,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 60,
+     "code": "BLOCK02-TL.E04",
+     "name": "BLOCK02-TL.E04",
+     "from_node_id": 43,
+     "to_node_id": 44,
+     "base_cost": 6.457953370521455,
+     "distance_m": 6.457953370521455,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 61,
+     "code": "BLOCK02-TL.E05",
+     "name": "BLOCK02-TL.E05",
+     "from_node_id": 44,
+     "to_node_id": 45,
+     "base_cost": 6.457953370521455,
+     "distance_m": 6.457953370521455,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 62,
+     "code": "BLOCK02-TL.E06",
+     "name": "BLOCK02-TL.E06",
+     "from_node_id": 45,
+     "to_node_id": 46,
+     "base_cost": 3.307976114242588,
+     "distance_m": 3.307976114242588,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 63,
+     "code": "BLOCK02-TL.E07",
+     "name": "BLOCK02-TL.E07",
+     "from_node_id": 46,
+     "to_node_id": 47,
+     "base_cost": 3.1499772562788886,
+     "distance_m": 3.1499772562788886,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 64,
+     "code": "BLOCK02-TL.E08",
+     "name": "BLOCK02-TL.E08",
+     "from_node_id": 47,
+     "to_node_id": 48,
+     "base_cost": 6.457953370521455,
+     "distance_m": 6.457953370521455,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 65,
+     "code": "BLOCK02-TL.E09",
+     "name": "BLOCK02-TL.E09",
+     "from_node_id": 48,
+     "to_node_id": 49,
+     "base_cost": 6.457953370521455,
+     "distance_m": 6.457953370521455,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 66,
+     "code": "BLOCK02-TL.E10",
+     "name": "BLOCK02-TL.E10",
+     "from_node_id": 49,
+     "to_node_id": 50,
+     "base_cost": 6.457953370521455,
+     "distance_m": 6.457953370521455,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 67,
+     "code": "BLOCK02-TL.E11",
+     "name": "BLOCK02-TL.E11",
+     "from_node_id": 50,
+     "to_node_id": 51,
+     "base_cost": 93.47532506525876,
+     "distance_m": 93.47532506525876,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 68,
+     "code": "BLOCK02-TL.E12",
+     "name": "BLOCK02-TL.E12",
+     "from_node_id": 51,
+     "to_node_id": 52,
+     "base_cost": 57.9995812180788,
+     "distance_m": 57.9995812180788,
+     "edge_kind": "travel",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 69,
+     "code": "BLOCK02-TL.EXIT",
+     "name": "BLOCK02-TL.EXIT",
+     "from_node_id": 52,
+     "to_node_id": 12,
+     "base_cost": 15.000000000017767,
+     "distance_m": 15.000000000017767,
+     "edge_kind": "handoff",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "lane_role": "block_working",
+      "truck_road": true
+     }
+    },
+    {
+     "id": 70,
+     "code": "AUTO.HUB.QC01",
+     "name": "AUTO.HUB.QC01",
+     "from_node_id": 14,
+     "to_node_id": 53,
+     "base_cost": 1.0,
+     "distance_m": 55.05611485604072,
+     "edge_kind": "handle",
+     "movement_mode": "crane",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "connector_kind": "asset_interface",
+      "truck_road": false
+     }
+    },
+    {
+     "id": 71,
+     "code": "AUTO.HUB.B01",
+     "name": "AUTO.HUB.B01",
+     "from_node_id": 53,
+     "to_node_id": 32,
+     "base_cost": 1.0,
+     "distance_m": 100.2744917343942,
+     "edge_kind": "handoff",
+     "movement_mode": "road",
+     "is_enabled": true,
+     "is_generated": false,
+     "layout_version_id": 1,
+     "access_policy_id": 1,
+     "capacity": 4,
+     "nominal_duration_seconds": null,
+     "source_axis_id": null,
+     "metadata": {
+      "aggregate_kind": "asset",
+      "truck_road": false
+     }
+    }
+   ],
+   "storage_grids": [],
+   "piles": []
+  },
+  "equipment": {
+   "types": [
+    {
+     "id": 1,
+     "equipment_type": "QC"
+    },
+    {
+     "id": 2,
+     "equipment_type": "TT"
+    },
+    {
+     "id": 3,
+     "equipment_type": "RTG"
+    }
+   ],
+   "ches": [
+    {
+     "id": 1,
+     "name": "QC01",
+     "equipment_type_id": 1,
+     "powered_on": true,
+     "is_available": true,
+     "is_dispatched": false,
+     "is_in_maintenance": false,
+     "latitude": 17.9703188882103,
+     "longitude": -102.16635905806267
+    },
+    {
+     "id": 2,
+     "name": "QC02",
+     "equipment_type_id": 1,
+     "powered_on": true,
+     "is_available": true,
+     "is_dispatched": false,
+     "is_in_maintenance": false,
+     "latitude": 17.9703188882103,
+     "longitude": -102.16589631492522
+    },
+    {
+     "id": 3,
+     "name": "RTG01",
+     "equipment_type_id": 3,
+     "powered_on": true,
+     "is_available": true,
+     "is_dispatched": false,
+     "is_in_maintenance": false,
+     "latitude": 17.96973498327562,
+     "longitude": -102.16651308542127
+    },
+    {
+     "id": 4,
+     "name": "RTG02",
+     "equipment_type_id": 3,
+     "powered_on": true,
+     "is_available": true,
+     "is_dispatched": false,
+     "is_in_maintenance": false,
+     "latitude": 17.969240909869356,
+     "longitude": -102.16651308542127
+    },
+    {
+     "id": 5,
+     "name": "TT01",
+     "equipment_type_id": 2,
+     "powered_on": true,
+     "is_available": true,
+     "is_dispatched": false,
+     "is_in_maintenance": false,
+     "latitude": 17.970229056681887,
+     "longitude": -102.16536746562528
+    },
+    {
+     "id": 6,
+     "name": "TT02",
+     "equipment_type_id": 2,
+     "powered_on": true,
+     "is_available": true,
+     "is_dispatched": false,
+     "is_in_maintenance": false,
+     "latitude": 17.970229056681887,
+     "longitude": -102.1651785908753
+    },
+    {
+     "id": 7,
+     "name": "TT03",
+     "equipment_type_id": 2,
+     "powered_on": true,
+     "is_available": true,
+     "is_dispatched": false,
+     "is_in_maintenance": false,
+     "latitude": 17.970229056681887,
+     "longitude": -102.16498971612533
+    },
+    {
+     "id": 8,
+     "name": "TT04",
+     "equipment_type_id": 2,
+     "powered_on": true,
+     "is_available": true,
+     "is_dispatched": false,
+     "is_in_maintenance": false,
+     "latitude": 17.970229056681887,
+     "longitude": -102.16480084137535
+    },
+    {
+     "id": 9,
+     "name": "TT05",
+     "equipment_type_id": 2,
+     "powered_on": true,
+     "is_available": true,
+     "is_dispatched": false,
+     "is_in_maintenance": false,
+     "latitude": 17.970229056681887,
+     "longitude": -102.16461196662537
+    },
+    {
+     "id": 10,
+     "name": "TT06",
+     "equipment_type_id": 2,
+     "powered_on": true,
+     "is_available": true,
+     "is_dispatched": false,
+     "is_in_maintenance": false,
+     "latitude": 17.970229056681887,
+     "longitude": -102.16442309187539
+    }
+   ]
+  }
+ },
+ "equipment_state": []
+}
