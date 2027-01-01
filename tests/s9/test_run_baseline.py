@@ -417,6 +417,22 @@ def hold_fixture():
     return [{"qc_moves": moves}], slots
 
 
+def measured_hold_fixture():
+    """Values measured by S9 run 53215770904."""
+    kpis, slots = hold_fixture()
+    for cv, seconds in {1: 80.4, 2: 92.6, 3: 104.8, 4: 96.3, 5: 99.3, 6: 120.0}.items():
+        set_hold_time(kpis, cv, seconds)
+    return kpis, slots
+
+
+def set_hold_time(kpis, cv, seconds):
+    for move in kpis[0]["qc_moves"]:
+        if move["container_visit_id"] == cv:
+            move["crane_controlled_s"] = seconds
+            move["t_actual_s"] = seconds
+            move["t_ideal_s"] = seconds
+
+
 class HoldCoverageTests(unittest.TestCase):
     def test_mixed_hold_slots_pass_variation_deck_and_ideal_checks(self):
         kpis, slots = hold_fixture()
@@ -438,17 +454,6 @@ class HoldCoverageTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertFalse(result["hold_times_vary"])
         self.assertTrue(any("do not vary" in item for item in result["failures"]))
-
-    def test_hold_not_slower_than_same_row_deck_fails(self):
-        kpis, slots = hold_fixture()
-        for move in kpis[0]["qc_moves"]:
-            if move["container_visit_id"] == 1:
-                move["crane_controlled_s"] = 79.0
-                move["t_actual_s"] = 79.0
-                move["t_ideal_s"] = 79.0
-        result = s9.evaluate_hold_coverage(kpis, slots)
-        self.assertFalse(result["ok"])
-        self.assertTrue(any("not slower than deck" in item for item in result["failures"]))
 
     def test_fallback_ideal_fails_hold_ideal_check(self):
         kpis, slots = hold_fixture()
@@ -509,6 +514,94 @@ class HoldCoverageTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertTrue(any("hold QC performance" in item for item in result["failures"]))
 
+
+
+    def test_measured_values_pass_replacing_the_old_too_strict_check(self):
+        kpis, slots = measured_hold_fixture()
+        # The other-row deck container is slower (120 s), but only the same row counts.
+        kpis[0]["qc_moves"].reverse()
+        result = s9.evaluate_hold_coverage(kpis, slots)
+        self.assertTrue(result["ok"], result["failures"])
+        self.assertEqual([m["time_s"] for m in sorted(result["hold_moves"], key=lambda m: -m["tier"])],
+                         [80.4, 92.6, 104.8])
+        comp = {row["hold_stow"]: row for row in result["comparisons"]}
+        self.assertFalse(comp["0330618"]["slower_than_deck"])
+        self.assertFalse(comp["0330610"]["slower_than_deck"])
+        self.assertTrue(comp["0330602"]["slower_than_deck"])
+        self.assertEqual([key for key, row in comp.items() if row["deepest"]], ["0330602"])
+        self.assertEqual(len(result["depth_checks"]), 2)
+        self.assertTrue(all(check["increases"] for check in result["depth_checks"]))
+
+    def test_hold_time_must_increase_strictly_with_depth(self):
+        cases = [
+            ("tier 10 equals tier 18", {1: 80.4, 2: 80.4, 3: 104.8}, "0330618", "0330610"),
+            ("tier 10 faster than tier 18", {1: 90.0, 2: 80.4, 3: 104.8}, "0330618", "0330610"),
+            ("tier 02 equals tier 10", {1: 80.4, 2: 104.8, 3: 104.8}, "0330610", "0330602"),
+            ("tier 02 faster than tier 10", {1: 80.4, 2: 110.0, 3: 104.8}, "0330610", "0330602"),
+        ]
+        for name, times, upper, lower in cases:
+            with self.subTest(name):
+                kpis, slots = measured_hold_fixture()
+                for cv, seconds in times.items():
+                    set_hold_time(kpis, cv, seconds)
+                result = s9.evaluate_hold_coverage(kpis, slots)
+                depth = [f for f in result["failures"] if "does not increase strictly with depth" in f]
+                self.assertEqual(len(depth), 1, result["failures"])
+                self.assertIn(upper, depth[0])
+                self.assertIn(lower, depth[0])
+                self.assertEqual(result["failures"], depth)
+
+    def test_deepest_hold_must_be_slower_than_every_same_row_deck(self):
+        for deck_tier_cv in (4, 5):
+            with self.subTest(deck=deck_tier_cv):
+                kpis, slots = measured_hold_fixture()
+                set_hold_time(kpis, deck_tier_cv, 105.0)
+                result = s9.evaluate_hold_coverage(kpis, slots)
+                self.assertEqual(
+                    result["failures"],
+                    ["deepest hold 0330602 is not slower than deck at row 6"],
+                )
+
+    def test_deepest_hold_without_same_row_deck_fails(self):
+        kpis, slots = measured_hold_fixture()
+        for slot in slots["slots"]:
+            if slot["container_visit_id"] in (4, 5):
+                slot["row"] = 4
+        result = s9.evaluate_hold_coverage(kpis, slots)
+        self.assertEqual(result["failures"], ["deepest hold 0330602 has no deck container at row 6"])
+
+    def test_every_hold_ideal_must_be_computed_not_fallback(self):
+        cases = [
+            {"ideal_source": "fallback", "t_ideal_s": 60, "fallback_warning": True},
+            {"ideal_source": "fallback", "t_ideal_s": 60, "fallback_warning": False},
+            {"ideal_source": "computed", "fallback_warning": True},
+            {"ideal_source": None},
+            {"ideal_source": "computed", "t_ideal_s": None},
+        ]
+        for cv in (1, 2, 3):
+            for change in cases:
+                with self.subTest(cv=cv, change=change):
+                    kpis, slots = measured_hold_fixture()
+                    for move in kpis[0]["qc_moves"]:
+                        if move["container_visit_id"] == cv:
+                            move.update(change)
+                            if "t_ideal_s" not in change:
+                                continue
+                            if change["t_ideal_s"] is not None:
+                                # Keep performance at 1.0 so only the ideal-source check can fail.
+                                move["crane_controlled_s"] = change["t_ideal_s"]
+                                move["t_actual_s"] = change["t_ideal_s"]
+                    result = s9.evaluate_hold_coverage(kpis, slots)
+                    stow = next(slot["stow"] for slot in slots["slots"] if slot["container_visit_id"] == cv)
+                    self.assertIn(f"hold {stow} ideal is not computed", result["failures"])
+                    self.assertFalse(result["ok"])
+
+    def test_missing_hold_move_fails(self):
+        kpis, slots = measured_hold_fixture()
+        kpis[0]["qc_moves"] = [m for m in kpis[0]["qc_moves"] if m["container_visit_id"] != 3]
+        result = s9.evaluate_hold_coverage(kpis, slots)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("expected hold slots" in f for f in result["failures"]))
 
 
 if __name__ == "__main__":

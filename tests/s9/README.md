@@ -51,9 +51,12 @@ The rewrite is embedded in run_baseline.py because the workflow copies only that
 For the hold scenario the harness writes hold-coverage.json and fails the run unless:
 
 - hold QC times vary by slot (spread greater than 0.2 s);
-- each hold move is slower than every deck move at the same row, by more than 0.2 s;
+- all three expected hold slots have QC moves, and hold QC time increases strictly with depth at the same row: tier 18 < tier 10 < tier 02;
+- the deepest hold tier at each row (tier 02) is slower than every deck move at the same row, by more than 0.2 s;
 - each hold move has ideal_source computed, no fallback warning, and p within 0.02 of 1.0;
 - hold QC performance, sum of ideal time divided by sum of actual time, is within 0.02 of 1.0.
+
+Upper hold tiers are not required to be slower than every deck slot. Under D-152, timing is position-based: a top hold tier sits near deck level, below the deck tiers, which sit above the hatch cover. For example, in the first run hold tiers 18, 10 and 02 took 80.4 s, 92.6 s and 104.8 s, while deck tiers 84 and 82 at the same row took 96.3 s and 99.3 s. That passes the checks above.
 
 Hold and deck times use crane_controlled_s, or t_actual_s if that field is missing.
 

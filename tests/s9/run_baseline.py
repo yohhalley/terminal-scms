@@ -549,11 +549,44 @@ def evaluate_hold_coverage(kpis: list[dict], slot_export: dict) -> dict:
     if not varies:
         failures.append("hold QC times do not vary by slot")
 
+    expected = {f"{bay:03d}{row:02d}{to_tier:02d}" for bay, row, _from, to_tier in HOLD_REWRITES}
+    actual = [h["stow"] for h in holds]
+    if sorted(str(x) for x in actual) != sorted(expected):
+        failures.append(f"expected hold slots {sorted(expected)}, found {sorted(str(x) for x in actual)}")
+
+    depth_checks = []
+    deepest = set()
+    for row in sorted({h["row"] for h in holds}):
+        ordered = sorted((h for h in holds if h["row"] == row), key=lambda h: h["tier"], reverse=True)
+        deepest.add(ordered[-1]["stow"])
+        for upper, lower in zip(ordered, ordered[1:]):
+            increases = (
+                upper["tier"] > lower["tier"]
+                and numeric(upper["time_s"]) and numeric(lower["time_s"])
+                and math.isfinite(upper["time_s"]) and math.isfinite(lower["time_s"])
+                and lower["time_s"] > upper["time_s"]
+            )
+            depth_checks.append({
+                "row": row,
+                "upper_stow": upper["stow"],
+                "upper_time_s": upper["time_s"],
+                "lower_stow": lower["stow"],
+                "lower_time_s": lower["time_s"],
+                "increases": increases,
+            })
+            if not increases:
+                failures.append(
+                    f"hold time does not increase strictly with depth at row {row}: "
+                    f"{upper['stow']}={upper['time_s']} s, {lower['stow']}={lower['time_s']} s"
+                )
+
     comparisons = []
     for hold in holds:
-        same_row = [d for d in decks if d["row"] == hold["row"] and d["time_s"] is not None]
-        slower = bool(same_row) and hold["time_s"] is not None and all(
-            hold["time_s"] > d["time_s"] + HOLD_TIME_TOLERANCE_S for d in same_row
+        same_row = [d for d in decks if d["row"] == hold["row"]]
+        is_deepest = hold["stow"] in deepest
+        slower = bool(same_row) and numeric(hold["time_s"]) and all(
+            numeric(d["time_s"]) and hold["time_s"] > d["time_s"] + HOLD_TIME_TOLERANCE_S
+            for d in same_row
         )
         comparisons.append({
             "hold_stow": hold["stow"],
@@ -562,16 +595,24 @@ def evaluate_hold_coverage(kpis: list[dict], slot_export: dict) -> dict:
             "deck_times_s": [
                 {"stow": d["stow"], "time_s": d["time_s"]} for d in same_row
             ],
+            "deepest": is_deepest,
             "slower_than_deck": slower,
         })
-        if not same_row:
-            failures.append(f"hold {hold['stow']} has no deck container at row {hold['row']}")
-        elif not slower:
-            failures.append(f"hold {hold['stow']} is not slower than deck at row {hold['row']}")
+        if is_deepest:
+            if not same_row:
+                failures.append(f"deepest hold {hold['stow']} has no deck container at row {hold['row']}")
+            elif not slower:
+                failures.append(f"deepest hold {hold['stow']} is not slower than deck at row {hold['row']}")
 
     ideals = []
     for hold in holds:
-        computed = hold["ideal_source"] == "computed" and not hold["fallback_warning"]
+        computed = (
+            hold["ideal_source"] == "computed"
+            and not hold["fallback_warning"]
+            and numeric(hold["t_ideal_s"])
+            and math.isfinite(hold["t_ideal_s"])
+            and hold["t_ideal_s"] > 0
+        )
         performance_ok = (
             isinstance(hold["p"], (int, float))
             and not isinstance(hold["p"], bool)
@@ -606,6 +647,7 @@ def evaluate_hold_coverage(kpis: list[dict], slot_export: dict) -> dict:
         "hold_moves": holds,
         "deck_moves": decks,
         "hold_times_vary": varies,
+        "depth_checks": depth_checks,
         "comparisons": comparisons,
         "ideals": ideals,
         "hold_performance": hold_performance,
@@ -861,8 +903,8 @@ def write_summary_md(path: Path, meta: dict, summary: dict) -> None:
             f"Hold performance {hold.get('hold_performance')}, hold times vary: {hold.get('hold_times_vary')}, ok: {hold.get('ok')}.",
             f"Time basis: {hold.get('time_basis')}.",
             "",
-            "| Hold stow | Row | Hold time s | Deck times at same row | Slower than deck | Ideal s | p | Ideal source |",
-            "| --- | ---: | ---: | --- | --- | ---: | ---: | --- |",
+            "| Hold stow | Row | Hold time s | Deck times at same row | Deepest hold tier | Slower than deck (required only for deepest) | Ideal s | p | Ideal source |",
+            "| --- | ---: | ---: | --- | --- | --- | ---: | ---: | --- |",
         ]
         ideals = {item["stow"]: item for item in hold.get("ideals") or []}
         for row in hold.get("comparisons") or []:
@@ -870,8 +912,16 @@ def write_summary_md(path: Path, meta: dict, summary: dict) -> None:
             decks = ", ".join(f"{d['stow']}={fmt(d['time_s'])}" for d in row.get("deck_times_s") or [])
             lines.append(
                 f"| {row['hold_stow']} | {row['row']} | {fmt(row['hold_time_s'])} | {decks} | "
-                f"{'yes' if row['slower_than_deck'] else 'no'} | {fmt(ideal.get('t_ideal_s'))} | "
+                f"{'yes' if row.get('deepest') else 'no'} | {'yes' if row['slower_than_deck'] else 'no'} | {fmt(ideal.get('t_ideal_s'))} | "
                 f"{fmt(ideal.get('p'))} | {ideal.get('ideal_source')} |"
+            )
+        if hold.get("depth_checks"):
+            lines.append("")
+        for check in hold.get("depth_checks") or []:
+            result = "yes" if check["increases"] else "no"
+            lines.append(
+                f"- Row {check['row']}: {check['upper_stow']}={fmt(check['upper_time_s'])} s, "
+                f"deeper {check['lower_stow']}={fmt(check['lower_time_s'])} s; strictly increases: {result}."
             )
         if hold.get("failures"):
             lines += ["", "Failures: " + "; ".join(hold["failures"])]
