@@ -1193,7 +1193,7 @@ class Step3dQcGeometryBoundTests(unittest.TestCase):
             payload={
                 "schema": "scms.execution.event.v1",
                 "data": {
-                    "event_name": "leg_started",
+                    "event": "leg_started",
                     "leg_id": 11,
                     "che_name": "QC01",
                     "qc_geometry": self.row06_tier82,

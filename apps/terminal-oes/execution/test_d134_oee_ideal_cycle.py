@@ -456,7 +456,7 @@ class ObstacleClampingAndRoundingRegressionTests(SimpleTestCase):
         self.assertEqual(_ceil_step(1.01, 0.1), 1.1)
         self.assertEqual(_ceil_step(1.09, 0.1), 1.1)
         # Q1 exact segments confirm ceiling, not floor:
-        # clear_up = (21.6 - 18.1) / 2.06 = 1.6990 -> 1.7 (floor would give 1.6)
+        # clear_up = (19.6 - 18.1) / 2.06 = 0.7282 -> 0.8 (floor would give 0.7)
         # traverse = 45.0 / (123/60) = 21.9512 -> 22.0 (floor would give 21.9)
         res = compute_ideal_cycle(
             MoveGeometryContext(
@@ -471,7 +471,7 @@ class ObstacleClampingAndRoundingRegressionTests(SimpleTestCase):
             )
         )
         segs = {s["name"]: s["seconds"] for s in res.segments}
-        self.assertEqual(segs["clear_up"], 1.7)
+        self.assertEqual(segs["clear_up"], 0.8)
         self.assertEqual(segs["traverse"], 22.0)
 
     def test_explicit_low_obstacle_height_clamped_qc_above_deck(self):

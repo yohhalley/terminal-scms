@@ -173,15 +173,14 @@ class S7FormulaVersionAndWorkedExamplesTests(SimpleTestCase):
     def test_all_100_import_100_v1_seeded_slots(self):
         # import_100_v1 seeds 100 deck containers across rows 02, 04, 06, 08 and tiers 82..90.
         totals = []
-        for idx in range(100):
-            bay = 1 + (idx // 20) * 2
-            row = [2, 4, 6, 8][(idx // 5) % 4]
-            tier = 82 + (idx % 5) * 2
-            geom = _geom_for_slot(bay, row, tier, "deck", side="port")
-            res = compute_qc_ideal_from_geometry(geom)
-            self.assertEqual(res.ideal_source, "computed")
-            self.assertEqual(res.assumption_flags, ())
-            totals.append(res.t_ideal_s)
+        for bay in (29, 31, 33, 35, 37):
+            for row in (6, 4, 2, 8):
+                for tier in (82, 84, 86, 88, 90):
+                    geom = _geom_for_slot(bay, row, tier, "deck", side="port")
+                    res = compute_qc_ideal_from_geometry(geom)
+                    self.assertEqual(res.ideal_source, "computed")
+                    self.assertEqual(res.assumption_flags, ())
+                    totals.append(res.t_ideal_s)
         self.assertEqual(min(totals), 84.7)
         self.assertEqual(max(totals), 104.1)
 
@@ -305,6 +304,11 @@ class S7FallbackAndFlagsTests(SimpleTestCase):
         self.assertEqual(res.assumption_flags, ("vessel_profile_missing", "invalid_command_metrics"))
         self.assertEqual(res.segments, ())
         self.assertIsNone(res.deltas)
+        # Even if numeric/bool fields are populated, source != "vessel_slot" must still fall back.
+        geom_with_bool = dict(geom, below_deck=False)
+        res2 = compute_qc_ideal_from_geometry(geom_with_bool)
+        self.assertEqual(res2.ideal_source, "fallback")
+        self.assertEqual(res2.t_ideal_s, FALLBACK_IDEAL_S)
 
     def test_missing_qc_geometry_returns_60s_with_empty_flags(self):
         res = compute_qc_ideal_from_geometry(None)
@@ -383,10 +387,7 @@ class S7AnalyticsKpisIntegrationTests(SimpleTestCase):
     def _run_kpis(self, *, leg_started_data, leg_kind="handle", order_move_context=None, profile="realistic"):
         t0 = datetime(2027, 1, 1, 10, 0, 0, tzinfo=timezone.utc)
         t1 = datetime(2027, 1, 1, 10, 2, 0, tzinfo=timezone.utc)
-        order_obj = {
-            "order_id": 10,
-            "legs": [{"leg_id": 100, "leg_kind": leg_kind}],
-        }
+        order_obj = {"order_id": 10}
         if order_move_context is not None:
             order_obj["move_context"] = order_move_context
 
@@ -394,10 +395,9 @@ class S7AnalyticsKpisIntegrationTests(SimpleTestCase):
         order_rows = [
             (
                 10,
-                {"data": {"order": order_obj}},
-                t0,
+                501,
                 0,
-                "sess-1",
+                {"data": {"order": order_obj, "legs": [{"id": 100, "leg_kind": leg_kind}]}},
             )
         ]
         exec_rows = [
@@ -410,6 +410,7 @@ class S7AnalyticsKpisIntegrationTests(SimpleTestCase):
                 0,
                 t0,
                 {"data": {"che_name": "QC01", **leg_started_data}, "session_id": "sess-1"},
+                t0,
             ),
             (
                 10,
@@ -420,16 +421,19 @@ class S7AnalyticsKpisIntegrationTests(SimpleTestCase):
                 120000,
                 t1,
                 {"data": {"che_name": "QC01"}, "session_id": "sess-1"},
+                t1,
             ),
         ]
         responses = [
-            (lambda s: "select distinct reset_epoch" in s or "from uns_event" in s and "order by occurred_at desc limit 1" in s, [("ep-1",)]),
+            (lambda s: "select 1 from uns_event" in s, [(1,)]),
             (lambda s: "sim/timing/profile" in s, [(profile,)]),
             (lambda s: "scms.visit.status_changed.v1" in s, []),
             (lambda s: "scms.order.released.v1" in s, order_rows),
-            (lambda s: "scms.execution.event.v1" in s, exec_rows),
-            (lambda s: "from che_state_transition" in s, []),
+            (lambda s: "scms.execution.event.v1" in s and "e.event_name" in s, exec_rows),
             (lambda s: "scms.site.execution-context.v1" in s, []),
+            (lambda s: "from che_state_transition" in s, []),
+            (lambda s: "reset_epoch" in s and "limit" in s, [("ep-1",)]),
+            (lambda s: "select distinct reset_epoch" in s or "group by reset_epoch" in s, [("ep-1", t0)]),
         ]
         payload, _ = compute_visit_kpis(_FakeConn(responses), 1, reset_epoch="ep-1")
         return payload
@@ -509,7 +513,7 @@ class S7AnalyticsKpisIntegrationTests(SimpleTestCase):
     def test_helper_extract_and_resolve_directly(self):
         geom = _geom_for_slot(33, 20, 82, "deck")
         events = [
-            {"event_name": "leg_dispatched", "payload": {"data": {}}},
+            {"event_name": "leg_dispatched", "payload": {"data": {"qc_geometry": _geom_for_slot(33, 6, 82, "deck")}}},
             {"event_name": "leg_started", "payload": {"data": {"qc_geometry": geom}}},
         ]
         self.assertEqual(_extract_leg_started_qc_geometry(events), geom)

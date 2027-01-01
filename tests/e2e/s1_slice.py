@@ -329,6 +329,128 @@ def _fmt_ticks(n: int, step_ms: int | float) -> str:
     return f"{n} tick{'s' if n != 1 else ''} ({n * tick_s(step_ms):g} s)"
 
 
+
+# S7 / Rabbid follow-up: pure QC cycle duration matching SpreaderModel.qc_durations_ms
+# and OES oee_ideal_cycle.py so step 3d derives its bound from dispatched qc_geometry.
+_QC_CLEARANCE_M = 1.5
+_QC_ARC_RISE_M = 2.0
+_QC_SET_DOWN_HEIGHT_M = 4.1
+_QC_PLACEHOLDER_PICK_M = 18.1
+_QC_PLACEHOLDER_TROLLEY_M = 45.0
+_QC_SPEEDS = {
+    "realistic": {
+        "empty_up": 2.27,
+        "empty_down": 1.44,
+        "laden_up": 2.06,
+        "laden_down": 1.63,
+        "trolley": 123.0 / 60.0,
+        "land": 2.0,
+        "lock": 3.0,
+        "unlock": 2.0,
+        "cell_guide_half": 5.0,
+        "min_step_s": 0.1,
+    },
+    "fast": {
+        "empty_up": 75.0,
+        "empty_down": 75.0,
+        "laden_up": 75.0,
+        "laden_down": 75.0,
+        "trolley": 100.0,
+        "land": 0.2,
+        "lock": 0.2,
+        "unlock": 0.2,
+        "cell_guide_half": 0.2,
+        "min_step_s": 0.2,
+    },
+}
+
+
+def _finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _qc_segment_s(raw_s: float, min_step_s: float) -> float:
+    steps = math.ceil(max(raw_s, 0.0) / 0.1 - 1e-9)
+    return round(max(steps * 0.1, min_step_s), 1)
+
+
+def qc_cycle_bound_s(qc_geometry: dict[str, Any] | None, *, profile: str = "realistic") -> float | None:
+    """Compute the simulated QC cycle duration (s) from dispatched qc_geometry.
+
+    Returns None if qc_geometry is absent or malformed, signalling the caller
+    to fall back to the NBIRTH Sim/Timing/QcCycleMaxS reference.
+    """
+    if not isinstance(qc_geometry, dict):
+        return None
+    source = qc_geometry.get("source")
+    if source == "vessel_slot":
+        pick = _finite_float(qc_geometry.get("pick_height_m"))
+        trolley = _finite_float(qc_geometry.get("trolley_offset_m"))
+        obstacle = _finite_float(qc_geometry.get("obstacle_height_m"))
+        below_deck = qc_geometry.get("below_deck")
+        if pick is None or trolley is None or obstacle is None or not isinstance(below_deck, bool):
+            return None
+        obstacle = max(obstacle, pick, _QC_SET_DOWN_HEIGHT_M)
+    elif source == "fallback":
+        pick = _QC_PLACEHOLDER_PICK_M
+        trolley = _QC_PLACEHOLDER_TROLLEY_M
+        obstacle = _QC_PLACEHOLDER_PICK_M
+        below_deck = False
+    else:
+        return None
+
+    sp = _QC_SPEEDS.get(profile, _QC_SPEEDS["realistic"])
+    v_eu = sp["empty_up"]
+    v_ed = sp["empty_down"]
+    v_lu = sp["laden_up"]
+    v_ld = sp["laden_down"]
+    if profile != "fast":
+        lift_e = _finite_float(qc_geometry.get("lift_empty_m_per_min"))
+        if lift_e is not None and lift_e > 0.0:
+            v_eu = lift_e / 60.0
+            v_ed = lift_e / 60.0
+        lift_l = _finite_float(qc_geometry.get("lift_laden_m_per_min"))
+        if lift_l is not None and lift_l > 0.0:
+            v_lu = lift_l / 60.0
+            v_ld = lift_l / 60.0
+
+    h_clear = obstacle + _QC_CLEARANCE_M
+    h_top = h_clear + _QC_ARC_RISE_M
+    min_s = sp["min_step_s"]
+    guide_s = _qc_segment_s(sp["cell_guide_half"], min_s) if below_deck else 0.0
+
+    t_approach_p1 = _qc_segment_s(
+        max(abs(trolley) / sp["trolley"], abs(h_top - h_clear) / v_ed),
+        min_s,
+    )
+    t_down = _qc_segment_s(abs(h_clear - pick) / v_ed, min_s)
+    t_land = _qc_segment_s(sp["land"], min_s)
+    t_lock = _qc_segment_s(sp["lock"], min_s)
+    t_clear_up = _qc_segment_s(abs(h_clear - pick) / v_lu, min_s)
+    arc_s = abs(h_top - h_clear) / v_lu + abs(h_top - h_clear) / v_ld
+    t_traverse = _qc_segment_s(max(abs(trolley) / sp["trolley"], arc_s), min_s)
+    t_lower = _qc_segment_s(abs(h_clear - _QC_SET_DOWN_HEIGHT_M) / v_ld, min_s)
+    t_unlock = _qc_segment_s(sp["unlock"], min_s)
+    t_hoist_clear = _qc_segment_s(abs(h_top - _QC_SET_DOWN_HEIGHT_M) / v_eu, min_s)
+
+    return round(
+        t_approach_p1
+        + t_down
+        + guide_s
+        + t_land
+        + t_lock
+        + t_clear_up
+        + guide_s
+        + t_traverse
+        + t_lower
+        + t_unlock
+        + t_hoist_clear,
+        1,
+    )
+
 @dataclass
 class PhysicalBounds:
     """Layout-derived D-050 sim-time bounds for steps 3d and 4."""
@@ -365,16 +487,20 @@ class PhysicalBounds:
         )
         return self.drive_s(start, self.qc_lane), name, start
 
-    def bound_3d_s(self, tt_name: str | None = None) -> float:
+    def bound_3d_s(
+        self,
+        tt_name: str | None = None,
+        qc_geometry: dict[str, Any] | None = None,
+    ) -> float:
         drive_s, _, _ = self.tt_drive_to_qc_s(tt_name)
-        # D-152: the QC lowers only when the TT is ready. This sums the TT drive
-        # and the published QC cycle maximum (Sim/Timing/QcCycleMaxS), plus slack.
-        # QcCycleMaxS is a reference value over five fixed representative moves
-        # and every loaded QC's lift speeds. S6 sends the real vessel-slot
-        # geometry on every qc_discharge, so a longer move (for example a deeper
-        # hold slot or a longer trolley move) can exceed this sum. It is not a
-        # guaranteed upper bound for every move.
-        return drive_s + self.qc_hold[1] + self.slack_s
+        # D-152 / S7: when leg 1's dispatched qc_geometry is known, derive the
+        # QC cycle directly from that move's geometry (and realistic lift speeds)
+        # rather than the fixed five-move QcCycleMaxS reference. Fall back to
+        # QcCycleMaxS before dispatch or when qc_geometry is absent/malformed.
+        qc_cycle_s = qc_cycle_bound_s(qc_geometry, profile=self.profile)
+        if qc_cycle_s is None:
+            qc_cycle_s = self.qc_hold[1]
+        return drive_s + qc_cycle_s + self.slack_s
 
     def bound_4_s(
         self,
@@ -402,9 +528,10 @@ class PhysicalBounds:
         tt_name: str | None = None,
         h1_end: datetime | None = None,
         rtg_started: datetime | None = None,
+        qc_geometry: dict[str, Any] | None = None,
     ) -> float:
         if step_id == "3d":
-            return self.bound_3d_s(tt_name)
+            return self.bound_3d_s(tt_name, qc_geometry=qc_geometry)
         if step_id == "4":
             return self.bound_4_s(h1_end=h1_end, rtg_started=rtg_started)
         raise ValueError(f"no D-050 sim bound for step {step_id}")
@@ -415,20 +542,33 @@ class PhysicalBounds:
         tt_name: str | None = None,
         h1_end: datetime | None = None,
         rtg_started: datetime | None = None,
+        qc_geometry: dict[str, Any] | None = None,
     ) -> float:
         return (
-            self.sim_bound_s(step_id, tt_name, h1_end=h1_end, rtg_started=rtg_started)
+            self.sim_bound_s(
+                step_id, tt_name, h1_end=h1_end, rtg_started=rtg_started,
+                qc_geometry=qc_geometry,
+            )
             / max(self.time_scale, 0.001)
             + SAFETY_WALL_SLACK_S
         )
 
-    def formula_3d(self, tt_name: str | None = None) -> str:
+    def formula_3d(
+        self,
+        tt_name: str | None = None,
+        qc_geometry: dict[str, Any] | None = None,
+    ) -> str:
         drive_s, used, start = self.tt_drive_to_qc_s(tt_name)
         who = used if (tt_name and tt_name in self.tt_starts) else f"worst-case {used}"
         dist = start.distance_to(self.qc_lane)
+        qc_cycle_s = qc_cycle_bound_s(qc_geometry, profile=self.profile)
+        if qc_cycle_s is not None:
+            qc_part = f"QC cycle {qc_cycle_s:g} s (from dispatched qc_geometry)"
+        else:
+            qc_part = f"QC cycle maximum {self.qc_hold[1]:g} s"
         return (
             f"{who} drive {dist:.1f} m / {self.speed_mps:g} m/s = {drive_s:.3f} s "
-            f"+ QC cycle maximum {self.qc_hold[1]:g} s + {_fmt_ticks(TICKS_OF_SLACK, self.step_ms)}"
+            f"+ {qc_part} + {_fmt_ticks(TICKS_OF_SLACK, self.step_ms)}"
         )
 
     def formula_4(
@@ -458,9 +598,10 @@ class PhysicalBounds:
         tt_name: str | None = None,
         h1_end: datetime | None = None,
         rtg_started: datetime | None = None,
+        qc_geometry: dict[str, Any] | None = None,
     ) -> str:
         if step_id == "3d":
-            return self.formula_3d(tt_name)
+            return self.formula_3d(tt_name, qc_geometry=qc_geometry)
         if step_id == "4":
             return self.formula_4(h1_end=h1_end, rtg_started=rtg_started)
         raise ValueError(f"no D-050 formula for step {step_id}")
@@ -898,6 +1039,7 @@ def apply_sim_time_assertions(
     results: list[StepResult],
     bounds: "PhysicalBounds | None" = None,
     tt_name: str | None = None,
+    qc_geometry: dict[str, Any] | None = None,
 ) -> None:
     """Fail a physical-work step whose envelope sim span exceeds its layout bound."""
     annotate_sim_elapsed(results)
@@ -915,11 +1057,13 @@ def apply_sim_time_assertions(
             step.sim_bound_s = round(
                 bounds.sim_bound_s(
                     step.step, tt_name, h1_end=h1_end, rtg_started=rtg_started,
+                    qc_geometry=qc_geometry,
                 ),
                 3,
             )
             step.sim_bound_formula = bounds.formula(
                 step.step, tt_name, h1_end=h1_end, rtg_started=rtg_started,
+                qc_geometry=qc_geometry,
             )
         if step.sim_bound_s is None:
             continue
@@ -1467,6 +1611,7 @@ class SliceRun:
         self.oes_order_id: int | None = None
         self.session_id: str | None = None
         self.tt_name: str | None = None
+        self.qc_geometry: dict[str, Any] | None = None
         self.compose = shlex.split(args.compose)
         self.birth = BirthCollector()
         self.nbirth_metrics: dict | None = None
@@ -1630,6 +1775,12 @@ class SliceRun:
             self.stream.learn_order(message)
         if message.event == "leg_dispatched" and self.stream.leg_seq.get(int(message.data.get("leg_id", -1))) == 2:
             self.tt_name = message.data.get("che_name")
+        if (
+            message.event == "leg_started"
+            and self.stream.leg_seq.get(int(message.data.get("leg_id", -1))) == 1
+            and isinstance(message.data.get("qc_geometry"), dict)
+        ):
+            self.qc_geometry = message.data["qc_geometry"]
         if message.event == "container_transferred" and self.tt_name:
             names = {message.data.get("from_che_name"), message.data.get("to_che_name")}
             if self.tt_name not in names:
@@ -1678,10 +1829,11 @@ class SliceRun:
         ):
             physical = step_id in PHYSICAL_STEPS
             tt_name = getattr(self, "tt_name", None)
+            qc_geometry = getattr(self, "qc_geometry", None)
             if physical:
-                limit_s = bounds.safety_wall_s(step_id, tt_name)
-                sim_bound_s = round(bounds.sim_bound_s(step_id, tt_name), 3)
-                formula = bounds.formula(step_id, tt_name)
+                limit_s = bounds.safety_wall_s(step_id, tt_name, qc_geometry=qc_geometry)
+                sim_bound_s = round(bounds.sim_bound_s(step_id, tt_name, qc_geometry=qc_geometry), 3)
+                formula = bounds.formula(step_id, tt_name, qc_geometry=qc_geometry)
             else:
                 limit_s = self.args.step_limit
                 sim_bound_s = None
@@ -1722,7 +1874,10 @@ class SliceRun:
                 start = previous.last_received_at
             run_expectations(step, self.stream, expectations, start, self.on_message)
             previous = step
-        apply_sim_time_assertions(self.results, bounds, getattr(self, "tt_name", None))
+        apply_sim_time_assertions(
+            self.results, bounds, getattr(self, "tt_name", None),
+            qc_geometry=getattr(self, "qc_geometry", None),
+        )
         self.final_checks()
 
     def final_checks(self) -> None:
