@@ -116,7 +116,7 @@
      "layout_version_id": 1,
      "lifecycle_status": "published",
      "simulation_enabled": true,
-     "snapshot_checksum": "dfd5cd86a3f041ff2544f94ef47da6fff370b8d3946861a47b404d213dc4e601",
+     "snapshot_checksum": "378f9e4d7f536d2d025d8d1fdd2788294c32b5c31b0a2f0e3f3c2c26e488ac7a",
      "snapshot_path": "/minitos_core/sites/2ae1455e-25a2-575c-88f3-d4b918b0def1/execution-snapshot/?revision=1",
      "snapshot_schema": "scms.site.execution-snapshot.v1"
     },
@@ -165,7 +165,7 @@
   }
  },
  "snapshot_document": {
-  "checksum": "dfd5cd86a3f041ff2544f94ef47da6fff370b8d3946861a47b404d213dc4e601",
+  "checksum": "378f9e4d7f536d2d025d8d1fdd2788294c32b5c31b0a2f0e3f3c2c26e488ac7a",
   "layout_version": 1,
   "payload": {
    "enterprise": {
@@ -1729,6 +1729,8 @@
       "is_twin_capeable": false,
       "is_yard_equipment": false,
       "length_m": 30.0,
+      "lifting_speed_empty_m_per_min": 0.0,
+      "lifting_speed_full_load_m_per_min": 0.0,
       "major_maintenance_interval_hours": 500000,
       "max_lift_weight_kg": 0.0,
       "minor_maintenance_interval_hours": 100000,
@@ -1749,6 +1751,8 @@
       "is_twin_capeable": false,
       "is_yard_equipment": false,
       "length_m": 7.0,
+      "lifting_speed_empty_m_per_min": 0.0,
+      "lifting_speed_full_load_m_per_min": 0.0,
       "major_maintenance_interval_hours": 500000,
       "max_lift_weight_kg": 0.0,
       "minor_maintenance_interval_hours": 100000,
@@ -1769,6 +1773,8 @@
       "is_twin_capeable": false,
       "is_yard_equipment": true,
       "length_m": 26.0,
+      "lifting_speed_empty_m_per_min": 0.0,
+      "lifting_speed_full_load_m_per_min": 0.0,
       "major_maintenance_interval_hours": 500000,
       "max_lift_weight_kg": 0.0,
       "minor_maintenance_interval_hours": 100000,

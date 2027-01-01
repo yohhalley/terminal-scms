@@ -136,7 +136,7 @@ Options:
 
 - `--no-step4` stops after the first hand-off.
 - `--keep-simulation` leaves the session running.
-- `--compare-with <earlier s1_slice.json>` checks the D-016 rerun after another reset.
+- `--compare-with <earlier s1_slice.json>` checks the D-016 rerun after another reset. Events, equipment and order must match per step, except within the unordered groups defined by unordered_group in s1_plan (step 3d: TT leg_started and QC container_picked_up before the transfer).
 
 Tokens come only from the environment. The runner never reads `.env`.
 

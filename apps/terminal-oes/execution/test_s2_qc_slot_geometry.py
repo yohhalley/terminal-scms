@@ -9,6 +9,8 @@ Fixtures match the shapes as implemented:
   apps/terminal-oes/execution/fixtures/scenario_import_v1_events.json.
 """
 import copy
+import json
+from pathlib import Path
 
 from django.test import SimpleTestCase
 
@@ -18,6 +20,8 @@ from execution.services.qc_slot_geometry import (
     slot_top,
     vessel_cross_section,
 )
+
+OES_FIXTURE = Path(__file__).resolve().parent / 'fixtures' / 'scenario_import_v1_events.json'
 
 # vessel_profiles as published by S1b for import_v1 (PR #216 fixture).
 VESSEL_PROFILES = {
@@ -83,6 +87,45 @@ def convert(vessel_slot=SLOT, ids=(1,), section=None):
     return convert_vessel_slot(vessel_slot, list(ids) if isinstance(ids, tuple) else ids, profiles() if section is None else section)
 
 
+class FixtureShapeTests(SimpleTestCase):
+    def fixture_section(self):
+        document = json.loads(OES_FIXTURE.read_text())
+        payload = document['snapshot_document']['payload']
+        self.assertIn('vessel_profiles', payload)
+        section = payload['vessel_profiles']
+        self.assertIsInstance(section, dict)
+        return section
+
+    def test_fixture_matches_the_s1b_fixture(self):
+        section = self.fixture_section()
+        self.assertEqual(section, VESSEL_PROFILES)
+        # Compare through S2 as well, so the published shape keeps giving the same geometry.
+        ids = [visit['carrier_visit_id'] for visit in section['visits']]
+        self.assertEqual(len(ids), 1)
+        slots = [
+            SLOT,
+            slot(tier=2, deck_or_hold='hold'),
+            slot(bay=86),
+        ]
+        for vessel_slot in slots:
+            with self.subTest(vessel_slot=vessel_slot):
+                result = convert_vessel_slot(vessel_slot, ids, section)
+                self.assertEqual(result['flags'], [])
+                self.assertIsNotNone(result['pick_height_m'])
+                self.assertIsNotNone(result['trolley_offset_m'])
+                self.assertEqual(result, convert_vessel_slot(vessel_slot, [1], profiles()))
+        deck = convert_vessel_slot(SLOT, ids, section)
+        self.assertEqual((deck['pick_height_m'], deck['trolley_offset_m']), (16.59, 40.85))
+        cross = vessel_cross_section(ids, section)
+        self.assertEqual(cross['flags'], [])
+        self.assertIsNotNone(cross['cross_section'])
+        self.assertEqual(cross, vessel_cross_section([1], profiles()))
+        self.assertEqual(coaming_top_m(ids, section), {'coaming_top_m': 14.0, 'flags': []})
+        self.assertEqual(slot_top(33, 6, 82, ids, section), {
+            'slot_top_m': 16.59, 'below_deck': False, 'flags': [],
+        })
+
+
 class SlotConversionTests(SimpleTestCase):
     def test_seeded_slot(self):
         result = convert()
@@ -138,6 +181,18 @@ class SlotConversionTests(SimpleTestCase):
         self.assertEqual(result['bay_offset_m'], round((convert(slot(bay=33))['bay_offset_m'] + convert(slot(bay=35))['bay_offset_m']) / 2, 3))
         self.assertEqual(convert(slot(bay=2))['bay_offset_m'], 0.0)
         self.assertEqual(convert(slot(bay=3))['bay_offset_m'], 3.225)
+
+    def test_last_bay_86_is_inside_the_profile(self):
+        # GD review PR #217 n-1: bay_max is inclusive.
+        result = convert(slot(bay=86))
+        self.assertEqual(result['flags'], [])
+        self.assertEqual(result['bay_size'], '40ft')
+        self.assertEqual(result['bay_offset_m'], 270.9)
+        self.assertEqual(result['pick_height_m'], 16.59)
+        self.assertEqual(result['trolley_offset_m'], 40.85)
+        self.assertEqual(slot_top(86, 6, 82, [1], profiles()), {
+            'slot_top_m': 16.59, 'below_deck': False, 'flags': [],
+        })
 
     def test_draft_change_raises_every_height(self):
         section = profiles()

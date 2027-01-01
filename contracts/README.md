@@ -250,7 +250,7 @@ H2, the `assign_handoff` id).
 
 ## Sparkplug: QC real-slot discharge and position-based timing (D-152 T-QC / S6)
 
-Pin: `contracts/sparkplug/tcl-002.7-qc-discharge.json`. `Contract/Version` stays `tcl-002.7`; the metrics are additive. **Backend parts pending S6/S7 and the MiniTOS snapshot PR:** Godot implements this section; today's OES still sends legacy commands without these metrics. Pending S6: OES will resolve the geometry once at dispatch from the session-frozen snapshot and send one complete set on every `qc_discharge` DCMD (QoS 1, not retained), rounding metres to 3 decimals. Godot ignores these metrics on every other command type.
+Pin: `contracts/sparkplug/tcl-002.7-qc-discharge.json`. `Contract/Version` stays `tcl-002.7`; the metrics are additive. **Backend parts pending S6/S7:** Godot implements this section; today's OES still sends legacy commands without these metrics. Pending S6: OES will resolve the geometry once at dispatch from the session-frozen snapshot and send one complete set on every `qc_discharge` DCMD (QoS 1, not retained), rounding metres to 3 decimals. Godot ignores these metrics on every other command type.
 
 | Metric | Sparkplug type | Unit | Real geometry | Fallback |
 |---|---|---|---|---|
@@ -264,14 +264,14 @@ Pin: `contracts/sparkplug/tcl-002.7-qc-discharge.json`. `Contract/Version` stays
 | Result | Sparkplug type | Rule |
 |---|---|---|
 | `Command/Result/QcGeometryFallback` | String | On the QC started result only, when Godot used fallback geometry: the value OES sent, invalid_command_metrics, or vessel_slot_missing for a legacy command missing either existing geometry metric. Informational; OES keeps it in CommandResultReceipt.raw_metrics. |
-| `Command/Result/Event = handoff_resumed` | String | Once, with Work/State = holding, when the QC leaves waiting_for_tt because the TT normally arrived. Informational; pending OES change: OES must add handoff_resumed to INFORMATIONAL_EVENTS (today's OES rejects this result). It then ends the waiting_for_tt span and creates no new execution event type. |
+| `Command/Result/Event = handoff_resumed` | String | Once, with Work/State = holding, when the QC leaves waiting_for_tt because the TT normally arrived. Informational; OES adds handoff_resumed to INFORMATIONAL_EVENTS. It ends the waiting_for_tt span and creates no new execution event type. |
 
 - **Legacy:** a command with none of the four new metrics keeps the previous geometry inference from the two existing metrics (absent ones default to 18.1 m and 45.0 m), with the new timing.
 - **Invalid:** null, a wrong type (numeric strings and booleans are not numbers), a non-finite value, a negative trolley offset, a partial set, or a fallback flag together with real-geometry metrics makes Godot warn and use the whole placeholder move: 18.1 m pick, 45.0 m trolley, above deck, `h_clear` 19.6 m, `h_top` 21.6 m, reported as `invalid_command_metrics`. The command is not rejected.
 - **Clearance:** `h_obstacle = max(pick, 4.1, coaming, neighbour_top)`, `h_clear = h_obstacle + 1.5`, `h_top = h_clear + 2.0`.
 - **Stored geometry (pending S6/S7):** OES stores `command.payload.data.qc_geometry` and copies it to `leg_started.data.qc_geometry` (optional, `scms.execution.event.v1`; also to be added to the execution event schema). S7 identifies a QC discharge leg by that stored geometry. If Godot reports `invalid_command_metrics`, the event copy records the placeholder fallback; the command keeps its original record.
 - **Cycle:** no fixed QC hold in realistic or fast. Order: `acknowledged`, `started`, `container_picked_up`, optional `waiting_for_handoff` and `handoff_resumed`, `handoff_completed`, `completed`. The QC waits for a late TT above the lane; the TT is released at unlock, and the QC stays busy until `hoist_up_clear` ends. `Work/WaitUntilSimMs` is 0 for the QC. No `handoff_resumed` is sent on a W1 skip or a TT stall skip, which force the deposit and complete in the same tick. Start a fresh session after deploying.
-- **Lift speeds:** pending the MiniTOS snapshot PR, the bootstrap snapshot's `projection.equipment.types[]` carries `lifting_speed_empty_m_per_min` and `lifting_speed_full_load_m_per_min` (numbers, m/min) for every equipment type. `0.0` means not configured; missing keys on older snapshots and invalid values also use the defaults, independently for each speed. Overrides apply in realistic only. Lift speeds are not command metrics.
+- **Lift speeds:** the bootstrap snapshot's `projection.equipment.types[]` carries `lifting_speed_empty_m_per_min` and `lifting_speed_full_load_m_per_min` (numbers, m/min) for every equipment type. `0.0` means not configured; missing keys on older snapshots and invalid values also use the defaults, independently for each speed. Overrides apply in realistic only. Lift speeds are not command metrics.
 - **Bounds:** NBIRTH `Sim/Timing/QcCycleMinS` and `Sim/Timing/QcCycleMaxS` (`Int64`, whole seconds, rounded up) are the shortest and longest full QC cycle, `started` to `completed` without a truck wait, over five fixed representative moves and every loaded QC's lift speeds. Defaults: realistic 48 and 132 s, fast 3 and 4 s. They are reference bounds for warnings and tests, not typical productivity; no move is cut short by them. Recomputed at bootstrap, on profile change and after checkpoint restore.
 - **Migration:** during the transition, `Sim/Timing/QcHoldMinS` and `Sim/Timing/QcHoldMaxS` are deprecated aliases with the same type and values. Before D-152 they were the fixed hold range. The s1-slice reader prefers the new pair, reads the old pair only when neither new key is present, and fails if only one new key is present. `SIMULATOR_QC_[HOLD_]WAIT_*` and their aliases are ignored with a warning.
 
@@ -409,6 +409,13 @@ The stored execution snapshot gains one additive top-level key, `vessel_profiles
 
 Producer: MiniTOS `services/site_sync.build_execution_snapshot` via `services/vessel_profiles.py`. The OES replay fixture `apps/terminal-oes/execution/fixtures/scenario_import_v1_events.json` includes the seeded section.
 
-## Site execution snapshot: equipment lift speeds (D-152 T-QC, additive)
+## Site execution snapshot: lift speeds on `equipment.types` (D-152 T-QC, additive, still `scms.site.execution-snapshot.v1`)
 
-**Pending MiniTOS snapshot PR** (MiniTOS does not publish these keys yet): MiniTOS adds `lifting_speed_empty_m_per_min` and `lifting_speed_full_load_m_per_min` to every entry of `equipment.types` in `scms.site.execution-snapshot.v1`. Both are JSON numbers in metres per minute; `0.0` means not configured. Older snapshots may omit them. Godot finds the type through each CHE's `equipment_type_id` and applies configured speeds to QC and RTG lifts in the realistic profile only. Pending S6: OES stores the QC values in `qc_geometry` as `lift_empty_m_per_min` and `lift_laden_m_per_min`.
+Every entry of `equipment.types` in the stored execution snapshot (and so in the simulator bootstrap `projection`) gains two additive keys:
+
+- `lifting_speed_empty_m_per_min`: number, metres per minute. `0.0` = not configured; the consumer keeps its default speed.
+- `lifting_speed_full_load_m_per_min`: number, metres per minute. `0.0` = not configured.
+
+Both are the `EquipmentType` properties of the same name, read from the hoist component profile, and are published for every equipment type, not only QC (STS) and RTG. A non-finite, negative, boolean or unreadable value, and a stored list or dict, is published as `0.0`. Snapshots published before this change do not have the keys; consumers treat a missing key as `0.0`. Existing consumers read named keys and ignore the new ones. `scms.site.execution-context.v1` keeps its fields; its `rtg_lift_speeds` uses the same sanitiser, so `lift_empty_m_per_min` and `lift_laden_m_per_min` agree with the snapshot. The snapshot content changes, so `snapshot_checksum` changes on the next publish.
+
+Producer: MiniTOS `services/site_sync.build_execution_snapshot`. Consumer: Godot `HeadlessSimulator.gd`, which maps each CHE to its `equipment.types` entry by `equipment_type_id`.

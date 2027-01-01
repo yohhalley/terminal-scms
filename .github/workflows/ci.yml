@@ -168,6 +168,8 @@ jobs:
       - run: python .github/scripts/check-skip-baseline.py --suite simulator-runner-unit -- python -m unittest discover -v -s apps/simulator-runner -p 'test_*.py'
       - name: POL-14 live harness unit tests
         run: python .github/scripts/check-skip-baseline.py --suite simulator-runner-pol14-live -- python -m unittest discover -v -s tests/live -p 'test_*.py'
+      - name: S9 baseline harness unit tests
+        run: python .github/scripts/check-skip-baseline.py --suite s9-baseline-unit -- python -m unittest discover -v -s tests/s9 -p 'test_*.py'
       - name: CI skip-baseline guard self-tests
         run: python .github/scripts/check-skip-baseline.py --suite ci-scripts-unit -- python -m unittest discover -v -s .github/scripts -p 'test_*.py'
 

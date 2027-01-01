@@ -4098,7 +4098,7 @@ func _rtg_skip_metrics() -> Dictionary:
 
 
 ## Builds an applicable W1..W4 skip setup (D-056 GD-1 prep §3.3): the absent
-## CHE is genuinely absent (crawling TT, 700 s QC hold, 120 s RTG positioning)
+## CHE is genuinely absent (crawling TT, QC clear_up set to 700 s, 120 s RTG positioning)
 ## and the counterpart names match. Options: switch_off (D-053 off, stall 60 s),
 ## tie (the absent CHE's own stall clock due in the same tick, switch off),
 ## no_absent (no counterpart command), tt_no_source (TT leg without Source
