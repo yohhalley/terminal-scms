@@ -113,6 +113,14 @@ short-lived bootstrap token. The OES container does not receive the Docker
 socket.
 
 
+## Knowledge graph container search (read-only)
+
+Login-protected `GET /analytics/api/graph/search.json?container_number=…[&reset_epoch=…]` proxies an exact container-number search to the knowledge-graph service. See [the knowledge-graph README](../knowledge-graph/README.md#container-number-search).
+
+## Knowledge graph neighbourhood (read-only)
+
+Login-protected `GET /analytics/api/graph/neighbourhood.json?node=<key>[&depth=1|2][&max_nodes=N][&cursor=…][&reset_epoch=…][&include_excluded=true]` proxies a bounded neighbourhood read to the knowledge-graph service, forwarding only those parameters. See [the knowledge-graph README](../knowledge-graph/README.md#neighbourhood).
+
 ## Plan 1 UNS Explorer backend (read-only)
 
 Design v0.2 (vault `Dev Team Notes/Design/Plan 1 UNS Explorer - design 2026-12-22.md`).

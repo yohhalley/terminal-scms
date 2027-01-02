@@ -182,3 +182,52 @@ def graph_container_custody(request, container_visit_id: int):
     if epoch:
         params["reset_epoch"] = epoch
     return _proxy_get(request, f"/api/graph/containers/{container_visit_id}/custody.json", params)
+
+
+_CONTAINER_NUMBER_RE = re.compile(r"[A-Z]{4}[0-9]{7}")
+_SEARCH_MAX_INPUT = 128
+
+
+@login_required
+@require_safe
+def graph_search(request):
+    for key in request.GET:
+        if key not in ("container_number", "reset_epoch"):
+            return _bad_request("Only container_number and reset_epoch parameters are allowed.")
+        if len(request.GET.getlist(key)) != 1:
+            return _bad_request(f"{key} must be given only once.")
+
+    raw = request.GET.get("container_number")
+    message = "container_number must be 4 letters followed by 7 digits, at most 128 characters before normalising."
+    invalid = JsonResponse({"error": message, "reason": "invalid_container_number"}, status=400)
+    if raw is None or len(raw) > _SEARCH_MAX_INPUT:
+        return invalid
+    number = "".join(ch for ch in raw.upper() if not ch.isspace())
+    if not _CONTAINER_NUMBER_RE.fullmatch(number):
+        return invalid
+
+    params: dict[str, str] = {"container_number": number}
+    if "reset_epoch" in request.GET:
+        epoch = request.GET["reset_epoch"]
+        if not _RESET_EPOCH_RE.fullmatch(epoch):
+            return _bad_request("reset_epoch has an invalid format.")
+        params["reset_epoch"] = epoch
+    return _proxy_get(request, "/api/graph/search.json", params)
+
+
+_NEIGHBOURHOOD_PARAMS = ("node", "depth", "max_nodes", "cursor", "reset_epoch", "include_excluded")
+
+
+@login_required
+@require_safe
+def graph_neighbourhood(request):
+    """GET /analytics/api/graph/neighbourhood.json — forwards the bounded neighbourhood read."""
+    for key in request.GET:
+        if key not in _NEIGHBOURHOOD_PARAMS:
+            return _bad_request(
+                "Only node, depth, max_nodes, cursor, reset_epoch and include_excluded parameters are allowed."
+            )
+        if len(request.GET.getlist(key)) != 1:
+            return _bad_request(f"{key} must be given only once.")
+    params = {key: request.GET[key] for key in _NEIGHBOURHOOD_PARAMS if key in request.GET}
+    return _proxy_get(request, "/api/graph/neighbourhood.json", params)
