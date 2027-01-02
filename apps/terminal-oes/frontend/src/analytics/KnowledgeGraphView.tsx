@@ -18,6 +18,7 @@ import type {
 
 interface KnowledgeGraphViewProps {
   summary: KgSummaryResponse | null;
+  summaryRunLabel?: string;
   subgraph: KgSubgraphResponse | null;
   custody: KgContainerCustodyResponse | null;
   containerDelays: KgContainerDelaysResponse | null;
@@ -111,6 +112,7 @@ function layoutSubgraph(nodes: KgNode[]): {
 
 export function KnowledgeGraphView({
   summary,
+  summaryRunLabel,
   subgraph,
   custody,
   containerDelays,
@@ -244,7 +246,9 @@ export function KnowledgeGraphView({
           <section className="an-card" aria-label="Knowledge graph summary">
             <div className="an-card-head">
               <h2>Knowledge Graph Summary</h2>
-              <span className="an-badge blue">{`Epoch: ${summary.reset_epoch}`}</span>
+              <span className="an-badge blue" title={"Reset epoch: " + summary.reset_epoch}>
+                {summaryRunLabel ?? "Run started: unknown"}
+              </span>
             </div>
             <div className="an-kpi-row">
               <div>
@@ -311,7 +315,7 @@ export function KnowledgeGraphView({
               <span className="an-badge muted">{`${summary.top_causes.length} causes`}</span>
             </div>
             {summary.top_causes.length === 0 ? (
-              <div className="an-empty">No real delays projected in this epoch.</div>
+              <div className="an-empty">No real delays projected in this run.</div>
             ) : (
               <div className="an-table-wrap">
                 <table className="an-table">

@@ -1,4 +1,4 @@
-import type { KgNode, WaitCauseKind } from "./types";
+import type { KgNode, VisitsResponse, WaitCauseKind } from "./types";
 
 export const WAIT_CAUSE_KIND_LABELS: Record<WaitCauseKind, string> = {
   tt_not_arrived: "TT not arrived",
@@ -167,4 +167,35 @@ export function nodeDisplayName(node: KgNode): string {
   }
   const parts = node.key.split(":");
   return parts.length >= 3 ? parts.slice(2).join(":") : node.key;
+}
+
+// The default run is the first entry of epochs (the same one visits.json returns
+// when no reset_epoch is requested).
+export function currentRunEpoch(visits: VisitsResponse | null, selectedEpoch = ""): string {
+  if (!visits) return "";
+  return visits.epochs?.[0] || (!selectedEpoch ? visits.reset_epoch || "" : "");
+}
+
+export function runStartedLabel(visits: VisitsResponse | null, epoch: string, currentEpoch: string): string {
+  let started: string | null | undefined = null;
+  if (visits) {
+    const run = Array.isArray(visits.epoch_runs)
+      ? visits.epoch_runs.find((r) => r.reset_epoch === epoch)
+      : undefined;
+    if (run) {
+      started = run.first_message_at;
+    } else if (visits.reset_epoch === epoch) {
+      started = visits.reset_epoch_first_message_at;
+    }
+  }
+  let label = "Run started: unknown";
+  if (started) {
+    const d = new Date(started);
+    if (!Number.isNaN(d.getTime())) {
+      const pad = (n: number) => String(n).padStart(2, "0");
+      label = "Run started " + d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate())
+        + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+    }
+  }
+  return currentEpoch && epoch === currentEpoch ? label + " (current)" : label;
 }
