@@ -37,7 +37,7 @@ from .models import (
     ProcessHierarchy, ProcessVersion, RouteEdge, RouteNode, ServiceCargoRoute, Site,
     SiteConfigurationSnapshot,
     SignalBinding, SignalDefinition, StorageGrid, TransferInterface,
-    VisitCargoRoute, VisitStatusTransitionError, WorkQueue, validate_iana_timezone,
+    VisitCargoRoute, BerthingSideLockedError, VisitStatusTransitionError, WorkQueue, validate_iana_timezone,
 )
 from .serializers import (
     AccessPolicySerializer, BerthSegmentSerializer, BulkContainerVisitSerializer,
@@ -360,13 +360,15 @@ def _discharge_list_rows(visit):
         .order_by(models.F('container_number_id').asc(nulls_last=True), 'pk')
     )
     slots = vessel_slots_for(container_visits)
+    from .services.discharge_planning import visit_side_alongside
+    side = visit_side_alongside(visit)
     rows = []
     for container_visit in container_visits:
         unit = container_visit.container_number
         order = container_visit.discharge_orders[0] if container_visit.discharge_orders else None
         stow = slots.get(container_visit.pk)
         rows.append({
-            'sort_key': demo_display.stowage_sort_key(stow),
+            'sort_key': demo_display.stowage_sort_key(stow, side),
             'container_visit': container_visit,
             'container_number': demo_display.format_container_number(container_visit.container_number_id),
             # Plan 1: the stored number (container ID search) and the raw order status
@@ -1268,6 +1270,10 @@ class CarrierVisitViewSet(viewsets.ModelViewSet):
         except VisitStatusTransitionError as error:
             raise DRFValidationError(
                 {'status': [error.transition_message]}, code=error.transition_code,
+            ) from error
+        except BerthingSideLockedError as error:
+            raise DRFValidationError(
+                {'side_alongside': [error.lock_message]}, code=error.lock_code,
             ) from error
         except DischargePlanningError as error:
             # TCL-010: InOperation refused because discharge planning cannot run.

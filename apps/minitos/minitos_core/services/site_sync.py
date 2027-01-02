@@ -433,6 +433,13 @@ def publish_site_configuration(layout):
     site = domain.Site.objects.select_for_update().select_related(
         'enterprise', 'location',
     ).get(pk=site.pk)
+    # Serialize with changes of berthing side (CarrierVisit.save locks the
+    # same rows), so the snapshot records the side the lock then protects.
+    list(
+        domain.CarrierVisit.objects.select_for_update(of=('self',))
+        .filter(location_id=site.location_id, visit_type=domain.CarrierVisit.VESSEL)
+        .order_by('pk').values_list('pk', flat=True)
+    )
     revision = site.configuration_revision + 1
     payload = build_execution_snapshot(site, layout, revision)
     checksum = snapshot_checksum(payload)

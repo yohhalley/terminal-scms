@@ -857,6 +857,21 @@ class CarrierVisitSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
+        # side_alongside is not an API field yet, but a locked change must be
+        # refused explicitly rather than silently ignored.
+        from collections.abc import Mapping
+        from .models import BerthingSideLockedError
+        initial = getattr(self, 'initial_data', None)
+        if isinstance(self.instance, CarrierVisit):
+            try:
+                if 'side_alongside' in attrs:
+                    self.instance.validate_side_alongside_change(attrs['side_alongside'])
+                elif isinstance(initial, Mapping) and 'side_alongside' in initial:
+                    self.instance.validate_side_alongside_change(initial.get('side_alongside'))
+            except BerthingSideLockedError as error:
+                raise serializers.ValidationError(
+                    {'side_alongside': [error.lock_message]}, code=error.lock_code,
+                ) from error
         berth = attrs.get('planned_berth', getattr(self.instance, 'planned_berth', None))
         start = attrs.get('berth_start_bollard', getattr(self.instance, 'berth_start_bollard', None))
         end = attrs.get('berth_end_bollard', getattr(self.instance, 'berth_end_bollard', None))
@@ -889,6 +904,20 @@ class CarrierVisitSerializer(serializers.ModelSerializer):
         if etd_error:
             raise serializers.ValidationError({'etd': etd_error})
         return attrs
+
+    def update(self, instance, validated_data):
+        # Convert a refusal from CarrierVisit.save() (or a direct save() with
+        # extra keyword arguments) into the serializer's own error.
+        from .models import BerthingSideLockedError
+        try:
+            with transaction.atomic():
+                if 'side_alongside' in validated_data and isinstance(instance, CarrierVisit):
+                    instance.validate_side_alongside_change(validated_data['side_alongside'])
+                return super().update(instance, validated_data)
+        except BerthingSideLockedError as error:
+            raise serializers.ValidationError(
+                {'side_alongside': [error.lock_message]}, code=error.lock_code,
+            ) from error
 
     @staticmethod
     def _marker_is_on_berth(marker, berth):

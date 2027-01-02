@@ -2986,6 +2986,16 @@ class QuayProfile(models.Model):
             raise ValidationError(errors)
 
 
+class BerthingSideLockedError(ValidationError):
+    """A refused change of berthing side; the admin shows it on side_alongside."""
+
+    lock_code = 'visit_berthing_side_locked'
+
+    def __init__(self, message):
+        self.lock_message = message
+        super().__init__({'side_alongside': ValidationError(message, code=self.lock_code)})
+
+
 class CarrierVisit(models.Model):
     PLANNED = 'Created'
     ANNOUNCED = 'Announced'
@@ -3321,6 +3331,52 @@ class CarrierVisit(models.Model):
         if error is not None:
             raise error
 
+    def validate_side_alongside_change(self, value, using=None):
+        """Refuse a change of berthing side once the visit is planned or a
+        published snapshot records the visit (SME PR #242 point 9).
+
+        Planning fixes the order priorities and OES takes crane geometry from
+        the session snapshot, so a later change would make them disagree.
+        QuerySet.update() and bulk_update() bypass save(); don't use them to
+        change the side.
+        """
+        if self._state.adding or self.pk is None:
+            return
+        manager = type(self)._base_manager
+        if using:
+            manager = manager.using(using)
+        stored = manager.filter(pk=self.pk).first()
+        if stored is None or stored.side_alongside == value:
+            return
+        db = stored._state.db
+        reason = None
+        if Order._base_manager.using(db).filter(
+            container_number__ib_carrier_id=self.pk, order_type=Order.MOVE_IN,
+        ).exists():
+            reason = 'the visit has been planned'
+        else:
+            sections = SiteConfigurationSnapshot._base_manager.using(db).values_list(
+                'payload__vessel_profiles', flat=True,
+            )
+            for section in sections.iterator():
+                if not isinstance(section, dict):
+                    continue
+                if any(
+                    isinstance(entry, dict) and entry.get('carrier_visit_id') == self.pk
+                    for entry in (section.get('visits') or [])
+                ):
+                    reason = 'a site snapshot has already recorded the visit'
+                    break
+        if reason is not None:
+            def label(side):
+                return 'unknown' if side in (None, '') else str(side)
+            raise BerthingSideLockedError(
+                f'Visit {stored.name} cannot change its berthing side from {label(stored.side_alongside)} '
+                f'to {label(value)} because {reason}; changing it would make the discharge order and '
+                'the crane geometry disagree. Set the berthing side before planning and before '
+                'publishing the site snapshot, or reset the scenario.'
+            )
+
     def clean(self):
         # Called by ModelForm validation, so the Django admin refuses the change
         # with the message shown on the status field.
@@ -3336,6 +3392,7 @@ class CarrierVisit(models.Model):
             raise ValidationError({'etd': etd_error})
         if self.side_alongside not in (None, '', self.SIDE_PORT, self.SIDE_STARBOARD):
             raise ValidationError({'side_alongside': 'Side alongside is port, starboard or unknown.'})
+        self.validate_side_alongside_change(self.side_alongside)
         gap = self.quay_face_to_side_gap_m
         if isinstance(gap, bool):
             raise ValidationError({'quay_face_to_side_gap_m': 'A boolean is not a gap.'})
@@ -3357,6 +3414,31 @@ class CarrierVisit(models.Model):
         )
 
     def save(self, *args, **kwargs):
+        # A change of berthing side takes the same visit-row lock as planning
+        # and snapshot publication, and holds it until the write commits.
+        update_fields = kwargs.get('update_fields')
+        if update_fields is None:
+            writes_side = 'side_alongside' not in self.get_deferred_fields()
+        else:
+            writes_side = 'side_alongside' in update_fields
+        if self._state.adding or self.pk is None or not writes_side:
+            return self._save_visit(*args, **kwargs)
+        from django.db import router, transaction
+        using = kwargs.get('using') or router.db_for_write(type(self), instance=self)
+        stored = list(
+            type(self)._base_manager.using(using).filter(pk=self.pk).values_list('side_alongside', flat=True)
+        )
+        if not stored or stored[0] == self.side_alongside:
+            return self._save_visit(*args, **kwargs)
+        with transaction.atomic(using=using):
+            list(
+                type(self)._base_manager.using(using).select_for_update()
+                .filter(pk=self.pk).values_list('pk', flat=True)
+            )
+            self.validate_side_alongside_change(self.side_alongside, using=using)
+            return self._save_visit(*args, **kwargs)
+
+    def _save_visit(self, *args, **kwargs):
         # Enforced on every save, not only in forms/serializers, so no code path
         # (API, admin, shell, services) can move a visit backward or skip.
         update_fields = kwargs.get('update_fields')

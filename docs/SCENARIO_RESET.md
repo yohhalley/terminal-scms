@@ -207,6 +207,17 @@ If `simulation_stop` times out, check `make logs-runner`; as a last resort run
   stowage key (BL-66b), so a cancelled top box that is planned again stays
   first rather than being appended after the boxes under it.
 
+For a starboard-alongside visit, set CarrierVisit.side_alongside before the
+site snapshot is published and before planning, then publish the snapshot and
+start a fresh session. The seeded scenarios publish their snapshot during
+reset with port alongside; a visit created before the first publication can
+be set to starboard in the admin. Once a visit has discharge orders, or a
+published snapshot records it, a change of berthing side is refused through
+the API, the serializer, the admin and CarrierVisit.save(). Saving the same
+value again is allowed. After deploying this change, reset any scenario with a
+starboard visit and start a fresh session, so that orders planned before the
+deploy do not keep the old port order.
+
 Demo order: `make scenario-reset` -> `make scenario-step STEP=visit-in-operation`
 -> `make scenario-step STEP=release-discharge` -> `dispatch-next`.
 

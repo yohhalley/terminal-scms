@@ -73,6 +73,9 @@ class BerthingSideTestBase(DischargeSequenceTestBase):
         position.save(update_fields=['logical_address'])
 
     def set_side(self, side):
+        # Direct fixture write. After planning, CarrierVisit.save() refuses a
+        # side change; the re-plan tests use this to represent legacy data and
+        # check that recalculation itself reads the side.
         CarrierVisit.objects.filter(pk=self.visit.pk).update(side_alongside=side)
         self.visit.refresh_from_db()
 
