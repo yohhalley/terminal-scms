@@ -158,3 +158,105 @@ class PortAndUnknownSideUnchangedTests(BerthingSideTestBase):
         self.replan_after_cancelling_one()
         self.assertEqual(self.live_stows(), list(self.EXPECTED))
         self.assertEqual(len(self.live_stows()), len(self.EXPECTED))
+
+
+import importlib.util
+from pathlib import Path
+
+
+
+def move_to_bay(test, position, bay):
+    address = dict(position.logical_address)
+    address.update(bay=bay, stow=f"{bay:03d}{int(address['row']):02d}{int(address['tier']):02d}")
+    position.logical_address = address
+    position.save(update_fields=['logical_address'])
+
+
+class DischargeListBerthingSideTests(BerthingSideTestBase):
+    def setUp(self):
+        super().setUp()
+        # The first container (hold, row 01) moves to bay 031, which is listed first.
+        cv = ContainerVisit.objects.filter(ib_carrier=self.visit).order_by('pk').first()
+        move_to_bay(self, self.vessel_slot(cv), 31)
+
+    def rows(self):
+        from minitos_core.views import _discharge_list_rows
+        return [
+            self.vessel_slot(row['container_visit']).logical_address['stow']
+            for row in _discharge_list_rows(CarrierVisit.objects.get(pk=self.visit.pk))
+        ]
+
+    def test_read_only_discharge_list_follows_the_visit_side_and_stays_bay_first(self):
+        port = [
+            '0310104',
+            '0330484', '0330284', '0330184',
+            '0330682', '0330082', '0330382',
+            '0330506', '0330204',
+        ]
+        starboard = [
+            '0310104',
+            '0330184', '0330284', '0330484',
+            '0330382', '0330082', '0330682',
+            '0330506', '0330204',
+        ]
+        for side, expected in (
+            ('starboard', starboard), ('port', port), (None, port), ('', port), ('bogus', port),
+        ):
+            with self.subTest(side=side):
+                self.set_side(side)
+                self.assertEqual(self.rows(), expected)
+        self.assertFalse(Order.objects.filter(container_number__ib_carrier=self.visit).exists())
+
+
+class StarboardStacksBaysAndGeometryTests(BerthingSideTestBase):
+    # Stacked pairs on deck (row 02) and in the hold (row 03); two containers
+    # with the same row and tier in different bays.
+    STOWAGE = ((2, 82), (3, 84), (2, 84), (3, 84), (1, 4), (3, 2), (3, 4), (4, 84), (1, 82))
+
+    def setUp(self):
+        super().setUp()
+        self.set_side(CarrierVisit.SIDE_STARBOARD)
+        visits = list(ContainerVisit.objects.filter(ib_carrier=self.visit).order_by('pk'))
+        # Created later, but bay 031 comes before bay 033 for the same row and tier.
+        move_to_bay(self, self.vessel_slot(visits[3]), 31)
+        move_to_bay(self, self.vessel_slot(visits[7]), 35)
+
+    def test_stacked_boxes_and_other_bays_follow_oes_trolley_offsets(self):
+        from minitos_core.models import Site
+        from minitos_core.services.vessel_profiles import vessel_profiles_section
+
+        self.plan()
+        self.assertEqual(self.planned_stows(), [
+            '0310384', '0330384', '0330284', '0350484',
+            '0330182', '0330282',
+            '0330304', '0330104',
+            '0330302',
+        ])
+
+        # The pure OES slot conversion, loaded without importing the OES app.
+        path = (
+            Path(__file__).resolve().parents[2]
+            / 'terminal-oes' / 'execution' / 'services' / 'qc_slot_geometry.py'
+        )
+        spec = importlib.util.spec_from_file_location('oes_qc_slot_geometry_for_minitos', path)
+        geometry = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(geometry)
+        profiles = vessel_profiles_section(Site.objects.get(location=self.visit.location))
+        groups = {}
+        orders = self.planned_orders()
+        for order in orders:
+            stow = self.stow_of(order)
+            bay, row, tier = int(stow[:3]), int(stow[3:5]), int(stow[5:])
+            result = geometry.convert_vessel_slot(
+                {'bay': bay, 'row': row, 'tier': tier, 'stow': stow,
+                 'deck_or_hold': 'deck' if tier >= 50 else 'hold'},
+                [self.visit.pk], profiles,
+            )
+            self.assertIsNotNone(result['trolley_offset_m'], result)
+            groups.setdefault(tier, []).append(result['trolley_offset_m'])
+        for tier, offsets in groups.items():
+            with self.subTest(tier=tier):
+                self.assertEqual(offsets, sorted(offsets))
+        order_of = {self.stow_of(order): index for index, order in enumerate(orders)}
+        for top, bottom in (('0330284', '0330282'), ('0330304', '0330302')):
+            self.assertLess(order_of[top], order_of[bottom])
