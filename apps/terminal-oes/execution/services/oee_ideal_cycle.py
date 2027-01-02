@@ -191,12 +191,29 @@ def format_fallback_warning_text(fallback_count: int) -> str | None:
     )
 
 
+QC_PICK_HEIGHT_MIN_M = -50.0
+QC_PICK_HEIGHT_MAX_M = 100.0
+QC_TROLLEY_OFFSET_MIN_M = 0.0
+QC_TROLLEY_OFFSET_MAX_M = 150.0
+QC_OBSTACLE_HEIGHT_MIN_M = 0.0
+QC_OBSTACLE_HEIGHT_MAX_M = 100.0
+QC_MIN_SPEED_MPS = 0.01
+QC_LIFT_SPEED_PLAUSIBLE_MIN_M_PER_MIN = 10.0
+QC_LIFT_SPEED_PLAUSIBLE_MAX_M_PER_MIN = 300.0
+
+
 def _ceil_step(seconds: float, step: float) -> float:
     """Round a non-negative duration up to the nearest step (100 ms)."""
     if seconds <= 0.0:
         return 0.0
     steps = math.ceil((seconds / step) - 1e-9)
     return round(steps * step, 1)
+
+
+def _qc_ceil_step(seconds: float, step: float) -> float:
+    """Round a QC phase duration up to the nearest step, floored at one step (matches Godot)."""
+    steps = math.ceil((max(seconds, 0.0) / step) - 1e-9)
+    return round(max(steps * step, step), 1)
 
 
 def _fallback_result(assumption_flags: Sequence[str] = ()) -> IdealCycleResult:
@@ -216,7 +233,10 @@ def _fallback_result(assumption_flags: Sequence[str] = ()) -> IdealCycleResult:
 def _finite_number(val: Any) -> float | None:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
-    f = float(val)
+    try:
+        f = float(val)
+    except (OverflowError, ValueError, TypeError):
+        return None
     return f if math.isfinite(f) else None
 
 
@@ -238,13 +258,13 @@ def _clean_flags(raw_flags: Any) -> tuple[str, ...]:
 
 
 def _effective_qc_speeds(ctx: MoveGeometryContext, cfg: OeeIdealCycleConfig) -> tuple[float, float, float, float]:
-    """Return (empty_up, empty_down, laden_up, laden_down) in m/s."""
+    """Return (empty_up, empty_down, laden_up, laden_down) in m/s, floored at 0.01 m/s like Godot."""
     empty_override = _positive_lift_mps(ctx.lift_empty_m_per_min)
     laden_override = _positive_lift_mps(ctx.lift_laden_m_per_min)
-    v_empty_up = empty_override if empty_override is not None else cfg.qc_hoist_empty_up_mps
-    v_empty_down = empty_override if empty_override is not None else cfg.qc_hoist_empty_down_mps
-    v_laden_up = laden_override if laden_override is not None else cfg.qc_hoist_laden_up_mps
-    v_laden_down = laden_override if laden_override is not None else cfg.qc_hoist_laden_down_mps
+    v_empty_up = max(empty_override if empty_override is not None else cfg.qc_hoist_empty_up_mps, QC_MIN_SPEED_MPS)
+    v_empty_down = max(empty_override if empty_override is not None else cfg.qc_hoist_empty_down_mps, QC_MIN_SPEED_MPS)
+    v_laden_up = max(laden_override if laden_override is not None else cfg.qc_hoist_laden_up_mps, QC_MIN_SPEED_MPS)
+    v_laden_down = max(laden_override if laden_override is not None else cfg.qc_hoist_laden_down_mps, QC_MIN_SPEED_MPS)
     return v_empty_up, v_empty_down, v_laden_up, v_laden_down
 
 
@@ -335,30 +355,31 @@ def _compute_qc_ideal(ctx: MoveGeometryContext, cfg: OeeIdealCycleConfig) -> Ide
 
     # S7 (GD design note §5.2): two-phase approach, clear_up/lower to/from
     # h_clear, and traverse = max(trolley, arc rise + arc descent).
-    approach_p1 = _ceil_step(
+    v_trolley = max(cfg.qc_trolley_mps, QC_MIN_SPEED_MPS)
+    approach_p1 = _qc_ceil_step(
         max(
-            max(0.0, approach_distance) / cfg.qc_trolley_mps,
+            max(0.0, approach_distance) / v_trolley,
             max(0.0, h_top - h_clear) / v_empty_down,
         ),
         cfg.sim_step_s,
     )
-    approach_p2 = _ceil_step(max(0.0, h_clear - pick_height) / v_empty_down, cfg.sim_step_s)
+    approach_p2 = _qc_ceil_step(max(0.0, h_clear - pick_height) / v_empty_down, cfg.sim_step_s)
     t_approach = round(approach_p1 + approach_p2, 1)
-    t_land = _ceil_step(cfg.landing_s, cfg.sim_step_s)
-    t_lock = _ceil_step(cfg.lock_dwell_s, cfg.sim_step_s)
-    t_clear_up = _ceil_step(max(0.0, h_clear - pick_height) / v_laden_up, cfg.sim_step_s)
+    t_land = _qc_ceil_step(cfg.landing_s, cfg.sim_step_s)
+    t_lock = _qc_ceil_step(cfg.lock_dwell_s, cfg.sim_step_s)
+    t_clear_up = _qc_ceil_step(max(0.0, h_clear - pick_height) / v_laden_up, cfg.sim_step_s)
     arc_hoist_s = (
         max(0.0, h_top - h_clear) / v_laden_up
         + max(0.0, h_top - h_clear) / v_laden_down
     )
-    t_traverse = _ceil_step(
-        max(max(0.0, trolley_distance) / cfg.qc_trolley_mps, arc_hoist_s),
+    t_traverse = _qc_ceil_step(
+        max(max(0.0, trolley_distance) / v_trolley, arc_hoist_s),
         cfg.sim_step_s,
     )
-    t_lower = _ceil_step(max(0.0, h_clear - set_down_height) / v_laden_down, cfg.sim_step_s)
-    t_unlock = _ceil_step(cfg.unlock_dwell_s, cfg.sim_step_s)
-    t_hoist_clear = _ceil_step(max(0.0, h_top - set_down_height) / v_empty_up, cfg.sim_step_s)
-    t_cell_guide = _ceil_step(cfg.qc_cell_guide_s, cfg.sim_step_s) if below_deck else 0.0
+    t_lower = _qc_ceil_step(max(0.0, h_clear - set_down_height) / v_laden_down, cfg.sim_step_s)
+    t_unlock = _qc_ceil_step(cfg.unlock_dwell_s, cfg.sim_step_s)
+    t_hoist_clear = _qc_ceil_step(max(0.0, h_top - set_down_height) / v_empty_up, cfg.sim_step_s)
+    t_cell_guide = _qc_ceil_step(cfg.qc_cell_guide_s, cfg.sim_step_s) if below_deck else 0.0
 
     segments = (
         {"name": "approach", "seconds": t_approach},
@@ -639,11 +660,42 @@ def compute_qc_ideal_from_geometry(
     trolley = _finite_number(qc_geometry.get("trolley_offset_m"))
     obstacle = _finite_number(qc_geometry.get("obstacle_height_m"))
     below_deck = qc_geometry.get("below_deck")
-    if pick is None or trolley is None or obstacle is None or not isinstance(below_deck, bool):
-        return _fallback_result(flags)
+    if (
+        pick is None
+        or trolley is None
+        or obstacle is None
+        or not isinstance(below_deck, bool)
+        or not (QC_PICK_HEIGHT_MIN_M <= pick <= QC_PICK_HEIGHT_MAX_M)
+        or not (QC_TROLLEY_OFFSET_MIN_M <= trolley <= QC_TROLLEY_OFFSET_MAX_M)
+        or not (QC_OBSTACLE_HEIGHT_MIN_M <= obstacle <= QC_OBSTACLE_HEIGHT_MAX_M)
+    ):
+        malformed_flags = flags if "qc_geometry_malformed" in flags else flags + ("qc_geometry_malformed",)
+        return _fallback_result(malformed_flags)
 
-    lift_empty = _finite_number(qc_geometry.get("lift_empty_m_per_min"))
-    lift_laden = _finite_number(qc_geometry.get("lift_laden_m_per_min"))
+    extra_flags: list[str] = list(flags)
+    parsed_speeds: list[float | None] = []
+    for key in ("lift_empty_m_per_min", "lift_laden_m_per_min"):
+        raw_speed = qc_geometry.get(key)
+        if raw_speed is None:
+            parsed_speeds.append(None)
+            continue
+        f_speed = _finite_number(raw_speed)
+        if f_speed is None or f_speed < 0.0:
+            if "lift_speed_invalid" not in extra_flags:
+                extra_flags.append("lift_speed_invalid")
+            parsed_speeds.append(None)
+        elif f_speed == 0.0:
+            parsed_speeds.append(0.0)
+        else:
+            if (
+                f_speed < QC_LIFT_SPEED_PLAUSIBLE_MIN_M_PER_MIN
+                or f_speed > QC_LIFT_SPEED_PLAUSIBLE_MAX_M_PER_MIN
+            ):
+                if "lift_speed_implausible" not in extra_flags:
+                    extra_flags.append("lift_speed_implausible")
+            parsed_speeds.append(f_speed)
+    lift_empty, lift_laden = parsed_speeds
+    flags = tuple(extra_flags)
     ctx = MoveGeometryContext(
         crane_type="QC",
         move_type="discharge",

@@ -48,9 +48,13 @@ def _round(value):
 def _number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value):
+    try:
+        f = float(value)
+    except (OverflowError, ValueError, TypeError):
         return None
-    return value
+    if not math.isfinite(f):
+        return None
+    return f
 
 
 def _slot_int(value):
@@ -62,20 +66,63 @@ def _slot_int(value):
     return value
 
 
+_PROFILE_MEASURE_BOUNDS = {
+    'draft_m': (0.0, 40.0, True),
+    'main_deck_above_keel_m': (0.0, 80.0, True),
+    'hatch_coaming_height_m': (0.0, 20.0, True),
+    'tank_top_above_keel_m': (0.0, 40.0, True),
+    'tier_pitch_m': (0.0, 10.0, False),
+    'row_pitch_m': (0.0, 10.0, False),
+    'bay_pitch_20ft_m': (0.0, 20.0, False),
+    'beam_m': (0.0, 150.0, False),
+    'loa_m': (0.0, 600.0, False),
+}
+_QUAY_MEASURE_BOUNDS = {
+    'quay_height_above_water_m': (0.0, 50.0),
+    'lane_centre_to_quay_face_m': (0.0, 100.0),
+}
+_MAX_PROFILE_ROWS = 50
+_MAX_DECK_TIER = 198
+_MAX_HOLD_TIER = 98
+_MAX_BAY = 999
+
+
 def _profile_usable(profile):
     if not isinstance(profile.get('vessel_name'), str) or not profile['vessel_name'].strip():
         return False
-    if any(_number(profile.get(key)) is None for key in _PROFILE_MEASURES):
-        return False
+    for key in _PROFILE_MEASURES:
+        val = _number(profile.get(key))
+        if val is None:
+            return False
+        lo, hi, allow_zero = _PROFILE_MEASURE_BOUNDS[key]
+        if (val < lo if allow_zero else val <= lo) or val > hi:
+            return False
     if any(_slot_int(profile.get(key)) is None for key in _PROFILE_COUNTS):
         return False
     # The cross-section takes the outermost even and odd hold rows, so the hold
     # needs at least one row on each side.
-    return profile['deck_rows'] >= 1 and profile['hold_rows'] >= 2
+    if not (1 <= profile['deck_rows'] <= _MAX_PROFILE_ROWS):
+        return False
+    if not (2 <= profile['hold_rows'] <= _MAX_PROFILE_ROWS):
+        return False
+    if not (0 <= profile['deck_tier_min'] <= profile['deck_tier_max'] <= _MAX_DECK_TIER):
+        return False
+    if not (0 <= profile['hold_tier_min'] <= profile['hold_tier_max'] <= _MAX_HOLD_TIER):
+        return False
+    if not (0 <= profile['bay_min'] <= profile['bay_max'] <= _MAX_BAY):
+        return False
+    return True
 
 
 def _quay_usable(quay):
-    return all(_number(quay.get(key)) is not None for key in _QUAY_MEASURES)
+    for key in _QUAY_MEASURES:
+        val = _number(quay.get(key))
+        if val is None:
+            return False
+        lo, hi = _QUAY_MEASURE_BOUNDS[key]
+        if not (lo <= val <= hi):
+            return False
+    return True
 
 
 def _gap_known(gap):

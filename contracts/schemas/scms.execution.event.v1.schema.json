@@ -321,7 +321,78 @@
                 "type": "string"
               }
             }
-          }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "source": {
+                    "const": "vessel_slot"
+                  }
+                },
+                "required": [
+                  "source"
+                ]
+              },
+              "then": {
+                "required": [
+                  "source",
+                  "pick_height_m",
+                  "trolley_offset_m",
+                  "below_deck",
+                  "coaming_top_m",
+                  "neighbour_top_m",
+                  "obstacle_height_m"
+                ],
+                "properties": {
+                  "trolley_offset_m": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "below_deck": {
+                    "type": "boolean"
+                  },
+                  "coaming_top_m": {
+                    "type": "number"
+                  },
+                  "neighbour_top_m": {
+                    "type": "number"
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "source": {
+                    "const": "fallback"
+                  }
+                },
+                "required": [
+                  "source"
+                ]
+              },
+              "then": {
+                "required": [
+                  "source",
+                  "pick_height_m",
+                  "trolley_offset_m",
+                  "obstacle_height_m"
+                ],
+                "properties": {
+                  "below_deck": {
+                    "type": "null"
+                  },
+                  "coaming_top_m": {
+                    "type": "null"
+                  },
+                  "neighbour_top_m": {
+                    "type": "null"
+                  }
+                }
+              }
+            }
+          ]
         }
       }
     }
