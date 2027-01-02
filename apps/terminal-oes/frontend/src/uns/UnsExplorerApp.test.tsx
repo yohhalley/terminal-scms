@@ -240,8 +240,10 @@ describe("UnsExplorerApp", () => {
     expect(await screen.findByTestId("stale-banner")).toBeTruthy();
     expect(screen.getByTestId("warming-banner")).toBeTruthy();
     expect(screen.getByTestId("truncated-banner").textContent).toContain("topics_evicted=4");
-    expect(screen.getByTestId("epoch-mismatch-banner").textContent).toContain("1 epoch mismatch");
+    const earlier = screen.getByRole("button", { name: "Earlier runs (1)" });
+    expect(screen.queryByTestId("epoch-mismatch-banner")).toBeNull();
     expect(screen.getByTestId("uns-workspace").className).toContain("uns-stale");
+    fireEvent.click(earlier);
     expect(within(screen.getByTestId("topic-tree-list")).getByText("Unclassified")).toBeTruthy();
     unmount();
 
@@ -321,8 +323,9 @@ describe("UnsExplorerApp", () => {
     });
 
     render(<UnsExplorerApp config={CONFIG} fetchImpl={fetchMock} syncUrl={false} initialSearch="" />);
-    expect(await screen.findByTestId("epoch-mismatch-banner")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "Earlier runs (1)" }));
     fireEvent.click(screen.getByRole("button", { name: /execution/i }));
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
     const lastPane = await screen.findByTestId("last-payload-pane");
     expect(lastPane.textContent).toContain("could not be decoded");
     expect(lastPane.textContent).toContain("AQID");

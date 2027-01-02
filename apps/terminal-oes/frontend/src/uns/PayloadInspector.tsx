@@ -11,7 +11,7 @@ import {
   policyLabel,
   policyTone,
 } from "./format";
-import { findRelatedCheTopics } from "./tree";
+import { findRelatedCheTopics, isEarlierRunTopic } from "./tree";
 import {
   isTopicTruncated,
   type UnsSparkplugBlock,
@@ -237,7 +237,10 @@ export function PayloadInspector({
                 Topic truncated (&gt;1024 chars)
               </span>
             )}
-            {topic.flags.filter((f) => f !== "topic_truncated").map((flag) => {
+            {isEarlierRunTopic(topic) && (
+              <span className="uns-badge uns-badge-warn">Earlier run</span>
+            )}
+            {topic.flags.filter((f) => f !== "topic_truncated" && f !== "epoch_mismatch" && f !== "pre_reset_unmarked").map((flag) => {
               const meta = flagMeta(flag);
               return (
                 <span key={flag} className={"uns-badge uns-badge-" + meta.tone}>
@@ -286,6 +289,7 @@ export function PayloadInspector({
                       onClick={() => onSelectTopic(rel.topic)}
                     >
                       {rel.topic}
+                      {isEarlierRunTopic(rel) && <> <span className="uns-badge uns-badge-warn">Earlier run</span></>}
                     </button>
                   ))}
                 </div>

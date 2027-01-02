@@ -11,8 +11,7 @@ export const DEFAULT_FILTERS: UnsFilters = {
 
 const VALID_QUICK: Set<UnsQuickFilter> = new Set([
   "all",
-  "epoch_mismatch",
-  "pre_reset_unmarked",
+  "earlier_runs",
   "policy_violation",
   "unclassified",
   "undecodable",
@@ -22,7 +21,10 @@ const VALID_QUICK: Set<UnsQuickFilter> = new Set([
 
 export function readFiltersFromSearch(searchStr: string): UnsFilters {
   const params = new URLSearchParams(searchStr);
-  const rawQuick = (params.get("quick") || "all") as UnsQuickFilter;
+  const requestedQuick = params.get("quick") || "all";
+  // Older bookmarks used separate filters for the two kinds of earlier-run topics.
+  const rawQuick = (requestedQuick === "epoch_mismatch" || requestedQuick === "pre_reset_unmarked"
+    ? "earlier_runs" : requestedQuick) as UnsQuickFilter;
   return {
     search: params.get("q") || "",
     prefix: params.get("prefix") || "",
@@ -56,14 +58,17 @@ export function buildSnapshotUrl(baseUrl: string, filters: UnsFilters): string {
   return baseUrl.includes("?") ? baseUrl + "&" + qs : baseUrl + "?" + qs;
 }
 
+// The default view keeps match, epoch_unknown and none: most Sparkplug topics carry no epoch.
+export function isEarlierRunTopic(topic: UnsTopic): boolean {
+  return topic.epoch_status === "mismatch" || topic.epoch_status === "pre_reset_unmarked";
+}
+
 export function matchesQuickFilter(topic: UnsTopic, quick: UnsQuickFilter): boolean {
+  if (quick === "earlier_runs") return isEarlierRunTopic(topic);
+  if (isEarlierRunTopic(topic)) return false;
   switch (quick) {
     case "all":
       return true;
-    case "epoch_mismatch":
-      return topic.epoch_status === "mismatch" || topic.flags.includes("epoch_mismatch");
-    case "pre_reset_unmarked":
-      return topic.epoch_status === "pre_reset_unmarked" || topic.flags.includes("pre_reset_unmarked");
     case "policy_violation":
       return topic.flags.includes("policy_violation") || topic.flags.includes("live_retain_violation");
     case "unclassified":

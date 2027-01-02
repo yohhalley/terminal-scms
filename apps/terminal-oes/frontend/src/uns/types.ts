@@ -115,8 +115,7 @@ export interface UnsExplorerConfig {
 
 export type UnsQuickFilter =
   | "all"
-  | "epoch_mismatch"
-  | "pre_reset_unmarked"
+  | "earlier_runs"
   | "policy_violation"
   | "unclassified"
   | "undecodable"
