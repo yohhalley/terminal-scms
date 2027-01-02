@@ -20,6 +20,8 @@ var edge_order: Array = []
 ## node id -> Array of edge codes leaving it, in bootstrap order.
 var outgoing := {}
 var loaded := false
+var _lane_rules := {}
+var _timing_distances := {}
 var load_error := ""
 
 
@@ -43,6 +45,8 @@ func load_layout(layout) -> bool:
 	outgoing.clear()
 	loaded = false
 	load_error = ""
+	_lane_rules.clear()
+	_timing_distances.clear()
 	if not layout is Dictionary:
 		load_error = "bootstrap projection.layout is missing"
 		return false
@@ -66,6 +70,7 @@ func load_layout(layout) -> bool:
 			"enabled": bool(item.get("is_enabled", true)),
 			"hub": _is_hub_metadata(item.get("metadata", {})),
 			"lane_role": str(item.metadata.get("lane_role", "")) if item.get("metadata") is Dictionary else "",
+			"metadata": (item.metadata as Dictionary).duplicate(true) if item.get("metadata") is Dictionary else {},
 		}
 		nodes_by_id[node.id] = node
 		nodes_by_code[node.code] = node
@@ -91,6 +96,7 @@ func load_layout(layout) -> bool:
 			"mode": str(item.get("movement_mode", "")),
 			"hub": _is_hub_metadata(item.get("metadata", {})),
 			"lane_role": str(item.metadata.get("lane_role", "")) if item.get("metadata") is Dictionary else "",
+			"metadata": (item.metadata as Dictionary).duplicate(true) if item.get("metadata") is Dictionary else {},
 		}
 		edges_by_code[code] = edge
 		edge_order.append(code)
@@ -343,9 +349,185 @@ func lane_of_node(code: String) -> String:
 		return ""
 	var role := str(node.get("lane_role", ""))
 	if role in [RouteContract.LANE_ROLE_QC_WORKING, RouteContract.LANE_ROLE_BLOCK_WORKING, RouteContract.LANE_ROLE_PARKING]:
+		var explicit := str((node.get("metadata", {}) as Dictionary).get("lane_id", ""))
+		if not explicit.is_empty():
+			return explicit
 		var dot := code.find(".")
 		return code.substr(0, dot) if dot > 0 else code
 	return ""
+
+
+static func local_offset(a_lat: float, a_lon: float, b_lat: float, b_lon: float) -> Vector2:
+	return Vector2(
+		deg_to_rad(b_lon - a_lon) * EARTH_RADIUS_M * cos(deg_to_rad(a_lat)),
+		deg_to_rad(b_lat - a_lat) * EARTH_RADIUS_M
+	)
+
+
+func lane_nodes(lane_id: String) -> Array:
+	var result: Array = []
+	for code in nodes_by_code.keys():
+		if lane_of_node(str(code)) == lane_id:
+			result.append(str(code))
+	return result
+
+
+func lane_role(lane_id: String) -> String:
+	if lane_id.is_empty():
+		return ""
+	for code in nodes_by_code.keys():
+		if lane_of_node(str(code)) == lane_id:
+			return lane_role_of_node(str(code))
+	return ""
+
+
+func lane_block(lane_id: String) -> String:
+	for code in lane_nodes(lane_id):
+		var meta: Dictionary = nodes_by_code[code].get("metadata", {})
+		var block := str(meta.get("block_code", ""))
+		if not block.is_empty():
+			return block
+	return lane_id.substr(0, lane_id.length() - 3) if lane_id.ends_with("-TL") else ""
+
+
+func block_lane_for(block: String) -> String:
+	if block.is_empty():
+		return ""
+	for code in nodes_by_code.keys():
+		if lane_role_of_node(str(code)) == RouteContract.LANE_ROLE_BLOCK_WORKING:
+			var lane := lane_of_node(str(code))
+			if lane_block(lane) == block:
+				return lane
+	return ""
+
+
+## Right-hand traffic: a block entry that turns left across the opposite lane of a
+## two-way road gives way to traffic coming from the opposite direction.
+## The block lane's own direction gives the normal approach direction.
+func lane_give_way(lane_id: String) -> Dictionary:
+	if _lane_rules.has(lane_id):
+		return _lane_rules[lane_id]
+	var result := {}
+	if lane_role(lane_id) == RouteContract.LANE_ROLE_BLOCK_WORKING:
+		var lane_dir := Vector2.ZERO
+		for code in edge_order:
+			var e: Dictionary = edges_by_code[code]
+			if not is_truck_edge(e):
+				continue
+			var a: Dictionary = nodes_by_id.get(int(e.from), {})
+			var b: Dictionary = nodes_by_id.get(int(e.to), {})
+			if a.is_empty() or b.is_empty():
+				continue
+			if lane_of_node(str(a.code)) == lane_id and lane_of_node(str(b.code)) == lane_id:
+				lane_dir = local_offset(float(a.latitude), float(a.longitude), float(b.latitude), float(b.longitude))
+				if lane_dir.length() > 0.001:
+					break
+		for code in edge_order:
+			var e: Dictionary = edges_by_code[code]
+			if not is_truck_edge(e):
+				continue
+			var a: Dictionary = nodes_by_id.get(int(e.from), {})
+			var b: Dictionary = nodes_by_id.get(int(e.to), {})
+			if a.is_empty() or b.is_empty():
+				continue
+			if lane_role_of_node(str(a.code)) != RouteContract.LANE_ROLE_THROUGH or lane_of_node(str(b.code)) != lane_id:
+				continue
+			var turn := local_offset(float(a.latitude), float(a.longitude), float(b.latitude), float(b.longitude))
+			var crosses := lane_dir.x * turn.y - lane_dir.y * turn.x > 0.001
+			var forced = (e.get("metadata", {}) as Dictionary).get("give_way", (b.get("metadata", {}) as Dictionary).get("give_way", null))
+			if typeof(forced) == TYPE_BOOL:
+				crosses = bool(forced)
+			if crosses and lane_dir.length() > 0.001:
+				var approach := fposmod(rad_to_deg(atan2(lane_dir.x, lane_dir.y)), 360.0)
+				result = {
+					"node": str(a.code),
+					"direction": lane_dir.normalized(),
+					"opposing_heading": fposmod(approach + 180.0, 360.0),
+				}
+			break
+	_lane_rules[lane_id] = result
+	return result
+
+
+func _geometric_distances(start_code: String) -> Dictionary:
+	var start: Dictionary = node_by_code(start_code)
+	if start.is_empty():
+		return {}
+	var best := {int(start.id): 0.0}
+	var done := {}
+	while true:
+		var current := -1
+		var current_d := INF
+		for id in best.keys():
+			if not done.has(id) and float(best[id]) < current_d:
+				current = int(id)
+				current_d = float(best[id])
+		if current < 0:
+			break
+		done[current] = true
+		var a: Dictionary = nodes_by_id[current]
+		for code in outgoing.get(current, []):
+			var e: Dictionary = edges_by_code[code]
+			if not is_truck_edge(e):
+				continue
+			var to_id := int(e.to)
+			var b: Dictionary = nodes_by_id.get(to_id, {})
+			if b.is_empty():
+				continue
+			var d := current_d + distance_m(float(a.latitude), float(a.longitude), float(b.latitude), float(b.longitude))
+			if d < float(best.get(to_id, INF)):
+				best[to_id] = d
+	var result := {}
+	for id in best.keys():
+		result[str(nodes_by_id[int(id)].code)] = float(best[id])
+	return result
+
+
+## Longest return from a block transfer point through parking to a QC front stop,
+## and longest single road drive between the scenario's transfer points.
+func timing_distances() -> Dictionary:
+	if not _timing_distances.is_empty():
+		return _timing_distances
+	var blocks: Array = []
+	var parking: Array = []
+	var cranes: Array = []
+	for code in nodes_by_code.keys():
+		var n: Dictionary = nodes_by_code[code]
+		if not bool(n.enabled):
+			continue
+		var meta: Dictionary = n.get("metadata", {})
+		var role := str(n.lane_role)
+		if role == RouteContract.LANE_ROLE_BLOCK_WORKING and meta.has("position_code"):
+			blocks.append(str(code))
+		elif role == RouteContract.LANE_ROLE_PARKING:
+			parking.append(str(code))
+		elif role == RouteContract.LANE_ROLE_QC_WORKING and meta.has("position_code") and str(code).ends_with(".01"):
+			cranes.append(str(code))
+	var via := 0.0
+	var longest := 0.0
+	var from_parking := {}
+	for pk in parking:
+		from_parking[pk] = _geometric_distances(pk)
+	for b in blocks:
+		var ds := _geometric_distances(b)
+		for c in cranes:
+			longest = maxf(longest, float(ds.get(c, 0.0)))
+		for pk in parking:
+			if not ds.has(pk):
+				continue
+			longest = maxf(longest, float(ds[pk]))
+			for c in cranes:
+				if (from_parking[pk] as Dictionary).has(c):
+					via = maxf(via, float(ds[pk]) + float(from_parking[pk][c]))
+	for c in cranes:
+		var ds := _geometric_distances(c)
+		for b in blocks:
+			longest = maxf(longest, float(ds.get(b, 0.0)))
+	for pk in parking:
+		for c in cranes:
+			longest = maxf(longest, float(from_parking[pk].get(c, 0.0)))
+	_timing_distances = {"via_parking_m": via, "longest_drive_m": longest}
+	return _timing_distances
 
 
 func lane_role_of_node(code: String) -> String:

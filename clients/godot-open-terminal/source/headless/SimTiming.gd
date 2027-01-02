@@ -153,12 +153,15 @@ static func hold_from_cycle(cycle_s: Array, motion_s: int) -> Array:
 ## TT); W2 TT waits for QC = a QC cycle; W3 TT waits for RTG = one
 ## RTG cycle (positioning + post-pick phase); W4 RTG waits for TT = the TT drive
 ## (D-052: the clock starts at ready-to-pick, which can be before the TT arrives).
-static func worst_normal_waits_s(qc_hold: Array, rtg_hold: Array, speed_mps: float, rtg_positioning_s := 0, road_loop_m := 0.0) -> Dictionary:
+static func worst_normal_waits_s(qc_hold: Array, rtg_hold: Array, speed_mps: float, rtg_positioning_s := 0, road_loop_m := 0.0, road_queue_s := -1) -> Dictionary:
 	var drive_s = int(ceil(DEMO_MAX_TT_DRIVE_M / max(speed_mps, 0.1)))
 	var rtg_cycle_s = rtg_positioning_s + int(rtg_hold[1])
 	var w1_s = rtg_cycle_s
 	if road_loop_m > 0.0:
-		w1_s = maxi(w1_s, int(ceil(road_loop_m / max(speed_mps, 0.1))))
+		if road_queue_s >= 0:
+			w1_s = int(ceil(road_loop_m / max(speed_mps, 0.1))) + road_queue_s
+		else:
+			w1_s = maxi(w1_s, int(ceil(road_loop_m / max(speed_mps, 0.1))))
 	return {
 		"W1": w1_s,
 		"W2": int(qc_hold[1]),
@@ -169,8 +172,8 @@ static func worst_normal_waits_s(qc_hold: Array, rtg_hold: Array, speed_mps: flo
 
 ## Longest single motion/work phase without a progress result (whole seconds):
 ## a crane hold, the RTG positioning (D-058) or the TT drive.
-static func longest_motion_or_work_s(qc_hold: Array, rtg_hold: Array, speed_mps: float, rtg_positioning_s := 0) -> int:
-	var drive_s = int(ceil(DEMO_MAX_TT_DRIVE_M / max(speed_mps, 0.1)))
+static func longest_motion_or_work_s(qc_hold: Array, rtg_hold: Array, speed_mps: float, rtg_positioning_s := 0, road_drive_m := 0.0) -> int:
+	var drive_s = int(ceil(maxf(DEMO_MAX_TT_DRIVE_M, road_drive_m) / max(speed_mps, 0.1)))
 	return maxi(maxi(maxi(int(qc_hold[1]), int(rtg_hold[1])), drive_s), rtg_positioning_s)
 
 
@@ -184,8 +187,10 @@ static func longest_motion_or_work_s(qc_hold: Array, rtg_hold: Array, speed_mps:
 ## (W1, W3, and the RTG hold / positioning terms of the stall phase, including
 ## the D-060 backstop over W1/W3). Used before bootstrap, when the layout that
 ## sets those bounds is not known yet (D-152 n-3).
-static func margin_violations(qc_hold: Array, rtg_hold: Array, speed_mps: float, timeouts: Dictionary, no_show_enabled := true, rtg_positioning_s := 0, include_rtg := true, road_loop_m := 0.0) -> Array:
-	var waits = worst_normal_waits_s(qc_hold, rtg_hold, speed_mps, rtg_positioning_s, road_loop_m)
+static func margin_violations(qc_hold: Array, rtg_hold: Array, speed_mps: float, timeouts: Dictionary, no_show_enabled := true, rtg_positioning_s := 0, include_rtg := true, road_loop_m := 0.0, road_queue_s := -1, road_drive_m := 0.0) -> Array:
+	var waits = worst_normal_waits_s(qc_hold, rtg_hold, speed_mps, rtg_positioning_s, road_loop_m, road_queue_s)
+	if road_drive_m > 0.0:
+		waits["W4"] = maxi(int(waits.W4), int(ceil(road_drive_m / max(speed_mps, 0.1))))
 	var checks = []
 	if no_show_enabled:
 		if include_rtg:
@@ -200,9 +205,9 @@ static func margin_violations(qc_hold: Array, rtg_hold: Array, speed_mps: float,
 				["QcNoShowTimeoutS", int(timeouts.qc), "W2", waits.W2],
 				["TtNoShowTimeoutS", int(timeouts.tt), "W4", waits.W4],
 			]
-	var stall_phase_s = longest_motion_or_work_s(qc_hold, rtg_hold, speed_mps, rtg_positioning_s)
+	var stall_phase_s = longest_motion_or_work_s(qc_hold, rtg_hold, speed_mps, rtg_positioning_s, road_drive_m)
 	if not include_rtg:
-		var drive_s = int(ceil(DEMO_MAX_TT_DRIVE_M / max(speed_mps, 0.1)))
+		var drive_s = int(ceil(maxf(DEMO_MAX_TT_DRIVE_M, road_drive_m) / max(speed_mps, 0.1)))
 		stall_phase_s = maxi(int(qc_hold[1]), drive_s)
 	var stall_what = "longest motion/work phase"
 	if not no_show_enabled:

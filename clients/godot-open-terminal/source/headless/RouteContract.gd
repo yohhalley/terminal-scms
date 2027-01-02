@@ -48,6 +48,11 @@ const BLOCK_LANE_CAPACITY := 2
 const PARKING_LANE_CAPACITY := 6
 const RTG_CLEARANCE_M := 20.0
 const ROAD_LOOP_M := 888.0
+## Tractors with a 40 ft chassis are 16-17 m long; hold 20 m before a junction.
+const JUNCTION_HOLD_M := 20.0
+## Design rev 3 section 8: longest return to a QC through parking (BLOCK01 bay 9 -> QC01).
+const W1_RETURN_VIA_PARKING_M := 646.1
+const ROAD_WAIT_WARNING_S := 120
 
 # Failure reasons (Command/Result/Reason on failed).
 const REASON_ROUTE_INVALID := "route_invalid"

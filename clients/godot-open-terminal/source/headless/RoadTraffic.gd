@@ -8,7 +8,7 @@ const RouteContract = preload("res://source/headless/RouteContract.gd")
 const RoadGraph = preload("res://source/headless/RoadGraph.gd")
 const RoadRoute = preload("res://source/headless/RoadRoute.gd")
 
-const INTERSECTION_LOOKAHEAD_M := 12.0
+const INTERSECTION_LOOKAHEAD_M := 25.0
 const INTERSECTION_CLEAR_M := 8.0
 const LANE_APPROACH_M := 15.0
 const SAME_CORRIDOR_LATERAL_M := 5.0
@@ -26,9 +26,12 @@ var lane_requests := {}
 var node_reservations := {}
 ## node_code -> Array[{che_id, che_code, sim_ms, priority}] pending requests.
 var node_requests := {}
+## Ordered trucks held at their starting place until their QC (or parking) lane has room.
+var dispatch_waits: Array = []
 
 
 func clear() -> void:
+	dispatch_waits.clear()
 	lane_queues.clear()
 	entering_lanes.clear()
 	lane_requests.clear()
@@ -106,6 +109,7 @@ func to_dict() -> Dictionary:
 	for k in nq_keys:
 		out_nreq[str(k)] = (node_requests[k] as Array).duplicate(true)
 	return {
+		"dispatch_waits": dispatch_waits.duplicate(true),
 		"lane_queues": out_queues,
 		"entering_lanes": out_entering,
 		"lane_requests": out_lreq,
@@ -118,6 +122,16 @@ func from_dict(data: Dictionary) -> void:
 	clear()
 	if data.is_empty():
 		return
+	var raw_dispatch = data.get("dispatch_waits", [])
+	if raw_dispatch is Array:
+		for item in raw_dispatch:
+			if item is Dictionary:
+				dispatch_waits.append({
+					"che_id": int(item.get("che_id", 0)),
+					"che_code": str(item.get("che_code", "")),
+					"lane_id": str(item.get("lane_id", "")),
+					"sim_ms": int(item.get("sim_ms", 0)),
+				})
 	var raw_q = data.get("lane_queues", {})
 	if raw_q is Dictionary:
 		for k in raw_q.keys():
@@ -163,6 +177,50 @@ func from_dict(data: Dictionary) -> void:
 			node_requests[str(k)] = arr
 
 
+## Reserve the destination of the first leg when the command is accepted.
+## QC overflow must remain in parking (never wait on ROAD-Q); returning trucks
+## wait in their starting lane when parking is full.
+func reserve_at_dispatch(che_id: int, follower: RoadRoute, graph, sim_ms: int, ches: Dictionary) -> void:
+	if graph == null or follower.node_codes.is_empty():
+		return
+	var end_code := str(follower.node_codes[follower.node_codes.size() - 1])
+	var role: String = graph.lane_role_of_node(end_code)
+	if role != RouteContract.LANE_ROLE_QC_WORKING and role != RouteContract.LANE_ROLE_PARKING:
+		return
+	var lane: String = graph.lane_of_node(end_code)
+	var start_code := str(follower.node_codes[0])
+	if graph.lane_of_node(start_code) == lane or (lane_queues.get(lane, []) as Array).has(che_id):
+		return
+	var earlier := false
+	for w in dispatch_waits:
+		if str(w.lane_id) == lane and int(w.che_id) != che_id:
+			earlier = true
+	var q: Array = lane_queues.get(lane, [])
+	if not earlier and q.size() < graph.lane_capacity(lane):
+		_append_to_lane_queue(lane, che_id)
+		entering_lanes[che_id] = lane
+		return
+	dispatch_waits.append({
+		"che_id": che_id,
+		"che_code": str((ches.get(che_id, {}) as Dictionary).get("name", "")),
+		"lane_id": lane,
+		"sim_ms": sim_ms,
+	})
+
+
+func is_dispatch_waiting(che_id: int) -> bool:
+	for w in dispatch_waits:
+		if int(w.che_id) == che_id:
+			return true
+	return false
+
+
+func _drop_dispatch_wait(che_id: int) -> void:
+	for i in range(dispatch_waits.size() - 1, -1, -1):
+		if int(dispatch_waits[i].che_id) == che_id:
+			dispatch_waits.remove_at(i)
+
+
 ## Ordered copy of a working lane's queue (che_ids, front-most first).
 func lane_queue(lane_id: String) -> Array:
 	return (lane_queues.get(lane_id, []) as Array).duplicate()
@@ -171,6 +229,7 @@ func lane_queue(lane_id: String) -> Array:
 ## Keep physical occupancy on cancel, but release any un-entered lane reservation
 ## and pending/held junction reservations.
 func on_cancel(che_id: int) -> void:
+	_drop_dispatch_wait(che_id)
 	if entering_lanes.has(che_id):
 		var lane := str(entering_lanes[che_id])
 		entering_lanes.erase(che_id)
@@ -183,6 +242,7 @@ func on_cancel(che_id: int) -> void:
 
 ## Update occupancy and reservations immediately after a D-056 forced snap.
 func on_snap(che_id: int, graph, ches: Dictionary) -> void:
+	_drop_dispatch_wait(che_id)
 	entering_lanes.erase(che_id)
 	_remove_from_all_requests(che_id)
 	for node_code in node_reservations.keys():
@@ -227,6 +287,25 @@ func begin_tick(sim_ms: int, graph, ches: Dictionary, active_commands: Dictionar
 				continue
 			_remove_from_lane_queue(lane_s, che_id)
 
+	# Grant dispatch reservations in dispatch order before gathering traffic requests.
+	var remaining_dispatch: Array = []
+	for w in dispatch_waits:
+		var wid := int(w.che_id)
+		if not ches.has(wid) or not active_commands.has(wid):
+			continue
+		var wlane := str(w.lane_id)
+		var wq: Array = lane_queues.get(wlane, [])
+		var blocked_by_earlier := false
+		for prev in remaining_dispatch:
+			if str(prev.lane_id) == wlane:
+				blocked_by_earlier = true
+		if not blocked_by_earlier and wq.size() < graph.lane_capacity(wlane):
+			_append_to_lane_queue(wlane, wid)
+			entering_lanes[wid] = wlane
+		else:
+			remaining_dispatch.append(w)
+	dispatch_waits = remaining_dispatch
+
 	# 2. Gather lane-entry requests and intersection node requests from driving TTs.
 	var active_lane_reqs := {}
 	var active_node_reqs := {}
@@ -238,7 +317,7 @@ func begin_tick(sim_ms: int, graph, ches: Dictionary, active_commands: Dictionar
 		if phase == "at_source_waiting" or phase == "at_destination_waiting":
 			continue
 		var follower := _follower_of(cmd)
-		if follower.is_arrived():
+		if follower.is_arrived() or is_dispatch_waiting(che_id):
 			continue
 		var che_code := str(ches[che_id].get("name", ""))
 		# Lane entry request?
@@ -257,7 +336,7 @@ func begin_tick(sim_ms: int, graph, ches: Dictionary, active_commands: Dictionar
 			var hn_lane := str(next_entry.lane_id)
 			var cap_ok: bool = (lane_queues.get(hn_lane, []) as Array).size() < graph.lane_capacity(hn_lane)
 			var rtg_ok: bool = not _rtg_gantrying_on_lane(hn_lane, rtg_states)
-			var gw_ok: bool = (hn_lane != "BLOCK01-TL") or (not _block01_westbound_conflict(graph, ches, active_commands, che_id))
+			var gw_ok: bool = not _give_way_conflict(hn_lane, graph, ches, active_commands, che_id)
 			if not (cap_ok and rtg_ok and gw_ok):
 				hold_node = str(next_entry.get("hold_node", ""))
 		var nodes := _upcoming_or_crossing_junctions(follower, graph)
@@ -294,10 +373,10 @@ func begin_tick(sim_ms: int, graph, ches: Dictionary, active_commands: Dictionar
 		lane_requests[lane_s] = reqs
 		if _rtg_gantrying_on_lane(lane_s, rtg_states):
 			continue
-		if lane_s == "BLOCK01-TL" and _block01_westbound_conflict(graph, ches, active_commands):
-			continue
 		for req in reqs:
 			var cid := int(req.che_id)
+			if _give_way_conflict(lane_s, graph, ches, active_commands, cid):
+				continue
 			var q: Array = lane_queues.get(lane_s, [])
 			if q.has(cid):
 				continue
@@ -345,18 +424,29 @@ func compute_max_travelled_m(
 	if graph == null or follower.is_arrived():
 		return limit
 
+	if is_dispatch_waiting(che_id):
+		return follower.travelled_m
+
 	# Rule 1: Working lane capacity & entry reservation gate.
 	var next_entry := _next_unheld_lane_entry(che_id, follower, graph)
 	if not next_entry.is_empty():
-		var hold_d := float(next_entry.hold_dist)
-		if hold_d >= follower.travelled_m - 1e-6:
-			limit = minf(limit, maxf(follower.travelled_m, hold_d))
+		limit = minf(limit, maxf(follower.travelled_m, float(next_entry.hold_dist)))
 
-	# Rule 2: BLOCK01 give-way to westbound traffic on ROAD-M.
-	var b1_hold := _block01_entry_hold_dist(follower)
-	if b1_hold >= 0.0 and follower.travelled_m <= b1_hold + 1e-6:
-		if _block01_westbound_conflict(graph, ches, active_commands, che_id):
-			limit = minf(limit, maxf(follower.travelled_m, b1_hold))
+	# Rule 2: a block entry that crosses the opposite lane gives way to oncoming traffic.
+	for i in range(1, follower.node_codes.size()):
+		var prev_code := str(follower.node_codes[i - 1])
+		var cur_code := str(follower.node_codes[i])
+		var entry_lane: String = graph.lane_of_node(cur_code)
+		if entry_lane.is_empty() or graph.lane_of_node(prev_code) == entry_lane:
+			continue
+		var entry_d := float(follower.cumulative[i - 1])
+		if entry_d < follower.travelled_m - 1e-6:
+			continue
+		var rule: Dictionary = graph.lane_give_way(entry_lane)
+		if not rule.is_empty() and str(rule.node) == prev_code:
+			if _give_way_conflict(entry_lane, graph, ches, active_commands, che_id):
+				limit = minf(limit, maxf(follower.travelled_m, entry_d - RouteContract.JUNCTION_HOLD_M))
+		break
 
 	# Rule 3: Intersection / junction node reservation.
 	var junctions := _upcoming_or_crossing_junctions(follower, graph)
@@ -366,7 +456,7 @@ func compute_max_travelled_m(
 		if j_dist < follower.travelled_m - 1e-6:
 			continue
 		if int(node_reservations.get(j_code, 0)) != che_id:
-			var stop_before := maxf(follower.travelled_m, j_dist - 1.0)
+			var stop_before := maxf(follower.travelled_m, j_dist - RouteContract.JUNCTION_HOLD_M)
 			limit = minf(limit, stop_before)
 
 	# Rule 4: 20 m centre-to-centre following distance behind any truck ahead
@@ -401,12 +491,24 @@ func compute_max_travelled_m(
 		if not same_lane_ahead:
 			if lat_m > SAME_CORRIDOR_LATERAL_M:
 				continue
-			# Ignore opposing traffic on two-way roads (different heading).
 			var other_h := float(other_che.get("rotation", -1.0))
 			if other_h >= 0.0 and seg_h >= 0.0:
 				var diff := absf(fposmod(other_h - seg_h + 180.0, 360.0) - 180.0)
 				if diff > SAME_HEADING_DEG:
-					continue
+					# Opposite through traffic passes in the directional lanes of a two-way
+					# road. Idle or cancelled trucks are physical obstacles in any direction.
+					# A truck turning into or out of a working lane also yields to oncoming
+					# through traffic. Other crossing conflicts use junction reservations.
+					var other_idle: bool = not (other_cmd is Dictionary) or not (other_cmd.get("road") is Dictionary)
+					if not other_idle:
+						var my_through := _drives_through_at(follower, graph, proj_d)
+						var other_f := _follower_of(other_cmd)
+						var other_through := _drives_through_at(other_f, graph, other_f.travelled_m + 0.01)
+						if my_through or not other_through or diff < 135.0:
+							# Through traffic still stops short of an oncoming truck held at a
+							# lane entry whose capacity is full, if that truck blocks its path.
+							if not (my_through and diff >= 135.0 and _full_lane_holding(int(other_id), other_cmd, graph)):
+								continue
 			# Also check lane queue ordering: if other is in a working lane ahead
 			# that we are entering or already inside, respect 20 m spacing.
 		var eff_d := proj_d
@@ -442,6 +544,15 @@ func compute_max_travelled_m(
 				var hold_rtg := maxf(follower.travelled_m, rtg_dist - RouteContract.RTG_CLEARANCE_M)
 				limit = minf(limit, hold_rtg)
 		elif over_lane:
+			# A truck whose own transfer point is at (or before) a stationary RTG
+			# may reach that point. Trucks that would pass under the RTG still hold.
+			var ends_here := false
+			if not follower.node_codes.is_empty():
+				var last_code := str(follower.node_codes[follower.node_codes.size() - 1])
+				if graph.lane_of_node(last_code) == rtg_lane and follower.length_m <= rtg_dist + 0.5:
+					ends_here = true
+			if ends_here:
+				continue
 			if follower.travelled_m < rtg_dist - RouteContract.RTG_CLEARANCE_M + 1.0:
 				var hold_rtg := maxf(follower.travelled_m, rtg_dist - RouteContract.RTG_CLEARANCE_M)
 				limit = minf(limit, hold_rtg)
@@ -496,6 +607,48 @@ func rtg_gantry_blocked_by_truck(
 
 
 # --- Internal helpers ---
+
+func _full_lane_holding(che_id: int, cmd, graph) -> bool:
+	if not (cmd is Dictionary) or not (cmd.get("road") is Dictionary):
+		return false
+	if not bool((cmd.road as Dictionary).get("traffic_waiting", false)):
+		return false
+	var f := _follower_of(cmd)
+	var entry := _next_unheld_lane_entry(che_id, f, graph)
+	if entry.is_empty():
+		return false
+	var lane := str(entry.lane_id)
+	return (lane_queues.get(lane, []) as Array).size() >= graph.lane_capacity(lane)
+
+
+func _drives_through_at(follower: RoadRoute, graph, dist_m: float) -> bool:
+	var codes: Array = follower.node_codes
+	for i in range(codes.size() - 1):
+		if dist_m <= float(follower.cumulative[i + 1]) + 1e-6 or i == codes.size() - 2:
+			return graph.lane_role_of_node(str(codes[i])) == RouteContract.LANE_ROLE_THROUGH and graph.lane_role_of_node(str(codes[i + 1])) == RouteContract.LANE_ROLE_THROUGH
+	return false
+
+
+func _is_held(che_id: int, che: Dictionary, cmd) -> bool:
+	if not (cmd is Dictionary) or not (cmd.get("road") is Dictionary):
+		return true
+	if is_dispatch_waiting(che_id):
+		return true
+	var phase := str(cmd.get("tt_phase", ""))
+	if phase == "at_source_waiting" or phase == "at_destination_waiting":
+		return true
+	return bool((cmd.road as Dictionary).get("traffic_waiting", false))
+
+
+func _other_drives_through(che_id: int, che: Dictionary, cmd, graph) -> bool:
+	if _is_held(che_id, che, cmd):
+		return false
+	var f := _follower_of(cmd)
+	var seg := f.current_segment_nodes()
+	if seg.size() != 2:
+		return false
+	return graph.lane_role_of_node(str(seg[0])) == RouteContract.LANE_ROLE_THROUGH and graph.lane_role_of_node(str(seg[1])) == RouteContract.LANE_ROLE_THROUGH
+
 
 static func _is_tt(che: Dictionary) -> bool:
 	var kind := str(che.get("equipment_type", "")).to_upper()
@@ -561,12 +714,13 @@ func _next_unheld_lane_entry(che_id: int, follower: RoadRoute, graph) -> Diction
 		var cur_lane: String = graph.lane_of_node(cur_code)
 		if cur_lane.is_empty() or cur_lane == prev_lane:
 			continue
-		var hold_d := float(follower.cumulative[i - 1])
-		if hold_d < follower.travelled_m - 1e-6:
+		var entry_d := float(follower.cumulative[i - 1])
+		if entry_d < follower.travelled_m - 1e-6:
 			continue
 		if (lane_queues.get(cur_lane, []) as Array).has(che_id):
 			continue
-		return {"lane_id": cur_lane, "hold_dist": hold_d, "hold_node": prev_code, "entry_node": cur_code}
+		var hold_d := maxf(0.0, entry_d - RouteContract.JUNCTION_HOLD_M)
+		return {"lane_id": cur_lane, "hold_dist": hold_d, "entry_dist": entry_d, "hold_node": prev_code, "entry_node": cur_code}
 	return {}
 
 
@@ -590,40 +744,34 @@ func _upcoming_or_crossing_junctions(follower: RoadRoute, graph) -> Array:
 	return result
 
 
-func _block01_entry_hold_dist(follower: RoadRoute) -> float:
-	var codes: Array = follower.node_codes
-	for i in range(1, codes.size()):
-		if str(codes[i - 1]) == "ROAD-M.X074" and str(codes[i]).begins_with("BLOCK01-TL."):
-			return float(follower.cumulative[i - 1])
-	return -1.0
-
-
-func _block01_westbound_conflict(graph, ches: Dictionary, active_commands: Dictionary, exclude_che_id := 0) -> bool:
-	var entry_node: Dictionary = graph.node_by_code("ROAD-M.X074")
+func _give_way_conflict(lane_id: String, graph, ches: Dictionary, active_commands: Dictionary, exclude_che_id := 0) -> bool:
+	var rule: Dictionary = graph.lane_give_way(lane_id)
+	if rule.is_empty():
+		return false
+	var entry_node: Dictionary = graph.node_by_code(str(rule.node))
 	if entry_node.is_empty():
 		return false
 	var elat := float(entry_node.latitude)
 	var elon := float(entry_node.longitude)
+	var direction: Vector2 = rule.direction
+	var opposing := float(rule.opposing_heading)
 	for che_id in _sorted_tt_ids(ches):
 		if che_id == exclude_che_id:
 			continue
-		var cmd = active_commands.get(che_id, {})
-		if not (cmd is Dictionary) or not (cmd.get("road") is Dictionary):
-			continue
+		# Physical traffic counts even when the truck is idle or was cancelled.
 		var che: Dictionary = ches[che_id]
 		var h := float(che.get("rotation", -1.0))
-		# Westbound heading ~ 270 deg (225..315).
-		if h < 225.0 or h > 315.0:
+		if h < 0.0 or absf(fposmod(h - opposing + 180.0, 360.0) - 180.0) > SAME_HEADING_DEG:
 			continue
-		var lat := float(che.get("latitude", 0.0))
-		var lon := float(che.get("longitude", 0.0))
-		# Must be on ROAD-M (within 5 m north/south of ROAD-M.X074) and east of
-		# or just crossing ROAD-M.X074 within BLOCK01_GIVE_WAY_M.
-		var north_m := absf(deg_to_rad(lat - elat) * RoadGraph.EARTH_RADIUS_M)
-		if north_m > 5.0:
+		var off := RoadGraph.local_offset(elat, elon, float(che.get("latitude", 0.0)), float(che.get("longitude", 0.0)))
+		var along := off.dot(direction)
+		var lateral := absf(off.x * direction.y - off.y * direction.x)
+		if lateral > 5.0:
 			continue
-		var east_m := deg_to_rad(lon - elon) * RoadGraph.EARTH_RADIUS_M * cos(deg_to_rad(elat))
-		if east_m >= -5.0 and east_m <= BLOCK01_GIVE_WAY_M:
+		# Idle trucks parked in nearby working lanes are not on the through road.
+		if not _physical_lane(che_id, che, active_commands.get(che_id, {}), graph).is_empty():
+			continue
+		if along >= -5.0 and along <= BLOCK01_GIVE_WAY_M:
 			return true
 	return false
 

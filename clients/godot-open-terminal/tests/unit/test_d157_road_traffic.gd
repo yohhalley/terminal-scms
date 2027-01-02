@@ -59,6 +59,14 @@ func _initialize():
 	_test_w1_warning()
 	_test_stop_node_code_cancel_and_skip()
 	_test_six_truck_rtg_deadlock()
+	_test_review_holding_and_oncoming()
+	_test_review_idle_give_way()
+	_test_review_cancel_and_skip_recovery()
+	_test_review_rtg_before_truck()
+	_test_review_bay_cross_check()
+	_test_review_metadata()
+	_test_review_wait_warning()
+	_test_review_repeated_pooled_cycles()
 	if _failures.is_empty():
 		print("D-157 S2 road traffic checks passed")
 		quit(0)
@@ -140,6 +148,21 @@ func _next_cmd_id() -> String:
 func _next_handoff_id() -> String:
 	_handoff_seq += 1
 	return "66666666-0000-4000-8000-%012d" % _handoff_seq
+
+
+func _xy(lat: float, lon: float) -> Vector2:
+	return Vector2(
+		deg_to_rad(lon + 102.1677284) * RoadGraph.EARTH_RADIUS_M * cos(deg_to_rad(17.9680731)),
+		deg_to_rad(lat - 17.9680731) * RoadGraph.EARTH_RADIUS_M
+	)
+
+
+func rm_lat(g: RoadGraph) -> float:
+	return float(_node_ll(g, "ROAD-M.X074")[0])
+
+
+func rm_lon(g: RoadGraph) -> float:
+	return float(_node_ll(g, "ROAD-M.X074")[1])
 
 
 func _node_ll(g: RoadGraph, code: String) -> Array:
@@ -362,6 +385,7 @@ func _test_carried_236_items():
 	_park(s_dis, tt, "PARK.03")
 	var f_dis = _find(s_dis, "failed", "TT01")
 	_assert(str(f_dis.get("Command/Result/Reason", "")) == RouteContract.REASON_ROUTE_INVALID, "SME disabled parking node fails route_invalid")
+	_assert(not str(f_dis.get("Command/Result/Detail", "")).is_empty(), "SME disabled parking node reports a detail message")
 	_assert(not s_dis._active_commands.has(tt), "SME disabled parking node not active")
 	_step(s_dis, 3)
 	_assert(_near(float(s_dis._ches[tt].latitude), lat_d, 1e-9) and _near(float(s_dis._ches[tt].longitude), lon_d, 1e-9), "SME disabled parking node truck stays put")
@@ -484,10 +508,18 @@ func _test_qc_queue_and_passing():
 	var s2 = _sim("fast")
 	_place_at(s2, TT01 + 1, "QC02-L1.01", 270.0)
 	_tt_leg(s2, TT01, "QC01-L1.01", "BLOCK01-TL.BAY17", QC01)
+	var entered_qc02 := false
+	var qc02_lat: float = _node_ll(_graph(), "QC02-L1.01")[0]
+	var apron_lat: float = _node_ll(_graph(), "ROAD-Q.X224")[0]
+	var lat_scale := absf(qc02_lat - apron_lat) / 25.0
 	for _i in range(1500):
 		_step(s2)
+		var px := _xy(float(s2._ches[TT01].latitude), float(s2._ches[TT01].longitude))
+		if s2._road_traffic.lane_queue("QC02-L1").has(TT01) or (px.x >= 184.0 and px.x <= 224.0 and (float(s2._ches[TT01].latitude) - apron_lat) / lat_scale > 1.0):
+			entered_qc02 = true
 		if _events(s2, "TT01").has("arrived_at_source"):
 			break
+	_assert(not entered_qc02, "TT01 never enters QC02-L1 while passing QC02")
 	_assert(_events(s2, "TT01").has("arrived_at_source"), "TT01 passes occupied QC02 on ROAD-Q and reaches QC01-L1.01")
 	_free(s2)
 
@@ -529,6 +561,9 @@ func _test_block_queue_and_give_way():
 	_assert(not _events(s, "TT02").has("completed"), "Queued TT02 has not arrived/completed at BAY17 while TT01 occupies it")
 	_assert(s._road_traffic.lane_queue("BLOCK01-TL").size() == 2, "BLOCK01-TL capacity capped at 2: %s" % str(s._road_traffic.lane_queue("BLOCK01-TL")))
 	_assert(not s._road_traffic.lane_queue("BLOCK01-TL").has(TT01 + 2), "3rd truck TT03 holds outside full BLOCK01-TL on ROAD-M")
+	var hold3 := _xy(float(s._ches[TT01 + 2].latitude), float(s._ches[TT01 + 2].longitude))
+	var junction := _xy(rm_lat(g), rm_lon(g))
+	_assert(hold3.distance_to(junction) >= 19.9 and _near(hold3.y, junction.y, 0.2), "3rd truck holds at least 20 m before ROAD-M junction, at %s" % str(hold3))
 
 	# Move TT01 out of BLOCK01-TL via reposition_tt to PARK.01 -> TT02 completes at BAY17, TT03 enters!
 	_park(s, TT01, "PARK.01")
@@ -542,32 +577,32 @@ func _test_block_queue_and_give_way():
 
 	# BLOCK01 give-way: westbound traffic on ROAD-M has priority over truck entering BLOCK01-TL.
 	var s2 = _sim("fast")
-	_place_at(s2, TT01, "ROAD-M.X074", 90.0)
+	_place_at(s2, TT01, "ROAD-W.Y157", 90.0)
 	_place_at(s2, TT01 + 1, "ROAD-M.X074", 270.0)
 	# Place TT02 15 m east of ROAD-M.X074 heading westbound on ROAD-M toward ROAD-W.Y157.
 	var rm074 = _node_ll(g, "ROAD-M.X074")
 	var rm306 = _node_ll(g, "ROAD-M.X306")
-	var t_frac = 15.0 / RoadGraph.distance_m(rm074[0], rm074[1], rm306[0], rm306[1])
+	var t_frac = 35.0 / RoadGraph.distance_m(rm074[0], rm074[1], rm306[0], rm306[1])
 	s2._ches[TT01 + 1]["latitude"] = lerpf(rm074[0], rm306[0], t_frac)
 	s2._ches[TT01 + 1]["longitude"] = lerpf(rm074[1], rm306[1], t_frac)
 	s2._ches[TT01 + 1]["rotation"] = 270.0
 	# Give TT02 an active road command heading west on ROAD-M.
 	var r_west = RoadRoute.new()
 	r_west.build(g, ["ROAD-M.X306", "ROAD-M.X074", "ROAD-W.Y157"])
-	r_west.travelled_m = r_west.distance_of_node("ROAD-M.X074") - 15.0
+	r_west.travelled_m = r_west.distance_of_node("ROAD-M.X074") - 35.0
 	s2._active_commands[TT01 + 1] = {
 		"command_id": _next_cmd_id(), "command_type": "execute_order_leg",
 		"tt_phase": "driving_to_destination", "destination_latitude": rm074[0], "destination_longitude": rm074[1],
 		"destination_inventory_position_id": 0,
 		"road": {"leg": "destination", "routes": {"destination": ["ROAD-M.X306", "ROAD-M.X074", "ROAD-W.Y157"]}, "follower": r_west.to_dict(), "sources": {"destination": "minitos"}, "fallbacks": [], "distance_m": 0.0},
 	}
-	# Now send TT01 into BLOCK01-TL from ROAD-M.X074.
+	# TT01 drives east from ROAD-W.Y157 towards BLOCK01-TL.
 	_send(s2, TT01, {
 		"Command/DestinationLatitude": bay17[0], "Command/DestinationLongitude": bay17[1],
-		RouteContract.CMD_DESTINATION_ROUTE_EDGES: _route_between(g, "ROAD-M.X074", "BLOCK01-TL.BAY17"),
+		RouteContract.CMD_DESTINATION_ROUTE_EDGES: _route_between(g, "ROAD-W.Y157", "BLOCK01-TL.BAY17"),
 		RouteContract.CMD_ROUTE_GRAPH_REVISION: 1,
 	})
-	_step(s2, 10)
+	_step(s2, 30)
 	_assert(not s2._road_traffic.lane_queue("BLOCK01-TL").has(TT01), "BLOCK01 entry gives way to westbound traffic on ROAD-M")
 	for _i in range(200):
 		_step(s2)
@@ -750,7 +785,7 @@ func _test_w1_warning():
 	var v_road: Array = s_road.timing_margin_violations()
 	var has_w1 := false
 	for item in v_road:
-		if str(item).contains("W1") and str(item).contains("222"):
+		if str(item).contains("W1") and str(item).contains("(294 s"):
 			has_w1 = true
 	_assert(has_w1, "import_2qc_v1 reports W1 road-loop warning: %s" % str(v_road))
 	_assert(s_road._tt_no_show_timeout_s == 300 and s_road._leg_stall_timeout_s == 600, "Timeouts remain unchanged (300/600)")
@@ -759,7 +794,7 @@ func _test_w1_warning():
 	var s_legacy = _sim("realistic", "import_v1")
 	var v_legacy: Array = s_legacy.timing_margin_violations()
 	for item in v_legacy:
-		_assert(not str(item).contains("222"), "Legacy scenario does not emit road-loop W1 warning: %s" % str(v_legacy))
+		_assert(not str(item).contains("(294 s"), "Legacy scenario does not emit road-loop W1 warning: %s" % str(v_legacy))
 	_free(s_legacy)
 
 
@@ -777,6 +812,11 @@ func _test_stop_node_code_cancel_and_skip():
 	# Step 80 ticks (8 s * 4 m/s = 32 m: past PARK.01 -> ROAD-Q.X250 (25 m), 7 m into ROAD-Q.X250 -> ROAD-Q.X224 (26 m)).
 	_step(s, 80)
 	_send(s, TT01, {"Command/Type": "cancel", "Command/CancelCommandId": leg.cmd_id})
+	_assert(_find(s, "cancelled", "TT01", leg.cmd_id).is_empty(), "Cancel between nodes completes only after reaching the stop node")
+	for _i in range(100):
+		_step(s)
+		if not s._active_commands.has(TT01):
+			break
 	var canc = _find(s, "cancelled", "TT01", leg.cmd_id)
 	var stop_code = str(canc.get(RouteContract.RESULT_STOP_NODE_CODE, ""))
 	_assert(stop_code == "ROAD-Q.X224", "Cancel StopNodeCode is next node ahead ROAD-Q.X224 (never behind), got '%s'" % stop_code)
@@ -815,7 +855,7 @@ func _test_stop_node_code_cancel_and_skip():
 	s_skip._end_skip_batch()
 	var arr = _find(s_skip, "arrived_at_source", "TT01", l_skip.cmd_id)
 	var skip_stop = str(arr.get(RouteContract.RESULT_STOP_NODE_CODE, ""))
-	_assert(skip_stop == "ROAD-Q.X224", "D-056 skip StopNodeCode is next node ahead ROAD-Q.X224, got '%s'" % skip_stop)
+	_assert(skip_stop == "QC01-L1.01", "D-056 skip StopNodeCode is the actual leg end QC01-L1.01, got '%s'" % skip_stop)
 	_assert(_near(float(s_skip._active_commands[TT01].road.distance_m), dist_before_snap, 1e-6), "D-056 forced snap adds no distance")
 	_assert(_near(float(s_skip._ches[TT01].rotation), 270.0, 1.0), "D-056 skip updates truck heading to arrival heading (270 deg)")
 	_assert(s_skip._road_traffic.lane_queue("QC01-L1").has(TT01), "D-056 skip updates physical occupancy to QC01-L1 in same tick")
@@ -947,4 +987,649 @@ func _test_six_truck_rtg_deadlock():
 		_assert(not _events(s, dev).has("failed"), "Deadlock test: %s has no failed/stalled command" % dev)
 	_assert(max_wait_ticks < 2000, "Deadlock test: bounded wait (%d ticks < 2000)" % max_wait_ticks)
 	_assert(min_lane_sep >= 19.5, "Deadlock test: min working-lane separation >= 20 m (got %.2f m)" % min_lane_sep)
+	_free(s)
+
+
+## PR #241 SME and TL review regressions.
+func _dev(tt: int) -> String:
+	return "TT%02d" % (tt - TT01 + 1)
+
+
+func _pos(s, tt: int) -> Vector2:
+	return _xy(float(s._ches[tt].latitude), float(s._ches[tt].longitude))
+
+
+func _at(code: String) -> Vector2:
+	var p = _node_ll(_graph(), code)
+	return _xy(float(p[0]), float(p[1]))
+
+
+func _keep(s, keep: Array):
+	for i in range(6):
+		var tt: int = TT01 + i
+		if not keep.has(tt) and s._ches.has(tt):
+			s._ches.erase(tt)
+	s._road_traffic.init_from_ches(s._road_graph, s._ches)
+
+
+func _drive(s, tt: int, target: String, start_override := "") -> String:
+	var g = _graph()
+	var dst = _node_ll(g, target)
+	var start := start_override
+	if start.is_empty():
+		start = str(g.nearest_node(float(s._ches[tt].latitude), float(s._ches[tt].longitude)).get("code", ""))
+	return _send(s, tt, {
+		"Command/DestinationLatitude": dst[0], "Command/DestinationLongitude": dst[1],
+		RouteContract.CMD_DESTINATION_ROUTE_EDGES: _route_between(g, start, target),
+		RouteContract.CMD_ROUTE_GRAPH_REVISION: s._configuration_revision,
+	})
+
+
+func _cancel(s, tt: int, cmd_id: String) -> String:
+	return _send(s, tt, {"Command/Type": "cancel", "Command/CancelCommandId": cmd_id})
+
+
+func _until(s, tt: int, event: String, cmd_id := "", limit := 4000) -> Dictionary:
+	for _i in range(limit):
+		var found = _find(s, event, _dev(tt), cmd_id)
+		if not found.is_empty():
+			return found
+		_step(s)
+	return _find(s, event, _dev(tt), cmd_id)
+
+
+func _node_at(s, tt: int) -> String:
+	return str(_graph().nearest_node(float(s._ches[tt].latitude), float(s._ches[tt].longitude)).get("code", ""))
+
+
+func _test_review_holding_and_oncoming():
+	for block in [1, 2]:
+		var s = _sim("fast")
+		_keep(s, [TT01, TT01 + 1, TT01 + 2, TT01 + 3])
+		var lane: String = "BLOCK0%d-TL" % block
+		_place_at(s, TT01, lane + ".BAY17", 90.0)
+		_place_at(s, TT01 + 1, lane + ".BAY09", 90.0)
+		# BAY09 is 25.8 m behind BAY17.
+		_place_at(s, TT01 + 2, "ROAD-W.Y157", 90.0)
+		_place_at(s, TT01 + 3, "ROAD-M.X306", 270.0)
+		_drive(s, TT01 + 2, lane + ".BAY09")
+		_step(s, 400)
+		var waiting := _pos(s, TT01 + 2)
+		var junction := _at("ROAD-M.X074")
+		_assert(waiting.distance_to(junction) >= 19.9 and _near(waiting.y, junction.y, 0.2),
+			"%s: third truck waits 20 m before the junction, got %s" % [lane, str(waiting)])
+		_assert(not s._road_traffic.lane_queue(lane).has(TT01 + 2), "%s: third truck stays outside full lane" % lane)
+
+		# Oncoming truck travels to the junction that the waiting truck left clear.
+		var opposing := _drive(s, TT01 + 3, "ROAD-M.X074")
+		var min_sep := INF
+		var reached := false
+		for _i in range(1500):
+			_step(s)
+			min_sep = minf(min_sep, _tt_dist(s, TT01 + 2, TT01 + 3))
+			if not _find(s, "completed", _dev(TT01 + 3), opposing).is_empty():
+				reached = true
+				break
+		_assert(reached, "%s: oncoming truck reaches and crosses towards the clear junction" % lane)
+		_assert(min_sep >= 19.9, "%s: oncoming truck keeps >= 20 m from waiting truck (min %.2f m)" % [lane, min_sep])
+		_free(s)
+
+	# The TL case: an oncoming truck tries to drive through the junction while
+	# another truck waits for a full block lane.
+	var st = _sim("fast")
+	_keep(st, [TT01, TT01 + 1, TT01 + 2, TT01 + 3])
+	_place_at(st, TT01, "BLOCK01-TL.BAY17", 90.0)
+	_place_at(st, TT01 + 1, "BLOCK01-TL.BAY09", 90.0)
+	_place_at(st, TT01 + 2, "ROAD-W.Y157", 90.0)
+	_place_at(st, TT01 + 3, "BLOCK02-TL.BAY23", 90.0)
+	_drive(st, TT01 + 2, "BLOCK01-TL.BAY09")
+	_step(st, 400)
+	var crossing := _drive(st, TT01 + 3, "ROAD-W.Y157")
+	var crossing_min := INF
+	var crossing_west := INF
+	for _i in range(1600):
+		_step(st)
+		crossing_min = minf(crossing_min, _tt_dist(st, TT01 + 2, TT01 + 3))
+		crossing_west = minf(crossing_west, _pos(st, TT01 + 3).x if absf(_pos(st, TT01 + 3).y - 157.0) < 0.5 else INF)
+	_assert(st._active_commands.has(TT01 + 3) and str(st._active_commands[TT01 + 3].command_id) == crossing,
+		"Oncoming truck waits while the opposing truck holds for the full block lane")
+	_assert(crossing_west <= _at("ROAD-M.X074").x + 0.1, "Oncoming truck approaches the junction on ROAD-M")
+	_assert(crossing_min >= 19.9, "Oncoming truck crossing the block junction keeps >= 20 m from the waiting truck (min %.2f m)" % crossing_min)
+	_free(st)
+
+	# Oncoming traffic must also stop for an idle truck on the through road.
+	var so = _sim("fast")
+	_keep(so, [TT01, TT01 + 1])
+	_place_at(so, TT01, "ROAD-M.X074", 90.0)
+	_place_at(so, TT01 + 1, "ROAD-M.X306", 270.0)
+	_drive(so, TT01 + 1, "ROAD-W.Y157")
+	var idle_min := INF
+	for _i in range(1000):
+		_step(so)
+		idle_min = minf(idle_min, _tt_dist(so, TT01, TT01 + 1))
+	_assert(idle_min >= 19.9, "Oncoming truck stops >= 20 m before an idle opposing truck (min %.2f m)" % idle_min)
+	_place_at(so, TT01, "BLOCK02-TL.BAY17", 90.0)
+	var continued = _until(so, TT01 + 1, "completed")
+	_assert(not continued.is_empty(), "Oncoming truck continues after the opposing truck leaves")
+	_free(so)
+
+	for qc in [1, 2]:
+		var sq = _sim("fast")
+		var target: String = "QC0%d-L1.01" % qc
+		_tt_leg(sq, TT01, target, "BLOCK01-TL.BAY17", qc)
+		_tt_leg(sq, TT01 + 1, target, "BLOCK01-TL.BAY17", qc)
+		var initial := _pos(sq, TT01 + 2)
+		var third = _tt_leg(sq, TT01 + 2, target, "BLOCK01-TL.BAY17", qc)
+		var stayed := true
+		for _i in range(1500):
+			_step(sq)
+			if _pos(sq, TT01 + 2).distance_to(initial) > 0.05:
+				stayed = false
+		_assert(stayed, "QC0%d: third truck waits in parking, got %s" % [qc, str(_pos(sq, TT01 + 2))])
+		_assert(sq._active_commands.has(TT01 + 2), "QC0%d: waiting third truck keeps its accepted command" % qc)
+		_assert(sq._road_traffic.lane_queue("QC0%d-L1" % qc).size() == 2, "QC0%d: capacity remains two" % qc)
+
+		# Checkpoint while waiting in parking.
+		var restored = _restore_boot(sq)
+		_assert(restored._road_traffic.to_dict() == sq._road_traffic.to_dict(), "QC0%d: checkpoint restores dispatch reservation and waiting truck" % qc)
+		_free(restored)
+
+		if sq._active_commands.has(TT01) and str(sq._active_commands[TT01].get("tt_phase", "")) == "at_source_waiting":
+			sq._complete_tt_handoff(TT01, qc)
+		var arrived := false
+		for _i in range(5000):
+			_step(sq)
+			if sq._active_commands.has(TT01 + 1) and str(sq._active_commands[TT01 + 1].get("tt_phase", "")) == "at_source_waiting":
+				sq._complete_tt_handoff(TT01 + 1, qc)
+			if not _find(sq, "arrived_at_source", _dev(TT01 + 2), str(third.cmd_id)).is_empty():
+				arrived = true
+				break
+		_assert(arrived, "QC0%d: third truck reaches the QC after a place is released" % qc)
+		_free(sq)
+
+	# Full parking: add a seventh truck only for this defensive capacity case.
+	var sp = _sim("fast")
+	var extra: int = TT01 + 6
+	sp._ches[extra] = (sp._ches[TT01] as Dictionary).duplicate(true)
+	sp._ches[extra]["id"] = extra
+	sp._ches[extra]["name"] = "TT07"
+	_place_at(sp, extra, "BLOCK02-TL.BAY17", 90.0)
+	var start_park := _pos(sp, extra)
+	_park(sp, extra, "PARK.06")
+	var apron_wait := false
+	for _i in range(1800):
+		_step(sp)
+		var p := _pos(sp, extra)
+		if absf(p.y - 215.0) < 1.0 and float(sp._ches[extra].get("speed_mps", 0.0)) == 0.0:
+			apron_wait = true
+	_assert(_pos(sp, extra).distance_to(start_park) < 0.05, "Full parking: returning truck waits at its starting block, got %s" % str(_pos(sp, extra)))
+	_assert(not apron_wait, "Full parking: returning truck never waits on ROAD-Q")
+	_free(sp)
+
+
+func _test_review_idle_give_way():
+	var s = _sim("fast")
+	_keep(s, [TT01, TT01 + 1])
+	_place_at(s, TT01, "ROAD-W.Y157", 90.0)
+	_place_at(s, TT01 + 1, "ROAD-M.X306", 270.0)
+	var a := _node_ll(_graph(), "ROAD-M.X074")
+	# Idle westbound truck 15 m east of the entry junction.
+	s._ches[TT01 + 1]["latitude"] = float(a[0])
+	s._ches[TT01 + 1]["longitude"] = float(a[1]) + rad_to_deg(15.0 / (RoadGraph.EARTH_RADIUS_M * cos(deg_to_rad(float(a[0])))))
+	_drive(s, TT01, "BLOCK01-TL.BAY17")
+	_step(s, 300)
+	_assert(not s._road_traffic.lane_queue("BLOCK01-TL").has(TT01), "BLOCK01 entry gives way to an idle westbound truck")
+	_assert(_pos(s, TT01).distance_to(_at("ROAD-M.X074")) >= 19.9, "Giving-way truck holds 20 m before the junction")
+	_place_at(s, TT01 + 1, "ROAD-W.Y157", 270.0)
+	var done = _until(s, TT01, "completed")
+	_assert(not done.is_empty(), "Truck enters BLOCK01 after idle westbound truck moves away")
+	_free(s)
+
+
+func _test_review_cancel_and_skip_recovery():
+	var s = _sim("fast")
+	_keep(s, [TT01])
+	var leg = _tt_leg(s, TT01, "QC01-L1.01", "BLOCK01-TL.BAY17", QC01)
+	_step(s, 80)
+	var before := _pos(s, TT01)
+	var cancel_id := _cancel(s, TT01, str(leg.cmd_id))
+	_step(s, 5)
+	_assert(_pos(s, TT01).x < before.x and _pos(s, TT01).x >= _at("ROAD-Q.X224").x - 0.05, "Cancelled truck drives forward towards the next node")
+	var restored = _restore_boot(s)
+	_free(s)
+	s = restored
+	# Restore may recreate bootstrap trucks that the isolated test removed.
+	for i in range(1, 6):
+		s._ches.erase(TT01 + i)
+	var park_q: Array = s._road_traffic.lane_queues.get("PARK", [])
+	for i in range(1, 6):
+		park_q.erase(TT01 + i)
+	var duplicate := _cancel(s, TT01, str(leg.cmd_id))
+	var cancelled = _until(s, TT01, "cancelled", str(leg.cmd_id), 300)
+	_assert(not cancelled.is_empty(), "Cancellation completes after checkpoint restore")
+	var stop_code := str(cancelled.get(RouteContract.RESULT_STOP_NODE_CODE, ""))
+	_assert(stop_code == "ROAD-Q.X224" and _node_at(s, TT01) == stop_code, "Cancelled truck ends on reported StopNodeCode, got '%s' at '%s'" % [stop_code, _node_at(s, TT01)])
+	_assert(_near(float(cancelled.get(RouteContract.RESULT_ROUTE_DISTANCE_M, -1.0)), 51.0, 0.1), "Cancelled distance includes the drive to the stop node: %s" % str(cancelled.get(RouteContract.RESULT_ROUTE_DISTANCE_M)))
+	_assert(s._command_outcomes.has(cancel_id) and s._command_outcomes.has(duplicate), "Repeated cancellation is recorded for replay")
+	if not stop_code.is_empty():
+		var next = _tt_leg(s, TT01, "QC01-L1.01", "BLOCK01-TL.BAY17", QC01)
+		var arrived = _until(s, TT01, "arrived_at_source", str(next.cmd_id))
+		_assert(not arrived.is_empty(), "Next route starts from cancellation StopNodeCode and arrives")
+
+		s._complete_tt_handoff(TT01, QC01)
+		_step(s, 20)
+		s._begin_skip_batch({
+			"skip_id": "skip-review-2", "wait": "STALL", "step": "tt_drive_to_destination",
+			"detail": "test skip", "skipped_command_id": next.cmd_id,
+			"stuck_since_ms": 0, "handoff_id": next.handoff_id,
+		})
+		var distance_before := float(s._active_commands[TT01].road.distance_m)
+		s._snap_tt_to_destination(TT01)
+		s._end_skip_batch()
+		var skip = _find(s, "arrived_at_destination", "TT01", str(next.cmd_id))
+		var skip_code := str(skip.get(RouteContract.RESULT_STOP_NODE_CODE, ""))
+		_assert(skip_code == "BLOCK01-TL.BAY17" and _node_at(s, TT01) == skip_code, "Skip reports actual end node, got '%s'" % skip_code)
+		_assert(_near(float(s._active_commands[TT01].road.distance_m), distance_before, 1e-6), "Skip adds no distance")
+		_cancel(s, TT01, str(next.cmd_id))
+		_assert(not s._active_commands.has(TT01), "Cancel on a node completes immediately")
+		if not skip_code.is_empty():
+			var dest = _node_ll(_graph(), "PARK.01")
+			var park_id := _park(s, TT01, "PARK.01", {
+				RouteContract.CMD_DESTINATION_ROUTE_EDGES: _route_between(_graph(), skip_code, "PARK.01"),
+				"Command/DestinationLatitude": dest[0], "Command/DestinationLongitude": dest[1],
+			})
+			_assert(not _until(s, TT01, "completed", park_id).is_empty(), "Next route starts from skip StopNodeCode and completes")
+	_free(s)
+
+	# Cancelling an undispatched overflow truck releases no other truck's place.
+	var sw = _sim("fast")
+	_tt_leg(sw, TT01, "QC01-L1.01", "BLOCK01-TL.BAY17", QC01)
+	_tt_leg(sw, TT01 + 1, "QC01-L1.01", "BLOCK01-TL.BAY17", QC01)
+	var w = _tt_leg(sw, TT01 + 2, "QC01-L1.01", "BLOCK01-TL.BAY17", QC01)
+	_cancel(sw, TT01 + 2, str(w.cmd_id))
+	_assert(not _find(sw, "cancelled", _dev(TT01 + 2), str(w.cmd_id)).is_empty(), "Overflow truck waiting in parking cancels immediately")
+	_assert(sw._road_traffic.lane_queue("QC01-L1").size() == 2, "Cancelling overflow truck preserves the other two QC reservations")
+	_free(sw)
+
+
+func _test_review_rtg_before_truck():
+	for phase in [SpreaderModel.PHASE_HOIST_DOWN_SOURCE, SpreaderModel.PHASE_LOWER]:
+		var s = _sim("fast")
+		_keep(s, [TT01, TT01 + 1])
+		_place_at(s, TT01, "ROAD-M.X074", 90.0)
+		_place_at(s, TT01 + 1, "BLOCK02-TL.WEST", 90.0)
+		var bay := _node_ll(_graph(), "BLOCK01-TL.BAY17")
+		s._ches[RTG01]["latitude"] = bay[0]
+		s._ches[RTG01]["longitude"] = bay[1]
+		s._ches[RTG01]["spreader_offset_m"] = 0.0
+		s._active_commands[RTG01] = {
+			"command_id": _next_cmd_id(), "command_type": "execute_order_leg",
+			"rtg_stack": true, "work_state": RtgStack.PICKING_FROM_TT,
+			"spreader": {"phase": phase, "laden": false},
+		}
+		var cid := _drive(s, TT01, "BLOCK01-TL.BAY17")
+		var done = _until(s, TT01, "completed", cid, 800)
+		_assert(not done.is_empty() and _node_at(s, TT01) == "BLOCK01-TL.BAY17",
+			"Truck reaches its own transfer point while RTG is already %s" % str(phase))
+		_free(s)
+
+	# Actual RTG command arrives before the truck.
+	var s2 = _sim("realistic")
+	_keep(s2, [TT01])
+	_place_at(s2, TT01, "QC01-L1.01", 270.0)
+	var bay2 := _node_ll(_graph(), "BLOCK01-TL.BAY17")
+	s2._ches[RTG01]["latitude"] = bay2[0]
+	s2._ches[RTG01]["longitude"] = bay2[1]
+	var cid2 := _drive(s2, TT01, "BLOCK01-TL.BAY17")
+	if s2._active_commands.has(TT01):
+		s2._active_commands[TT01]["tt_phase"] = "driving_to_destination"
+	var h2 := _assign_h2(s2, TT01, RTG01, "BLOCK01-TL")
+	var rtg_cmd := _send(s2, RTG01, {
+		"Command/Type": "execute_order_leg",
+		"Command/HandoffId": h2,
+		"Command/CounterpartCheId": TT01,
+		"Command/HandoffRole": "receiver",
+		"Command/TransferPositionCode": "BLOCK01-TL",
+		"Command/DestinationLatitude": bay2[0], "Command/DestinationLongitude": bay2[1],
+		"Command/DestinationPositionCode": "BLOCK01.17.1.01",
+		"Command/ContainerNumber": "MSCU1000005",
+		"Command/ContainerVisitId": 505,
+	})
+	_assert(s2._active_commands.has(RTG01), "RTG command sent before the truck is accepted: %s" % str(_results(s2, "RTG01")))
+	var reached := false
+	for _i in range(12000):
+		_step(s2)
+		if _node_at(s2, TT01) == "BLOCK01-TL.BAY17":
+			reached = true
+			break
+	_assert(reached, "Truck reaches transfer point when actual RTG command arrived first (%s, %s)" % [cid2, rtg_cmd])
+	_free(s2)
+
+
+func _add_layout(s, shift_bay := 0):
+	var grids: Array = []
+	var piles: Array = []
+	for block in [1, 2]:
+		grids.append({"id": block, "name": "BLOCK0%d" % block, "max_bays": 25, "max_rows": 2, "max_tier": 3, "bay_naming": "1,3,5...", "initial_bay": "1"})
+		for bay in range(9, 26, 2):
+			var p = _node_ll(_graph(), "BLOCK0%d-TL.BAY%02d" % [block, bay])
+			var shift := 6.458 if bay == shift_bay else 0.0
+			piles.append({
+				"storage_grid_id": block, "bay": bay, "bay_name": str(bay), "row": 1,
+				"latitude": float(p[0]) + rad_to_deg(10.0 / RoadGraph.EARTH_RADIUS_M),
+				"longitude": float(p[1]) + rad_to_deg(shift / (RoadGraph.EARTH_RADIUS_M * cos(deg_to_rad(float(p[0]))))),
+			})
+	s._rtg_layout = preload("res://source/headless/RtgLayout.gd").from_projection({"layout": {"storage_grids": grids, "piles": piles}})
+
+
+func _send_rtg(s, h2: String, tt: int, slot: String) -> String:
+	var bay := _node_ll(_graph(), "BLOCK01-TL.BAY17")
+	return _send(s, RTG01, {
+		"Command/Type": "execute_order_leg",
+		"Command/HandoffId": h2,
+		"Command/CounterpartCheId": tt,
+		"Command/HandoffRole": "receiver",
+		"Command/TransferPositionCode": "BLOCK01-TL",
+		"Command/DestinationLatitude": bay[0], "Command/DestinationLongitude": bay[1],
+		"Command/DestinationPositionCode": slot,
+		"Command/ContainerNumber": "MSCU1000005",
+		"Command/ContainerVisitId": 505,
+	})
+
+
+func _test_review_bay_cross_check():
+	var s = _sim("fast")
+	_keep(s, [TT01])
+	_place_at(s, TT01, "ROAD-M.X074", 90.0)
+	_add_layout(s)
+	var ok := _drive(s, TT01, "BLOCK01-TL.BAY17")
+	_assert(s._active_commands.has(TT01), "Bay-aligned truck destination is accepted: %s" % str(_results(s, "TT01")))
+	if s._active_commands.has(TT01):
+		s._active_commands[TT01]["tt_phase"] = "driving_to_destination"
+		var h2 := _assign_h2(s, TT01, RTG01, "BLOCK01-TL")
+		var bad := _send_rtg(s, h2, TT01, "BLOCK01.19.1.01")
+		var failed = _find(s, "failed", "RTG01", bad)
+		_assert(str(failed.get("Command/Result/Detail", "")).contains("bay mismatch"), "RTG command for a different bay is rejected: %s" % str(failed))
+		var good := _send_rtg(s, h2, TT01, "BLOCK01.17.1.01")
+		_assert(s._active_commands.has(RTG01) and _find(s, "failed", "RTG01", good).is_empty(), "RTG command for the same bay is accepted")
+		_assert(s._active_commands.has(TT01) and str(s._active_commands[TT01].command_id) == ok, "Rejected RTG command leaves truck command active")
+	_free(s)
+
+	var sm = _sim("fast")
+	_keep(sm, [TT01])
+	_place_at(sm, TT01, "ROAD-M.X074", 90.0)
+	_add_layout(sm, 17)
+	var start := _pos(sm, TT01)
+	var mismatch := _drive(sm, TT01, "BLOCK01-TL.BAY17")
+	var f = _find(sm, "failed", "TT01", mismatch)
+	_assert(str(f.get("Command/Result/Reason", "")) == RouteContract.REASON_ROUTE_INVALID and str(f.get("Command/Result/Detail", "")).contains("bay mismatch"),
+		"Truck destination away from RtgLayout bay centre is rejected: %s" % str(f))
+	_step(sm, 5)
+	_assert(not sm._active_commands.has(TT01) and _pos(sm, TT01).distance_to(start) < 0.01, "Mismatched bay command does not move the truck")
+	_free(sm)
+
+	# RTG command first, then a truck command for the same container.
+	var sr = _sim("fast")
+	_keep(sr, [TT01])
+	_add_layout(sr)
+	_send_rtg(sr, _next_handoff_id(), TT01, "BLOCK01.19.1.01")
+	_assert(sr._active_commands.has(RTG01), "Earlier RTG command is accepted")
+	var late = _tt_leg(sr, TT01, "QC01-L1.01", "BLOCK01-TL.BAY17", QC01, {"Command/ContainerVisitId": 505})
+	var lf = _find(sr, "failed", "TT01", str(late.cmd_id))
+	_assert(str(lf.get("Command/Result/Detail", "")).contains("bay mismatch"), "Truck command is rejected when earlier RTG command names another bay: %s" % str(lf))
+	_free(sr)
+
+
+func _test_review_metadata():
+	var s = _sim("fast")
+	s._ches[RTG01]["name"] = "CRANE-A"
+	_assert(s._rtg_block_lane(s._ches[RTG01]) == "BLOCK01-TL", "RTG lane comes from its served block, independent of RTG name")
+	s._ches[RTG01]["block_code"] = "BLOCK02"
+	_assert(s._rtg_block_lane(s._ches[RTG01]) == "BLOCK02-TL", "Moving an RTG to another block changes its lane")
+	_free(s)
+
+	var doc = _fixture()
+	for n in doc.projection.layout.route_nodes:
+		if str(n.code).begins_with("BLOCK02-TL."):
+			n.metadata["block_code"] = "YARD9"
+		if str(n.code) == "BLOCK01-TL.WEST":
+			n.metadata["give_way"] = false
+	for e in doc.projection.layout.route_edges:
+		if str(e.code) == "BLOCK01-TL.ENTER":
+			e.metadata["give_way"] = false
+	var sc = _sim("fast", RouteContract.ROAD_SCENARIO_ID, doc)
+	sc._ches[RTG01]["block_code"] = "YARD9"
+	_assert(sc._rtg_block_lane(sc._ches[RTG01]) == "BLOCK02-TL", "Explicit lane metadata maps a block to its RTG lane")
+
+	if sc._road_graph.has_method("lane_give_way"):
+		_assert((sc._road_graph.call("lane_give_way", "BLOCK01-TL") as Dictionary).is_empty(), "Lane metadata can disable give-way")
+		var g = _graph()
+		_assert(not (g.call("lane_give_way", "BLOCK01-TL") as Dictionary).is_empty(), "Left turn across opposing traffic gives way by default")
+		_assert((g.call("lane_give_way", "BLOCK02-TL") as Dictionary).is_empty(), "Right turn into a block does not give way")
+	else:
+		_assert(false, "Road graph derives give-way rules from lane geometry")
+	_free(sc)
+
+
+func _test_review_wait_warning():
+	var s = _sim("fast")
+	_keep(s, [TT01, TT01 + 1, TT01 + 2])
+	_place_at(s, TT01, "BLOCK02-TL.BAY17", 90.0)
+	_place_at(s, TT01 + 1, "BLOCK02-TL.BAY09", 90.0)
+	_place_at(s, TT01 + 2, "ROAD-W.Y157", 90.0)
+	_drive(s, TT01 + 2, "BLOCK02-TL.BAY09")
+	_step(s, 1500)
+	var warnings = s.get("_road_wait_warnings")
+	_assert(warnings is Array and warnings.size() == 1, "A truck waiting 120 s produces one early warning: %s" % str(warnings))
+	_assert(s._tt_no_show_timeout_s == 300 and s._leg_stall_timeout_s == 600, "Early warning does not change timeouts")
+	# Lower only this test simulator's no-show timeout to expose the W4 bound.
+	var original_no_show = s._tt_no_show_timeout_s
+	s._tt_no_show_timeout_s = 200
+	var margins: Array = s.timing_margin_violations()
+	s._tt_no_show_timeout_s = original_no_show
+	var w4 := false
+	var w1 := false
+	var expected_w1 := int(ceil(646.13534 / float(s._default_speed_mps))) + int(s._qc_wait_s.hold[1])
+	for item in margins:
+		if str(item).contains("W4 (150 s"):
+			w4 = true
+		if str(item).contains("W1") and str(item).contains("(%d s" % expected_w1):
+			w1 = true
+	_assert(w1, "Fast-profile W1 includes longest return through parking and queue time: %s" % str(margins))
+	_assert(w4, "Road scenario uses its longest road drive for the RTG waiting margin: %s" % str(margins))
+	_free(s)
+
+
+func _test_review_repeated_pooled_cycles():
+	var s = _sim("fast")
+	var g = _graph()
+	var cancelled_mid_lane := false
+	var rtg_predispatched := false
+	var assignments := {}
+	for cycle in range(3):
+		var jobs := [
+			{"tt": TT01 + 0, "qc": QC01, "qc_node": "QC01-L1.01", "rtg": RTG01, "lane": "BLOCK01-TL", "bay": "BLOCK01-TL.BAY17", "slot": "BLOCK01.17.1.01", "park": "PARK.01", "state": "queued_park"},
+			{"tt": TT01 + 1, "qc": QC01, "qc_node": "QC01-L1.01", "rtg": RTG01, "lane": "BLOCK01-TL", "bay": "BLOCK01-TL.BAY17", "slot": "BLOCK01.17.2.01", "park": "PARK.02", "state": "queued_park"},
+			{"tt": TT01 + 2, "qc": QC01, "qc_node": "QC01-L1.01", "rtg": RTG01, "lane": "BLOCK01-TL", "bay": "BLOCK01-TL.BAY19", "slot": "BLOCK01.19.1.01", "park": "PARK.03", "state": "queued_park"},
+			{"tt": TT01 + 3, "qc": QC02, "qc_node": "QC02-L1.01", "rtg": RTG02, "lane": "BLOCK02-TL", "bay": "BLOCK02-TL.BAY17", "slot": "BLOCK02.17.1.01", "park": "PARK.04", "state": "queued_park"},
+			{"tt": TT01 + 4, "qc": QC02, "qc_node": "QC02-L1.01", "rtg": RTG02, "lane": "BLOCK02-TL", "bay": "BLOCK02-TL.BAY17", "slot": "BLOCK02.17.2.01", "park": "PARK.05", "state": "queued_park"},
+			{"tt": TT01 + 5, "qc": QC02, "qc_node": "QC02-L1.01", "rtg": RTG02, "lane": "BLOCK02-TL", "bay": "BLOCK02-TL.BAY19", "slot": "BLOCK02.19.1.01", "park": "PARK.06", "state": "queued_park"},
+		]
+		# Pool: dispatch the longest available parked trucks and cross QCs and blocks.
+		# Initial cycle dispatches from west to east; later cycles use the same FIFO rule.
+		var parked_order: Array = []
+		for tt_id in range(TT01, TT01 + 6):
+			parked_order.append(tt_id)
+		parked_order.sort_custom(func(a, b): return _pos(s, int(a)).x < _pos(s, int(b)).x)
+		for i in range(jobs.size()):
+			var job: Dictionary = jobs[i]
+			var qc_index := 1 if i < 3 else 2
+			var block_index := qc_index
+			if cycle % 2 == 1:
+				block_index = 3 - qc_index
+			job["tt"] = int(parked_order[i])
+			job["qc"] = qc_index
+			job["qc_node"] = "QC0%d-L1.01" % qc_index
+			job["rtg"] = RTG01 + block_index - 1
+			job["lane"] = "BLOCK0%d-TL" % block_index
+			var bay_no := 17 if i % 3 < 2 else 19
+			job["bay"] = "BLOCK0%d-TL.BAY%d" % [block_index, bay_no]
+			job["slot"] = "BLOCK0%d.%d.%d.01" % [block_index, bay_no, 1 if i % 3 != 1 else 2]
+			var key := "%d:%d" % [qc_index, block_index]
+			if not assignments.has(int(job.tt)):
+				assignments[int(job.tt)] = []
+			if not (assignments[int(job.tt)] as Array).has(key):
+				assignments[int(job.tt)].append(key)
+
+		var qc_dispatched := {QC01: 0, QC02: 0}
+		var park_assigned := 0
+		var park_slots := ["PARK.01", "PARK.02", "PARK.03", "PARK.04", "PARK.05", "PARK.06"]
+		var last_progress_tick := {}
+		var max_wait_ticks := 0
+		var min_lane_sep := INF
+		for j in jobs:
+			last_progress_tick[int(j.tt)] = 0
+
+		for tick in range(25000):
+			# Dispatch from parking respecting QC lane capacity 2 (overflow stays in parking!).
+			for j in jobs:
+				var tt := int(j.tt)
+				if str(j.state) == "queued_park":
+					var qc_lane := "QC01-L1" if int(j.qc) == QC01 else "QC02-L1"
+					if int(qc_dispatched[int(j.qc)]) < 2 and s._road_traffic.lane_queue(qc_lane).size() < 2:
+						var leg = _tt_leg(s, tt, str(j.qc_node), str(j.bay), int(j.qc))
+						j["h1_id"] = leg.handoff_id
+						j["state"] = "to_qc"
+						qc_dispatched[int(j.qc)] = int(qc_dispatched[int(j.qc)]) + 1
+						last_progress_tick[tt] = tick
+				elif str(j.state) == "to_qc":
+					# Pair QC with the truck at the front of its lane once it arrives.
+					var cmd = s._active_commands.get(tt, {})
+					if str(cmd.get("tt_phase", "")) == "at_source_waiting" and not s._active_commands.has(int(j.qc)):
+						_send(s, int(j.qc), {
+							"Command/Type": "qc_discharge",
+							"Command/HandoffId": str(j.h1_id),
+							"Command/CounterpartCheId": tt,
+							"Command/HandoffRole": "giver",
+							"Command/ContainerNumber": "MSCU%07d" % (1000000 + tt),
+							"Command/ContainerVisitId": 500 + tt,
+						})
+						j["state"] = "at_qc"
+						last_progress_tick[tt] = tick
+					if cycle == 1 and not cancelled_mid_lane and not bool(j.get("redispatched", false)):
+						var cp := _pos(s, tt)
+						var cur_lane := str(s._road_traffic.entering_lanes.get(tt, ""))
+						if cur_lane.is_empty() and absf(cp.y - 240.0) < 0.5 and _node_at(s, tt).is_empty() and (cp.x > 146.0 and cp.x < 164.0 or cp.x > 195.0 and cp.x < 213.0):
+							cancelled_mid_lane = true
+							var old_cmd := str(s._active_commands[tt].command_id)
+							_cancel(s, tt, old_cmd)
+							j["state"] = "cancelling"
+							j["cancelled_cmd"] = old_cmd
+				elif str(j.state) == "cancelling":
+					if not s._active_commands.has(tt):
+						var cr = _find(s, "cancelled", _dev(tt), str(j.cancelled_cmd))
+						var stop := str(cr.get(RouteContract.RESULT_STOP_NODE_CODE, ""))
+						_assert(not stop.is_empty() and _node_at(s, tt) == stop, "Repeated cycles: mid-lane cancellation ends on StopNodeCode")
+						# Continue towards the same QC from the node where cancellation ended.
+						var again = _tt_leg(s, tt, str(j.qc_node), str(j.bay), int(j.qc))
+						j["h1_id"] = again.handoff_id
+						j["state"] = "to_qc"
+						j["redispatched"] = true
+						last_progress_tick[tt] = tick
+				elif str(j.state) == "at_qc":
+					var cmd = s._active_commands.get(tt, {})
+					if str(cmd.get("tt_phase", "")) == "driving_to_destination":
+						qc_dispatched[int(j.qc)] = maxi(0, int(qc_dispatched[int(j.qc)]) - 1)
+						j["state"] = "to_block"
+						last_progress_tick[tt] = tick
+				elif str(j.state) == "to_block":
+					var cmd = s._active_commands.get(tt, {})
+					if str(cmd.get("tt_phase", "")) == "at_destination_waiting" and not s._active_commands.has(int(j.rtg)):
+						var h2_id = _assign_h2(s, tt, int(j.rtg), str(j.lane))
+						var bay_ll = _node_ll(g, str(j.bay))
+						_send(s, int(j.rtg), {
+							"Command/Type": "execute_order_leg",
+							"Command/HandoffId": h2_id,
+							"Command/CounterpartCheId": tt,
+							"Command/HandoffRole": "receiver",
+							"Command/TransferPositionCode": str(j.lane),
+							"Command/DestinationLatitude": bay_ll[0], "Command/DestinationLongitude": bay_ll[1],
+							"Command/DestinationPositionCode": str(j.slot),
+							"Command/ContainerNumber": "MSCU%07d" % (1000000 + tt),
+							"Command/ContainerVisitId": 500 + tt,
+						})
+						j["state"] = "at_block"
+						last_progress_tick[tt] = tick
+					if cycle == 0 and not rtg_predispatched and not s._active_commands.has(int(j.rtg)):
+						var bp := _pos(s, tt)
+						if absf(bp.y - _at(str(j.bay)).y) < 0.5 and bp.x > 75.0 and _node_at(s, tt) != str(j.bay):
+							rtg_predispatched = true
+							var pre_h2 := _assign_h2(s, tt, int(j.rtg), str(j.lane))
+							var pre_bay := _node_ll(g, str(j.bay))
+							_send(s, int(j.rtg), {
+								"Command/Type": "execute_order_leg",
+								"Command/HandoffId": pre_h2,
+								"Command/CounterpartCheId": tt,
+								"Command/HandoffRole": "receiver",
+								"Command/TransferPositionCode": str(j.lane),
+								"Command/DestinationLatitude": pre_bay[0], "Command/DestinationLongitude": pre_bay[1],
+								"Command/DestinationPositionCode": str(j.slot),
+								"Command/ContainerNumber": "MSCU%07d" % (1000000 + tt),
+								"Command/ContainerVisitId": 500 + tt,
+							})
+							j["state"] = "at_block"
+							last_progress_tick[tt] = tick
+				elif str(j.state) == "at_block":
+					if not s._active_commands.has(tt):
+						# Leg completed at H2 -> send empty truck to next free FIFO parking place.
+						var target_park = park_slots[park_assigned]
+						park_assigned += 1
+						j["park"] = target_park
+						_park(s, tt, target_park)
+						j["state"] = "to_park"
+						last_progress_tick[tt] = tick
+				elif str(j.state) == "to_park":
+					if not s._active_commands.has(tt):
+						j["state"] = "done"
+						last_progress_tick[tt] = tick
+				if str(j.state) != "done" and str(j.state) != "queued_park":
+					max_wait_ticks = maxi(max_wait_ticks, tick - int(last_progress_tick[tt]))
+
+			_step(s)
+
+			# Check 20 m minimum spacing inside every working lane every tick.
+			for lane_id in ["QC01-L1", "QC02-L1", "BLOCK01-TL", "BLOCK02-TL"]:
+				var q: Array = s._road_traffic.lane_queue(lane_id)
+				for i in range(q.size()):
+					if s._road_traffic.entering_lanes.has(int(q[i])):
+						continue
+					for k in range(i + 1, q.size()):
+						if s._road_traffic.entering_lanes.has(int(q[k])):
+							continue
+						if abs(float(s._ches[int(q[i])].latitude) - float(s._ches[int(q[k])].latitude)) < 1e-7:
+							min_lane_sep = minf(min_lane_sep, _tt_dist(s, int(q[i]), int(q[k])))
+
+			var all_done := true
+			for j in jobs:
+				if str(j.state) != "done":
+					all_done = false
+					break
+			if all_done and not s._active_commands.has(RTG01) and not s._active_commands.has(RTG02):
+				break
+
+		for j in jobs:
+			_assert(str(j.state) == "done", "Deadlock test: TT%02d finished full cycle and reached parking (state=%s)" % [int(j.tt) - TT01 + 1, str(j.state)])
+			var p_node = _node_ll(g, str(j.park))
+			_assert(_near(float(s._ches[int(j.tt)].latitude), p_node[0], 1e-6) and _near(float(s._ches[int(j.tt)].longitude), p_node[1], 1e-6), "Deadlock test: TT%02d parked at %s" % [int(j.tt) - TT01 + 1, str(j.park)])
+		_assert(s._skips_applied == 0, "Deadlock test: zero skips/stalls (got %d)" % s._skips_applied)
+		for j in jobs:
+			var dev = "TT%02d" % (int(j.tt) - TT01 + 1)
+			_assert(not _events(s, dev).has("failed"), "Deadlock test: %s has no failed/stalled command" % dev)
+		_assert(max_wait_ticks < 2000, "Deadlock test: bounded wait (%d ticks < 2000)" % max_wait_ticks)
+		_assert(min_lane_sep >= 19.5, "Deadlock test: min working-lane separation >= 20 m (got %.2f m)" % min_lane_sep)
+	_assert(cancelled_mid_lane, "Repeated cycles: one truck was cancelled mid-lane")
+	_assert(rtg_predispatched, "Repeated cycles: an RTG command was sent before its truck arrived")
+	for tt_id in range(TT01, TT01 + 6):
+		var seen: Array = assignments.get(tt_id, [])
+		_assert(seen.size() >= 2, "Repeated cycles: %s served different QC/block pairs: %s" % [_dev(tt_id), str(seen)])
 	_free(s)

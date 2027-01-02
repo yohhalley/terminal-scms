@@ -249,3 +249,111 @@ define CHECK_CONTAINERS
 	@case "$(SCENARIO):$(CONTAINERS)" in \
 	  import_v1:|import_100_v1:) ;; \
 	  import_v1:[1-9]|import_v1:10) ;; \
+	  import_100_v1:[1-9]|import_100_v1:[1-9][0-9]|import_100_v1:100) ;; \
+	  import_100_v1:*) echo "scenario-reset: CONTAINERS must be an integer from 1 to 100 for import_100_v1 (got '$(CONTAINERS)')." >&2; exit 1;; \
+	  *) echo "scenario-reset: CONTAINERS must be an integer from 1 to 10 (got '$(CONTAINERS)')." >&2; exit 1;; \
+	esac
+endef
+
+# SIM=1 (Runner, S2): stop the running simulation first and start a fresh session
+# at the end, so the simulator-runner service plays the reseeded scenario.
+scenario-reset: init
+	$(CHECK_CONTAINERS)
+	@echo "scenario-reset: reset epoch $(SCENARIO_RESET_EPOCH)"
+	SIMULATOR_SEED=$(SEED) $(COMPOSE) up --detach --no-deps --wait terminal-oes
+	@if [ '$(SIM)' = '1' ]; then $(COMPOSE) exec -T terminal-oes python manage.py simulation_stop --wait 30; fi
+	$(COMPOSE) exec -T terminal-oes python manage.py scenario_reset $(SCENARIO) --noinput --seed $(SEED) \
+		--reset-epoch $(SCENARIO_RESET_EPOCH) || $(call SCENARIO_RESET_FAILED,terminal-oes)
+	$(COMPOSE) exec -T minitos python manage.py clear_retained_mqtt
+	$(COMPOSE) exec -T minitos python manage.py scenario_reset $(SCENARIO) --noinput \
+		--seed $(SEED) $(if $(strip $(CONTAINERS)),--containers $(CONTAINERS) )--reset-epoch $(SCENARIO_RESET_EPOCH) \
+		|| $(call SCENARIO_RESET_FAILED,minitos)
+	$(COMPOSE) exec -T terminal-oes python manage.py scenario_wait_ready --timeout 60
+	@if [ '$(SIM)' = '1' ]; then $(COMPOSE) exec -T terminal-oes python manage.py simulation_start \
+		--site $(SITE) --time-scale $(TIME_SCALE); fi
+
+# Runner (S2): the simulator-runner compose service (profile "simulation").
+up-runner: init
+	$(COMPOSE) --profile simulation up --build --detach --wait simulator-runner
+
+logs-runner:
+	$(COMPOSE) --profile simulation logs -f --tail=200 simulator-runner
+
+sim-start: init
+	$(COMPOSE) exec -T terminal-oes python manage.py simulation_start --site $(SITE) --time-scale $(TIME_SCALE)
+
+sim-stop: init
+	$(COMPOSE) exec -T terminal-oes python manage.py simulation_stop --wait 30
+
+scenario-step: init
+	@case '$(STEP)' in \
+	visit-in-operation|release-discharge) \
+		$(COMPOSE) exec -T minitos python manage.py scenario_step $(SCENARIO) $(STEP) $(SCENARIO_ORDER_ARG) ;; \
+	dispatch-next) \
+		$(COMPOSE) exec -T terminal-oes python manage.py scenario_step $(SCENARIO) $(STEP) $(SCENARIO_ORDER_ARG) ;; \
+	*) echo 'Usage: make scenario-step STEP=visit-in-operation|release-discharge|dispatch-next [ORDER=id]'; exit 2 ;; \
+	esac
+
+scenario-dump: init
+	@printf 'minitos      '; $(COMPOSE) exec -T minitos python manage.py scenario_dump --checksum
+	@printf 'terminal-oes '; $(COMPOSE) exec -T terminal-oes python manage.py scenario_dump --checksum
+
+# POL-14 (b): live compose 10-box auto run (tests/live/README.md). Manual or
+# workflow_dispatch only (.github/workflows/pol14-live.yml); never a PR gate.
+# The required PR gate stays the 1-box s1-slice job. POL14_CONTAINERS, not
+# CONTAINERS, so this target never depends on the CONTAINERS value of scenario-reset and is not
+# what this target runs. COMPOSE is passed through (the testing server uses
+# COMPOSE="docker compose -f compose.yaml -f compose.staging.yaml").
+PROFILE ?=
+POL14_CONTAINERS ?= 10
+DRY_RUN ?= 0
+POL14_REPORT_DIR ?=
+POL14_UP ?= 0
+BENCH_PROFILE ?= realistic
+BENCH_PACE ?= 0
+
+pol14-live:
+	PROFILE='$(PROFILE)' CONTAINERS='$(POL14_CONTAINERS)' SEED='$(SEED)' TIME_SCALE='$(TIME_SCALE)' \
+		SITE='$(SITE)' COMPOSE='$(COMPOSE)' MAKE='$(MAKE)' DRY_RUN='$(DRY_RUN)' \
+		POL14_REPORT_DIR='$(POL14_REPORT_DIR)' POL14_UP='$(POL14_UP)' \
+		bash tests/live/pol14_live.sh
+
+pol14-live-selftest:
+	bash -n tests/live/pol14_live.sh
+	@if command -v shellcheck >/dev/null 2>&1; then shellcheck tests/live/pol14_live.sh; \
+	else echo 'shellcheck not installed; bash -n only'; fi
+	python3 -m unittest discover -s tests/live -p 'test_*.py'
+
+# POL-14 (e): opt-in 10-box end-to-end test (tests/e2e/pol14_10box/README.md).
+# Runs pol14-live unchanged between a seeded-state/plan check and a MiniTOS DB
+# check of the M2 discharge order, the BLOCK01 fill order and At Yard. Manual
+# only: not in ci.yml, not in e2e.yml (the required s1-slice job stays 1-box).
+POL14E_REPORT_DIR ?=
+
+pol14-e2e:
+	PROFILE='$(PROFILE)' SEED='$(SEED)' TIME_SCALE='$(TIME_SCALE)' SITE='$(SITE)' \
+		COMPOSE='$(COMPOSE)' MAKE='$(MAKE)' POL14E_REPORT_DIR='$(POL14E_REPORT_DIR)' \
+		python3 tests/e2e/pol14_10box/pol14_10box_e2e.py
+
+pol14-e2e-selftest:
+	python3 -m unittest discover -s tests/e2e/pol14_10box -p 'test_*.py'
+
+# Runs tests/perf/bench_checkpoint_d102.gd with a throwaway user:// dir and
+# applies the throttling limits (1 s cadence, cost < 5 % of sim time) with
+# tests/live/pol14_assert.py bench. BENCH_PACE=1 paces to wall clock at x1
+# (realistic takes ~11 min).
+pol14-checkpoint-bench:
+	@set -e; \
+	test -n "$(GODOT_BIN)" || { echo 'make pol14-checkpoint-bench: set GODOT_BIN' >&2; exit 2; }; \
+	godot_bin=$$(realpath "$(GODOT_BIN)"); \
+	workdir=$$(mktemp -d); \
+	trap 'rm -rf "$$workdir"' EXIT; \
+	export HOME="$$workdir" XDG_DATA_HOME="$$workdir/.local/share" GODOT_BIN="$$godot_bin"; \
+	mkdir -p "$$XDG_DATA_HOME"; \
+	cd clients/godot-open-terminal; \
+	../../.github/scripts/godot-import.sh . > "$$workdir/import.log" 2>&1 || { cat "$$workdir/import.log"; exit 1; }; \
+	BENCH_PROFILE='$(BENCH_PROFILE)' BENCH_PACE='$(BENCH_PACE)' SIMULATOR_TIMING_PROFILE='$(BENCH_PROFILE)' \
+		timeout 1500 "$$godot_bin" --headless --path . --script tests/perf/bench_checkpoint_d102.gd \
+		> "$$workdir/bench.log" 2>&1 || { cat "$$workdir/bench.log"; exit 1; }; \
+	if grep -q 'SCRIPT ERROR' "$$workdir/bench.log"; then cat "$$workdir/bench.log"; exit 1; fi; \
+	python3 ../../tests/live/pol14_assert.py bench --bench-log "$$workdir/bench.log"
