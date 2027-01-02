@@ -174,6 +174,8 @@ export function guidesFor(kind: SpreaderKind, ref: SpreaderReference, mode: Deck
       const v = refNum(ref, key);
       add("h", key, v, name, v !== null ? `${label} ${fmt(v)} m` : null, flags);
     }
+    const ladenGuide = out.find((g) => g.key === "tt_laden_top_m");
+    if (ladenGuide) ladenGuide.title = `TT box top ${fmt(ladenGuide.value)} m (reference truck)`;
     refList(ref, "tier_tops_m").forEach((v, i) => add("h", `tier_${i + 1}`, v, `Tier ${i + 1} top`, `Tier ${i + 1} ${fmt(v)} m`));
     add("v", "trolley_home_m", refNum(ref, "trolley_home_m"), homeLabel, null);
     refList(ref, "row_offsets_m").forEach((v, i) => add("v", `row_${i + 1}`, v, `Row ${i + 1}`, `R${i + 1}`));
