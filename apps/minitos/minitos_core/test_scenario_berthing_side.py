@@ -24,6 +24,7 @@ from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import connection, connections, transaction
+from django.db.models import QuerySet
 from django.test import TransactionTestCase
 from django.urls import reverse
 
@@ -197,11 +198,14 @@ class SameSideFastPathLockTests(BerthingSideLockTests):
 
     def test_same_side_full_save_locks_the_visit_row(self):
         stale = self.fresh()
-        manager = CarrierVisit.objects
-        with mock.patch.object(manager, 'select_for_update', wraps=manager.select_for_update) as lock:
+        # save() goes through .using(), which clones the manager, so watch QuerySet.
+        with mock.patch.object(
+            QuerySet, 'select_for_update', autospec=True, side_effect=QuerySet.select_for_update,
+        ) as lock:
             stale.voyage_number = 'SAME-SIDE'
             stale.save()
-        self.assertGreaterEqual(lock.call_count, 1, 'a same-side full save did not lock the visit row')
+        locked = [call.args[0].model for call in lock.call_args_list]
+        self.assertIn(CarrierVisit, locked, 'a same-side full save did not lock the visit row')
         self.assertEqual(self.fresh().voyage_number, 'SAME-SIDE')
 
     def test_stale_same_side_save_does_not_restore_the_old_side(self):

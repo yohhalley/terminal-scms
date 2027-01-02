@@ -3374,7 +3374,8 @@ class CarrierVisit(models.Model):
                 f'Visit {stored.name} cannot change its berthing side from {label(stored.side_alongside)} '
                 f'to {label(value)} because {reason}; changing it would make the discharge order and '
                 'the crane geometry disagree. Set the berthing side before planning and before '
-                'publishing the site snapshot, or reset the scenario.'
+                'publishing the site snapshot, or set the berthing side in the scenario '
+                'definition and reset the scenario.'
             )
 
     def clean(self):
@@ -3425,17 +3426,17 @@ class CarrierVisit(models.Model):
             return self._save_visit(*args, **kwargs)
         from django.db import router, transaction
         using = kwargs.get('using') or router.db_for_write(type(self), instance=self)
-        stored = list(
-            type(self)._base_manager.using(using).filter(pk=self.pk).values_list('side_alongside', flat=True)
-        )
-        if not stored or stored[0] == self.side_alongside:
-            return self._save_visit(*args, **kwargs)
         with transaction.atomic(using=using):
-            list(
-                type(self)._base_manager.using(using).select_for_update()
-                .filter(pk=self.pk).values_list('pk', flat=True)
+            # QA PR #242 m-1: the same-side fast path locks the visit row too.
+            # Without the lock, a full save that read the same side could write
+            # every field after a concurrent side change, publication and
+            # planning, and silently restore the old side.
+            stored = list(
+                type(self).objects.using(using).select_for_update()
+                .filter(pk=self.pk).values_list('side_alongside', flat=True)
             )
-            self.validate_side_alongside_change(self.side_alongside, using=using)
+            if stored and stored[0] != self.side_alongside:
+                self.validate_side_alongside_change(self.side_alongside, using=using)
             return self._save_visit(*args, **kwargs)
 
     def _save_visit(self, *args, **kwargs):

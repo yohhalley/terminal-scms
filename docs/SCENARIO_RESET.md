@@ -207,16 +207,38 @@ If `simulation_stop` times out, check `make logs-runner`; as a last resort run
   stowage key (BL-66b), so a cancelled top box that is planned again stays
   first rather than being appended after the boxes under it.
 
-For a starboard-alongside visit, set CarrierVisit.side_alongside before the
-site snapshot is published and before planning, then publish the snapshot and
-start a fresh session. The seeded scenarios publish their snapshot during
-reset with port alongside; a visit created before the first publication can
-be set to starboard in the admin. Once a visit has discharge orders, or a
-published snapshot records it, a change of berthing side is refused through
-the API, the serializer, the admin and CarrierVisit.save(). Saving the same
-value again is allowed. After deploying this change, reset any scenario with a
-starboard visit and start a fresh session, so that orders planned before the
-deploy do not keep the old port order.
+Berthing side in the scenario definition. The seeded scenarios are Python
+modules (import_v1, import_100_v1 in minitos_core/scenarios/). Each may
+declare an optional berthing side per carrier visit:
+
+    # minitos_core/scenarios/import_v1.py
+    BERTHING_SIDES = {'V001': 'starboard'}   # 'port' or 'starboard'
+
+A visit that is not listed is seeded port, so existing scenarios are
+unchanged. For a one-off starboard run without editing the scenario,
+scenario_reset takes --side-alongside starboard (or port), which overrides
+the scenario definition for the seeded visit V001. Any other value, or a
+visit name the scenario does not seed, is refused before anything is wiped.
+
+Scenario reset writes the side before it publishes the first snapshot, so a
+starboard demo needs no manual step:
+
+    make scenario-reset SIDE_ALONGSIDE=starboard
+    make scenario-step STEP=visit-in-operation
+
+then release-discharge and dispatch-next as usual. Start a fresh simulator
+session after the reset (SIM=1), so the crane geometry uses the new side.
+The reset prints the side it seeded ("berthing side V001 starboard").
+
+Once a visit has discharge orders, or a published snapshot records it, a
+change of berthing side is refused through the API, the serializer, the
+admin and CarrierVisit.save(). Saving the same value again is allowed. The
+carrier-visit API shows side_alongside read-only. To run a seeded visit on
+the other side, set the berthing side in the scenario definition (or pass
+--side-alongside) and reset the scenario, then start a fresh session. After
+deploying the berthing-side lock, reset any scenario with a starboard visit
+and start a fresh session, so that orders planned before the deploy do not
+keep the old port order.
 
 Demo order: `make scenario-reset` -> `make scenario-step STEP=visit-in-operation`
 -> `make scenario-step STEP=release-discharge` -> `dispatch-next`.

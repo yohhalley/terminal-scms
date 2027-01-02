@@ -49,7 +49,7 @@ help:
 		'  make sim-start [SITE=test-terminal] [TIME_SCALE=1.0]' \
 		'                      Start a simulation session; the runner service launches Godot' \
 		'  make sim-stop       Stop every active simulation session and wait for the runner' \
-		'  make scenario-reset [SCENARIO=import_v1|import_100_v1] [SEED=n] [CONTAINERS=n] [SIM=1]' \
+		'  make scenario-reset [SCENARIO=import_v1|import_100_v1] [SEED=n] [CONTAINERS=n] [SIDE_ALONGSIDE=port|starboard] [SIM=1]' \
 		'                      Wipe OES + MiniTOS data, clear retained MQTT, seed and publish the Site' \
 		'                      CONTAINERS: optional; default is the scenario default (import_v1: 1,' \
 		'                      range 1-10; import_100_v1: 100, range 1-100)' \
@@ -256,8 +256,17 @@ endef
 
 # SIM=1 (Runner, S2): stop the running simulation first and start a fresh session
 # at the end, so the simulator-runner service plays the reseeded scenario.
+# Scenario-defined berthing side: refuse a bad SIDE_ALONGSIDE before any service is wiped.
+define CHECK_SIDE_ALONGSIDE
+	@case "$(strip $(SIDE_ALONGSIDE))" in \
+	  ''|port|starboard) ;; \
+	  *) echo "scenario-reset: SIDE_ALONGSIDE must be port or starboard (got '$(SIDE_ALONGSIDE)')." >&2; exit 1;; \
+	esac
+endef
+
 scenario-reset: init
 	$(CHECK_CONTAINERS)
+	$(CHECK_SIDE_ALONGSIDE)
 	@echo "scenario-reset: reset epoch $(SCENARIO_RESET_EPOCH)"
 	SIMULATOR_SEED=$(SEED) $(COMPOSE) up --detach --no-deps --wait terminal-oes
 	@if [ '$(SIM)' = '1' ]; then $(COMPOSE) exec -T terminal-oes python manage.py simulation_stop --wait 30; fi
@@ -265,7 +274,7 @@ scenario-reset: init
 		--reset-epoch $(SCENARIO_RESET_EPOCH) || $(call SCENARIO_RESET_FAILED,terminal-oes)
 	$(COMPOSE) exec -T minitos python manage.py clear_retained_mqtt
 	$(COMPOSE) exec -T minitos python manage.py scenario_reset $(SCENARIO) --noinput \
-		--seed $(SEED) $(if $(strip $(CONTAINERS)),--containers $(CONTAINERS) )--reset-epoch $(SCENARIO_RESET_EPOCH) \
+		--seed $(SEED) $(if $(strip $(CONTAINERS)),--containers $(CONTAINERS) )--reset-epoch $(SCENARIO_RESET_EPOCH) $(if $(strip $(SIDE_ALONGSIDE)),--side-alongside $(SIDE_ALONGSIDE))\
 		|| $(call SCENARIO_RESET_FAILED,minitos)
 	$(COMPOSE) exec -T terminal-oes python manage.py scenario_wait_ready --timeout 60
 	@if [ '$(SIM)' = '1' ]; then $(COMPOSE) exec -T terminal-oes python manage.py simulation_start \

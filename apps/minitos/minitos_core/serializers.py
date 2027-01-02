@@ -811,7 +811,7 @@ class CarrierVisitSerializer(serializers.ModelSerializer):
             'id', 'name', 'visit_type', 'visit_type_display', 'status', 'status_display',
             'location', 'location_name', 'eta', 'etd', 'etd_is_manual', 'calculated_etd',
             'ata', 'atd', 'vessel_name',
-            'voyage_number', 'carrier', 'berth', 'planned_berth',
+            'voyage_number', 'carrier', 'berth', 'planned_berth', 'side_alongside',
             'berth_start_bollard', 'berth_end_bollard', 'container_count',
             'carrier_service', 'carrier_service_name', 'planned_berth_name',
             'window_start', 'window_end', 'ops_start', 'ops_end',
@@ -824,7 +824,7 @@ class CarrierVisitSerializer(serializers.ModelSerializer):
             'created_at', 'last_updated'
         ]
         read_only_fields = [
-            'created_at', 'last_updated', 'container_count', 'calculated_etd',
+            'created_at', 'last_updated', 'container_count', 'calculated_etd', 'side_alongside',
             'expected_productivity_per_hour', 'calculated_duration_minutes',
             'calculated_duration_display',
         ]
