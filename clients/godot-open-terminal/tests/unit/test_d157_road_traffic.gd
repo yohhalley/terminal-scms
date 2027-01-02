@@ -66,6 +66,8 @@ func _initialize():
 	_test_review_bay_cross_check()
 	_test_review_metadata()
 	_test_review_wait_warning()
+	_test_qa_grouped_junctions()
+	_test_qa_zero_separation()
 	_test_review_repeated_pooled_cycles()
 	if _failures.is_empty():
 		print("D-157 S2 road traffic checks passed")
@@ -1633,3 +1635,137 @@ func _test_review_repeated_pooled_cycles():
 		var seen: Array = assignments.get(tt_id, [])
 		_assert(seen.size() >= 2, "Repeated cycles: %s served different QC/block pairs: %s" % [_dev(tt_id), str(seen)])
 	_free(s)
+
+## PR #241 QA: close junctions and overlapping trucks.
+func _qa_place_pose(s, tt: int, pose: Dictionary) -> void:
+	s._ches[tt]["latitude"] = float(pose.latitude)
+	s._ches[tt]["longitude"] = float(pose.longitude)
+	s._ches[tt]["rotation"] = float(pose.heading)
+
+
+func _test_qa_grouped_junctions():
+	for reverse_order in [false, true]:
+		var s = _sim("fast")
+		_keep(s, [TT01, TT01 + 1])
+		_place_at(s, TT01, "ROAD-Q.X135", 90.0)
+		_place_at(s, TT01 + 1, "ROAD-Q.X224", 270.0)
+		var east := ""
+		var west := ""
+		if reverse_order:
+			west = _drive(s, TT01 + 1, "ROAD-Q.X027")
+			east = _drive(s, TT01, "PARK.06")
+		else:
+			east = _drive(s, TT01, "PARK.06")
+			west = _drive(s, TT01 + 1, "ROAD-Q.X027")
+		var atomic := true
+		var seen_group := false
+		for _i in range(2000):
+			_step(s)
+			var r: Dictionary = s._road_traffic.node_reservations
+			if r.has("ROAD-Q.X175") and r.has("ROAD-Q.X184"):
+				seen_group = true
+				if int(r["ROAD-Q.X175"]) != int(r["ROAD-Q.X184"]):
+					atomic = false
+			if not _find(s, "completed", _dev(TT01), east).is_empty() and not _find(s, "completed", _dev(TT01 + 1), west).is_empty():
+				break
+		_assert(seen_group and atomic, "Opposing trucks reserve ROAD-Q.X175 and ROAD-Q.X184 as one unit")
+		_assert(not _find(s, "completed", _dev(TT01), east).is_empty(), "Eastbound truck clears ROAD-Q.X175/X184 (reverse=%s, at %s)" % [str(reverse_order), str(_pos(s, TT01))])
+		_assert(not _find(s, "completed", _dev(TT01 + 1), west).is_empty(), "Westbound truck clears ROAD-Q.X175/X184 (reverse=%s, at %s)" % [str(reverse_order), str(_pos(s, TT01 + 1))])
+		_free(s)
+
+	# Direct arbitration, including a checkpoint restored from a split reservation.
+	var g = _graph()
+	for restored_split in [false, true]:
+		var tr = RoadTraffic.new()
+		var ches := {}
+		var cmds := {}
+		for idx in range(2):
+			var cid: int = TT01 + idx
+			var f = RoadRoute.new()
+			if idx == 0:
+				f.build(g, ["ROAD-Q.X135", "ROAD-Q.X175", "ROAD-Q.X184", "ROAD-Q.X224"])
+				f.travelled_m = f.distance_of_node("ROAD-Q.X175") - 24.0
+			else:
+				f.build(g, ["ROAD-Q.X224", "ROAD-Q.X184", "ROAD-Q.X175", "ROAD-Q.X135"])
+				f.travelled_m = f.distance_of_node("ROAD-Q.X184") - 24.0
+			var pose: Dictionary = f.pose()
+			ches[cid] = {"id": cid, "name": _dev(cid), "equipment_type": "TT", "latitude": pose.latitude, "longitude": pose.longitude, "rotation": pose.heading}
+			cmds[cid] = {"tt_phase": "driving_to_destination", "road": {"follower": f.to_dict()}}
+		if restored_split:
+			tr.node_reservations = {"ROAD-Q.X175": TT01 + 1, "ROAD-Q.X184": TT01}
+			tr = _qa_restore_traffic(tr)
+		tr.begin_tick(1000, g, ches, cmds, {})
+		_assert(int(tr.node_reservations.get("ROAD-Q.X175", 0)) == TT01 and int(tr.node_reservations.get("ROAD-Q.X184", 0)) == TT01,
+			"One truck holds both close junctions; equipment code breaks the tie (restored=%s): %s" % [str(restored_split), str(tr.node_reservations)])
+		tr.begin_tick(1100, g, ches, cmds, {})
+		_assert(int(tr.node_reservations.get("ROAD-Q.X175", 0)) == TT01 and int(tr.node_reservations.get("ROAD-Q.X184", 0)) == TT01,
+			"Existing holder keeps both close junctions: %s" % str(tr.node_reservations))
+		cmds.erase(TT01)
+		tr.on_cancel(TT01)
+		tr.begin_tick(1200, g, ches, cmds, {})
+		_assert(int(tr.node_reservations.get("ROAD-Q.X175", 0)) == TT01 + 1 and int(tr.node_reservations.get("ROAD-Q.X184", 0)) == TT01 + 1,
+			"Waiting opposing truck gets both junctions after release: %s" % str(tr.node_reservations))
+
+
+func _qa_restore_traffic(tr: RoadTraffic) -> RoadTraffic:
+	var restored = RoadTraffic.new()
+	restored.from_dict(tr.to_dict())
+	return restored
+
+
+func _test_qa_zero_separation():
+	var g = _graph()
+	var park_edges = g.shortest_route("PARK.06", "PARK.01")
+	var park_nodes: Array = g.route_nodes(park_edges, "PARK.06")
+	var routes := [
+		{"name": "ROAD-M", "nodes": ["ROAD-M.X074", "ROAD-M.X306"], "at": 60.0},
+		{"name": "PARK", "nodes": park_nodes, "at": 60.0},
+	]
+	for route in routes:
+		for gap in [0.01, 0.0, -0.5]:
+			var s = _sim("fast")
+			_keep(s, [TT01, TT01 + 1])
+			var f = RoadRoute.new()
+			f.build(g, route.nodes)
+			f.travelled_m = float(route["at"])
+			_qa_place_pose(s, TT01 + 1, f.pose())
+			_qa_place_pose(s, TT01, f.pose_at(f.travelled_m + float(gap)))
+			s._road_traffic.init_from_ches(g, s._ches)
+			if float(gap) < 0.0:
+				# The leader's projected position is behind; keep its lane order.
+				var lane: String = g.lane_of_node(str(route.nodes[0]))
+				if not lane.is_empty():
+					s._road_traffic.lane_queues[lane] = [TT01, TT01 + 1]
+			var max_d: float = s._road_traffic.compute_max_travelled_m(TT01 + 1, f, {}, g, s._ches, s._active_commands, {})
+			var allowed: float = max_d - float(f.travelled_m)
+			if float(gap) >= 0.0 or str(route.name) == "PARK":
+				_assert(allowed <= 1e-6, "%s: stationary leader at gap %.2f m blocks follower (allowed %.3f m)" % [str(route.name), float(gap), allowed])
+			s._ches.erase(TT01)
+			var free_d: float = s._road_traffic.compute_max_travelled_m(TT01 + 1, f, {}, g, s._ches, s._active_commands, {})
+			_assert(free_d > f.travelled_m, "%s: follower can move after the leader is removed" % str(route.name))
+			_free(s)
+
+	# End to end: a truck starting on top of a stationary truck stays put.
+	var se = _sim("fast")
+	_keep(se, [TT01, TT01 + 1])
+	_place_at(se, TT01, "ROAD-M.X074", 90.0)
+	_place_at(se, TT01 + 1, "ROAD-M.X074", 90.0)
+	var start := _pos(se, TT01 + 1)
+	var cid := _drive(se, TT01 + 1, "ROAD-M.X306")
+	_step(se, 50)
+	_assert(_pos(se, TT01 + 1).distance_to(start) < 0.01, "Truck does not drive through a stationary truck at 0 m, got %s" % str(_pos(se, TT01 + 1)))
+	_place_at(se, TT01, "BLOCK02-TL.BAY17", 90.0)
+	_assert(not _until(se, TT01 + 1, "completed", cid, 1500).is_empty(), "Truck continues once the stationary truck leaves")
+	_free(se)
+
+	# A leader is not blocked by a normal follower behind it.
+	var sl = _sim("fast")
+	_keep(sl, [TT01, TT01 + 1])
+	var fl = RoadRoute.new()
+	fl.build(g, ["ROAD-M.X074", "ROAD-M.X306"])
+	fl.travelled_m = 60.0
+	_qa_place_pose(sl, TT01, fl.pose())
+	_qa_place_pose(sl, TT01 + 1, fl.pose_at(59.5))
+	var lead_d: float = sl._road_traffic.compute_max_travelled_m(TT01, fl, {}, g, sl._ches, {}, {})
+	_assert(lead_d > fl.travelled_m, "A following truck behind does not block the lead truck")
+	_free(sl)

@@ -13,6 +13,7 @@ const INTERSECTION_CLEAR_M := 8.0
 const LANE_APPROACH_M := 15.0
 const SAME_CORRIDOR_LATERAL_M := 5.0
 const SAME_HEADING_DEG := 45.0
+const OVERLAP_TOLERANCE_M := 0.01
 const BLOCK01_GIVE_WAY_M := 35.0
 
 ## lane_id -> Array[int] of che_ids in strict FIFO order (front-most first).
@@ -309,6 +310,7 @@ func begin_tick(sim_ms: int, graph, ches: Dictionary, active_commands: Dictionar
 	# 2. Gather lane-entry requests and intersection node requests from driving TTs.
 	var active_lane_reqs := {}
 	var active_node_reqs := {}
+	var truck_junction_groups := {}
 	for che_id in tt_ids:
 		var cmd = active_commands.get(che_id, {})
 		if not (cmd is Dictionary) or not (cmd.get("road") is Dictionary):
@@ -339,21 +341,30 @@ func begin_tick(sim_ms: int, graph, ches: Dictionary, active_commands: Dictionar
 			var gw_ok: bool = not _give_way_conflict(hn_lane, graph, ches, active_commands, che_id)
 			if not (cap_ok and rtg_ok and gw_ok):
 				hold_node = str(next_entry.get("hold_node", ""))
-		var nodes := _upcoming_or_crossing_junctions(follower, graph)
-		for j in nodes:
-			var j_code := str(j.code)
-			if not hold_node.is_empty() and j_code == hold_node:
+		truck_junction_groups[che_id] = []
+		for group in _upcoming_junction_groups(follower, graph):
+			var codes: Array = []
+			var contains_hold := false
+			for j in group:
+				codes.append(str(j.code))
+				if not hold_node.is_empty() and str(j.code) == hold_node:
+					contains_hold = true
+			# Do not take any part of a group while waiting for a full lane.
+			if contains_hold:
 				continue
-			var prio := int(j.priority)
-			if not active_node_reqs.has(j_code):
-				active_node_reqs[j_code] = []
-			var req_ms := _existing_node_request_ms(j_code, che_id, sim_ms)
-			active_node_reqs[j_code].append({
-				"che_id": che_id,
-				"che_code": che_code,
-				"sim_ms": req_ms,
-				"priority": prio,
-			})
+			(truck_junction_groups[che_id] as Array).append(codes)
+			for j in group:
+				var j_code := str(j.code)
+				var prio := int(j.priority)
+				if not active_node_reqs.has(j_code):
+					active_node_reqs[j_code] = []
+				var req_ms := _existing_node_request_ms(j_code, che_id, sim_ms)
+				active_node_reqs[j_code].append({
+					"che_id": che_id,
+					"che_code": che_code,
+					"sim_ms": req_ms,
+					"priority": prio,
+				})
 
 	# 3. Resolve lane entry reservations (FIFO by sim_ms, then che_code).
 	lane_requests = active_lane_reqs
@@ -404,10 +415,78 @@ func begin_tick(sim_ms: int, graph, ches: Dictionary, active_commands: Dictionar
 			return str(a.che_code) < str(b.che_code)
 		)
 		node_requests[n_code] = reqs
-		if node_reservations.has(n_code):
+	_resolve_junction_groups(truck_junction_groups)
+
+
+func _resolve_junction_groups(truck_groups: Dictionary) -> void:
+	var candidates: Array = []
+	var retained := {}
+	var truck_ids: Array = truck_groups.keys()
+	truck_ids.sort()
+	for raw_id in truck_ids:
+		var cid := int(raw_id)
+		for group in truck_groups[cid]:
+			var codes: Array = group
+			if codes.is_empty():
+				continue
+			var owned := 0
+			var first_ms := 9223372036854775807
+			var priority := -1
+			var che_code := ""
+			for n in codes:
+				if int(node_reservations.get(str(n), 0)) == cid:
+					owned += 1
+				for req in node_requests.get(str(n), []):
+					if int(req.che_id) == cid:
+						first_ms = mini(first_ms, int(req.sim_ms))
+						if priority < 0:
+							priority = int(req.priority)
+						che_code = str(req.che_code)
+						break
+			var complete := owned == codes.size()
+			if complete:
+				for n in codes:
+					retained[str(n)] = cid
+			candidates.append({
+				"che_id": cid,
+				"che_code": che_code,
+				"nodes": codes,
+				"holder": owned > 0,
+				"complete": complete,
+				"priority": priority,
+				"sim_ms": first_ms,
+			})
+
+	# Keep complete holders. Drop partial groups, including split reservations
+	# restored from an older checkpoint, and grant those groups atomically.
+	for n in node_reservations.keys():
+		if int(retained.get(n, 0)) != int(node_reservations[n]):
+			node_reservations.erase(n)
+
+	candidates.sort_custom(func(a, b):
+		if bool(a.holder) != bool(b.holder):
+			return bool(a.holder)
+		if int(a.priority) != int(b.priority):
+			return int(a.priority) < int(b.priority)
+		if int(a.sim_ms) != int(b.sim_ms):
+			return int(a.sim_ms) < int(b.sim_ms)
+		if str(a.che_code) != str(b.che_code):
+			return str(a.che_code) < str(b.che_code)
+		return int(a.che_id) < int(b.che_id)
+	)
+	for c in candidates:
+		if bool(c.complete):
 			continue
-		if not reqs.is_empty():
-			node_reservations[n_code] = int(reqs[0].che_id)
+		var cid := int(c.che_id)
+		var available := true
+		for n in c.nodes:
+			var holder := int(node_reservations.get(str(n), 0))
+			if node_reservations.has(str(n)) and holder != cid:
+				available = false
+				break
+		if available:
+			for n in c.nodes:
+				node_reservations[str(n)] = cid
 
 
 ## Compute the furthest distance along follower this truck may reach this tick.
@@ -449,15 +528,20 @@ func compute_max_travelled_m(
 		break
 
 	# Rule 3: Intersection / junction node reservation.
-	var junctions := _upcoming_or_crossing_junctions(follower, graph)
-	for j in junctions:
-		var j_code := str(j.code)
-		var j_dist := float(j.dist)
-		if j_dist < follower.travelled_m - 1e-6:
+	for group in _upcoming_junction_groups(follower, graph):
+		var group_held := true
+		for j in group:
+			if int(node_reservations.get(str(j.code), 0)) != che_id:
+				group_held = false
+				break
+		if group_held:
 			continue
-		if int(node_reservations.get(j_code, 0)) != che_id:
-			var stop_before := maxf(follower.travelled_m, j_dist - RouteContract.JUNCTION_HOLD_M)
-			limit = minf(limit, stop_before)
+		for j in group:
+			var j_dist := float(j.dist)
+			if j_dist < follower.travelled_m - 1e-6:
+				continue
+			limit = minf(limit, maxf(follower.travelled_m, j_dist - RouteContract.JUNCTION_HOLD_M))
+			break
 
 	# Rule 4: 20 m centre-to-centre following distance behind any truck ahead
 	# on the same lane or same road corridor (no overtaking).
@@ -486,8 +570,22 @@ func compute_max_travelled_m(
 		var proj_d := float(proj.distance_m)
 		var lat_m := float(proj.lateral_m)
 		var seg_h := float(proj.heading)
+		var coincident := false
 		if proj_d <= follower.travelled_m + 1e-6:
-			continue
+			var me: Dictionary = ches[che_id]
+			coincident = RoadGraph.distance_m(
+				float(me.get("latitude", 0.0)), float(me.get("longitude", 0.0)),
+				float(other_che.get("latitude", 0.0)), float(other_che.get("longitude", 0.0))
+			) <= OVERLAP_TOLERANCE_M
+			var queued_leader := false
+			if same_lane_ahead:
+				var lane_q: Array = lane_queues.get(my_lane, [])
+				queued_leader = lane_q.find(che_id) >= 0
+			if coincident:
+				if not _overlapping_truck_blocks(che_id, other_id, my_lane, ches, active_commands):
+					continue
+			elif not queued_leader:
+				continue
 		if not same_lane_ahead:
 			if lat_m > SAME_CORRIDOR_LATERAL_M:
 				continue
@@ -650,6 +748,25 @@ func _other_drives_through(che_id: int, che: Dictionary, cmd, graph) -> bool:
 	return graph.lane_role_of_node(str(seg[0])) == RouteContract.LANE_ROLE_THROUGH and graph.lane_role_of_node(str(seg[1])) == RouteContract.LANE_ROLE_THROUGH
 
 
+## At the same position, a stationary truck blocks the other truck. If both are
+## driving, lane order and then equipment code decide which one leaves first.
+func _overlapping_truck_blocks(che_id: int, other_id, my_lane: String, ches: Dictionary, active_commands: Dictionary) -> bool:
+	var other_cmd = active_commands.get(int(other_id), {})
+	if _is_held(int(other_id), ches[other_id], other_cmd):
+		return true
+	if not my_lane.is_empty():
+		var q: Array = lane_queues.get(my_lane, [])
+		var i_me := q.find(che_id)
+		var i_other := q.find(int(other_id))
+		if i_me >= 0 and i_other >= 0:
+			return i_other < i_me
+	var mine := str((ches[che_id] as Dictionary).get("name", ""))
+	var theirs := str((ches[other_id] as Dictionary).get("name", ""))
+	if mine != theirs:
+		return theirs < mine
+	return int(other_id) < che_id
+
+
 static func _is_tt(che: Dictionary) -> bool:
 	var kind := str(che.get("equipment_type", "")).to_upper()
 	if kind == "TT" or kind == "TERMINAL_TRACTOR":
@@ -726,21 +843,40 @@ func _next_unheld_lane_entry(che_id: int, follower: RoadRoute, graph) -> Diction
 
 func _upcoming_or_crossing_junctions(follower: RoadRoute, graph) -> Array:
 	var result: Array = []
+	for group in _upcoming_junction_groups(follower, graph):
+		result.append_array(group)
+	return result
+
+
+## Consecutive junctions on a route that are closer than lookahead + clear
+## distance form one reservation unit, held until the truck clears the last one.
+func _upcoming_junction_groups(follower: RoadRoute, graph) -> Array:
+	var result: Array = []
+	var group: Array = []
 	var codes: Array = follower.node_codes
+	var grouping_m := INTERSECTION_LOOKAHEAD_M + INTERSECTION_CLEAR_M
 	for i in range(codes.size()):
 		var code := str(codes[i])
-		if graph.lane_role_of_node(code) != RouteContract.LANE_ROLE_THROUGH:
-			continue
 		var d := float(follower.cumulative[i])
-		if d < follower.travelled_m - INTERSECTION_CLEAR_M:
+		var through: bool = graph.lane_role_of_node(code) == RouteContract.LANE_ROLE_THROUGH
+		var close := false
+		if through and not group.is_empty():
+			close = d - float(group[group.size() - 1].dist) < grouping_m
+		if not close and not group.is_empty():
+			if float(group[group.size() - 1].dist) >= follower.travelled_m - INTERSECTION_CLEAR_M:
+				result.append(group)
+			group = []
+		if d > follower.travelled_m + INTERSECTION_LOOKAHEAD_M and group.is_empty():
+			return result
+		if not through:
 			continue
-		if d > follower.travelled_m + INTERSECTION_LOOKAHEAD_M:
-			break
 		var prev_role: String = str(graph.lane_role_of_node(str(codes[i - 1]))) if i > 0 else RouteContract.LANE_ROLE_THROUGH
 		var next_role: String = str(graph.lane_role_of_node(str(codes[i + 1]))) if i + 1 < codes.size() else RouteContract.LANE_ROLE_THROUGH
 		# Priority 0: through-road traffic; Priority 1: entering or leaving a working lane.
 		var prio := 0 if (prev_role == RouteContract.LANE_ROLE_THROUGH and next_role == RouteContract.LANE_ROLE_THROUGH) else 1
-		result.append({"code": code, "dist": d, "priority": prio})
+		group.append({"code": code, "dist": d, "priority": prio})
+	if not group.is_empty() and float(group[group.size() - 1].dist) >= follower.travelled_m - INTERSECTION_CLEAR_M:
+		result.append(group)
 	return result
 
 
