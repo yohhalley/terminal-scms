@@ -7,6 +7,16 @@ export function formatIsoUtc(iso: string | null | undefined): string {
   return d.toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
 }
 
+// Browser local time, in the same date-and-time layout as formatIsoUtc.
+export function formatIsoLocal(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " "
+    + pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+}
+
 export function formatAge(iso: string | null | undefined, nowMs: number = Date.now()): string {
   if (!iso) return "never";
   const ms = Date.parse(iso);

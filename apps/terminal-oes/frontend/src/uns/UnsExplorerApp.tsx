@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPoller, type FailureReason, type Poller } from "../poller";
-import { flagMeta, formatAge, formatIsoUtc, policyLabel, policyTone } from "./format";
+import { flagMeta, formatAge, formatIsoLocal, formatIsoUtc, policyLabel, policyTone } from "./format";
 import { PayloadInspector } from "./PayloadInspector";
 import {
   buildSnapshotUrl,
@@ -8,6 +8,7 @@ import {
   collectGroupIds,
   DEFAULT_FILTERS,
   filterTopicsClientSide,
+  isEarlierRunTopic,
   readFiltersFromSearch,
   writeFiltersToSearch,
   type TopicTreeNode,
@@ -37,8 +38,7 @@ type ConnectionError =
 
 const QUICK_FILTERS: { id: UnsQuickFilter; label: string }[] = [
   { id: "all", label: "All" },
-  { id: "epoch_mismatch", label: "Epoch mismatch" },
-  { id: "pre_reset_unmarked", label: "Pre-reset unmarked" },
+  { id: "earlier_runs", label: "Earlier runs" },
   { id: "policy_violation", label: "Policy violations" },
   { id: "unclassified", label: "Unclassified" },
   { id: "undecodable", label: "Undecodable" },
@@ -95,7 +95,10 @@ function TopicRow({
         {unobserved && (
           <span className="uns-badge uns-badge-warn">Not observed</span>
         )}
-        {topic.flags.filter((f) => f !== "topic_truncated" && f !== "not_observed").map((flag) => {
+        {isEarlierRunTopic(topic) && (
+          <span className="uns-badge uns-badge-warn">Earlier run</span>
+        )}
+        {topic.flags.filter((f) => f !== "topic_truncated" && f !== "not_observed" && f !== "epoch_mismatch" && f !== "pre_reset_unmarked").map((flag) => {
           const meta = flagMeta(flag);
           return (
             <span key={flag} className={"uns-badge uns-badge-" + meta.tone}>
@@ -108,7 +111,6 @@ function TopicRow({
         {!flat && <span>{topic.topic}</span>}
         <span>Msgs: {topic.message_count}</span>
         <span>Last seen: {formatAge(topic.last_seen_at, nowMs)}</span>
-        {topic.reset_epoch && <span>Epoch: {topic.reset_epoch}</span>}
       </div>
     </button>
   );
@@ -200,6 +202,7 @@ export function UnsExplorerApp({
   const [selectedTopicName, setSelectedTopicName] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"tree" | "flat">("tree");
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(() => filters.resetEpoch.trim() !== "");
   const pollerRef = useRef<Poller | null>(null);
 
   // Sync filters to browser URL query string
@@ -287,19 +290,22 @@ export function UnsExplorerApp({
     [allTopics, selectedTopicName],
   );
 
+  const showEarlierRuns = filters.quick === "earlier_runs";
   const counts = useMemo(() => {
+    let total = 0;
     let retained = 0;
     let anomalies = 0;
-    let epochMismatch = 0;
-    let preResetUnmarked = 0;
+    let earlierRuns = 0;
     for (const t of allTopics) {
+      const earlier = isEarlierRunTopic(t);
+      if (earlier) earlierRuns += 1;
+      if (earlier !== showEarlierRuns) continue;
+      total += 1;
       if (t.retained) retained += 1;
       if (t.flags.length > 0) anomalies += 1;
-      if (t.epoch_status === "mismatch" || t.flags.includes("epoch_mismatch")) epochMismatch += 1;
-      if (t.epoch_status === "pre_reset_unmarked" || t.flags.includes("pre_reset_unmarked")) preResetUnmarked += 1;
     }
-    return { total: allTopics.length, retained, anomalies, epochMismatch, preResetUnmarked };
-  }, [allTopics]);
+    return { total, retained, anomalies, earlierRuns };
+  }, [allTopics, showEarlierRuns]);
 
   const hasActiveFilters =
     filters.search.trim() !== "" ||
@@ -338,12 +344,16 @@ export function UnsExplorerApp({
           <span className="uns-badge uns-badge-info">Paused</span>
         )}
         <div className="uns-meta-strip">
-          <span>
-            Epoch: <strong data-testid="current-reset-epoch">{snapshot?.current_reset_epoch || "none"}</strong>
-            {snapshot?.current_reset_epoch_since && (
-              <> (since {formatIsoUtc(snapshot.current_reset_epoch_since)})</>
-            )}
-          </span>
+          {snapshot && (
+            <span
+              data-testid="current-run-started"
+              title={snapshot.current_reset_epoch ? "Reset epoch: " + snapshot.current_reset_epoch : undefined}
+            >
+              {snapshot.current_reset_epoch_since
+                ? "Run started " + formatIsoLocal(snapshot.current_reset_epoch_since)
+                : snapshot.current_reset_epoch ? "Run start time unavailable" : "No run recorded"}
+            </span>
+          )}
           <span>Topics: <strong>{counts.total}</strong> ({counts.retained} retained, {counts.anomalies} flagged)</span>
           <span>Snapshot: <strong>{formatIsoUtc(snapshot?.generated_at || lastCheckedAt)}</strong></span>
           <div className="uns-controls">
@@ -391,28 +401,6 @@ export function UnsExplorerApp({
         </div>
       )}
 
-      {/* EpochMismatchBanner */}
-      {(counts.epochMismatch > 0 || counts.preResetUnmarked > 0) && (
-        <div className="uns-banner uns-banner-warn" role="status" data-testid="epoch-mismatch-banner">
-          <span>
-            Epoch hygiene:
-            {counts.epochMismatch > 0 ? " " + counts.epochMismatch + " epoch mismatch" : ""}
-            {counts.epochMismatch > 0 && counts.preResetUnmarked > 0 ? " ·" : ""}
-            {counts.preResetUnmarked > 0 ? " " + counts.preResetUnmarked + " pre-reset unmarked" : ""}
-          </span>
-          {counts.epochMismatch > 0 && (
-            <button type="button" onClick={() => setFilters((f) => ({ ...f, quick: "epoch_mismatch" }))}>
-              Show epoch mismatches
-            </button>
-          )}
-          {counts.preResetUnmarked > 0 && (
-            <button type="button" onClick={() => setFilters((f) => ({ ...f, quick: "pre_reset_unmarked" }))}>
-              Show pre-reset unmarked
-            </button>
-          )}
-        </div>
-      )}
-
       {/* FilterBar */}
       <section className="uns-filters" aria-label="UNS topic filters">
         <div className="uns-filter-row">
@@ -434,16 +422,6 @@ export function UnsExplorerApp({
               placeholder="e.g. scms/v2/ or spBv1.0/"
               value={filters.prefix}
               onChange={(e) => setFilters((f) => ({ ...f, prefix: e.target.value }))}
-            />
-          </div>
-          <div className="uns-filter-field">
-            <label htmlFor="uns-epoch">Reset epoch (server)</label>
-            <input
-              id="uns-epoch"
-              type="text"
-              placeholder="exact reset_epoch"
-              value={filters.resetEpoch}
-              onChange={(e) => setFilters((f) => ({ ...f, resetEpoch: e.target.value }))}
             />
           </div>
           <label className="uns-check">
@@ -475,12 +453,28 @@ export function UnsExplorerApp({
               type="button"
               className="uns-pill-btn"
               aria-pressed={filters.quick === preset.id}
-              onClick={() => setFilters((f) => ({ ...f, quick: preset.id }))}
+              onClick={() => setFilters((f) => ({
+                ...f,
+                quick: preset.id === "earlier_runs" && f.quick === "earlier_runs" ? "all" : preset.id,
+              }))}
             >
-              {preset.label}
+              {preset.id === "earlier_runs" ? "Earlier runs (" + counts.earlierRuns + ")" : preset.label}
             </button>
           ))}
         </div>
+        <details className="uns-advanced-filters" style={{ marginTop: 8 }} open={advancedOpen} onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}>
+          <summary>Advanced options</summary>
+          <div className="uns-filter-field" style={{ marginTop: 8, maxWidth: 360 }}>
+            <label htmlFor="uns-epoch">Reset epoch (server)</label>
+            <input
+              id="uns-epoch"
+              type="text"
+              placeholder="exact reset_epoch"
+              value={filters.resetEpoch}
+              onChange={(e) => setFilters((f) => ({ ...f, resetEpoch: e.target.value }))}
+            />
+          </div>
+        </details>
       </section>
 
       {/* Workspace: TopicTree + PayloadInspector */}
@@ -518,7 +512,7 @@ export function UnsExplorerApp({
               <div className="uns-empty">Broker offline and no cached topics are available.</div>
             ) : visibleTopics.length === 0 ? (
               <div className="uns-empty">
-                {counts.total === 0
+                {allTopics.length === 0
                   ? "No topics observed on the broker yet."
                   : "No topics match the current filters."}
               </div>

@@ -87,10 +87,11 @@ describe("UNS tree & filters", () => {
       makeTopic({ topic: "scms/v2/e/s/custom/foo", policy: "unknown", flags: ["retained_unclassified"] }),
       makeTopic({ topic: "spBv1.0/g/DDATA/n/QC-1", che: { tos_che_id: 7, name: "QC-01", sparkplug_device_id: "QC-1" }, epoch_status: "pre_reset_unmarked", flags: ["pre_reset_unmarked"] }),
     ];
-    expect(filterTopicsClientSide(topics, { ...DEFAULT_FILTERS, search: "QC-01" })).toHaveLength(1);
+    expect(filterTopicsClientSide(topics, { ...DEFAULT_FILTERS, search: "QC-01", quick: "earlier_runs" })).toHaveLength(1);
     expect(filterTopicsClientSide(topics, { ...DEFAULT_FILTERS, quick: "policy_violation" })).toHaveLength(1);
     expect(filterTopicsClientSide(topics, { ...DEFAULT_FILTERS, quick: "unclassified" })).toHaveLength(1);
-    expect(filterTopicsClientSide(topics, { ...DEFAULT_FILTERS, quick: "pre_reset_unmarked" })).toHaveLength(1);
+    expect(filterTopicsClientSide(topics, { ...DEFAULT_FILTERS, quick: "earlier_runs" }).map((t) => t.topic)).toEqual(["spBv1.0/g/DDATA/n/QC-1"]);
+    expect(filterTopicsClientSide(topics, { ...DEFAULT_FILTERS, search: "QC-01" })).toHaveLength(0);
   });
 
   it("links Sparkplug CHE topics with scms/v2 equipment topics bidirectionally", () => {
