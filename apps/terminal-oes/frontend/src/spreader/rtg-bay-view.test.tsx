@@ -6,6 +6,7 @@ import type { DetailPayload, LiveEquipment } from "../types";
 import { rtgContext, rtgPayload } from "./rtg-context.test";
 import { payload, RTG_REF, QC_REF } from "./spreader-logic.test";
 import { computeRanges, guidesFor, makePlot } from "./geometry";
+import { rtgContextOf } from "./rtgContext";
 import type { SpreaderReference } from "./types";
 
 
@@ -135,6 +136,14 @@ describe("RTG bay view (S5)", () => {
     expect(q("[data-role='rtg-truck']")).toBeNull();
   });
 
+  it("m-2 RTG-25: draws the lane but no truck when present is null", async () => {
+    spreaderBody = rtgPayload(rtgContext({ truck: { present: null, che: "TT04", laden: null } }));
+    await show(6, "RTG");
+    expect(q("[data-role='rtg-bay-view']")).not.toBeNull();
+    expect(q("[data-role='rtg-truck-lane']")).not.toBeNull();
+    expect(q("[data-role='rtg-truck']")).toBeNull();
+  });
+
   it("draws an empty chassis without a box when the truck is not laden", async () => {
     spreaderBody = rtgPayload(rtgContext({ truck: { present: true, che: "TT04", laden: false } }));
     await show(6, "RTG");
@@ -190,6 +199,22 @@ describe("RTG bay view fallback", () => {
       expect(q("[data-guide='tier_3']")).not.toBeNull();
       expect(q("[data-label='tier_1']")!.textContent).toBe("Tier 1 2.6 m");
       expect(q("[data-role='rtg-bay-notes']")).toBeNull();
+    });
+  }
+
+  for (const [name, overrides] of [
+    ["duplicate row labels", { rows: [{ label: "1", offset_m: 4.0 }, { label: "1", offset_m: 6.8 }] }],
+    ["duplicate row offsets", { rows: [{ label: "1", offset_m: 4.0 }, { label: "2", offset_m: 4.0 }] }],
+    ["duplicate tiers", { tiers: [{ tier: 1, top_m: 2.59 }, { tier: 1, top_m: 5.18 }] }],
+    ["non-contiguous tiers", { tiers: [{ tier: 1, top_m: 2.59 }, { tier: 3, top_m: 7.77 }] }],
+    ["inverted tier tops", { tiers: [{ tier: 1, top_m: 2.59 }, { tier: 2, top_m: 1.0 }] }],
+  ] as const) {
+    it(`m-1: falls back to the view without a bay for ${name}`, async () => {
+      spreaderBody = rtgPayload(rtgContext(overrides as unknown as Record<string, unknown>));
+      await show(6, "RTG");
+      expect(q("[data-role='rtg-bay-view']")).toBeNull();
+      expect(q("[data-guide='row_1']")).not.toBeNull();
+      expect(q("[data-role='tt-chassis']")).not.toBeNull();
     });
   }
 
@@ -276,11 +301,19 @@ describe("RTG truck heights after SME pre-merge review", () => {
     await show(6, "RTG");
     const guide = q("[data-guide='tt_laden_top_m']")!;
     expect(guide.querySelector("text")!.textContent).toBe("TT box top 4.1 m");
-    expect(guide.querySelector("title")!.textContent).toBe("TT laden top 4.1 m");
+    expect(guide.querySelector("title")!.textContent).toBe("TT box top 4.1 m (reference truck)");
     const p = rtgPayload(null, { reference });
     const plot = makePlot(computeRanges("RTG", reference, p.samples)!);
     expect(Math.abs(num(guide.querySelector("line")!, "y1") - plot.y(4.1))).toBeLessThanOrEqual(0.1);
     expect(q("[data-guide='tt_chassis_top_m']")).toBeNull();
+  });
+
+  it("n-1: the RTG fallback laden-top guide tooltip reads TT box top with the reference truck", async () => {
+    spreaderBody = rtgPayload(null, { reference: RTG_REF });
+    await show(6, "RTG");
+    const guide = q("[data-guide='tt_laden_top_m']")!;
+    expect(guide.querySelector("text")!.textContent).toBe("TT box top 4.1 m");
+    expect(guide.querySelector("title")!.textContent).toBe("TT box top 4.1 m (reference truck)");
   });
 
   it("draws no RTG fallback truck guide when only the removed field is served", async () => {
@@ -437,5 +470,54 @@ describe("reference truck after merging #227", () => {
       expect(el.getAttribute("fill")).not.toBe("none");
       expect(el.getAttribute("stroke-dasharray")).toBeNull();
     }
+  });
+});
+
+describe("QA #213 m-1 and m-3 parser checks", () => {
+  const parse = (overrides: Record<string, unknown>) => rtgContextOf(rtgPayload(rtgContext(overrides)));
+
+  it("m-1: rejects duplicate row labels", () => {
+    expect(parse({ rows: [{ label: "1", offset_m: 4.0 }, { label: "1", offset_m: 6.8 }] })).toBeNull();
+  });
+
+  it("m-1: rejects duplicate row offsets", () => {
+    expect(parse({ rows: [{ label: "1", offset_m: 4.0 }, { label: "2", offset_m: 4.0 }] })).toBeNull();
+  });
+
+  it("m-1: rejects duplicate tier numbers", () => {
+    expect(parse({ tiers: [{ tier: 1, top_m: 2.59 }, { tier: 1, top_m: 5.18 }] })).toBeNull();
+  });
+
+  it("m-1: rejects non-contiguous tiers", () => {
+    expect(parse({ tiers: [{ tier: 1, top_m: 2.59 }, { tier: 3, top_m: 7.77 }] })).toBeNull();
+    expect(parse({ tiers: [{ tier: 2, top_m: 5.18 }, { tier: 3, top_m: 7.77 }] })).toBeNull();
+  });
+
+  it("m-1: rejects tier tops that do not increase", () => {
+    expect(parse({ tiers: [{ tier: 1, top_m: 2.59 }, { tier: 2, top_m: 1.0 }] })).toBeNull();
+    expect(parse({ tiers: [{ tier: 1, top_m: 2.59 }, { tier: 2, top_m: 2.59 }] })).toBeNull();
+  });
+
+  it("m-1: still accepts the contract grid, including reversed row order", () => {
+    expect(parse({})).not.toBeNull();
+    expect(parse({ rows: [{ label: "4", offset_m: 4.0 }, { label: "3", offset_m: 6.8 }, { label: "2", offset_m: 9.6 }] })).not.toBeNull();
+  });
+
+  it("m-3 P03: rejects a grid that mixes a valid row with an invalid one", () => {
+    expect(parse({ rows: [{ label: "1", offset_m: 4.0 }, { label: "2", offset_m: "x" }] })).toBeNull();
+  });
+
+  it("m-3 P04: rejects a grid that mixes a valid tier with an invalid one", () => {
+    expect(parse({ tiers: [{ tier: 1, top_m: 2.59 }, { tier: 2, top_m: "x" }] })).toBeNull();
+  });
+
+  it("m-3 P05: sorts tiers served out of order", () => {
+    const c = parse({ tiers: [{ tier: 3, top_m: 7.77 }, { tier: 1, top_m: 2.59 }, { tier: 2, top_m: 5.18 }] })!;
+    expect(c.tiers.map((t) => t.tier)).toEqual([1, 2, 3]);
+  });
+
+  it("m-3 P08: defaults a missing lane offset to 0", () => {
+    expect(parse({ truck_lane: { side: "left", label: "truck lane" } })!.lane_offset_m).toBe(0);
+    expect(parse({ truck_lane: undefined })!.lane_offset_m).toBe(0);
   });
 });

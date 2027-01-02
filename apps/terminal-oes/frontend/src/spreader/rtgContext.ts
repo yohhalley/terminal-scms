@@ -63,6 +63,13 @@ export function rtgContextOf(payload: { kind: string; context?: unknown }): RtgC
   for (const t of c.tiers) if (isObj(t) && fin(t.tier) && fin(t.top_m)) tiers.push({ tier: t.tier, top_m: t.top_m });
   if (!rows.length || !tiers.length || rows.length !== c.rows.length || tiers.length !== c.tiers.length) return null;
   tiers.sort((a, b) => a.tier - b.tier);
+  // Rows must be distinct; tiers must be the consecutive stack 1..n with strictly rising tops.
+  if (new Set(rows.map((r) => r.label)).size !== rows.length) return null;
+  if (new Set(rows.map((r) => r.offset_m)).size !== rows.length) return null;
+  for (let i = 0; i < tiers.length; i += 1) {
+    if (tiers[i].tier !== i + 1) return null;
+    if (i > 0 && tiers[i].top_m <= tiers[i - 1].top_m) return null;
+  }
 
   let target: RtgTargetSlot | null = null;
   const t = c.target_slot;
