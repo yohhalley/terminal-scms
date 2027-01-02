@@ -16,6 +16,7 @@ const RouteContract = preload("res://source/headless/RouteContract.gd")
 const ROAD_FLAG_REQUIRED := false
 const RoadGraph = preload("res://source/headless/RoadGraph.gd")
 const RoadRoute = preload("res://source/headless/RoadRoute.gd")
+const RoadTraffic = preload("res://source/headless/RoadTraffic.gd")
 const FaultInject = preload("res://source/headless/FaultInject.gd")
 const COMMAND_EXECUTE_ORDER_LEG := "execute_order_leg"
 const COMMAND_QC_DISCHARGE := "qc_discharge"
@@ -206,6 +207,8 @@ var _bootstrap_scenario_id := ""
 var _road_following := false
 var _road_allow_missing := false
 var _road_graph = null
+var _road_traffic: RoadTraffic = RoadTraffic.new()
+var _road_rtg_states := {}
 var _road_gate_error := ""
 var _last_checkpoint_sim_ms := 0
 ## Checkpoint write statistics (S6; tests and the run summary, not persisted).
@@ -450,7 +453,7 @@ func timing_margin_violations() -> Array:
 	return SimTiming.margin_violations(_qc_wait_s.hold, _rtg_wait_s.hold, _default_speed_mps, {
 		"tt": _tt_no_show_timeout_s, "qc": _qc_no_show_timeout_s,
 		"rtg": _rtg_no_show_timeout_s, "leg_stall": _leg_stall_timeout_s,
-	}, _no_show_timeout_enabled, _rtg_positioning_s, _rtg_layout_known)
+	}, _no_show_timeout_enabled, _rtg_positioning_s, _rtg_layout_known, RouteContract.ROAD_LOOP_M if _road_following else 0.0)
 
 
 static func _positive_s(text: String) -> int:
@@ -652,6 +655,9 @@ func _process(delta: float):
 ## the CHE order. No-show clocks are evaluated last, in one place, after that
 ## hand-off chance: giver first (TCL-011 rev 2, S1).
 func _simulation_step(step_s: float):
+	if _road_following:
+		_road_rtg_states = _collect_road_rtg_states()
+		_road_traffic.begin_tick(_clock.now_ms, _road_graph, _ches, _active_commands, _road_rtg_states)
 	for che_id in _ches.keys():
 		if _fault_frozen(che_id):
 			continue
@@ -729,6 +735,7 @@ func _on_bootstrap_loaded(ok: bool, document: Dictionary, message: String):
 				# Trucks start in the westbound parking line facing west.
 				road_che["rotation"] = 270.0
 				_ches[che_id] = road_che
+		_road_traffic.init_from_ches(_road_graph, _ches)
 	_restore_runtime_state()
 	_rtg_layout_known = true
 	_recompute_qc_timing_bounds()
@@ -1114,6 +1121,11 @@ func _handle_cancel(che_id: int, cancel_id: String, metrics: Dictionary):
 	elif _is_rtg_command(command):
 		events = RtgStack.cancel(command)
 	else:
+		if _road_following and command.get("road") is Dictionary:
+			var cancel_road: Dictionary = command.road
+			cancel_road["stop_node_code"] = _road_stop_node_code(_ches[che_id], command)
+			command["road"] = cancel_road
+			_road_traffic.on_cancel(che_id)
 		command["load_container_visit_id"] = 0
 		command["wait_until_ms"] = 0
 		command["tt_phase"] = ""
@@ -1536,6 +1548,20 @@ func _update_rtg_reported_position(che: Dictionary, command: Dictionary, gantry_
 func _step_rtg(che_id: int, che: Dictionary, command: Dictionary):
 	var ready_id = _ready_tt_for_rtg(che_id, command)
 	var gantry_held_this_step = _step_rtg_resume_before_pick(command, _clock.step_seconds())
+	if _road_following and str(command.get("work_state", "")) == RtgStack.GANTRY_TO_BAY:
+		var rtg_gantry_end = int(command.get("gantry_end_ms", command.get("positioned_at_ms", 0)))
+		if _clock.now_ms < rtg_gantry_end:
+			var rtg_lane = _rtg_block_lane(che)
+			if _road_traffic.rtg_gantry_blocked_by_truck(che_id, rtg_lane, che, command, _road_graph, _ches, _active_commands):
+				var hold_step_ms = int(round(_clock.step_seconds() * 1000.0))
+				command["gantry_start_ms"] = int(command.get("gantry_start_ms", _clock.now_ms)) + hold_step_ms
+				command["gantry_end_ms"] = rtg_gantry_end + hold_step_ms
+				command["positioned_at_ms"] = int(command.get("positioned_at_ms", rtg_gantry_end)) + hold_step_ms
+				gantry_held_this_step = true
+			elif not gantry_held_this_step:
+				command["gantry_moving"] = true
+		else:
+			command["gantry_moving"] = false
 	var events = RtgStack.step(command, _clock.now_ms, ready_id, false)
 	var finished = RtgStack.is_finished(command)
 	var spreader_changed = false
@@ -2034,10 +2060,14 @@ func _try_apply_wait_skip(handoff_id: String, waiter_id: int, switch_off: bool) 
 func _snap_tt_to_source(tt_id: int):
 	var che: Dictionary = _ches[tt_id]
 	var command: Dictionary = _active_commands[tt_id]
+	if _road_following and command.get("road") is Dictionary:
+		_prepare_road_snap(tt_id, che, command, "source")
 	che["latitude"] = float(command.source_latitude)
 	che["longitude"] = float(command.source_longitude)
 	che["speed_mps"] = 0.0
 	_ches[tt_id] = che
+	if _road_following and command.get("road") is Dictionary:
+		_road_traffic.on_snap(tt_id, _road_graph, _ches)
 	command["tt_phase"] = TT_AT_SOURCE_WAITING
 	_start_tt_wait_period(command)
 	_active_commands[tt_id] = command
@@ -2051,10 +2081,14 @@ func _snap_tt_to_source(tt_id: int):
 func _snap_tt_to_destination(tt_id: int):
 	var che: Dictionary = _ches[tt_id]
 	var command: Dictionary = _active_commands[tt_id]
+	if _road_following and command.get("road") is Dictionary:
+		_prepare_road_snap(tt_id, che, command, "destination")
 	che["latitude"] = float(command.destination_latitude)
 	che["longitude"] = float(command.destination_longitude)
 	che["speed_mps"] = 0.0
 	_ches[tt_id] = che
+	if _road_following and command.get("road") is Dictionary:
+		_road_traffic.on_snap(tt_id, _road_graph, _ches)
 	command["tt_phase"] = TT_AT_DESTINATION_WAITING
 	if _handoff_side(command) == "giver":
 		_start_tt_wait_period(command)
@@ -2785,7 +2819,7 @@ func _publish_command_result(
 		# D-128 B (tcl-002.6): a passed RTG block check, on `started` only.
 		metrics.append({"name": METRIC_BLOCK_CHECK, "type": "String", "value": str(context.block_check)})
 	if context.get("road") is Dictionary:
-		metrics.append_array(_road_result_metrics(context.road, event))
+		metrics.append_array(_road_result_metrics(context.road, event, not _skip_batch.is_empty()))
 	if event == "started" and _is_qc_command(context) and context.get("qc_geometry") is Dictionary:
 		var fallback = str(context.qc_geometry.get("fallback", ""))
 		if not fallback.is_empty():
@@ -3025,6 +3059,8 @@ func _restore_runtime_state():
 			item["acked"] = bool(item.get("acked", false))
 			item["packet_id"] = 0
 			_result_outbox.append(item)
+	if _road_following and _persisted_runtime_state.get("road_traffic") is Dictionary:
+		_road_traffic.from_dict(_persisted_runtime_state["road_traffic"])
 	_persisted_runtime_state.clear()
 	_recompute_qc_timing_bounds()
 
@@ -3115,6 +3151,7 @@ func _runtime_state_json() -> String:
 		',"configuration_revision":', JSON.stringify(_configuration_revision),
 		',"event_seq":', JSON.stringify(_event_seq),
 		',"result_outbox":', _result_outbox_json(),
+		(',"road_traffic":' + JSON.stringify(_road_traffic.to_dict())) if _road_following else '',
 		',"run_seed":', JSON.stringify(_random.run_seed),
 		',"session_id":', JSON.stringify(_session_id),
 		',"sim_time_ms":', JSON.stringify(_clock.now_ms),
@@ -3428,10 +3465,15 @@ func _reposition_envelope_error(che: Dictionary, metrics: Dictionary) -> String:
 			or field == "MoveKind"
 		):
 			return "reposition_tt must not carry %s" % name
+	var movement_mode = metrics.get("Command/MovementMode", null)
+	if typeof(movement_mode) != TYPE_STRING or str(movement_mode) != RouteContract.MOVEMENT_MODE_ROAD:
+		return "reposition_tt requires Command/MovementMode=road"
 	if _road_graph == null:
 		return "reposition_tt road graph not loaded"
-	var raw_code = metrics.get("Command/DestinationPositionCode", null)
-	if typeof(raw_code) != TYPE_STRING or str(raw_code).is_empty():
+	if not metrics.has("Command/DestinationPositionCode"):
+		return "reposition_tt destination node code missing or unknown"
+	var raw_code = metrics["Command/DestinationPositionCode"]
+	if raw_code == null or typeof(raw_code) != TYPE_STRING or str(raw_code).is_empty():
 		return "reposition_tt destination node code missing or unknown"
 	var code: String = raw_code
 	var node: Dictionary = _road_graph.node_by_code(code)
@@ -3548,7 +3590,10 @@ func _step_road_command(che_id: int, che: Dictionary, command: Dictionary, delta
 	var arrived = follower.is_arrived()
 	if not arrived:
 		var speed_mps = _che_speed_mps(che)
-		var driven = follower.advance(speed_mps * delta)
+		var max_d = _road_traffic.compute_max_travelled_m(
+			che_id, follower, command, _road_graph, _ches, _active_commands, _road_rtg_states
+		)
+		var driven = follower.advance_capped(speed_mps * delta, max_d)
 		road.distance_m = float(road.get("distance_m", 0.0)) + driven
 		var pose: Dictionary = follower.pose()
 		che["latitude"] = float(pose.latitude)
@@ -3558,6 +3603,10 @@ func _step_road_command(che_id: int, che: Dictionary, command: Dictionary, delta
 		arrived = follower.is_arrived()
 		if arrived:
 			che["speed_mps"] = 0.0
+		elif driven <= 1e-9:
+			# Design §2: a queued truck reports speed 0 and uses the idle fuel rule.
+			che["speed_mps"] = 0.0
+			_consume_idle_energy(che, delta)
 		else:
 			che["speed_mps"] = speed_mps
 			var drive_rate = SpreaderModel.fuel_rate_lph(che, true)
@@ -3601,7 +3650,7 @@ func _step_road_command(che_id: int, che: Dictionary, command: Dictionary, delta
 	_complete_command(che_id, che, command)
 
 
-func _road_result_metrics(road: Dictionary, event: String) -> Array:
+func _road_result_metrics(road: Dictionary, event: String, is_skip := false) -> Array:
 	var metrics: Array = []
 	if event == "started":
 		var parts: Array = []
@@ -3631,4 +3680,107 @@ func _road_result_metrics(road: Dictionary, event: String) -> Array:
 			"name": RouteContract.RESULT_ROUTE_DISTANCE_M, "type": "Double",
 			"value": driven,
 		})
+	if event == "cancelled" or is_skip:
+		var stop_code := str(road.get("stop_node_code", ""))
+		if not stop_code.is_empty():
+			metrics.append({
+				"name": RouteContract.RESULT_STOP_NODE_CODE, "type": "String",
+				"value": stop_code,
+			})
 	return metrics
+
+
+func _road_stop_node_code(che: Dictionary, command: Dictionary) -> String:
+	if not (command.get("road") is Dictionary):
+		return ""
+	var road: Dictionary = command.road
+	var follower = RoadRoute.new()
+	follower.from_dict(road.get("follower", {}))
+	var ahead := follower.next_node_ahead()
+	if not ahead.is_empty():
+		return ahead
+	if _road_graph != null:
+		var near: Dictionary = _road_graph.nearest_node(float(che.get("latitude", 0.0)), float(che.get("longitude", 0.0)), 100.0)
+		if not near.is_empty():
+			return str(near.code)
+	return ""
+
+
+func _prepare_road_snap(tt_id: int, che: Dictionary, command: Dictionary, leg: String) -> void:
+	var road: Dictionary = command.road
+	road["stop_node_code"] = _road_stop_node_code(che, command)
+	var follower = RoadRoute.new()
+	if str(road.get("leg", "")) != leg:
+		var leg_nodes: Array = road.routes.get(leg, [])
+		follower.build(_road_graph, leg_nodes)
+		road["leg"] = leg
+	else:
+		follower.from_dict(road.get("follower", {}))
+	follower.snap_to_end()
+	var end_pose: Dictionary = follower.pose()
+	if float(end_pose.get("heading", -1.0)) >= 0.0:
+		che["rotation"] = float(end_pose.heading)
+	else:
+		var nodes: Array = road.routes.get(leg, [])
+		var h = _road_route_end_heading(nodes)
+		if h >= 0.0:
+			che["rotation"] = h
+	road["follower"] = follower.to_dict()
+	command["road"] = road
+
+
+func _rtg_block_lane(che: Dictionary) -> String:
+	var name := str(che.get("name", "")).to_upper()
+	if name == "RTG01":
+		return "BLOCK01-TL"
+	if name == "RTG02":
+		return "BLOCK02-TL"
+	if _road_graph != null:
+		var near: Dictionary = _road_graph.nearest_node(float(che.get("latitude", 0.0)), float(che.get("longitude", 0.0)), 30.0)
+		if not near.is_empty() and _road_graph.lane_role_of_node(str(near.code)) == RouteContract.LANE_ROLE_BLOCK_WORKING:
+			return _road_graph.lane_of_node(str(near.code))
+	return ""
+
+
+func _collect_road_rtg_states() -> Dictionary:
+	var states := {}
+	for raw_id in _ches.keys():
+		var che_id := int(raw_id)
+		var che: Dictionary = _ches[che_id]
+		if not _is_rtg_che(che):
+			continue
+		var lane := _rtg_block_lane(che)
+		if lane.is_empty():
+			continue
+		var gantrying := false
+		var over_lane := false
+		if _active_commands.has(che_id):
+			var cmd: Dictionary = _active_commands[che_id]
+			var gantry_end := int(cmd.get("gantry_end_ms", cmd.get("positioned_at_ms", 0)))
+			if str(cmd.get("work_state", "")) == RtgStack.GANTRY_TO_BAY and _clock.now_ms < gantry_end:
+				var sp_check: Dictionary = cmd.get("spreader", {})
+				var resume_held := SpreaderModel.resume_in_progress(sp_check)
+				if not resume_held and not _road_traffic.rtg_gantry_blocked_by_truck(che_id, lane, che, cmd, _road_graph, _ches, _active_commands):
+					gantrying = true
+			var sp: Dictionary = cmd.get("spreader", {})
+			if not sp.is_empty():
+				var phase := str(sp.get("phase", SpreaderModel.PHASE_IDLE))
+				var offset := absf(float(che.get("spreader_offset_m", 0.0)))
+				if offset < 2.0 and phase in [
+					SpreaderModel.PHASE_HOIST_DOWN_SOURCE,
+					SpreaderModel.PHASE_LOCKING,
+					SpreaderModel.PHASE_CLEAR_UP,
+					SpreaderModel.PHASE_HOIST_UP_LOADED,
+					SpreaderModel.PHASE_LOWER,
+					SpreaderModel.PHASE_UNLOCKING,
+					SpreaderModel.PHASE_HOIST_UP_CLEAR,
+				]:
+					over_lane = true
+		states[che_id] = {
+			"lane": lane,
+			"latitude": float(che.get("latitude", 0.0)),
+			"longitude": float(che.get("longitude", 0.0)),
+			"gantrying": gantrying,
+			"over_lane": over_lane,
+		}
+	return states

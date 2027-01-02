@@ -153,11 +153,14 @@ static func hold_from_cycle(cycle_s: Array, motion_s: int) -> Array:
 ## TT); W2 TT waits for QC = a QC cycle; W3 TT waits for RTG = one
 ## RTG cycle (positioning + post-pick phase); W4 RTG waits for TT = the TT drive
 ## (D-052: the clock starts at ready-to-pick, which can be before the TT arrives).
-static func worst_normal_waits_s(qc_hold: Array, rtg_hold: Array, speed_mps: float, rtg_positioning_s := 0) -> Dictionary:
+static func worst_normal_waits_s(qc_hold: Array, rtg_hold: Array, speed_mps: float, rtg_positioning_s := 0, road_loop_m := 0.0) -> Dictionary:
 	var drive_s = int(ceil(DEMO_MAX_TT_DRIVE_M / max(speed_mps, 0.1)))
 	var rtg_cycle_s = rtg_positioning_s + int(rtg_hold[1])
+	var w1_s = rtg_cycle_s
+	if road_loop_m > 0.0:
+		w1_s = maxi(w1_s, int(ceil(road_loop_m / max(speed_mps, 0.1))))
 	return {
-		"W1": rtg_cycle_s,
+		"W1": w1_s,
 		"W2": int(qc_hold[1]),
 		"W3": rtg_cycle_s,
 		"W4": drive_s,
@@ -181,8 +184,8 @@ static func longest_motion_or_work_s(qc_hold: Array, rtg_hold: Array, speed_mps:
 ## (W1, W3, and the RTG hold / positioning terms of the stall phase, including
 ## the D-060 backstop over W1/W3). Used before bootstrap, when the layout that
 ## sets those bounds is not known yet (D-152 n-3).
-static func margin_violations(qc_hold: Array, rtg_hold: Array, speed_mps: float, timeouts: Dictionary, no_show_enabled := true, rtg_positioning_s := 0, include_rtg := true) -> Array:
-	var waits = worst_normal_waits_s(qc_hold, rtg_hold, speed_mps, rtg_positioning_s)
+static func margin_violations(qc_hold: Array, rtg_hold: Array, speed_mps: float, timeouts: Dictionary, no_show_enabled := true, rtg_positioning_s := 0, include_rtg := true, road_loop_m := 0.0) -> Array:
+	var waits = worst_normal_waits_s(qc_hold, rtg_hold, speed_mps, rtg_positioning_s, road_loop_m)
 	var checks = []
 	if no_show_enabled:
 		if include_rtg:

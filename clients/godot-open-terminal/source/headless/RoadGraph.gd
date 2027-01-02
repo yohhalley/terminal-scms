@@ -90,6 +90,7 @@ func load_layout(layout) -> bool:
 			"enabled": bool(item.get("is_enabled", true)),
 			"mode": str(item.get("movement_mode", "")),
 			"hub": _is_hub_metadata(item.get("metadata", {})),
+			"lane_role": str(item.metadata.get("lane_role", "")) if item.get("metadata") is Dictionary else "",
 		}
 		edges_by_code[code] = edge
 		edge_order.append(code)
@@ -209,6 +210,8 @@ func validate_route(value, start_code: String, end_code: String, revision_presen
 		return _bad("end_mismatch")
 	if codes.is_empty():
 		if start_code == end_code:
+			if entry_heading >= 0.0 and _zero_length_heading_opposes(start_code, entry_heading):
+				return _bad("forbidden_reversal")
 			return {"ok": true, "edges": [], "nodes": [start_code]}
 		return _bad("empty_route")
 	var node_codes: Array = [start_code]
@@ -330,3 +333,79 @@ func _opposes(entry_heading_deg: float, a: Dictionary, b: Dictionary) -> bool:
 	var h = heading_deg(float(a.latitude), float(a.longitude), float(b.latitude), float(b.longitude))
 	var diff = abs(fposmod(h - entry_heading_deg + 180.0, 360.0) - 180.0)
 	return diff > 90.0 + 1e-6
+
+
+## Lane identifier for a working/parking node (e.g. "QC01-L1", "BLOCK01-TL", "PARK"),
+## or "" for through-road / hub nodes.
+func lane_of_node(code: String) -> String:
+	var node: Dictionary = nodes_by_code.get(code, {})
+	if node.is_empty():
+		return ""
+	var role := str(node.get("lane_role", ""))
+	if role in [RouteContract.LANE_ROLE_QC_WORKING, RouteContract.LANE_ROLE_BLOCK_WORKING, RouteContract.LANE_ROLE_PARKING]:
+		var dot := code.find(".")
+		return code.substr(0, dot) if dot > 0 else code
+	return ""
+
+
+func lane_role_of_node(code: String) -> String:
+	var node: Dictionary = nodes_by_code.get(code, {})
+	return str(node.get("lane_role", ""))
+
+
+func lane_capacity(lane_id: String) -> int:
+	if lane_id.is_empty():
+		return 0
+	for code in nodes_by_code.keys():
+		if lane_of_node(str(code)) == lane_id:
+			var role := lane_role_of_node(str(code))
+			if role == RouteContract.LANE_ROLE_QC_WORKING:
+				return RouteContract.QC_LANE_CAPACITY
+			if role == RouteContract.LANE_ROLE_BLOCK_WORKING:
+				return RouteContract.BLOCK_LANE_CAPACITY
+			if role == RouteContract.LANE_ROLE_PARKING:
+				return RouteContract.PARKING_LANE_CAPACITY
+			return 0
+	return 0
+
+
+## QA m-2: an empty route is valid only when the truck can continue forward
+## from start_code without reversing (and aligns with a one-way working lane).
+func _zero_length_heading_opposes(start_code: String, entry_heading_deg: float) -> bool:
+	var node: Dictionary = nodes_by_code.get(start_code, {})
+	if node.is_empty():
+		return false
+	var node_id := int(node.id)
+	var out_count := 0
+	var out_ok := false
+	for code in outgoing.get(node_id, []):
+		var edge: Dictionary = edges_by_code[code]
+		if not is_truck_edge(edge):
+			continue
+		var b: Dictionary = nodes_by_id.get(int(edge.to), {})
+		if b.is_empty():
+			continue
+		out_count += 1
+		if not _opposes(entry_heading_deg, node, b):
+			out_ok = true
+			break
+	if out_count > 0 and not out_ok:
+		return true
+	var lane := lane_of_node(start_code)
+	if not lane.is_empty():
+		var in_same_lane := 0
+		var in_ok := false
+		for code in edge_order:
+			var edge: Dictionary = edges_by_code[code]
+			if int(edge.to) != node_id or not is_truck_edge(edge):
+				continue
+			var a: Dictionary = nodes_by_id.get(int(edge.from), {})
+			if a.is_empty() or lane_of_node(str(a.code)) != lane:
+				continue
+			in_same_lane += 1
+			if not _opposes(entry_heading_deg, a, node):
+				in_ok = true
+				break
+		if in_same_lane > 0 and not in_ok:
+			return true
+	return false
