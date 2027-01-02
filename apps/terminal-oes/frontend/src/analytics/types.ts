@@ -20,9 +20,20 @@ export interface VisitItem {
   last_status: string | null;
 }
 
+export interface EpochRun {
+  reset_epoch: string;
+  // First time Historian received a message for this run (ISO Z), or null.
+  first_message_at: string | null;
+}
+
 export interface VisitsResponse {
   reset_epoch: string | null;
   epochs: string[];
+  // Optional until the backend serving these fields is deployed.
+  reset_epoch_first_message_at?: string | null;
+  // Sorted by first_message_at descending, nulls last. Order can differ from epochs:
+  // always look up by reset_epoch.
+  epoch_runs?: EpochRun[] | null;
   visits: VisitItem[];
   reason?: string;
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnalyticsKpiView } from "./AnalyticsKpiView";
 import { buildQueryUrl, EtagJsonClient } from "./api";
+import { currentRunEpoch, runStartedLabel } from "./format";
 import { KnowledgeGraphView } from "./KnowledgeGraphView";
 import type {
   AnalyticsConfig,
@@ -65,6 +66,7 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
   const activeAbortRef = useRef<AbortController | null>(null);
 
   const effectiveEpoch = selectedEpoch || visits?.reset_epoch || "";
+  const currentEpoch = currentRunEpoch(visits, selectedEpoch);
 
   const applyVisitsData = useCallback((data: VisitsResponse) => {
     setVisitsError(null);
@@ -363,18 +365,19 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
 
         <div className="an-controls">
           <label className="an-field">
-            Epoch
+            Run
             <select
-              aria-label="Reset epoch"
+              aria-label="Run"
+              title={effectiveEpoch ? "Reset epoch: " + effectiveEpoch : undefined}
               value={selectedEpoch}
               onChange={(e) => setSelectedEpoch(e.target.value)}
             >
-              <option value="">
-                {visits?.reset_epoch ? `Latest (${visits.reset_epoch})` : "Latest epoch"}
+              <option value="" title={currentEpoch ? "Reset epoch: " + currentEpoch : undefined}>
+                {currentEpoch ? runStartedLabel(visits, currentEpoch, currentEpoch) : "Current run"}
               </option>
               {(visits?.epochs ?? []).map((ep) => (
-                <option key={ep} value={ep}>
-                  {ep}
+                <option key={ep} value={ep} title={"Reset epoch: " + ep}>
+                  {runStartedLabel(visits, ep, currentEpoch)}
                 </option>
               ))}
             </select>
@@ -449,6 +452,7 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
 
       {activeTab === "kg" && (
         <KnowledgeGraphView
+          summaryRunLabel={kgSummary ? runStartedLabel(visits, kgSummary.reset_epoch, currentEpoch) : undefined}
           summary={kgSummary}
           subgraph={kgSubgraph}
           custody={custody}

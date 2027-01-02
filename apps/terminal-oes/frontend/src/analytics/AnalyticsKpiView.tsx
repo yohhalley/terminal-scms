@@ -294,7 +294,7 @@ export function AnalyticsKpiView({
       <div className="an-banner info" role="status">
         <div>
           <strong>No carrier visit selected</strong>
-          <div>Select a reset epoch and carrier visit above to inspect QC/TT OEE and waits.</div>
+          <div>Select a run and carrier visit above to inspect QC/TT OEE and waits.</div>
         </div>
       </div>
     );
