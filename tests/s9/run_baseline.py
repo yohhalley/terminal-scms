@@ -38,9 +38,44 @@ HOLD_REWRITES = (
 HOLD_TIME_TOLERANCE_S = 0.2
 HOLD_PERFORMANCE_TOLERANCE = 0.02
 
-# Job limit is 120 minutes. Two 45-minute completion timeouts leave 30 minutes
-# for building and starting the stack, resets, exports, logs and cleanup.
+# Expected deck comparators for the hold scenario: (bay, row, tier).
+HOLD_DECK_COMPARATORS = ((33, 6, 84), (33, 6, 82))
+S7_IDEAL_FILE = "apps/terminal-oes/execution/services/oee_ideal_cycle.py"
+
+# Job limit is 120 minutes. The completion timeouts of all selected scenarios
+# together may use 90 minutes, leaving 30 minutes for building and starting
+# the stack, resets, exports, logs and cleanup.
+JOB_TIMEOUT_S = 120 * 60
+JOB_OVERHEAD_S = 30 * 60
+COMPLETION_BUDGET_S = JOB_TIMEOUT_S - JOB_OVERHEAD_S
 MAX_SCENARIO_TIMEOUT_S = 2700
+
+
+def select_scenarios(args, repo: Path | None = None):
+    reason = None
+    if getattr(args, "scenarios", "all") == "original":
+        reason = "only the original scenarios were requested with --scenarios original"
+    elif args.profile == "fast":
+        reason = (
+            "the fast profile does not report QC performance (OES sets p to null), "
+            "and its short QC cycles are not comparable with the realistic position-based ideal"
+        )
+    elif repo is not None:
+        source = Path(repo) / S7_IDEAL_FILE
+        text = source.read_text(encoding="utf-8") if source.is_file() else ""
+        if not re.search(r"^def compute_qc_ideal_from_geometry\(", text, re.MULTILINE):
+            reason = (
+                "the measured commit does not compute S7 position-based QC ideals "
+                f"({S7_IDEAL_FILE} has no compute_qc_ideal_from_geometry, added in #237); "
+                "the hold checks are not applied to this commit"
+            )
+    selected, skipped = [], []
+    for scenario, count in SCENARIOS:
+        if reason and scenario in SEED_SCENARIO:
+            skipped.append({"scenario": scenario, "reason": reason})
+        else:
+            selected.append((scenario, count))
+    return tuple(selected), skipped
 
 
 def now() -> str:
@@ -381,9 +416,17 @@ class Driver:
             "runs": [],
             "status": "running",
         }
-        save(self.out / "metadata.json", manifest)
+        selected, skipped = (), []
         try:
-            for scenario, count in SCENARIOS:
+            selected, skipped = select_scenarios(self.args, self.repo)
+            manifest["selected_scenarios"] = [name for name, _ in selected]
+            manifest["skipped_scenarios"] = skipped
+            save(self.out / "metadata.json", manifest)
+            for item in skipped:
+                message = f"{item['scenario']} skipped: {item['reason']}"
+                log(message)
+                print(f"::notice::{message}", flush=True)
+            for scenario, count in selected:
                 self.run_scenario(scenario, count)
                 # Export is complete before stopping; the next run resets both services.
                 self.make(self.out / scenario, "sim-stop")
@@ -395,14 +438,16 @@ class Driver:
             print(f"::error::{exc}", flush=True)
             return 1
         finally:
-            for scenario, _ in SCENARIOS:
+            for scenario, _ in selected:
                 p = self.out / scenario / "metadata.json"
                 if p.exists():
                     manifest["runs"].append(json.loads(p.read_text(encoding="utf-8")))
             manifest["finished_at"] = now()
             save(self.out / "metadata.json", manifest)
             parts = [f"# S9 measurement: {self.sha}\n"]
-            for scenario, _ in SCENARIOS:
+            for item in skipped:
+                parts.append(f"## {item['scenario']}: skipped\n\n{item['reason']}\n")
+            for scenario, _ in selected:
                 p = self.out / scenario / "summary.md"
                 if p.exists():
                     parts.append(p.read_text(encoding="utf-8"))
@@ -437,45 +482,50 @@ def hold_rewrite_script() -> str:
     rewrites = repr(list(HOLD_REWRITES))
     return f"""
 import json
+from django.db import transaction
 from minitos_core.models import OperationalPosition
 
 rewrites = {rewrites}
 changed = []
 errors = []
-for bay, row, from_tier, to_tier in rewrites:
-    old = f"{{bay:03d}}{{row:02d}}{{from_tier:02d}}"
-    new = f"{{bay:03d}}{{row:02d}}{{to_tier:02d}}"
-    matches = list(OperationalPosition.objects.filter(
-        position_kind=OperationalPosition.VESSEL_SLOT,
-        logical_address__stow=old,
-    ))
-    if len(matches) != 1:
-        errors.append(f"expected one slot {{old}}, found {{len(matches)}}")
-        continue
-    if OperationalPosition.objects.filter(
-        position_kind=OperationalPosition.VESSEL_SLOT,
-        logical_address__stow=new,
-    ).exists():
-        errors.append(f"target slot {{new}} is already occupied")
-        continue
-    pos = matches[0]
-    address = dict(pos.logical_address or {{}})
-    address["bay"] = bay
-    address["row"] = row
-    address["tier"] = to_tier
-    address["stow"] = new
-    pos.logical_address = address
-    pos.code = f"V001.{{new}}"
-    pos.name = f"V001 slot {{new}}"
-    pos.save(update_fields=["logical_address", "code", "name"])
-    changed.append({{
-        "container_visit_id": address.get("container_visit_id"),
-        "from_stow": old,
-        "stow": new,
-        "bay": bay,
-        "row": row,
-        "tier": to_tier,
-    }})
+with transaction.atomic():
+    for bay, row, from_tier, to_tier in rewrites:
+        old = f"{{bay:03d}}{{row:02d}}{{from_tier:02d}}"
+        new = f"{{bay:03d}}{{row:02d}}{{to_tier:02d}}"
+        matches = list(OperationalPosition.objects.filter(
+            position_kind=OperationalPosition.VESSEL_SLOT,
+            logical_address__stow=old,
+        ))
+        if len(matches) != 1:
+            errors.append(f"expected one slot {{old}}, found {{len(matches)}}")
+            continue
+        if OperationalPosition.objects.filter(
+            position_kind=OperationalPosition.VESSEL_SLOT,
+            logical_address__stow=new,
+        ).exists():
+            errors.append(f"target slot {{new}} is already occupied")
+            continue
+        pos = matches[0]
+        address = dict(pos.logical_address or {{}})
+        address["bay"] = bay
+        address["row"] = row
+        address["tier"] = to_tier
+        address["stow"] = new
+        pos.logical_address = address
+        pos.code = f"V001.{{new}}"
+        pos.name = f"V001 slot {{new}}"
+        pos.save(update_fields=["logical_address", "code", "name"])
+        changed.append({{
+            "container_visit_id": address.get("container_visit_id"),
+            "from_stow": old,
+            "stow": new,
+            "bay": bay,
+            "row": row,
+            "tier": to_tier,
+        }})
+    if errors:
+        transaction.set_rollback(True)
+        changed = []
 
 slots = []
 for pos in OperationalPosition.objects.filter(position_kind=OperationalPosition.VESSEL_SLOT):
@@ -500,12 +550,13 @@ print("S9_JSON " + json.dumps({{
 """
 
 
+def _positive_time(value) -> bool:
+    return numeric(value) and math.isfinite(value) and value > 0
+
+
 def _move_time(move: dict):
     value = move.get("crane_controlled_s")
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
-    value = move.get("t_actual_s")
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    if _positive_time(value):
         return float(value)
     return None
 
@@ -526,6 +577,7 @@ def evaluate_hold_coverage(kpis: list[dict], slot_export: dict) -> dict:
                 "container_visit_id": move.get("container_visit_id"),
                 "order_id": move.get("order_id"),
                 "stow": None if slot is None else slot.get("stow"),
+                "bay": None if slot is None else slot.get("bay"),
                 "row": None if slot is None else slot.get("row"),
                 "tier": None if slot is None else slot.get("tier"),
                 "deck_or_hold": None if slot is None else slot.get("deck_or_hold"),
@@ -553,6 +605,24 @@ def evaluate_hold_coverage(kpis: list[dict], slot_export: dict) -> dict:
     actual = [h["stow"] for h in holds]
     if sorted(str(x) for x in actual) != sorted(expected):
         failures.append(f"expected hold slots {sorted(expected)}, found {sorted(str(x) for x in actual)}")
+
+    for bay, row, tier in HOLD_DECK_COMPARATORS:
+        code = f"{bay:03d}{row:02d}{tier:02d}"
+        found = [
+            d for d in decks
+            if d["stow"] == code and d["bay"] == bay and d["row"] == row and d["tier"] == tier
+        ]
+        if len(found) != 1:
+            failures.append(
+                f"expected one eligible deck comparator {code} at bay {bay} row {row}, found {len(found)}"
+            )
+
+    for move in holds + [
+        d for d in decks
+        if any((d["bay"], d["row"]) == (bay, row) for bay, row, _ in HOLD_DECK_COMPARATORS)
+    ]:
+        if move["time_s"] is None:
+            failures.append(f"{move['deck_or_hold']} {move['stow']} has no valid crane_controlled_s")
 
     depth_checks = []
     deepest = set()
@@ -582,7 +652,7 @@ def evaluate_hold_coverage(kpis: list[dict], slot_export: dict) -> dict:
 
     comparisons = []
     for hold in holds:
-        same_row = [d for d in decks if d["row"] == hold["row"]]
+        same_row = [d for d in decks if d["row"] == hold["row"] and d["bay"] == hold["bay"]]
         is_deepest = hold["stow"] in deepest
         slower = bool(same_row) and numeric(hold["time_s"]) and all(
             numeric(d["time_s"]) and hold["time_s"] > d["time_s"] + HOLD_TIME_TOLERANCE_S
@@ -632,13 +702,25 @@ def evaluate_hold_coverage(kpis: list[dict], slot_export: dict) -> dict:
             failures.append(f"hold {hold['stow']} ideal is not computed")
         if not performance_ok:
             failures.append(f"hold {hold['stow']} performance {hold['p']} is not about 1.0")
-        if hold["ideal_source"] == "fallback" or hold["t_ideal_s"] == 60 and hold["ideal_source"] != "computed":
+        if hold["ideal_source"] == "fallback":
             failures.append(f"hold {hold['stow']} used the 60 s fallback")
 
-    ideal_sum = sum(float(m["t_ideal_s"]) for m in holds if isinstance(m["t_ideal_s"], (int, float)))
-    actual_sum = sum(float(m["t_actual_s"]) for m in holds if isinstance(m["t_actual_s"], (int, float)))
-    hold_performance = None if actual_sum == 0 else round(ideal_sum / actual_sum, 4)
-    if hold_performance is None or abs(hold_performance - 1.0) > HOLD_PERFORMANCE_TOLERANCE:
+    valid_totals = bool(holds)
+    for hold in holds:
+        if not _positive_time(hold["t_actual_s"]):
+            failures.append(f"hold {hold['stow']} actual time {hold['t_actual_s']} is not finite and positive")
+            valid_totals = False
+        if not _positive_time(hold["t_ideal_s"]):
+            valid_totals = False
+    hold_performance = None
+    if valid_totals:
+        ideal_sum = sum(float(m["t_ideal_s"]) for m in holds)
+        actual_sum = sum(float(m["t_actual_s"]) for m in holds)
+        if math.isfinite(ideal_sum) and math.isfinite(actual_sum) and actual_sum > 0:
+            ratio = ideal_sum / actual_sum
+            if math.isfinite(ratio):
+                hold_performance = round(ratio, 4)
+    if hold_performance is None or not math.isfinite(hold_performance) or abs(hold_performance - 1.0) > HOLD_PERFORMANCE_TOLERANCE:
         failures.append(f"hold QC performance {hold_performance} is not about 1.0")
 
     return {
@@ -651,7 +733,7 @@ def evaluate_hold_coverage(kpis: list[dict], slot_export: dict) -> dict:
         "comparisons": comparisons,
         "ideals": ideals,
         "hold_performance": hold_performance,
-        "time_basis": "crane_controlled_s, falling back to t_actual_s",
+        "time_basis": "crane_controlled_s",
     }
 
 
@@ -940,6 +1022,9 @@ def parse_args(argv=None):
     p.add_argument("--time-scale", type=float, default=10)
     p.add_argument("--timeout", type=int, default=0,
                    help="Completion timeout in seconds per scenario; 0 = derived bound")
+    p.add_argument("--scenarios", choices=("all", "original"), default="all",
+                   help="all = both original scenarios and the hold scenario (default); "
+                        "original = only import_100_v1 and import_v1")
     p.add_argument("--validate-only", action="store_true")
     args = p.parse_args(argv)
     if not (0.01 <= args.time_scale <= 100):
@@ -948,7 +1033,10 @@ def parse_args(argv=None):
         p.error("seed must be a non-negative integer")
     if args.timeout < 0 or args.timeout > MAX_SCENARIO_TIMEOUT_S:
         p.error(f"timeout must be between 0 and {MAX_SCENARIO_TIMEOUT_S} seconds per scenario")
-    for scenario, count in SCENARIOS:
+    selected, _ = select_scenarios(args)
+    # The workflow validates before checking out the measured ref, so validation
+    # counts every scenario that the profile and --scenarios would run.
+    for scenario, count in selected:
         timeout = scenario_timeout(args, count)
         if timeout > MAX_SCENARIO_TIMEOUT_S:
             p.error(
@@ -956,6 +1044,18 @@ def parse_args(argv=None):
                 f"{MAX_SCENARIO_TIMEOUT_S}-second limit per scenario; use a higher time scale "
                 f"or set an explicit timeout of at most {MAX_SCENARIO_TIMEOUT_S} seconds"
             )
+    timeouts = [(scenario, scenario_timeout(args, count)) for scenario, count in selected]
+    total = sum(timeout for _, timeout in timeouts)
+    if total > COMPLETION_BUDGET_S:
+        details = ", ".join(f"{scenario}={timeout}s" for scenario, timeout in timeouts)
+        p.error(
+            f"completion timeouts total {total} seconds ({details}), above the "
+            f"{COMPLETION_BUDGET_S}-second budget: the job limit is {JOB_TIMEOUT_S} seconds "
+            f"minus {JOB_OVERHEAD_S} seconds for startup and cleanup. "
+            f"Use --timeout of at most {min(MAX_SCENARIO_TIMEOUT_S, COMPLETION_BUDGET_S // max(1, len(selected)))} seconds "
+            f"for these {len(selected)} scenarios, leave --timeout at 0 for derived timeouts, "
+            f"or increase the time scale"
+        )
     return args
 
 

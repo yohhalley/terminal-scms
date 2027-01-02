@@ -1,4 +1,5 @@
 import contextlib
+import os
 import io
 import json
 import sys
@@ -57,8 +58,8 @@ class S9BaselineTests(unittest.TestCase):
         self.assertEqual(self.driver.timeout_for(10), 448)
 
     def test_timeout_cap_leaves_room_in_job(self):
-        self.assertEqual(s9.parse_args(["--timeout", "2700"]).timeout, 2700)
-        self.assertLessEqual(2 * s9.MAX_SCENARIO_TIMEOUT_S + 30 * 60, 120 * 60)
+        self.assertEqual(s9.parse_args(["--timeout", "1800"]).timeout, 1800)
+        self.assertEqual(s9.parse_args(["--profile", "fast", "--timeout", "2700"]).timeout, 2700)
         for args in (["--timeout", "2701"], ["--timeout", "-1"], ["--time-scale", "1"]):
             with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
@@ -568,7 +569,11 @@ class HoldCoverageTests(unittest.TestCase):
             if slot["container_visit_id"] in (4, 5):
                 slot["row"] = 4
         result = s9.evaluate_hold_coverage(kpis, slots)
-        self.assertEqual(result["failures"], ["deepest hold 0330602 has no deck container at row 6"])
+        self.assertEqual(result["failures"], [
+            "expected one eligible deck comparator 0330684 at bay 33 row 6, found 0",
+            "expected one eligible deck comparator 0330682 at bay 33 row 6, found 0",
+            "deepest hold 0330602 has no deck container at row 6",
+        ])
 
     def test_every_hold_ideal_must_be_computed_not_fallback(self):
         cases = [
@@ -602,6 +607,184 @@ class HoldCoverageTests(unittest.TestCase):
         result = s9.evaluate_hold_coverage(kpis, slots)
         self.assertFalse(result["ok"])
         self.assertTrue(any("expected hold slots" in f for f in result["failures"]))
+
+
+class HoldReviewFollowupTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(s9, "log", lambda message: None).start()
+
+    def run_driver(self, argv=(), s7=True):
+        repo = self.dir / "repo"
+        source = repo / "apps/terminal-oes/execution/services/oee_ideal_cycle.py"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(
+            "def compute_qc_ideal_from_geometry(qc_geometry):\n    pass\n" if s7
+            else "def compute_ideal_cycle(ctx):\n    pass\n",
+            encoding="utf-8",
+        )
+        driver = s9.Driver.__new__(s9.Driver)
+        driver.args = s9.parse_args(list(argv))
+        driver.repo = repo
+        driver.out = self.dir / "out"
+        driver.out.mkdir(exist_ok=True)
+        driver.sha = "a" * 40
+        step = self.dir / "step-summary.md"
+        ran = []
+
+        def run_scenario(name, count):
+            ran.append(name)
+            directory = driver.out / name
+            directory.mkdir(exist_ok=True)
+            s9.save(directory / "metadata.json", {"scenario": name, "status": "completed"})
+            (directory / "summary.md").write_text(f"## {name}\n", encoding="utf-8")
+
+        driver.run_scenario = run_scenario
+        driver.make = mock.Mock()
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(step)}), contextlib.redirect_stdout(output):
+            code = driver.run()
+        self.assertEqual(code, 0, output.getvalue())
+        manifest = json.loads((driver.out / "metadata.json").read_text(encoding="utf-8"))
+        summaries = [
+            (driver.out / "summary.md").read_text(encoding="utf-8"),
+            step.read_text(encoding="utf-8"),
+            output.getvalue(),
+        ]
+        return ran, manifest, summaries
+
+    def assert_hold_skipped(self, argv, s7, reason):
+        ran, manifest, summaries = self.run_driver(argv, s7=s7)
+        self.assertEqual(ran, ["import_100_v1", "import_v1"])
+        self.assertEqual(manifest["status"], "completed")
+        self.assertEqual(manifest.get("selected_scenarios"), ["import_100_v1", "import_v1"])
+        skipped = manifest.get("skipped_scenarios") or []
+        self.assertEqual([item["scenario"] for item in skipped], ["import_v1_hold"])
+        self.assertIn(reason, skipped[0]["reason"])
+        for text in summaries:
+            self.assertIn("import_v1_hold", text)
+            self.assertIn(reason, text)
+
+    def test_m1_fast_profile_skips_hold_scenario_visibly(self):
+        self.assert_hold_skipped(["--profile", "fast"], True, "fast profile")
+
+    def test_m1_default_realistic_profile_runs_hold_scenario(self):
+        ran, manifest, _ = self.run_driver(s7=True)
+        self.assertEqual(ran, ["import_100_v1", "import_v1", "import_v1_hold"])
+        self.assertFalse(manifest.get("skipped_scenarios"))
+        kpis, slots = measured_hold_fixture()
+        for move in kpis[0]["qc_moves"]:
+            move["p"] = None
+        result = s9.evaluate_hold_coverage(kpis, slots)
+        self.assertFalse(result["ok"])
+
+    def test_m2_ref_without_s7_skips_hold_scenario_visibly(self):
+        self.assert_hold_skipped([], False, "#237")
+
+    def test_m2_explicit_original_scenarios_are_reported(self):
+        self.assert_hold_skipped(["--scenarios", "original"], True, "--scenarios original")
+
+    def test_m2_current_source_supports_hold_checks(self):
+        root = Path(__file__).resolve().parents[2]
+        source = root / "apps/terminal-oes/execution/services/oee_ideal_cycle.py"
+        self.assertIn("def compute_qc_ideal_from_geometry(", source.read_text(encoding="utf-8"))
+        # A current ref whose KPI data falls back must still fail the ideal check.
+        kpis, slots = measured_hold_fixture()
+        for move in kpis[0]["qc_moves"][:3]:
+            move.update(ideal_source="fallback", t_ideal_s=60, fallback_warning=True)
+        self.assertFalse(s9.evaluate_hold_coverage(kpis, slots)["ok"])
+
+    def test_m3_each_missing_deck_comparator_fails(self):
+        for cv, code in ((4, "0330684"), (5, "0330682")):
+            with self.subTest(excluded=code):
+                kpis, slots = measured_hold_fixture()
+                for move in kpis[0]["qc_moves"]:
+                    if move["container_visit_id"] == cv:
+                        move["excluded"] = True
+                result = s9.evaluate_hold_coverage(kpis, slots)
+                self.assertFalse(result["ok"])
+                self.assertTrue(any(code in f and "deck comparator" in f for f in result["failures"]),
+                                result["failures"])
+            with self.subTest(wrong_bay=code):
+                kpis, slots = measured_hold_fixture()
+                for slot in slots["slots"]:
+                    if slot["container_visit_id"] == cv:
+                        slot["bay"] = 31
+                result = s9.evaluate_hold_coverage(kpis, slots)
+                self.assertFalse(result["ok"])
+                self.assertTrue(any(code in f and "deck comparator" in f for f in result["failures"]),
+                                result["failures"])
+            with self.subTest(duplicate=code):
+                kpis, slots = measured_hold_fixture()
+                move = next(m for m in kpis[0]["qc_moves"] if m["container_visit_id"] == cv)
+                kpis[0]["qc_moves"].append(dict(move, order_id=99))
+                result = s9.evaluate_hold_coverage(kpis, slots)
+                self.assertFalse(result["ok"])
+                self.assertTrue(any(code in f and "found 2" in f for f in result["failures"]),
+                                result["failures"])
+
+    def test_m4_total_timeout_override_must_fit_job_budget(self):
+        for argv in (
+            ["--validate-only", "--timeout", "2700"],
+            ["--validate-only", "--timeout", "1801"],
+            ["--timeout", "2700"],
+        ):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    try:
+                        s9.parse_args(argv)
+                    except SystemExit as exc:
+                        code = exc.code
+                    else:
+                        self.fail(f"{argv} was accepted although the total exceeds the job budget")
+                self.assertEqual(code, 2)
+                self.assertIn("completion timeouts total", err.getvalue())
+                self.assertIn("5400", err.getvalue())
+
+        self.assertEqual(s9.parse_args(["--validate-only", "--timeout", "1800"]).timeout, 1800)
+        self.assertEqual(s9.parse_args(["--timeout", "2700", "--scenarios", "original"]).timeout, 2700)
+        self.assertEqual(s9.parse_args([]).timeout, 0)
+
+    def test_m4_timeout_budget_matches_workflow(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/s9-baseline.yml").read_text(encoding="utf-8")
+        self.assertIn("    timeout-minutes: 120", workflow)
+        args = s9.parse_args(["--validate-only", "--timeout", "1800"])
+        total = sum(s9.scenario_timeout(args, count) for _, count in s9.SCENARIOS)
+        self.assertLessEqual(total + 1800, 120 * 60)
+
+    def test_n2_invalid_actual_time_fails(self):
+        for value in (float("nan"), float("inf"), 0, -1, None):
+            with self.subTest(value=value):
+                kpis, slots = measured_hold_fixture()
+                kpis[0]["qc_moves"][1]["t_actual_s"] = value
+                result = s9.evaluate_hold_coverage(kpis, slots)
+                self.assertFalse(result["ok"])
+                self.assertIsNone(result["hold_performance"])
+
+    def test_n3_missing_crane_controlled_time_fails(self):
+        for cv, code in ((1, "0330618"), (4, "0330684")):
+            with self.subTest(code=code):
+                kpis, slots = measured_hold_fixture()
+                move = next(m for m in kpis[0]["qc_moves"] if m["container_visit_id"] == cv)
+                del move["crane_controlled_s"]
+                result = s9.evaluate_hold_coverage(kpis, slots)
+                self.assertFalse(result["ok"])
+                self.assertTrue(any(code in f and "crane_controlled_s" in f for f in result["failures"]))
+
+    def test_n1_rewrite_rolls_back_collected_errors(self):
+        import ast
+        tree = ast.parse(s9.hold_rewrite_script())
+        blocks = [n for n in ast.walk(tree) if isinstance(n, ast.With)]
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(ast.unparse(blocks[0].items[0].context_expr), "transaction.atomic()")
+        body = ast.unparse(blocks[0])
+        self.assertIn("pos.save(", body)
+        self.assertIn("transaction.set_rollback(True)", body)
 
 
 if __name__ == "__main__":
