@@ -45,9 +45,13 @@ def _round(value):
 def _finite(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value):
+    try:
+        f = float(value)
+    except (OverflowError, ValueError, TypeError):
         return None
-    return float(value)
+    if not math.isfinite(f):
+        return None
+    return f
 
 
 def _fallback_record(flags, fallback_flags, vessel_slot):
@@ -88,6 +92,11 @@ def resolve_qc_geometry(vessel_slot, carrier_visit_ids, vessel_profiles):
     if causing or pick is None or trolley is None or not isinstance(below_deck, bool):
         fallback_flags = causing or flags or ["vessel_profile_missing"]
         return _fallback_record(flags, fallback_flags, vessel_slot)
+    if trolley < 0.0:
+        logger.warning("QC geometry: negative trolley_offset_m=%s; falling back.", trolley)
+        if "trolley_offset_negative" not in flags:
+            flags.append("trolley_offset_negative")
+        return _fallback_record(flags, ["trolley_offset_negative"], vessel_slot)
 
     section_result = SG.vessel_cross_section(carrier_visit_ids, vessel_profiles)
     section = section_result.get("cross_section")

@@ -984,7 +984,17 @@ def compute_visit_kpis(
         if ev["event_name"] in ("order_cancelled", "order_failed") and ev["order_id"] is not None:
             order_excluded_reason[ev["order_id"]] = EXCLUDED_REASON_BY_EVENT[ev["event_name"]]
 
-    qc_spans = [s for s in state_spans if _is_qc_leg(s["che_name"], None)]
+    geom_qc_che_names = {
+        e["che_name"]
+        for leg_evs in events_by_leg.values()
+        if _extract_leg_started_qc_geometry(leg_evs) is not None
+        for e in leg_evs
+        if e["che_name"]
+    }
+    qc_spans = [
+        s for s in state_spans
+        if _is_qc_leg(s["che_name"], None) or s["che_name"] in geom_qc_che_names
+    ]
     tt_spans_by_che: dict[int, list[dict[str, Any]]] = defaultdict(list)
     tt_spans_by_order: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for s in state_spans:
@@ -1012,7 +1022,7 @@ def compute_visit_kpis(
         cvid = next((e["container_visit_id"] for e in leg_events if e["container_visit_id"] is not None), None)
         leg_meta = leg_meta_by_id.get(lid) if lid is not None else None
         leg_kind = leg_meta.get("leg_kind") if isinstance(leg_meta, dict) else None
-        if not _is_qc_leg(che_name, leg_kind):
+        if not _is_qc_leg(che_name, leg_kind) and _extract_leg_started_qc_geometry(leg_events) is None:
             continue
 
         order_entry = orders_by_id.get(oid) if oid is not None else None

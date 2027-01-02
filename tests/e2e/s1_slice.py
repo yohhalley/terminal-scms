@@ -365,10 +365,22 @@ _QC_SPEEDS = {
 }
 
 
+_QC_PICK_MIN_M = -50.0
+_QC_PICK_MAX_M = 100.0
+_QC_TROLLEY_MIN_M = 0.0
+_QC_TROLLEY_MAX_M = 150.0
+_QC_OBSTACLE_MIN_M = 0.0
+_QC_OBSTACLE_MAX_M = 100.0
+_QC_MIN_SPEED_MPS = 0.01
+
+
 def _finite_float(val: Any) -> float | None:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
-    f = float(val)
+    try:
+        f = float(val)
+    except (OverflowError, ValueError, TypeError):
+        return None
     return f if math.isfinite(f) else None
 
 
@@ -392,6 +404,12 @@ def qc_cycle_bound_s(qc_geometry: dict[str, Any] | None, *, profile: str = "real
         obstacle = _finite_float(qc_geometry.get("obstacle_height_m"))
         below_deck = qc_geometry.get("below_deck")
         if pick is None or trolley is None or obstacle is None or not isinstance(below_deck, bool):
+            return None
+        if not (_QC_PICK_MIN_M <= pick <= _QC_PICK_MAX_M):
+            return None
+        if not (_QC_TROLLEY_MIN_M <= trolley <= _QC_TROLLEY_MAX_M):
+            return None
+        if not (_QC_OBSTACLE_MIN_M <= obstacle <= _QC_OBSTACLE_MAX_M):
             return None
         obstacle = max(obstacle, pick, _QC_SET_DOWN_HEIGHT_M)
     elif source == "fallback":
@@ -422,8 +440,14 @@ def qc_cycle_bound_s(qc_geometry: dict[str, Any] | None, *, profile: str = "real
     min_s = sp["min_step_s"]
     guide_s = _qc_segment_s(sp["cell_guide_half"], min_s) if below_deck else 0.0
 
+    v_trolley = max(sp["trolley"], _QC_MIN_SPEED_MPS)
+    v_eu = max(v_eu, _QC_MIN_SPEED_MPS)
+    v_ed = max(v_ed, _QC_MIN_SPEED_MPS)
+    v_lu = max(v_lu, _QC_MIN_SPEED_MPS)
+    v_ld = max(v_ld, _QC_MIN_SPEED_MPS)
+
     t_approach_p1 = _qc_segment_s(
-        max(abs(trolley) / sp["trolley"], abs(h_top - h_clear) / v_ed),
+        max(trolley / v_trolley, abs(h_top - h_clear) / v_ed),
         min_s,
     )
     t_down = _qc_segment_s(abs(h_clear - pick) / v_ed, min_s)
@@ -431,7 +455,7 @@ def qc_cycle_bound_s(qc_geometry: dict[str, Any] | None, *, profile: str = "real
     t_lock = _qc_segment_s(sp["lock"], min_s)
     t_clear_up = _qc_segment_s(abs(h_clear - pick) / v_lu, min_s)
     arc_s = abs(h_top - h_clear) / v_lu + abs(h_top - h_clear) / v_ld
-    t_traverse = _qc_segment_s(max(abs(trolley) / sp["trolley"], arc_s), min_s)
+    t_traverse = _qc_segment_s(max(trolley / v_trolley, arc_s), min_s)
     t_lower = _qc_segment_s(abs(h_clear - _QC_SET_DOWN_HEIGHT_M) / v_ld, min_s)
     t_unlock = _qc_segment_s(sp["unlock"], min_s)
     t_hoist_clear = _qc_segment_s(abs(h_top - _QC_SET_DOWN_HEIGHT_M) / v_eu, min_s)
@@ -1087,6 +1111,27 @@ def apply_sim_time_assertions(
             step.error = f"sim time exceeds layout bound: {check}"
         elif check not in step.checks:
             step.checks.append(check)
+
+        if (
+            step.step == "3d"
+            and bounds is not None
+            and qc_cycle_bound_s(qc_geometry, profile=bounds.profile) is not None
+        ):
+            ref_bound = round(bounds.bound_3d_s(tt_name, qc_geometry=None), 3)
+            ref_formula = bounds.formula_3d(tt_name, qc_geometry=None)
+            if bound > ref_bound + 1e-9 and step.sim_elapsed_s > ref_bound + 1e-9:
+                ref_check = (
+                    f"D-050 reference exceeded (non-failing, geometry bound {bound:g} s > "
+                    f"ref {ref_bound:g} s): {step.sim_elapsed_s:g} s / ref bound {ref_bound:g} s "
+                    f"({ref_formula})"
+                )
+            else:
+                ref_check = (
+                    f"D-050 reference {step.sim_elapsed_s:g} s / ref bound {ref_bound:g} s "
+                    f"({ref_formula})"
+                )
+            if ref_check not in step.checks:
+                step.checks.append(ref_check)
 
 
 def physical_steps_summary(results: list[StepResult]) -> str | None:
@@ -2055,8 +2100,17 @@ def render_markdown(results: list[StepResult], notes: list[str], fatal: str = ""
     return "\n".join(lines)
 
 
-def write_reports(args, results, notes, stream: EventStream | None, fatal="", bounds=None, tt_name=None) -> bool:
-    apply_sim_time_assertions(results, bounds, tt_name)
+def write_reports(
+    args,
+    results,
+    notes,
+    stream: EventStream | None,
+    fatal="",
+    bounds=None,
+    tt_name=None,
+    qc_geometry=None,
+) -> bool:
+    apply_sim_time_assertions(results, bounds, tt_name, qc_geometry=qc_geometry)
     passed = bool(results) and not fatal and all(r.passed for r in results)
     markdown = render_markdown(results, notes, fatal)
     print(markdown)
@@ -2166,6 +2220,7 @@ def main(argv=None) -> int:
     passed = write_reports(
         args, run.results, run.setup_notes, run.stream, fatal,
         bounds=getattr(run, "bounds", None), tt_name=getattr(run, "tt_name", None),
+        qc_geometry=getattr(run, "qc_geometry", None),
     )
     return 0 if passed and mid_run_rc == 0 else 1
 
