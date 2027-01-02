@@ -727,3 +727,67 @@ class S6ContractCoverageTests(SimpleTestCase):
                         self.assertEqual(errors, [])
                     else:
                         self.assertNotEqual(errors, [])
+
+    def test_negative_trolley_offset_warns_and_falls_back(self):
+        converted = dict(self.converted, trolley_offset_m=-5.0)
+        with self.assertLogs("execution.services.qc_geometry", level="WARNING"):
+            result = self.resolve(converted)
+        self.assertEqual(result["source"], "fallback")
+        self.assertEqual(result["fallback"], "trolley_offset_negative")
+        self.assertIn("trolley_offset_negative", result["flags"])
+
+    def test_oversized_vessel_profile_and_huge_int_rejected_as_profile_missing(self):
+        for bad_patch in (
+            {"deck_rows": 5000},
+            {"hold_rows": 5000},
+            {"deck_tier_max": 500},
+            {"beam_m": 1e9},
+            {"beam_m": 10 ** 400},
+            {"tier_pitch_m": 0.0},
+            {"row_pitch_m": -2.5},
+        ):
+            with self.subTest(bad_patch=bad_patch):
+                profiles = copy.deepcopy(self.profiles)
+                profiles["vessels"][0].update(bad_patch)
+                result = self.qg.resolve_qc_geometry(SLOT_DECK_06, [1], profiles)
+                self.assertEqual(result["source"], "fallback")
+                self.assertEqual(result["fallback"], "vessel_profile_missing")
+
+    def test_event_schema_enforces_qc_geometry_constraints_by_mode(self):
+        import json
+
+        import jsonschema
+
+        schema = json.loads(SCHEMA_PATH.read_text())
+        qc_schema = schema["properties"]["data"]["properties"]["qc_geometry"]
+
+        valid_slot = self.qg.resolve_qc_geometry(SLOT_DECK_06, [1], self.profiles)
+        valid_slot.pop("fallback")
+        valid_slot.update({"configuration_revision": 1, "lift_empty_m_per_min": 0.0, "lift_laden_m_per_min": 0.0})
+        jsonschema.validate(valid_slot, qc_schema)
+
+        for bad_patch in (
+            {"below_deck": None},
+            {"coaming_top_m": None},
+            {"neighbour_top_m": None},
+            {"trolley_offset_m": -1.0},
+        ):
+            with self.subTest(mode="vessel_slot", bad_patch=bad_patch):
+                bad = dict(valid_slot, **bad_patch)
+                with self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(bad, qc_schema)
+
+        valid_fb = self.qg.resolve_qc_geometry(None, [1], self.profiles)
+        valid_fb.pop("fallback")
+        valid_fb.update({"configuration_revision": 1, "lift_empty_m_per_min": 0.0, "lift_laden_m_per_min": 0.0})
+        jsonschema.validate(valid_fb, qc_schema)
+
+        for bad_patch in (
+            {"below_deck": False},
+            {"coaming_top_m": 14.0},
+            {"neighbour_top_m": 32.13},
+        ):
+            with self.subTest(mode="fallback", bad_patch=bad_patch):
+                bad = dict(valid_fb, **bad_patch)
+                with self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(bad, qc_schema)

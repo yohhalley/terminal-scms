@@ -181,8 +181,10 @@ class S7FormulaVersionAndWorkedExamplesTests(SimpleTestCase):
                     self.assertEqual(res.ideal_source, "computed")
                     self.assertEqual(res.assumption_flags, ())
                     totals.append(res.t_ideal_s)
+        self.assertEqual(len(totals), 100)
         self.assertEqual(min(totals), 84.7)
         self.assertEqual(max(totals), 104.1)
+        self.assertAlmostEqual(sum(totals), 9440.0, places=1)
 
     def test_traverse_arc_and_approach_arc_dominate_short_trolley(self):
         # Trolley = 1.0 m -> trolley time 0.488 s;
@@ -342,7 +344,7 @@ class S7FallbackAndFlagsTests(SimpleTestCase):
                 self.assertEqual(res.ideal_source, "fallback")
                 self.assertEqual(res.t_ideal_s, FALLBACK_IDEAL_S)
                 self.assertTrue(res.fallback_warning)
-                self.assertEqual(res.assumption_flags, ("reach_unknown",))
+                self.assertEqual(res.assumption_flags, ("reach_unknown", "qc_geometry_malformed"))
 
 
 class _FakeCursor:
@@ -384,7 +386,7 @@ class _FakeConn:
 class S7AnalyticsKpisIntegrationTests(SimpleTestCase):
     """Verify analytics_kpis.py reads leg_started.data.qc_geometry with proper precedence."""
 
-    def _run_kpis(self, *, leg_started_data, leg_kind="handle", order_move_context=None, profile="realistic"):
+    def _run_kpis(self, *, leg_started_data, leg_kind="handle", order_move_context=None, profile="realistic", che_name="QC01"):
         t0 = datetime(2027, 1, 1, 10, 0, 0, tzinfo=timezone.utc)
         t1 = datetime(2027, 1, 1, 10, 2, 0, tzinfo=timezone.utc)
         order_obj = {"order_id": 10}
@@ -409,7 +411,7 @@ class S7AnalyticsKpisIntegrationTests(SimpleTestCase):
                 "leg_started",
                 0,
                 t0,
-                {"data": {"che_name": "QC01", **leg_started_data}, "session_id": "sess-1"},
+                {"data": {"che_name": che_name, **leg_started_data}, "session_id": "sess-1"},
                 t0,
             ),
             (
@@ -420,7 +422,7 @@ class S7AnalyticsKpisIntegrationTests(SimpleTestCase):
                 "leg_completed",
                 120000,
                 t1,
-                {"data": {"che_name": "QC01"}, "session_id": "sess-1"},
+                {"data": {"che_name": che_name}, "session_id": "sess-1"},
                 t1,
             ),
         ]
@@ -520,3 +522,92 @@ class S7AnalyticsKpisIntegrationTests(SimpleTestCase):
         res, resolved_move_type = _resolve_qc_leg_ideal(None, None, events, "unknown")
         self.assertEqual(resolved_move_type, "discharge")
         self.assertEqual(res.t_ideal_s, 47.4)
+
+    def test_renamed_qc_with_handle_leg_kind_and_qc_geometry_is_counted(self):
+        geom = _geom_for_slot(33, 6, 82, "deck")
+        payload = self._run_kpis(
+            leg_started_data={"qc_geometry": geom},
+            leg_kind="handle",
+            che_name="QUAY-A",
+        )
+        self.assertEqual(len(payload["qc_moves"]), 1)
+        m = payload["qc_moves"][0]
+        self.assertEqual(m["crane"], "QUAY-A")
+        self.assertEqual(m["move_type"], "discharge")
+        self.assertEqual(m["ideal_source"], "computed")
+        self.assertEqual(m["t_ideal_s"], 99.3)
+
+    def test_renamed_non_qc_leg_without_qc_geometry_is_not_counted(self):
+        payload = self._run_kpis(
+            leg_started_data={},
+            leg_kind="handle",
+            che_name="QUAY-A",
+        )
+        self.assertEqual(len(payload["qc_moves"]), 0)
+
+
+class S7DefensiveGuardsTests(SimpleTestCase):
+    """QA m-2, m-3, m-5 and SME 2d563a1 #5/#7: range, overflow, extreme speeds."""
+
+    def test_oversized_overflow_and_negative_trolley_geometry_fall_back_safely(self):
+        for bad_patch in (
+            {"pick_height_m": 1e9},
+            {"trolley_offset_m": 1e9},
+            {"obstacle_height_m": 1e9},
+            {"obstacle_height_m": -3.0},
+            {"pick_height_m": 10 ** 400},
+            {"trolley_offset_m": -40.85},
+        ):
+            with self.subTest(bad_patch=bad_patch):
+                geom = _geom_for_slot(33, 6, 82, "deck")
+                geom.update(bad_patch)
+                res = compute_qc_ideal_from_geometry(geom)
+                self.assertEqual(res.ideal_source, "fallback")
+                self.assertEqual(res.t_ideal_s, FALLBACK_IDEAL_S)
+                self.assertTrue(res.fallback_warning)
+                self.assertIn("qc_geometry_malformed", res.assumption_flags)
+
+    def test_extreme_and_subnormal_lift_speeds_match_godot_and_flag_implausible(self):
+        # 0.3 m/min -> floored to 0.01 m/s like Godot SpreaderModel.gd -> 10121.0 s.
+        slow = _geom_for_slot(33, 6, 82, "deck", lift_empty=0.3, lift_laden=0.3)
+        res_slow = compute_qc_ideal_from_geometry(slow)
+        self.assertEqual(res_slow.ideal_source, "computed")
+        self.assertEqual(res_slow.t_ideal_s, 10121.0)
+        self.assertIn("lift_speed_implausible", res_slow.assumption_flags)
+
+        # Positive subnormal 5e-324 m/min must not raise ZeroDivisionError; matches 0.01 m/s floor.
+        sub = _geom_for_slot(33, 6, 82, "deck", lift_empty=5e-324, lift_laden=5e-324)
+        res_sub = compute_qc_ideal_from_geometry(sub)
+        self.assertEqual(res_sub.ideal_source, "computed")
+        self.assertEqual(res_sub.t_ideal_s, 10121.0)
+        self.assertIn("lift_speed_implausible", res_sub.assumption_flags)
+
+        # 1e20 m/min -> each nonzero phase floored at 0.1 s like Godot -> 47.4 s.
+        fast = _geom_for_slot(33, 6, 82, "deck", lift_empty=1e20, lift_laden=1e20)
+        res_fast = compute_qc_ideal_from_geometry(fast)
+        self.assertEqual(res_fast.ideal_source, "computed")
+        self.assertEqual(res_fast.t_ideal_s, 47.4)
+        self.assertIn("lift_speed_implausible", res_fast.assumption_flags)
+
+        # 100,000 m/min flags implausible.
+        fast2 = _geom_for_slot(33, 20, 82, "deck", lift_empty=100000.0, lift_laden=100000.0)
+        res_fast2 = compute_qc_ideal_from_geometry(fast2)
+        self.assertIn("lift_speed_implausible", res_fast2.assumption_flags)
+
+    def test_invalid_non_zero_lift_speeds_flag_lift_speed_invalid_while_zero_does_not(self):
+        # 0.0 and None mean default (no flag).
+        for unset in (0.0, None):
+            geom = _geom_for_slot(33, 6, 82, "deck")
+            geom["lift_empty_m_per_min"] = unset
+            geom["lift_laden_m_per_min"] = unset
+            res = compute_qc_ideal_from_geometry(geom)
+            self.assertNotIn("lift_speed_invalid", res.assumption_flags)
+            self.assertNotIn("lift_speed_implausible", res.assumption_flags)
+
+        for bad in (-30.0, float("nan"), float("inf"), True, "60"):
+            with self.subTest(bad=bad):
+                geom = _geom_for_slot(33, 6, 82, "deck")
+                geom["lift_empty_m_per_min"] = bad
+                res = compute_qc_ideal_from_geometry(geom)
+                self.assertEqual(res.t_ideal_s, 99.3)
+                self.assertIn("lift_speed_invalid", res.assumption_flags)

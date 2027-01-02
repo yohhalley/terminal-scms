@@ -1280,3 +1280,144 @@ class Step3dQcGeometryBoundTests(unittest.TestCase):
         )
         run.on_message(msg)
         self.assertEqual(run.qc_geometry, self.row06_tier82)
+
+    def test_write_reports_preserves_qc_geometry_bound_and_records_d050_reference(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = s1.parse_args(["--report-dir", tmp])
+            c = s1.StepResult("3c", "QC pick", "simulator", [], passed=True)
+            s1.record_sim_time(c, sim_execution("leg_started", "2026-10-25T00:00:00+00:00", 11, "QC01"))
+            d = s1.StepResult("3d", "H1", "simulator", [], passed=True, wall_asserted=False)
+            s1.record_sim_time(d, sim_execution("leg_started", "2026-10-25T00:00:00+00:00", 12, "TT02"))
+            s1.record_sim_time(d, sim_execution("leg_completed", "2026-10-25T00:02:00+00:00", 11, "QC01"))
+
+            # First pass (end of run), then write_reports pass (report path).
+            s1.apply_sim_time_assertions(
+                [c, d], self.realistic_bounds, tt_name="TT02", qc_geometry=self.row06_tier82,
+            )
+            passed = s1.write_reports(
+                args, [c, d], [], None,
+                bounds=self.realistic_bounds, tt_name="TT02", qc_geometry=self.row06_tier82,
+            )
+            self.assertTrue(passed, d.error)
+            geom_bound = round(28.50438562747845 + 99.3 + 0.2, 3)
+            self.assertAlmostEqual(d.sim_bound_s, geom_bound, places=3)
+            payload = json.loads((Path(tmp) / "s1_slice.json").read_text())
+            step_3d = [st for st in payload["steps"] if st["step"] == "3d"][0]
+            self.assertAlmostEqual(step_3d["sim_bound_s"], geom_bound, places=3)
+            geom_checks = [ch for ch in d.checks if "from dispatched qc_geometry" in ch]
+            ref_checks = [ch for ch in d.checks if ch.startswith("D-050 reference")]
+            self.assertEqual(len(geom_checks), 1, d.checks)
+            self.assertEqual(len(ref_checks), 1, d.checks)
+
+    def test_write_reports_deep_slot_exceeding_d050_reference_passes_and_notes_reference(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        # Slow deep-hold move whose geometry-derived bound exceeds QcCycleMaxS (132 s).
+        deep_slow = {
+            "source": "vessel_slot",
+            "pick_height_m": -13.91,
+            "trolley_offset_m": 68.35,
+            "below_deck": True,
+            "coaming_top_m": 14.0,
+            "neighbour_top_m": 14.0,
+            "obstacle_height_m": 14.0,
+            "lift_empty_m_per_min": 60.0,
+            "lift_laden_m_per_min": 60.0,
+        }
+        deep_cycle = s1.qc_cycle_bound_s(deep_slow, profile="realistic")
+        self.assertGreater(deep_cycle, 132.0)
+        geom_bound = round(28.50438562747845 + deep_cycle + 0.2, 3)
+        ref_bound = round(28.50438562747845 + 132.0 + 0.2, 3)
+        self.assertGreater(geom_bound, ref_bound)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = s1.parse_args(["--report-dir", tmp])
+            c = s1.StepResult("3c", "QC pick", "simulator", [], passed=True)
+            s1.record_sim_time(c, sim_execution("leg_started", "2026-10-25T00:00:00+00:00", 11, "QC01"))
+            d = s1.StepResult("3d", "H1", "simulator", [], passed=True, wall_asserted=False)
+            s1.record_sim_time(d, sim_execution("leg_started", "2026-10-25T00:00:00+00:00", 12, "TT02"))
+            # 165 s elapsed: above ref_bound (160.704 s), within geom_bound.
+            s1.record_sim_time(d, sim_execution("leg_completed", "2026-10-25T00:02:45+00:00", 11, "QC01"))
+
+            passed = s1.write_reports(
+                args, [c, d], [], None,
+                bounds=self.realistic_bounds, tt_name="TT02", qc_geometry=deep_slow,
+            )
+            self.assertTrue(passed, d.error)
+            self.assertAlmostEqual(d.sim_bound_s, geom_bound, places=3)
+            payload = json.loads((Path(tmp) / "s1_slice.json").read_text())
+            step_3d = [st for st in payload["steps"] if st["step"] == "3d"][0]
+            self.assertAlmostEqual(step_3d["sim_bound_s"], geom_bound, places=3)
+            self.assertTrue(
+                any("D-050 reference exceeded" in ch for ch in d.checks),
+                d.checks,
+            )
+
+    def test_qc_cycle_bound_s_guards_overflow_range_negative_trolley_and_extreme_speeds(self):
+        # Oversized, overflowing, negative trolley, negative obstacle -> None (fall back to QcCycleMaxS).
+        for bad_patch in (
+            {"pick_height_m": 1e9},
+            {"trolley_offset_m": 1e9},
+            {"obstacle_height_m": 1e9},
+            {"obstacle_height_m": -3.0},
+            {"pick_height_m": 10 ** 400},
+            {"trolley_offset_m": -40.85},
+        ):
+            with self.subTest(bad_patch=bad_patch):
+                geom = dict(self.row06_tier82, **bad_patch)
+                self.assertIsNone(s1.qc_cycle_bound_s(geom, profile="realistic"))
+
+        # Extreme lift speeds match Godot SpreaderModel.gd (0.01 m/s speed floor, 0.1 s phase floor).
+        very_slow = dict(self.row06_tier82, lift_empty_m_per_min=0.3, lift_laden_m_per_min=0.3)
+        self.assertAlmostEqual(s1.qc_cycle_bound_s(very_slow, profile="realistic"), 10121.0, places=1)
+        subnormal = dict(self.row06_tier82, lift_empty_m_per_min=5e-324, lift_laden_m_per_min=5e-324)
+        self.assertAlmostEqual(s1.qc_cycle_bound_s(subnormal, profile="realistic"), 10121.0, places=1)
+        very_fast = dict(self.row06_tier82, lift_empty_m_per_min=1e20, lift_laden_m_per_min=1e20)
+        self.assertAlmostEqual(s1.qc_cycle_bound_s(very_fast, profile="realistic"), 47.4, places=1)
+
+    def test_slice_run_ignores_qc_geometry_on_non_leg1_leg_started(self):
+        args = s1.parse_args([])
+        run = s1.SliceRun(args)
+        run.validator = None
+        run.stream.leg_seq[11] = 1
+        run.stream.leg_seq[12] = 2
+        other_geom = dict(self.row06_tier82, pick_height_m=24.36)
+        leg2_msg = s1.UnsMessage(
+            topic="enterprise/site/execution/event",
+            payload={
+                "schema": "scms.execution.event.v1",
+                "data": {
+                    "event": "leg_started",
+                    "leg_id": 12,
+                    "che_name": "TT02",
+                    "qc_geometry": other_geom,
+                },
+            },
+            received_at=0.0,
+        )
+        run.on_message(leg2_msg)
+        self.assertIsNone(run.qc_geometry)
+
+        leg1_msg = s1.UnsMessage(
+            topic="enterprise/site/execution/event",
+            payload={
+                "schema": "scms.execution.event.v1",
+                "data": {
+                    "event": "leg_started",
+                    "leg_id": 11,
+                    "che_name": "QC01",
+                    "qc_geometry": self.row06_tier82,
+                },
+            },
+            received_at=1.0,
+        )
+        run.on_message(leg1_msg)
+        self.assertEqual(run.qc_geometry, self.row06_tier82)
+        run.on_message(leg2_msg)
+        self.assertEqual(run.qc_geometry, self.row06_tier82)
