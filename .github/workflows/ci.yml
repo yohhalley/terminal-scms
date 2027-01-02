@@ -229,6 +229,8 @@ jobs:
         run: ../../.github/scripts/run-godot-test.sh 600 tests/unit/test_d152_qc_timing.gd
       - name: test_d157_road_routes.gd
         run: ../../.github/scripts/run-godot-test.sh 600 tests/unit/test_d157_road_routes.gd
+      - name: test_d157_road_traffic.gd
+        run: ../../.github/scripts/run-godot-test.sh 600 tests/unit/test_d157_road_traffic.gd
       - name: test_terminal_integration.gd
         run: ../../.github/scripts/run-godot-test.sh 600 tests/unit/test_terminal_integration.gd
       - name: test_che_rails.gd

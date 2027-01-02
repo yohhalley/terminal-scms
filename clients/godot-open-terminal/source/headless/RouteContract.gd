@@ -29,11 +29,30 @@ const CMD_ROUTE_GRAPH_REVISION := "Command/RouteGraphRevision"
 const RESULT_ROUTE_SOURCE := "Command/Result/RouteSource"
 const RESULT_ROUTE_FALLBACK := "Command/Result/RouteFallback"
 const RESULT_ROUTE_DISTANCE_M := "Command/Result/RouteDistanceM"
+## Slice 2: next node ahead on the interrupted route (cancel or D-056 skip).
+const RESULT_STOP_NODE_CODE := "Command/Result/StopNodeCode"
 
 # Parking repositioning command (agreed envelope, vault fe45c8e section 5).
 const COMMAND_REPOSITION_TT := "reposition_tt"
+const MOVEMENT_MODE_ROAD := "road"
+const LANE_ROLE_THROUGH := "through"
+const LANE_ROLE_QC_WORKING := "qc_working"
+const LANE_ROLE_BLOCK_WORKING := "block_working"
 const LANE_ROLE_PARKING := "parking"
 const STUB_PARKING_NODES := ["PARK.01", "PARK.02", "PARK.03", "PARK.04", "PARK.05", "PARK.06"]
+
+# Traffic and queue constants (design note rev 3, §1, §3, §8).
+const FOLLOWING_DISTANCE_M := 20.0
+const QC_LANE_CAPACITY := 2
+const BLOCK_LANE_CAPACITY := 2
+const PARKING_LANE_CAPACITY := 6
+const RTG_CLEARANCE_M := 20.0
+const ROAD_LOOP_M := 888.0
+## Tractors with a 40 ft chassis are 16-17 m long; hold 20 m before a junction.
+const JUNCTION_HOLD_M := 20.0
+## Design rev 3 section 8: longest return to a QC through parking (BLOCK01 bay 9 -> QC01).
+const W1_RETURN_VIA_PARKING_M := 646.1
+const ROAD_WAIT_WARNING_S := 120
 
 # Failure reasons (Command/Result/Reason on failed).
 const REASON_ROUTE_INVALID := "route_invalid"

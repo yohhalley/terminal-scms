@@ -328,6 +328,13 @@ static func from_projection(projection: Dictionary) -> Dictionary:
 ## Looks up the bay centre for (block_code, bay_label), including an even 40 ft
 ## bay midpoint fallback from neighbouring odd piles when layout.even_bays is
 ## absent (D-115, yard_geometry.py).
+static func bay_centre(rtg_layout: Dictionary, block_code: String, bay_label: String) -> Dictionary:
+	var blocks: Dictionary = rtg_layout.get("blocks", {})
+	if not blocks.has(block_code):
+		return {}
+	return _bay_centre(blocks[block_code], bay_label)
+
+
 static func _bay_centre(block: Dictionary, bay_label: String) -> Dictionary:
 	var bays: Dictionary = block.get("bays", {})
 	var key = bay_label.strip_edges()

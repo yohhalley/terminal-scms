@@ -370,6 +370,7 @@ func _test_following():
 		var s = _sim(profile)
 		var g = _graph()
 		var tt = TT01 + 5  # PARK.06 x350
+		_isolate_truck(s, tt)
 		_tt_leg(s, tt, "QC01-L1.01", "BLOCK01-TL.BAY17")
 		var started = _find(s, "started", "TT06")
 		_assert(not started.is_empty(), profile + " started published")
@@ -387,6 +388,7 @@ func _test_following():
 		_free(s)
 	# several waypoints in one tick: high speed
 	var s2 = _sim()
+	_isolate_truck(s2, TT01 + 5)
 	s2._ches[TT01 + 5]["equipment_type_details"] = {"driving_speed_empty_kmh": 4.0 * 3.6 * 400.0}
 	var before = _events(s2, "TT06").size()
 	_tt_leg(s2, TT01 + 5, "QC01-L1.01", "BLOCK01-TL.BAY17")
@@ -396,6 +398,7 @@ func _test_following():
 	_free(s2)
 	# no diagonal shortcut: every sample lies on an axis-aligned road segment
 	var s3 = _sim()
+	_isolate_truck(s3, TT01 + 5)
 	_tt_leg(s3, TT01 + 5, "QC01-L1.01", "BLOCK01-TL.BAY17")
 	var samples: Array = []
 	for _i in range(900):
@@ -428,6 +431,7 @@ func _on_axis(p: Array) -> bool:
 func _test_events():
 	var s = _sim()
 	var tt = TT01 + 5
+	_isolate_truck(s, tt)
 	_tt_leg(s, tt, "QC01-L1.01", "BLOCK01-TL.BAY17")
 	var ticks := 0
 	while ticks < 5000 and str(s._active_commands.get(tt, {}).get("tt_phase", "")) == "driving_to_source":
@@ -752,6 +756,7 @@ func _park(s: HeadlessSimulator, tt: int, place: String, extra: Dictionary = {})
 	var start_code = str(g.nearest_node(float(s._ches[tt].latitude), float(s._ches[tt].longitude)).get("code", ""))
 	var m := {
 		"Command/Type": RouteContract.COMMAND_REPOSITION_TT,
+		"Command/MovementMode": RouteContract.MOVEMENT_MODE_ROAD,
 		"Command/DestinationLatitude": dst[0], "Command/DestinationLongitude": dst[1],
 		"Command/DestinationPositionCode": place,
 		RouteContract.CMD_DESTINATION_ROUTE_EDGES: _route_between(g, start_code, place),
@@ -796,6 +801,7 @@ func _test_contract_agreement():
 	# parking reposition
 	s = _sim()
 	var tt = TT01 + 5
+	_isolate_truck(s, tt)
 	var place = _node_ll(g, "BLOCK01-TL.BAY17")
 	s._ches[tt]["latitude"] = place[0]
 	s._ches[tt]["longitude"] = place[1]
@@ -842,6 +848,7 @@ func _test_contract_agreement():
 	# full TT leg distance covers both routes
 	s = _sim()
 	tt = TT01 + 5
+	_isolate_truck(s, tt)
 	_tt_leg(s, tt, "QC01-L1.01", "BLOCK01-TL.BAY17")
 	ticks = 0
 	while ticks < 5000 and str(s._active_commands.get(tt, {}).get("tt_phase", "")) == "driving_to_source":
@@ -915,6 +922,17 @@ func _place_at(s: HeadlessSimulator, che_id: int, code: String, heading: float):
 	s._ches[che_id]["latitude"] = p[0]
 	s._ches[che_id]["longitude"] = p[1]
 	s._ches[che_id]["rotation"] = heading
+	if s._road_following:
+		s._road_traffic.init_from_ches(s._road_graph, s._ches)
+
+
+func _isolate_truck(s: HeadlessSimulator, keep_tt: int):
+	for i in range(6):
+		var cid = TT01 + i
+		if cid != keep_tt:
+			s._ches.erase(cid)
+	if s._road_following:
+		s._road_traffic.init_from_ches(s._road_graph, s._ches)
 
 
 func _expect_rejected(s: HeadlessSimulator, che_id: int, lat: float, lon: float, label: String):
@@ -968,6 +986,7 @@ func _test_review_reposition():
 			var lon = float(s._ches[crane].longitude)
 			_send(s, crane, {
 				"Command/Type": RouteContract.COMMAND_REPOSITION_TT,
+				"Command/MovementMode": RouteContract.MOVEMENT_MODE_ROAD,
 				"Command/DestinationLatitude": p[0], "Command/DestinationLongitude": p[1],
 				"Command/DestinationPositionCode": "PARK.03",
 				RouteContract.CMD_DESTINATION_ROUTE_EDGES: _route_between(g, "BLOCK01-TL.BAY17", "PARK.03"),
@@ -1054,7 +1073,8 @@ func _test_review_heading_flags_restore():
 		_assert(che.has("rotation") and _near(float(che.get("rotation", -1.0)), 270.0, 1e-9), "TT%02d faces west after bootstrap" % (i + 1))
 	_assert(not s._ches[QC01].has("rotation"), "initial heading applies only to trucks")
 
-	# Mid-route checkpoint restore.
+	# Mid-route checkpoint restore (uncongested single truck; queued restore is tested in test_d157_road_traffic.gd).
+	_isolate_truck(s, tt)
 	_tt_leg(s, tt, "QC01-L1.01", "BLOCK01-TL.BAY17")
 	var ticks := 0
 	while ticks < 2000:

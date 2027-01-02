@@ -143,6 +143,7 @@ GODOT_TEST_SUITES := \
 	tests/unit/test_d152_rtg_timing.gd \
 	tests/unit/test_d152_qc_timing.gd \
 	tests/unit/test_d157_road_routes.gd \
+	tests/unit/test_d157_road_traffic.gd \
 	tests/unit/test_terminal_integration.gd \
 	tests/unit/test_che_rails.gd \
 	tests/unit/test_cancel_regression.gd \
