@@ -71,6 +71,11 @@ afterEach(() => {
 
 // Simulate the browser's local time zone with a fixed offset from UTC.
 function simulateLocalOffset(minutes: number) {
+  const zone = ({ [-480]: "America/Los_Angeles", 60: "Europe/Madrid", 540: "Asia/Tokyo", 0: "UTC" } as Record<number, string>)[minutes];
+  const OriginalDateTimeFormat = Intl.DateTimeFormat;
+  vi.spyOn(Intl, "DateTimeFormat").mockImplementation(function (locales?: Intl.LocalesArgument, options?: Intl.DateTimeFormatOptions) {
+    return new OriginalDateTimeFormat(locales, { ...options, timeZone: zone });
+  } as unknown as typeof Intl.DateTimeFormat);
   const local = (d: Date) => new Date(d.getTime() + minutes * 60000);
   vi.spyOn(Date.prototype, "getFullYear").mockImplementation(function (this: Date) { return local(this).getUTCFullYear(); });
   vi.spyOn(Date.prototype, "getMonth").mockImplementation(function (this: Date) { return local(this).getUTCMonth(); });
@@ -199,7 +204,7 @@ describe("UNS Explorer earlier runs", () => {
     setup();
     await loaded();
     const run = screen.getByTestId("current-run-started");
-    expect(run.textContent).toBe("Run started 2026-12-24 00:05:00");
+    expect(run.textContent).toBe("Run started 2026-12-24 00:05:00 CET");
     expect(run.getAttribute("title")).toContain("run-current");
 
     const shell = document.querySelector(".uns-shell") as HTMLElement;
@@ -217,15 +222,22 @@ describe("UNS Explorer earlier runs", () => {
 
     fireEvent.click(row("scms/old/mismatch"));
     const inspector = await screen.findByTestId("topic-inspector");
-    expect(inspector.textContent).toContain("run-old");
+    expect(inspector.querySelector("details.uns-inspector-technical")?.textContent).toContain("run-old");
     expect(inspector.textContent).toContain("Earlier run");
     await waitFor(() => expect(within(inspector).getByTestId("recent-messages-panel").textContent).toContain("earlier history"));
+    const visibleInspector = inspector.cloneNode(true) as HTMLElement;
+    visibleInspector.querySelectorAll("details").forEach((d) => {
+      const summary = d.querySelector("summary");
+      d.replaceWith(summary ? summary.cloneNode(true) : document.createTextNode(""));
+    });
+    expect(visibleInspector.textContent).not.toMatch(/epoch/i);
+    expect(visibleInspector.textContent).not.toContain("run-old");
   });
 
   it.each([
-    ["UTC-8", -480, "Run started 2026-12-23 15:05:00"],
-    ["UTC+9", 540, "Run started 2026-12-24 08:05:00"],
-    ["UTC", 0, "Run started 2026-12-23 23:05:00"],
+    ["UTC-8", -480, "Run started 2026-12-23 15:05:00 PST"],
+    ["UTC+9", 540, "Run started 2026-12-24 08:05:00 GMT+9"],
+    ["UTC", 0, "Run started 2026-12-23 23:05:00 UTC"],
   ])("formats the run start in the browser time zone %s", async (_tz, offset, expected) => {
     simulateLocalOffset(offset);
     setup();
