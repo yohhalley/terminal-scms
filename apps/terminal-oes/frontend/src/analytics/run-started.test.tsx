@@ -156,6 +156,26 @@ describe("Analytics run start labels", () => {
   });
 
   it("shows the short time-zone label for the run's own date, including daylight saving time", async () => {
+    // Use Europe/Madrid's offset at each instant, so summer uses CEST (UTC+2), not the fixed winter offset.
+    vi.restoreAllMocks();
+    const OriginalDateTimeFormat = Intl.DateTimeFormat;
+    vi.spyOn(Intl, "DateTimeFormat").mockImplementation(function (locales?: Intl.LocalesArgument, options?: Intl.DateTimeFormatOptions) {
+      return new OriginalDateTimeFormat(locales, { ...options, timeZone: "Europe/Madrid" });
+    } as unknown as typeof Intl.DateTimeFormat);
+    const madrid = new OriginalDateTimeFormat("en-GB", {
+      timeZone: "Europe/Madrid",
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit",
+      hourCycle: "h23",
+    });
+    const part = (d: Date, type: Intl.DateTimeFormatPartTypes) =>
+      Number(madrid.formatToParts(d).find((p) => p.type === type)?.value);
+    vi.spyOn(Date.prototype, "getFullYear").mockImplementation(function (this: Date) { return part(this, "year"); });
+    vi.spyOn(Date.prototype, "getMonth").mockImplementation(function (this: Date) { return part(this, "month") - 1; });
+    vi.spyOn(Date.prototype, "getDate").mockImplementation(function (this: Date) { return part(this, "day"); });
+    vi.spyOn(Date.prototype, "getHours").mockImplementation(function (this: Date) { return part(this, "hour"); });
+    vi.spyOn(Date.prototype, "getMinutes").mockImplementation(function (this: Date) { return part(this, "minute"); });
+    vi.spyOn(Date.prototype, "getSeconds").mockImplementation(function (this: Date) { return part(this, "second"); });
     const winter: VisitsResponse = { reset_epoch: CURRENT, epochs: [CURRENT], visits: [] };
     Object.assign(winter, {
       reset_epoch_first_message_at: "2027-01-02T08:15:00Z",
@@ -167,7 +187,7 @@ describe("Analytics run start labels", () => {
       epoch_runs: [{ reset_epoch: CURRENT, first_message_at: "2027-07-02T08:15:00Z" }],
     });
     expect(runStartedLabel(winter, CURRENT, CURRENT)).toBe("Run started 2027-01-02 09:15 CET (current)");
-    expect(runStartedLabel(summer, CURRENT, "other")).toBe("Run started 2027-07-02 09:15 CEST");
+    expect(runStartedLabel(summer, CURRENT, "other")).toBe("Run started 2027-07-02 10:15 CEST");
     expect(runStartedLabel({ ...winter, reset_epoch_first_message_at: null, epoch_runs: null }, CURRENT, CURRENT))
       .toBe("Run started: unknown (current)");
   });
