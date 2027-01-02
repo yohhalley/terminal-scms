@@ -1,4 +1,5 @@
 import contextlib
+import os
 import io
 import json
 import sys
@@ -51,13 +52,14 @@ class S9BaselineTests(unittest.TestCase):
     def test_defaults_and_timeouts(self):
         a = self.driver.args
         self.assertEqual((a.profile, a.seed, a.time_scale), ("realistic", 1, 10))
-        self.assertEqual(s9.SCENARIOS, (("import_100_v1", 100), ("import_v1", 10)))
+        self.assertEqual(s9.SCENARIOS, (("import_100_v1", 100), ("import_v1", 10), ("import_v1_hold", 10)))
+        self.assertEqual(s9.SEED_SCENARIO, {"import_v1_hold": "import_v1"})
         self.assertEqual(self.driver.timeout_for(100), 1726)
         self.assertEqual(self.driver.timeout_for(10), 448)
 
     def test_timeout_cap_leaves_room_in_job(self):
-        self.assertEqual(s9.parse_args(["--timeout", "2700"]).timeout, 2700)
-        self.assertLessEqual(2 * s9.MAX_SCENARIO_TIMEOUT_S + 30 * 60, 120 * 60)
+        self.assertEqual(s9.parse_args(["--timeout", "1800"]).timeout, 1800)
+        self.assertEqual(s9.parse_args(["--profile", "fast", "--timeout", "2700"]).timeout, 2700)
         for args in (["--timeout", "2701"], ["--timeout", "-1"], ["--time-scale", "1"]):
             with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
@@ -386,6 +388,403 @@ class S9BaselineTests(unittest.TestCase):
                 else:
                     sys.modules[name] = module
 
+
+
+def hold_fixture():
+    slots = {
+        "slots": [
+            {"container_visit_id": 1, "bay": 33, "row": 6, "tier": 18, "stow": "0330618", "deck_or_hold": "hold"},
+            {"container_visit_id": 2, "bay": 33, "row": 6, "tier": 10, "stow": "0330610", "deck_or_hold": "hold"},
+            {"container_visit_id": 3, "bay": 33, "row": 6, "tier": 2, "stow": "0330602", "deck_or_hold": "hold"},
+            {"container_visit_id": 4, "bay": 33, "row": 6, "tier": 84, "stow": "0330684", "deck_or_hold": "deck"},
+            {"container_visit_id": 5, "bay": 33, "row": 6, "tier": 82, "stow": "0330682", "deck_or_hold": "deck"},
+            {"container_visit_id": 6, "bay": 33, "row": 4, "tier": 90, "stow": "0330490", "deck_or_hold": "deck"},
+        ]
+    }
+    moves = []
+    times = {1: 110.0, 2: 120.0, 3: 130.0, 4: 80.0, 5: 78.0, 6: 82.0}
+    for cv, seconds in times.items():
+        moves.append({
+            "container_visit_id": cv,
+            "order_id": cv,
+            "excluded": False,
+            "crane_controlled_s": seconds,
+            "t_actual_s": seconds,
+            "t_ideal_s": seconds,
+            "p": 1.0,
+            "ideal_source": "computed",
+            "fallback_warning": False,
+        })
+    return [{"qc_moves": moves}], slots
+
+
+def measured_hold_fixture():
+    """Values measured by S9 run 53215770904."""
+    kpis, slots = hold_fixture()
+    for cv, seconds in {1: 80.4, 2: 92.6, 3: 104.8, 4: 96.3, 5: 99.3, 6: 120.0}.items():
+        set_hold_time(kpis, cv, seconds)
+    return kpis, slots
+
+
+def set_hold_time(kpis, cv, seconds):
+    for move in kpis[0]["qc_moves"]:
+        if move["container_visit_id"] == cv:
+            move["crane_controlled_s"] = seconds
+            move["t_actual_s"] = seconds
+            move["t_ideal_s"] = seconds
+
+
+class HoldCoverageTests(unittest.TestCase):
+    def test_mixed_hold_slots_pass_variation_deck_and_ideal_checks(self):
+        kpis, slots = hold_fixture()
+        result = s9.evaluate_hold_coverage(kpis, slots)
+        self.assertTrue(result["ok"], result["failures"])
+        self.assertTrue(result["hold_times_vary"])
+        self.assertEqual(len(result["hold_moves"]), 3)
+        self.assertTrue(all(row["slower_than_deck"] for row in result["comparisons"]))
+        self.assertAlmostEqual(result["hold_performance"], 1.0)
+
+    def test_equal_hold_times_fail_the_variation_check(self):
+        kpis, slots = hold_fixture()
+        for move in kpis[0]["qc_moves"]:
+            if move["container_visit_id"] in (1, 2, 3):
+                move["crane_controlled_s"] = 120.0
+                move["t_actual_s"] = 120.0
+                move["t_ideal_s"] = 120.0
+        result = s9.evaluate_hold_coverage(kpis, slots)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["hold_times_vary"])
+        self.assertTrue(any("do not vary" in item for item in result["failures"]))
+
+    def test_fallback_ideal_fails_hold_ideal_check(self):
+        kpis, slots = hold_fixture()
+        for move in kpis[0]["qc_moves"]:
+            if move["container_visit_id"] == 3:
+                move["ideal_source"] = "fallback"
+                move["fallback_warning"] = True
+                move["t_ideal_s"] = 60
+                move["p"] = 0.5
+        result = s9.evaluate_hold_coverage(kpis, slots)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("not computed" in item or "fallback" in item for item in result["failures"]))
+
+    def test_hold_performance_away_from_one_fails(self):
+        kpis, slots = hold_fixture()
+        for move in kpis[0]["qc_moves"]:
+            if move["container_visit_id"] == 2:
+                move["p"] = 0.7
+                move["t_actual_s"] = 160.0
+        result = s9.evaluate_hold_coverage(kpis, slots)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("performance" in item for item in result["failures"]))
+
+    def test_rewrite_script_targets_mixed_hold_tiers_on_row_six(self):
+        source = s9.hold_rewrite_script()
+        self.assertIn("(33, 6, 90, 18)", source)
+        self.assertIn("(33, 6, 88, 10)", source)
+        self.assertIn("(33, 6, 86, 2)", source)
+        compile(source, "hold_rewrite", "exec")
+
+
+    def test_fallback_source_with_performance_one_fails(self):
+        kpis, slots = hold_fixture()
+        for move in kpis[0]["qc_moves"]:
+            if move["container_visit_id"] == 3:
+                move["ideal_source"] = "fallback"
+                move["fallback_warning"] = True
+                move["t_ideal_s"] = 60
+        result = s9.evaluate_hold_coverage(kpis, slots)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("not computed" in item for item in result["failures"]))
+
+    def test_hold_move_performance_away_from_one_fails_even_if_totals_match(self):
+        kpis, slots = hold_fixture()
+        for move in kpis[0]["qc_moves"]:
+            if move["container_visit_id"] == 2:
+                move["p"] = 0.7
+        result = s9.evaluate_hold_coverage(kpis, slots)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("performance 0.7" in item for item in result["failures"]))
+
+    def test_hold_total_performance_away_from_one_fails(self):
+        kpis, slots = hold_fixture()
+        for move in kpis[0]["qc_moves"]:
+            if move["container_visit_id"] == 2:
+                move["t_actual_s"] = 180.0
+        result = s9.evaluate_hold_coverage(kpis, slots)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("hold QC performance" in item for item in result["failures"]))
+
+
+
+    def test_measured_values_pass_replacing_the_old_too_strict_check(self):
+        kpis, slots = measured_hold_fixture()
+        # The other-row deck container is slower (120 s), but only the same row counts.
+        kpis[0]["qc_moves"].reverse()
+        result = s9.evaluate_hold_coverage(kpis, slots)
+        self.assertTrue(result["ok"], result["failures"])
+        self.assertEqual([m["time_s"] for m in sorted(result["hold_moves"], key=lambda m: -m["tier"])],
+                         [80.4, 92.6, 104.8])
+        comp = {row["hold_stow"]: row for row in result["comparisons"]}
+        self.assertFalse(comp["0330618"]["slower_than_deck"])
+        self.assertFalse(comp["0330610"]["slower_than_deck"])
+        self.assertTrue(comp["0330602"]["slower_than_deck"])
+        self.assertEqual([key for key, row in comp.items() if row["deepest"]], ["0330602"])
+        self.assertEqual(len(result["depth_checks"]), 2)
+        self.assertTrue(all(check["increases"] for check in result["depth_checks"]))
+
+    def test_hold_time_must_increase_strictly_with_depth(self):
+        cases = [
+            ("tier 10 equals tier 18", {1: 80.4, 2: 80.4, 3: 104.8}, "0330618", "0330610"),
+            ("tier 10 faster than tier 18", {1: 90.0, 2: 80.4, 3: 104.8}, "0330618", "0330610"),
+            ("tier 02 equals tier 10", {1: 80.4, 2: 104.8, 3: 104.8}, "0330610", "0330602"),
+            ("tier 02 faster than tier 10", {1: 80.4, 2: 110.0, 3: 104.8}, "0330610", "0330602"),
+        ]
+        for name, times, upper, lower in cases:
+            with self.subTest(name):
+                kpis, slots = measured_hold_fixture()
+                for cv, seconds in times.items():
+                    set_hold_time(kpis, cv, seconds)
+                result = s9.evaluate_hold_coverage(kpis, slots)
+                depth = [f for f in result["failures"] if "does not increase strictly with depth" in f]
+                self.assertEqual(len(depth), 1, result["failures"])
+                self.assertIn(upper, depth[0])
+                self.assertIn(lower, depth[0])
+                self.assertEqual(result["failures"], depth)
+
+    def test_deepest_hold_must_be_slower_than_every_same_row_deck(self):
+        for deck_tier_cv in (4, 5):
+            with self.subTest(deck=deck_tier_cv):
+                kpis, slots = measured_hold_fixture()
+                set_hold_time(kpis, deck_tier_cv, 105.0)
+                result = s9.evaluate_hold_coverage(kpis, slots)
+                self.assertEqual(
+                    result["failures"],
+                    ["deepest hold 0330602 is not slower than deck at row 6"],
+                )
+
+    def test_deepest_hold_without_same_row_deck_fails(self):
+        kpis, slots = measured_hold_fixture()
+        for slot in slots["slots"]:
+            if slot["container_visit_id"] in (4, 5):
+                slot["row"] = 4
+        result = s9.evaluate_hold_coverage(kpis, slots)
+        self.assertEqual(result["failures"], [
+            "expected one eligible deck comparator 0330684 at bay 33 row 6, found 0",
+            "expected one eligible deck comparator 0330682 at bay 33 row 6, found 0",
+            "deepest hold 0330602 has no deck container at row 6",
+        ])
+
+    def test_every_hold_ideal_must_be_computed_not_fallback(self):
+        cases = [
+            {"ideal_source": "fallback", "t_ideal_s": 60, "fallback_warning": True},
+            {"ideal_source": "fallback", "t_ideal_s": 60, "fallback_warning": False},
+            {"ideal_source": "computed", "fallback_warning": True},
+            {"ideal_source": None},
+            {"ideal_source": "computed", "t_ideal_s": None},
+        ]
+        for cv in (1, 2, 3):
+            for change in cases:
+                with self.subTest(cv=cv, change=change):
+                    kpis, slots = measured_hold_fixture()
+                    for move in kpis[0]["qc_moves"]:
+                        if move["container_visit_id"] == cv:
+                            move.update(change)
+                            if "t_ideal_s" not in change:
+                                continue
+                            if change["t_ideal_s"] is not None:
+                                # Keep performance at 1.0 so only the ideal-source check can fail.
+                                move["crane_controlled_s"] = change["t_ideal_s"]
+                                move["t_actual_s"] = change["t_ideal_s"]
+                    result = s9.evaluate_hold_coverage(kpis, slots)
+                    stow = next(slot["stow"] for slot in slots["slots"] if slot["container_visit_id"] == cv)
+                    self.assertIn(f"hold {stow} ideal is not computed", result["failures"])
+                    self.assertFalse(result["ok"])
+
+    def test_missing_hold_move_fails(self):
+        kpis, slots = measured_hold_fixture()
+        kpis[0]["qc_moves"] = [m for m in kpis[0]["qc_moves"] if m["container_visit_id"] != 3]
+        result = s9.evaluate_hold_coverage(kpis, slots)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("expected hold slots" in f for f in result["failures"]))
+
+
+class HoldReviewFollowupTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(s9, "log", lambda message: None).start()
+
+    def run_driver(self, argv=(), s7=True):
+        repo = self.dir / "repo"
+        source = repo / "apps/terminal-oes/execution/services/oee_ideal_cycle.py"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(
+            "def compute_qc_ideal_from_geometry(qc_geometry):\n    pass\n" if s7
+            else "def compute_ideal_cycle(ctx):\n    pass\n",
+            encoding="utf-8",
+        )
+        driver = s9.Driver.__new__(s9.Driver)
+        driver.args = s9.parse_args(list(argv))
+        driver.repo = repo
+        driver.out = self.dir / "out"
+        driver.out.mkdir(exist_ok=True)
+        driver.sha = "a" * 40
+        step = self.dir / "step-summary.md"
+        ran = []
+
+        def run_scenario(name, count):
+            ran.append(name)
+            directory = driver.out / name
+            directory.mkdir(exist_ok=True)
+            s9.save(directory / "metadata.json", {"scenario": name, "status": "completed"})
+            (directory / "summary.md").write_text(f"## {name}\n", encoding="utf-8")
+
+        driver.run_scenario = run_scenario
+        driver.make = mock.Mock()
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(step)}), contextlib.redirect_stdout(output):
+            code = driver.run()
+        self.assertEqual(code, 0, output.getvalue())
+        manifest = json.loads((driver.out / "metadata.json").read_text(encoding="utf-8"))
+        summaries = [
+            (driver.out / "summary.md").read_text(encoding="utf-8"),
+            step.read_text(encoding="utf-8"),
+            output.getvalue(),
+        ]
+        return ran, manifest, summaries
+
+    def assert_hold_skipped(self, argv, s7, reason):
+        ran, manifest, summaries = self.run_driver(argv, s7=s7)
+        self.assertEqual(ran, ["import_100_v1", "import_v1"])
+        self.assertEqual(manifest["status"], "completed")
+        self.assertEqual(manifest.get("selected_scenarios"), ["import_100_v1", "import_v1"])
+        skipped = manifest.get("skipped_scenarios") or []
+        self.assertEqual([item["scenario"] for item in skipped], ["import_v1_hold"])
+        self.assertIn(reason, skipped[0]["reason"])
+        for text in summaries:
+            self.assertIn("import_v1_hold", text)
+            self.assertIn(reason, text)
+
+    def test_m1_fast_profile_skips_hold_scenario_visibly(self):
+        self.assert_hold_skipped(["--profile", "fast"], True, "fast profile")
+
+    def test_m1_default_realistic_profile_runs_hold_scenario(self):
+        ran, manifest, _ = self.run_driver(s7=True)
+        self.assertEqual(ran, ["import_100_v1", "import_v1", "import_v1_hold"])
+        self.assertFalse(manifest.get("skipped_scenarios"))
+        kpis, slots = measured_hold_fixture()
+        for move in kpis[0]["qc_moves"]:
+            move["p"] = None
+        result = s9.evaluate_hold_coverage(kpis, slots)
+        self.assertFalse(result["ok"])
+
+    def test_m2_ref_without_s7_skips_hold_scenario_visibly(self):
+        self.assert_hold_skipped([], False, "#237")
+
+    def test_m2_explicit_original_scenarios_are_reported(self):
+        self.assert_hold_skipped(["--scenarios", "original"], True, "--scenarios original")
+
+    def test_m2_current_source_supports_hold_checks(self):
+        root = Path(__file__).resolve().parents[2]
+        source = root / "apps/terminal-oes/execution/services/oee_ideal_cycle.py"
+        self.assertIn("def compute_qc_ideal_from_geometry(", source.read_text(encoding="utf-8"))
+        # A current ref whose KPI data falls back must still fail the ideal check.
+        kpis, slots = measured_hold_fixture()
+        for move in kpis[0]["qc_moves"][:3]:
+            move.update(ideal_source="fallback", t_ideal_s=60, fallback_warning=True)
+        self.assertFalse(s9.evaluate_hold_coverage(kpis, slots)["ok"])
+
+    def test_m3_each_missing_deck_comparator_fails(self):
+        for cv, code in ((4, "0330684"), (5, "0330682")):
+            with self.subTest(excluded=code):
+                kpis, slots = measured_hold_fixture()
+                for move in kpis[0]["qc_moves"]:
+                    if move["container_visit_id"] == cv:
+                        move["excluded"] = True
+                result = s9.evaluate_hold_coverage(kpis, slots)
+                self.assertFalse(result["ok"])
+                self.assertTrue(any(code in f and "deck comparator" in f for f in result["failures"]),
+                                result["failures"])
+            with self.subTest(wrong_bay=code):
+                kpis, slots = measured_hold_fixture()
+                for slot in slots["slots"]:
+                    if slot["container_visit_id"] == cv:
+                        slot["bay"] = 31
+                result = s9.evaluate_hold_coverage(kpis, slots)
+                self.assertFalse(result["ok"])
+                self.assertTrue(any(code in f and "deck comparator" in f for f in result["failures"]),
+                                result["failures"])
+            with self.subTest(duplicate=code):
+                kpis, slots = measured_hold_fixture()
+                move = next(m for m in kpis[0]["qc_moves"] if m["container_visit_id"] == cv)
+                kpis[0]["qc_moves"].append(dict(move, order_id=99))
+                result = s9.evaluate_hold_coverage(kpis, slots)
+                self.assertFalse(result["ok"])
+                self.assertTrue(any(code in f and "found 2" in f for f in result["failures"]),
+                                result["failures"])
+
+    def test_m4_total_timeout_override_must_fit_job_budget(self):
+        for argv in (
+            ["--validate-only", "--timeout", "2700"],
+            ["--validate-only", "--timeout", "1801"],
+            ["--timeout", "2700"],
+        ):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    try:
+                        s9.parse_args(argv)
+                    except SystemExit as exc:
+                        code = exc.code
+                    else:
+                        self.fail(f"{argv} was accepted although the total exceeds the job budget")
+                self.assertEqual(code, 2)
+                self.assertIn("completion timeouts total", err.getvalue())
+                self.assertIn("5400", err.getvalue())
+
+        self.assertEqual(s9.parse_args(["--validate-only", "--timeout", "1800"]).timeout, 1800)
+        self.assertEqual(s9.parse_args(["--timeout", "2700", "--scenarios", "original"]).timeout, 2700)
+        self.assertEqual(s9.parse_args([]).timeout, 0)
+
+    def test_m4_timeout_budget_matches_workflow(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/s9-baseline.yml").read_text(encoding="utf-8")
+        self.assertIn("    timeout-minutes: 120", workflow)
+        args = s9.parse_args(["--validate-only", "--timeout", "1800"])
+        total = sum(s9.scenario_timeout(args, count) for _, count in s9.SCENARIOS)
+        self.assertLessEqual(total + 1800, 120 * 60)
+
+    def test_n2_invalid_actual_time_fails(self):
+        for value in (float("nan"), float("inf"), 0, -1, None):
+            with self.subTest(value=value):
+                kpis, slots = measured_hold_fixture()
+                kpis[0]["qc_moves"][1]["t_actual_s"] = value
+                result = s9.evaluate_hold_coverage(kpis, slots)
+                self.assertFalse(result["ok"])
+                self.assertIsNone(result["hold_performance"])
+
+    def test_n3_missing_crane_controlled_time_fails(self):
+        for cv, code in ((1, "0330618"), (4, "0330684")):
+            with self.subTest(code=code):
+                kpis, slots = measured_hold_fixture()
+                move = next(m for m in kpis[0]["qc_moves"] if m["container_visit_id"] == cv)
+                del move["crane_controlled_s"]
+                result = s9.evaluate_hold_coverage(kpis, slots)
+                self.assertFalse(result["ok"])
+                self.assertTrue(any(code in f and "crane_controlled_s" in f for f in result["failures"]))
+
+    def test_n1_rewrite_rolls_back_collected_errors(self):
+        import ast
+        tree = ast.parse(s9.hold_rewrite_script())
+        blocks = [n for n in ast.walk(tree) if isinstance(n, ast.With)]
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(ast.unparse(blocks[0].items[0].context_expr), "transaction.atomic()")
+        body = ast.unparse(blocks[0])
+        self.assertIn("pos.save(", body)
+        self.assertIn("transaction.set_rollback(True)", body)
 
 
 if __name__ == "__main__":
