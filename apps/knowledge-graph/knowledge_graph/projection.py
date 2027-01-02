@@ -21,7 +21,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
 
-from .cypher import validate_reset_epoch
+from .cypher import normalize_container_number, validate_reset_epoch
 from .schema import D133_NODE_LABELS, EDGE_TYPES
 
 SIM_FAILURE_EVENTS: frozenset[str] = frozenset({
@@ -42,6 +42,12 @@ def _clean_str(value: Any, max_len: int = 128) -> str:
         return ""
     text = str(value).replace("\x00", "")
     return text[:max_len]
+
+
+def _normalize_projected_container(value: Any) -> str:
+    if value is None:
+        return ""
+    return normalize_container_number(str(value).replace("\x00", ""))[:64]
 
 
 def _safe_int(value: Any) -> int | None:
@@ -312,7 +318,7 @@ def project_epoch_snapshot(
         if container_visit_id is None:
             return None
         c_key = _node_key(epoch, "container", container_visit_id)
-        cleaned_num = _clean_str(container_number, 64)
+        cleaned_num = _normalize_projected_container(container_number)
         node = containers.get(c_key)
         if node is None:
             node = {
@@ -367,7 +373,7 @@ def project_epoch_snapshot(
             order_obj = data.get("order") if isinstance(data.get("order"), dict) else {}
             order_id = _safe_int(row.get("order_id")) or _safe_int(order_obj.get("id"))
             c_visit_id = _safe_int(row.get("container_visit_id")) or _safe_int(order_obj.get("container_number"))
-            c_unit_no = _clean_str(order_obj.get("container_unit_number"), 64)
+            c_unit_no = _normalize_projected_container(order_obj.get("container_unit_number"))
             cv_ids = row.get("carrier_visit_ids") or order_obj.get("carrier_visit_ids") or []
             carrier_visit_id = _safe_int(cv_ids[0]) if isinstance(cv_ids, list) and cv_ids else None
             if order_id is not None and c_visit_id is not None:
@@ -417,7 +423,7 @@ def project_epoch_snapshot(
                     ensure_visit_and_vessel(carrier_visit_id, vessel_code=ib_name)
                 c_key = ensure_container(
                     entity_id,
-                    container_number=_clean_str(cv_meta.get("container_number") or data.get("entity_code"), 64),
+                    container_number=_normalize_projected_container(cv_meta.get("container_number") or data.get("entity_code")),
                     carrier_visit_id=carrier_visit_id,
                 )
                 if c_key:
@@ -509,7 +515,7 @@ def project_epoch_snapshot(
 
         c_key = ensure_container(
             c_visit_id,
-            container_number=_clean_str(data.get("container_number"), 64),
+            container_number=_normalize_projected_container(data.get("container_number")),
             carrier_visit_id=carrier_visit_id,
         )
         step_kind = (

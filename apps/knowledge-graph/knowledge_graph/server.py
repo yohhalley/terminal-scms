@@ -101,6 +101,13 @@ def create_server(
                 return
 
             try:
+                if path == "/api/graph/search.json":
+                    number = cypher.validate_container_search_params(qs)
+                    epoch = self._resolve_epoch(qs)
+                    payload = store.query_container_search(epoch, number)
+                    self._send_json_with_etag(payload)
+                    return
+
                 if path == "/api/graph/summary.json":
                     epoch = self._resolve_epoch(qs)
                     payload = store.query_summary(epoch)
@@ -167,6 +174,8 @@ def create_server(
                     return
 
                 self._send_error(404, "Endpoint not found.", "not_found")
+            except cypher.InvalidContainerNumberError as exc:
+                self._send_error(400, str(exc), "invalid_container_number")
             except ValueError as exc:
                 self._send_error(400, str(exc), "bad_request")
             except GraphUnavailableError:

@@ -25,6 +25,38 @@ def _strip_internal_props(props: dict[str, Any]) -> dict[str, Any]:
     return dict(props)
 
 
+def _container_search_result(epoch: str, number: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    ordered = sorted(rows, key=lambda r: r["key"])
+    limit = cypher.SEARCH_MAX_MATCHES
+    matches = []
+    for row in ordered[:limit]:
+        carrier = row.get("carrier_visit_id")
+        matches.append({
+            "key": row["key"],
+            "container_number": row.get("container_number") or "",
+            "container_visit_ids": [row["container_visit_id"]],
+            "carrier_visit_ids": [] if carrier is None else [carrier],
+            "status": row.get("status") or "",
+        })
+    return {
+        "reset_epoch": epoch,
+        "query": number,
+        "truncated": len(ordered) > limit,
+        "matches": matches,
+    }
+
+
+def _subgraph_container_node(node: dict[str, Any]) -> dict[str, Any]:
+    if node.get("label") == "Container" and node.get("container_number") is None:
+        return {**node, "container_number": ""}
+    return node
+
+
+def _search_epoch(reset_epoch: str, container_number: str) -> tuple[str, str]:
+    epoch = cypher.validate_reset_epoch(reset_epoch)
+    return epoch, cypher.validate_container_search_number(container_number)
+
+
 class InMemoryGraphStore:
     """Thread-safe in-memory mirror of Neo4jGraphStore for unit tests."""
 
@@ -140,12 +172,24 @@ class InMemoryGraphStore:
 
         return {
             "reset_epoch": epoch,
-            "nodes": capped_nodes,
+            "nodes": [_subgraph_container_node(n) for n in capped_nodes],
             "edges": capped_edges,
             "truncated": nodes_truncated or edges_truncated,
             "max_nodes": max_nodes,
             "max_edges": max_edges,
         }
+
+    def query_container_search(self, reset_epoch: str, container_number: str) -> dict[str, Any]:
+        epoch, number = _search_epoch(reset_epoch, container_number)
+        with self._lock:
+            rows = [
+                dict(n)
+                for n in self._nodes_by_epoch.get(epoch, {}).values()
+                if n.get("label") == "Container"
+                and n.get("reset_epoch") == epoch
+                and n.get("container_number") == number
+            ]
+        return _container_search_result(epoch, number, rows)
 
     def query_container_delays(
         self,
@@ -469,7 +513,10 @@ class Neo4jGraphStore:
         )
         nodes_truncated = len(node_rows) > max_nodes
         capped_rows = node_rows[:max_nodes]
-        nodes = [{**_strip_internal_props(r["props"]), "label": r["label"]} for r in capped_rows]
+        nodes = [
+            _subgraph_container_node({**_strip_internal_props(r["props"]), "label": r["label"]})
+            for r in capped_rows
+        ]
         node_keys = [n["key"] for n in nodes]
         edges_truncated = False
         edges: list[dict[str, str]] = []
@@ -495,6 +542,18 @@ class Neo4jGraphStore:
             "max_nodes": max_nodes,
             "max_edges": max_edges,
         }
+
+    def query_container_search(self, reset_epoch: str, container_number: str) -> dict[str, Any]:
+        epoch, number = _search_epoch(reset_epoch, container_number)
+        rows = self._run_read(
+            cypher.CONTAINER_SEARCH_CYPHER,
+            {
+                "reset_epoch": epoch,
+                "container_number": number,
+                "limit_plus_one": cypher.SEARCH_MAX_MATCHES + 1,
+            },
+        )
+        return _container_search_result(epoch, number, rows)
 
     def query_container_delays(
         self,

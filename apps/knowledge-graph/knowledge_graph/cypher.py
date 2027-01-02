@@ -14,6 +14,45 @@ HARD_MAX_NODES = 2000
 DEFAULT_MAX_EDGES = 1000
 HARD_MAX_EDGES = 5000
 
+SEARCH_MAX_MATCHES = 20
+SEARCH_MAX_INPUT = 128
+SEARCH_PARAMS = frozenset({"container_number", "reset_epoch"})
+CONTAINER_NUMBER_RE = re.compile(r"[A-Z]{4}[0-9]{7}")
+
+
+class InvalidContainerNumberError(ValueError):
+    pass
+
+
+def normalize_container_number(text: str) -> str:
+    return "".join(ch for ch in text.upper() if not ch.isspace())
+
+
+def validate_container_search_number(raw: str | None) -> str:
+    message = "container_number must be 4 letters followed by 7 digits, at most 128 characters before normalising"
+    if raw is None or len(raw) > SEARCH_MAX_INPUT:
+        raise InvalidContainerNumberError(message)
+    value = normalize_container_number(raw)
+    if not CONTAINER_NUMBER_RE.fullmatch(value):
+        raise InvalidContainerNumberError(message)
+    return value
+
+
+def validate_container_search_params(qs: dict[str, list[str]]) -> str:
+    for key, values in qs.items():
+        if key not in SEARCH_PARAMS:
+            raise ValueError("Only container_number and reset_epoch parameters are allowed")
+        if len(values) != 1:
+            raise ValueError(f"{key} must be given only once")
+    number = validate_container_search_number(
+        qs["container_number"][0] if "container_number" in qs else None
+    )
+    if "reset_epoch" in qs:
+        epoch = qs["reset_epoch"][0]
+        if not RESET_EPOCH_RE.fullmatch(epoch):
+            raise ValueError("reset_epoch must match ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+    return number
+
 
 def validate_reset_epoch(raw: str | None) -> str:
     value = raw or ""
@@ -220,4 +259,15 @@ RETURN properties(c) AS container,
        fc.che_name AS from_che_name,
        tc.che_name AS to_che_name
 ORDER BY coalesce(m.sim_time_ms, 0) ASC, m.occurred_at ASC, m.leg_id ASC
+"""
+
+CONTAINER_SEARCH_CYPHER = """
+MATCH (c:Container {reset_epoch: $reset_epoch, container_number: $container_number})
+RETURN c.key AS key,
+       c.container_number AS container_number,
+       c.container_visit_id AS container_visit_id,
+       c.carrier_visit_id AS carrier_visit_id,
+       c.status AS status
+ORDER BY c.key ASC
+LIMIT $limit_plus_one
 """

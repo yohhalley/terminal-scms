@@ -51,6 +51,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX vessel_epoch_idx IF NOT EXISTS FOR (n:Vessel) ON (n.reset_epoch)",
     "CREATE INDEX visit_epoch_idx IF NOT EXISTS FOR (n:Visit) ON (n.reset_epoch, n.carrier_visit_id)",
     "CREATE INDEX container_epoch_idx IF NOT EXISTS FOR (n:Container) ON (n.reset_epoch, n.container_visit_id)",
+    "CREATE INDEX container_epoch_number_idx IF NOT EXISTS FOR (n:Container) ON (n.reset_epoch, n.container_number)",
     "CREATE INDEX che_epoch_idx IF NOT EXISTS FOR (n:CHE) ON (n.reset_epoch, n.che_id)",
     "CREATE INDEX move_epoch_idx IF NOT EXISTS FOR (n:Move) ON (n.reset_epoch, n.container_visit_id)",
     "CREATE INDEX delay_epoch_idx IF NOT EXISTS FOR (n:Delay) ON (n.reset_epoch, n.category)",
