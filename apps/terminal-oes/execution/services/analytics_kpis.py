@@ -430,6 +430,36 @@ def _is_known_visit(conn, reset_epoch: str, carrier_visit_id: int) -> bool:
         return bool(row and row[0])
 
 
+def _epoch_runs(conn, epochs: list[str]) -> list[dict[str, Any]]:
+    """First valid Historian message received for each listed epoch, in one query."""
+    first: dict[str, str] = {}
+    if epochs:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT reset_epoch, min(received_at) AS first_message_at
+                  FROM uns_raw
+                 WHERE topic LIKE 'scms/v2/%'
+                   AND reset_epoch <> ''
+                   AND validation_status = 'ok'
+                   AND octet_length(payload_bytes) > 0
+                 GROUP BY reset_epoch
+                """
+            )
+            for epoch, received_at in cur.fetchall():
+                parsed = _as_datetime(received_at)
+                if parsed is not None:
+                    utc = parsed.astimezone(timezone.utc)
+                    first[epoch] = utc.isoformat(timespec="seconds").replace("+00:00", "Z")
+    dated: list[dict[str, Any]] = [
+        {"reset_epoch": e, "first_message_at": first[e]} for e in epochs if e in first
+    ]
+    # Stable sort: equal (whole-second) timestamps keep the order of epochs.
+    dated.sort(key=lambda run: run["first_message_at"], reverse=True)
+    missing = [{"reset_epoch": e, "first_message_at": None} for e in epochs if e not in first]
+    return dated + missing
+
+
 def query_visits_list(
     conn,
     *,
@@ -491,10 +521,17 @@ def query_visits_list(
                     }
 
     visits = [visits_by_id[k] for k in sorted(visits_by_id)]
+    epoch_runs = _epoch_runs(conn, epochs)
+    selected_first = next(
+        (run["first_message_at"] for run in epoch_runs if run["reset_epoch"] == epoch),
+        None,
+    )
     payload: dict[str, Any] = {
         "reset_epoch": epoch,
         "epochs": epochs,
         "visits": visits,
+        "reset_epoch_first_message_at": selected_first,
+        "epoch_runs": epoch_runs,
     }
     if not visits:
         payload["reason"] = "no_data"

@@ -54,7 +54,10 @@ def _json_with_etag(request, payload: dict, etag: str):
 @login_required
 @require_safe
 def analytics_visits(request):
-    """GET /analytics/api/visits.json?reset_epoch="""
+    """GET /analytics/api/visits.json?reset_epoch=
+
+    Also returns reset_epoch_first_message_at and epoch_runs (see apps/terminal-oes/README.md).
+    """
     reset_epoch, err = _parse_reset_epoch(request)
     if err is not None:
         return err

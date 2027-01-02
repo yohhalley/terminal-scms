@@ -113,6 +113,29 @@ short-lived bootstrap token. The OES container does not receive the Docker
 socket.
 
 
+## Analytics visits API (read-only)
+
+`GET /analytics/api/visits.json[?reset_epoch=…]` requires login and returns
+`reset_epoch`, `epochs`, `visits`, and `reason: "no_data"` when there are no visits.
+Without `reset_epoch`, the first epoch in `epochs` is selected. `epochs` lists
+Historian `uns_raw` epochs from `scms/v2/` topics by most recently received message;
+if there are none, it falls back to the epochs in `uns_event`. These fields are unchanged.
+
+Two additive fields describe when Historian first received a message for each run:
+
+- `reset_epoch_first_message_at`: the value for the returned `reset_epoch`, or `null`.
+- `epoch_runs`: `[{"reset_epoch": "…", "first_message_at": "…" | null}, …]`, containing
+  the same epochs as `epochs`, sorted by `first_message_at` descending with nulls last.
+  Equal timestamps keep their order in `epochs`.
+
+`first_message_at` is the earliest Historian `uns_raw.received_at` for that epoch,
+counting only `scms/v2/` topics with `validation_status = 'ok'` and excluding
+zero-byte clear markers. Epoch identifiers are opaque and are never parsed.
+The value is `null` when there is no qualifying message, when the requested epoch
+is unknown, or when the epoch is listed only through the legacy `uns_event` fallback.
+Timestamps are UTC whole seconds with a `Z` suffix, for example `2027-01-02T07:10:04Z`;
+fractional seconds are discarded. Both fields are included in the ETag.
+
 ## Plan 1 UNS Explorer backend (read-only)
 
 Design v0.2 (vault `Dev Team Notes/Design/Plan 1 UNS Explorer - design 2026-12-22.md`).
