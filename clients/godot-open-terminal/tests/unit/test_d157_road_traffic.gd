@@ -68,6 +68,7 @@ func _initialize():
 	_test_review_wait_warning()
 	_test_qa_grouped_junctions()
 	_test_qa_zero_separation()
+	_test_rear_trucks_served_before_front()
 	_test_review_repeated_pooled_cycles()
 	if _failures.is_empty():
 		print("D-157 S2 road traffic checks passed")
@@ -1769,3 +1770,171 @@ func _test_qa_zero_separation():
 	var lead_d: float = sl._road_traffic.compute_max_travelled_m(TT01, fl, {}, g, sl._ches, {}, {})
 	_assert(lead_d > fl.travelled_m, "A following truck behind does not block the lead truck")
 	_free(sl)
+
+## The RTG may serve the rear truck first; that truck still follows the front truck out.
+func _rtg_serve_block_truck(s, tt: int, block: int, bay_no: int, bay_tt: int) -> String:
+	var lane := "BLOCK0%d-TL" % block
+	var bay := "%s.BAY%02d" % [lane, bay_no]
+	var ll = _node_ll(_graph(), bay)
+	var rtg := RTG01 + block - 1
+	var h2 := _assign_h2(s, tt, rtg, lane)
+	return _send(s, rtg, {
+		"Command/Type": "execute_order_leg",
+		"Command/HandoffId": h2,
+		"Command/CounterpartCheId": tt,
+		"Command/HandoffRole": "receiver",
+		"Command/TransferPositionCode": lane,
+		"Command/DestinationLatitude": ll[0], "Command/DestinationLongitude": ll[1],
+		"Command/DestinationPositionCode": "BLOCK0%d.%d.%d.01" % [block, bay_no, 1 if bay_tt == 0 else 2],
+		"Command/ContainerNumber": "MSCU%07d" % (1000000 + tt),
+		"Command/ContainerVisitId": 500 + tt,
+	})
+
+
+func _test_rear_truck_served_first(block: int, rear_bay: int, front_bay: int):
+	var g = _graph()
+	var s = _sim("fast")
+	var front: int = TT01
+	var rear: int = TT01 + 1
+	var lane := "BLOCK0%d-TL" % block
+	var label := "%s front BAY%d / rear BAY%d" % [lane, front_bay, rear_bay]
+	_keep(s, [front, rear])
+	var rtg := RTG01 + block - 1
+	var rear_ll = _node_ll(g, "%s.BAY%02d" % [lane, rear_bay])
+	s._ches[rtg]["latitude"] = float(rear_ll[0])
+	s._ches[rtg]["longitude"] = float(rear_ll[1])
+
+	# Bring both trucks through their QC and into the block with real hand-offs.
+	var legs := {}
+	for idx in range(2):
+		_place_at(s, front + idx, "QC0%d-L1.01" % (idx + 1), 270.0)
+	for idx in range(2):
+		var tt: int = front + idx
+		var bay_no := front_bay if idx == 0 else rear_bay
+		var qc_node := "QC0%d-L1.01" % (idx + 1)
+		var leg = _tt_leg(s, tt, qc_node, "%s.BAY%02d" % [lane, bay_no], idx + 1)
+		legs[tt] = leg
+		var at_qc = _until(s, tt, "arrived_at_source", str(leg.cmd_id), 100)
+		_assert(not at_qc.is_empty(), "%s: %s starts at its QC" % [label, _dev(tt)])
+		_send(s, idx + 1, {
+			"Command/Type": "qc_discharge",
+			"Command/HandoffId": str(leg.handoff_id),
+			"Command/CounterpartCheId": tt,
+			"Command/HandoffRole": "giver",
+			"Command/ContainerNumber": "MSCU%07d" % (1000000 + tt),
+			"Command/ContainerVisitId": 500 + tt,
+		})
+		var at_block = _until(s, tt, "arrived_at_destination", str(leg.cmd_id), 4000)
+		_assert(not at_block.is_empty(), "%s: %s reaches the block lane" % [label, _dev(tt)])
+
+	if not s._active_commands.has(front) or not s._active_commands.has(rear):
+		_assert(false, "%s: both trucks have active commands before the RTG hand-off" % label)
+		_free(s)
+		return
+	var front_start := _pos(s, front)
+	_assert(s._road_traffic.lane_queue(lane) == [front, rear], "%s: front and rear trucks occupy the lane in order: %s" % [label, str(s._road_traffic.lane_queue(lane))])
+
+	# Serve the rear truck while the front truck is still waiting for its RTG hand-off.
+	_rtg_serve_block_truck(s, rear, block, rear_bay, 1)
+	var rear_h2 = _until(s, rear, "completed", str(legs[rear].cmd_id), 6000)
+	_assert(not rear_h2.is_empty() and not _find(s, "handoff_completed", _dev(rear)).is_empty(),
+		"%s: rear truck completes H2 first (%s)" % [label, str(_results(s, _dev(rear)).slice(-2))])
+	_assert(s._active_commands.has(front) and _pos(s, front).distance_to(front_start) < 0.05,
+		"%s: front truck is still waiting in the lane when the rear truck finishes" % label)
+	for _i in range(3000):
+		if not s._active_commands.has(rtg):
+			break
+		_step(s)
+
+	if rear_h2.is_empty():
+		_free(s)
+		return
+	_park(s, rear, "PARK.02")
+	_assert(s._active_commands.has(rear), "%s: rear truck accepts its exit command" % label)
+	var min_sep := INF
+	var rear_ahead := false
+	var rear_exited_early := false
+	var east_x := _at(lane + ".EAST").x
+	var lane_y := _at(lane + ".WEST").y
+	for _i in range(600):
+		_step(s)
+		min_sep = minf(min_sep, _tt_dist(s, front, rear))
+		if _pos(s, rear).x >= _pos(s, front).x:
+			rear_ahead = true
+		if absf(_pos(s, rear).y - lane_y) > 0.5 or _pos(s, rear).x >= east_x:
+			rear_exited_early = true
+
+	_assert(absf(_pos(s, rear).x - (front_start.x - 20.0)) <= 0.1 and absf(_pos(s, rear).y - lane_y) < 0.5,
+		"%s: rear truck waits 20 m behind the front truck, got %s (front %s)" % [label, str(_pos(s, rear)), str(_pos(s, front))])
+	_assert(absf(float(s._ches[rear].get("speed_mps", 0.0))) < 1e-6 and s._active_commands.has(rear),
+		"%s: rear truck remains stopped and has not completed its exit" % label)
+	_assert(not rear_exited_early, "%s: rear truck does not leave the block lane before the front truck" % label)
+	_assert(_pos(s, front).distance_to(front_start) < 0.05, "%s: front truck stays at its bay" % label)
+
+	# Now serve the front truck and send it out; the rear truck follows.
+	_rtg_serve_block_truck(s, front, block, front_bay, 0)
+	for _i in range(6000):
+		_step(s)
+		min_sep = minf(min_sep, _tt_dist(s, front, rear))
+		var fp := _pos(s, front)
+		var rp := _pos(s, rear)
+		if absf(fp.y - lane_y) < 0.5 and absf(rp.y - lane_y) < 0.5 and rp.x >= fp.x:
+			rear_ahead = true
+		if not s._active_commands.has(front) and not s._active_commands.has(rtg):
+			break
+	_assert(not _find(s, "completed", _dev(front), str(legs[front].cmd_id)).is_empty(), "%s: front truck completes H2" % label)
+
+	var rear_before_front_exit := _pos(s, rear)
+	_assert(rear_before_front_exit.x <= front_start.x - 19.99 and absf(rear_before_front_exit.y - lane_y) < 0.5,
+		"%s: rear truck still waits after the front truck finishes H2, until the front truck leaves" % label)
+
+	_park(s, front, "PARK.01")
+	var front_left := false
+	var rear_left := false
+	var min_route_sep := INF
+	var middle_y := _xy(rm_lat(g), rm_lon(g)).y
+	for _i in range(6000):
+		_step(s)
+		var fp2 := _pos(s, front)
+		var rp2 := _pos(s, rear)
+		var front_in := absf(fp2.y - lane_y) < 0.05 and fp2.x >= _at(lane + ".WEST").x - 0.1 and fp2.x <= east_x + 0.1
+		var rear_in := absf(rp2.y - lane_y) < 0.05 and rp2.x >= _at(lane + ".WEST").x - 0.1 and rp2.x <= east_x + 0.1
+		var front_progress := _block_exit_progress(fp2, east_x, lane_y, middle_y)
+		var rear_progress := _block_exit_progress(rp2, east_x, lane_y, middle_y)
+		# Following distance is measured along the route. When the front truck
+		# turns at the east end, the straight-line distance between centres is
+		# shorter; the two trucks are then on perpendicular segments.
+		min_route_sep = minf(min_route_sep, front_progress - rear_progress)
+		if front_in and rear_in:
+			min_sep = minf(min_sep, _tt_dist(s, front, rear))
+		if rear_progress >= front_progress:
+			rear_ahead = true
+		if not front_in:
+			front_left = true
+		if not rear_in:
+			rear_left = true
+			if not front_left:
+				rear_exited_early = true
+		if front_left and rear_left:
+			break
+	_assert(min_sep < INF and min_sep >= 19.99, "%s: trucks in the block lane keep at least 20 m between centres, without overlap (min %.3f m)" % [label, min_sep])
+	_assert(min_route_sep < INF and min_route_sep >= 19.9, "%s: rear truck stays at least 20 m behind the front truck along the exit route (min %.3f m)" % [label, min_route_sep])
+	_assert(not rear_ahead, "%s: rear truck never passes the front truck" % label)
+	_assert(front_left and rear_left and not rear_exited_early, "%s: rear truck exits only after the front truck" % label)
+	_assert(s._skips_applied == 0, "%s: no forced skips during the scenario" % label)
+	_free(s)
+
+
+## Progress from the block lane, through its east exit, and east along ROAD-M.
+func _block_exit_progress(pos: Vector2, east_x: float, lane_y: float, middle_y: float) -> float:
+	if absf(pos.y - lane_y) < 0.05 and pos.x <= east_x + 0.1:
+		return pos.x
+	if absf(pos.x - east_x) < 0.05:
+		return east_x + absf(pos.y - lane_y)
+	return east_x + absf(middle_y - lane_y) + (pos.x - east_x)
+
+
+func _test_rear_trucks_served_before_front():
+	# After H2 the rear truck drives forward and must stop 20 m behind the front truck.
+	_test_rear_truck_served_first(1, 9, 17)
+	_test_rear_truck_served_first(2, 9, 25)
