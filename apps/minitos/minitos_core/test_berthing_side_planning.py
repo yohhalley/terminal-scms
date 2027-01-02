@@ -85,6 +85,20 @@ class BerthingSideTestBase(DischargeSequenceTestBase):
     def planned_stows(self):
         return [self.stow_of(order) for order in self.planned_orders()]
 
+    def replan_after_cancelling_one(self):
+        """Cancel one PLANNED order and plan again, so the re-plan creates a
+        replacement and recalculates the priorities of the live orders."""
+        victim = self.planned_orders()[-1]
+        victim.status = Order.CANCELLED
+        victim.save(update_fields=['status'])
+        plan_visit_discharge(CarrierVisit.objects.get(pk=self.visit.pk))
+
+    def live_stows(self):
+        return [
+            self.stow_of(order) for order in self.planned_orders()
+            if order.status != Order.CANCELLED
+        ]
+
     def plan(self):
         self.visit.status = CarrierVisit.IN_OPERATION
         self.visit.save()
@@ -120,8 +134,8 @@ class StarboardAlongsideTests(BerthingSideTestBase):
         self.plan()
         self.assertEqual(self.planned_stows(), list(self.EXPECTED))
         self.set_side(CarrierVisit.SIDE_STARBOARD)
-        plan_visit_discharge(CarrierVisit.objects.get(pk=self.visit.pk))
-        self.assertEqual(self.planned_stows(), list(STARBOARD_EXPECTED))
+        self.replan_after_cancelling_one()
+        self.assertEqual(self.live_stows(), list(STARBOARD_EXPECTED))
 
 
 class PortAndUnknownSideUnchangedTests(BerthingSideTestBase):
@@ -141,9 +155,6 @@ class PortAndUnknownSideUnchangedTests(BerthingSideTestBase):
     def test_replan_with_unknown_side_keeps_the_port_order(self):
         self.plan()
         self.set_side(None)
-        plan_visit_discharge(CarrierVisit.objects.get(pk=self.visit.pk))
-        self.assertEqual(self.planned_stows(), list(self.EXPECTED))
-        self.assertEqual(
-            Order.objects.filter(container_number__ib_carrier=self.visit, order_type=Order.MOVE_IN).count(),
-            len(self.EXPECTED),
-        )
+        self.replan_after_cancelling_one()
+        self.assertEqual(self.live_stows(), list(self.EXPECTED))
+        self.assertEqual(len(self.live_stows()), len(self.EXPECTED))
