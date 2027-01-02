@@ -176,6 +176,22 @@ export function currentRunEpoch(visits: VisitsResponse | null, selectedEpoch = "
   return visits.epochs?.[0] || (!selectedEpoch ? visits.reset_epoch || "" : "");
 }
 
+function shortTimeZoneName(d: Date): string {
+  const name = (locale?: string) =>
+    new Intl.DateTimeFormat(locale, { timeZoneName: "short" })
+      .formatToParts(d)
+      .find((part) => part.type === "timeZoneName")?.value ?? "";
+  const local = name();
+  // Some browser locales show an offset (en-US: GMT+1). Prefer a named short label
+  // such as CET or PST when another common locale provides one.
+  if (local && !/^(GMT|UTC)[+-]/.test(local)) return local;
+  for (const locale of ["en-GB", "en-US"]) {
+    const candidate = name(locale);
+    if (candidate && !/^(GMT|UTC)[+-]/.test(candidate)) return candidate;
+  }
+  return local;
+}
+
 export function runStartedLabel(visits: VisitsResponse | null, epoch: string, currentEpoch: string): string {
   let started: string | null | undefined = null;
   if (visits) {
@@ -193,8 +209,9 @@ export function runStartedLabel(visits: VisitsResponse | null, epoch: string, cu
     const d = new Date(started);
     if (!Number.isNaN(d.getTime())) {
       const pad = (n: number) => String(n).padStart(2, "0");
+      const zone = shortTimeZoneName(d);
       label = "Run started " + d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate())
-        + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+        + " " + pad(d.getHours()) + ":" + pad(d.getMinutes()) + (zone ? " " + zone : "");
     }
   }
   return currentEpoch && epoch === currentEpoch ? label + " (current)" : label;

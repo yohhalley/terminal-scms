@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AnalyticsConsoleApp } from "./AnalyticsConsoleApp";
+import { runStartedLabel } from "./format";
 import type { AnalyticsConfig, VisitsResponse } from "./types";
 
 const CONFIG: AnalyticsConfig = {
@@ -93,6 +94,11 @@ async function loadedPicker() {
 }
 
 function simulateLocalOffset(minutes: number) {
+  const OriginalDateTimeFormat = Intl.DateTimeFormat;
+  const zone = minutes === -480 ? "America/Los_Angeles" : "Europe/Madrid";
+  vi.spyOn(Intl, "DateTimeFormat").mockImplementation(function (locales?: Intl.LocalesArgument, options?: Intl.DateTimeFormatOptions) {
+    return new OriginalDateTimeFormat(locales, { ...options, timeZone: zone });
+  } as unknown as typeof Intl.DateTimeFormat);
   const local = (d: Date) => new Date(d.getTime() + minutes * 60000);
   vi.spyOn(Date.prototype, "getFullYear").mockImplementation(function (this: Date) { return local(this).getUTCFullYear(); });
   vi.spyOn(Date.prototype, "getMonth").mockImplementation(function (this: Date) { return local(this).getUTCMonth(); });
@@ -116,10 +122,10 @@ describe("Analytics run start labels", () => {
     setup();
     await loadedPicker();
     expect(options()).toEqual([
-      { value: "", text: "Run started 2027-01-02 00:10 (current)", title: "Reset epoch: run-alpha" },
-      { value: CURRENT, text: "Run started 2027-01-02 00:10 (current)", title: "Reset epoch: run-alpha" },
-      { value: OLD, text: "Run started 2026-12-31 09:07", title: "Reset epoch: run-gamma" },
-      { value: MIDDLE, text: "Run started 2027-01-02 00:40", title: "Reset epoch: run-beta" },
+      { value: "", text: "Run started 2027-01-02 00:10 CET (current)", title: "Reset epoch: run-alpha" },
+      { value: CURRENT, text: "Run started 2027-01-02 00:10 CET (current)", title: "Reset epoch: run-alpha" },
+      { value: OLD, text: "Run started 2026-12-31 09:07 CET", title: "Reset epoch: run-gamma" },
+      { value: MIDDLE, text: "Run started 2027-01-02 00:40 CET", title: "Reset epoch: run-beta" },
       { value: UNDATED, text: "Run started: unknown", title: "Reset epoch: run-delta" },
     ]);
     expect(picker().title).toBe("Reset epoch: run-alpha");
@@ -139,7 +145,7 @@ describe("Analytics run start labels", () => {
     await waitFor(() => expect(requests.some((u) => u.includes("/kpis.json?carrier_visit=42&reset_epoch=run-beta"))).toBe(true));
     await waitFor(() => expect(picker().title).toBe("Reset epoch: run-beta"));
     expect(options().filter((o) => o.text.includes("(current)")).map((o) => o.value)).toEqual(["", CURRENT]);
-    expect(options()[0].text).toBe("Run started 2027-01-02 00:10 (current)");
+    expect(options()[0].text).toBe("Run started 2027-01-02 00:10 CET (current)");
 
     fireEvent.click(screen.getByRole("tab", { name: "Visit Timeline" }));
     await waitFor(() => expect(requests.some((u) => u.includes("/timeline") && u.includes("reset_epoch=run-beta"))).toBe(true));
@@ -149,13 +155,30 @@ describe("Analytics run start labels", () => {
     await waitFor(() => expect(picker().title).toBe("Reset epoch: run-alpha"));
   });
 
+  it("shows the short time-zone label for the run's own date, including daylight saving time", async () => {
+    const winter: VisitsResponse = { reset_epoch: CURRENT, epochs: [CURRENT], visits: [] };
+    Object.assign(winter, {
+      reset_epoch_first_message_at: "2027-01-02T08:15:00Z",
+      epoch_runs: [{ reset_epoch: CURRENT, first_message_at: "2027-01-02T08:15:00Z" }],
+    });
+    const summer: VisitsResponse = { reset_epoch: CURRENT, epochs: [CURRENT], visits: [] };
+    Object.assign(summer, {
+      reset_epoch_first_message_at: "2027-07-02T08:15:00Z",
+      epoch_runs: [{ reset_epoch: CURRENT, first_message_at: "2027-07-02T08:15:00Z" }],
+    });
+    expect(runStartedLabel(winter, CURRENT, CURRENT)).toBe("Run started 2027-01-02 09:15 CET (current)");
+    expect(runStartedLabel(summer, CURRENT, "other")).toBe("Run started 2027-07-02 09:15 CEST");
+    expect(runStartedLabel({ ...winter, reset_epoch_first_message_at: null, epoch_runs: null }, CURRENT, CURRENT))
+      .toBe("Run started: unknown (current)");
+  });
+
   it("uses the browser's local time zone", async () => {
     vi.restoreAllMocks();
     simulateLocalOffset(-480);
     setup();
     await loadedPicker();
-    expect(options().find((o) => o.value === CURRENT)?.text).toBe("Run started 2027-01-01 15:10 (current)");
-    expect(options().find((o) => o.value === MIDDLE)?.text).toBe("Run started 2027-01-01 15:40");
+    expect(options().find((o) => o.value === CURRENT)?.text).toBe("Run started 2027-01-01 15:10 PST (current)");
+    expect(options().find((o) => o.value === MIDDLE)?.text).toBe("Run started 2027-01-01 15:40 PST");
   });
 
   it("falls back to unknown without showing raw epochs when the new fields are missing", async () => {
@@ -197,7 +220,7 @@ describe("Analytics run start labels", () => {
     expect(options().map((o) => o.text)).toEqual([
       "Run started: unknown (current)",
       "Run started: unknown (current)",
-      "Run started 2026-12-31 09:07",
+      "Run started 2026-12-31 09:07 CET",
       "Run started: unknown",
       "Run started: unknown",
     ]);
@@ -209,11 +232,11 @@ describe("Analytics run start labels", () => {
       reset_epoch_first_message_at: s === OLD ? "2026-12-31T08:07:03Z" : "2027-01-01T23:10:05Z",
     } as VisitsResponse));
     await loadedPicker();
-    expect(options()[0].text).toBe("Run started 2027-01-02 00:10 (current)");
+    expect(options()[0].text).toBe("Run started 2027-01-02 00:10 CET (current)");
     expect(options().find((o) => o.value === OLD)?.text).toBe("Run started: unknown");
 
     fireEvent.change(picker(), { target: { value: OLD } });
-    await waitFor(() => expect(options().find((o) => o.value === OLD)?.text).toBe("Run started 2026-12-31 09:07"));
+    await waitFor(() => expect(options().find((o) => o.value === OLD)?.text).toBe("Run started 2026-12-31 09:07 CET"));
     expect(options()[0].text).toBe("Run started: unknown (current)");
   });
 
@@ -221,7 +244,7 @@ describe("Analytics run start labels", () => {
     const requests = setup((s) => visitsPayload(s), "kg");
     await loadedPicker();
     const summary = await screen.findByRole("region", { name: "Knowledge graph summary" });
-    const badge = await within(summary).findByText("Run started 2027-01-02 00:10 (current)");
+    const badge = await within(summary).findByText("Run started 2027-01-02 00:10 CET (current)");
     expect(badge.getAttribute("title")).toBe("Reset epoch: run-alpha");
     expect(within(document.body).getByText("No real delays projected in this run.")).toBeTruthy();
 
@@ -229,7 +252,7 @@ describe("Analytics run start labels", () => {
     await waitFor(() => expect(requests.some((u) => u.includes("/graph/summary.json") && u.includes("reset_epoch=run-gamma"))).toBe(true));
     await waitFor(() => {
       const current = screen.getByRole("region", { name: "Knowledge graph summary" });
-      expect(within(current).getByText("Run started 2026-12-31 09:07").getAttribute("title")).toBe("Reset epoch: run-gamma");
+      expect(within(current).getByText("Run started 2026-12-31 09:07 CET").getAttribute("title")).toBe("Reset epoch: run-gamma");
     });
   });
 
