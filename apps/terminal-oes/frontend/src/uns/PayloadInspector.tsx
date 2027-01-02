@@ -258,7 +258,6 @@ export function PayloadInspector({
 
         <div className="uns-kv-grid">
           <div className="uns-kv"><span>Policy rule</span><strong>{topic.policy_rule || "unclassified"}</strong></div>
-          <div className="uns-kv"><span>Reset epoch</span><strong>{topic.reset_epoch || "none"} ({epochStatusLabel(topic.epoch_status)})</strong></div>
           <div className="uns-kv"><span>Last QoS</span><strong>{topic.last_qos !== null ? "QoS " + topic.last_qos : "—"}</strong></div>
           <div className="uns-kv"><span>Observed msgs</span><strong>{topic.message_count}</strong></div>
           <div className="uns-kv"><span>First seen</span><strong>{formatIsoUtc(topic.first_seen_at)}</strong></div>
@@ -266,6 +265,13 @@ export function PayloadInspector({
           <div className="uns-kv"><span>Decode status</span><strong>{decodeStatusLabel(topic.decode_status)}</strong></div>
           <div className="uns-kv"><span>Payload size</span><strong>{formatBytes(topic.payload_size)}{topic.payload_truncated ? " (truncated)" : ""}</strong></div>
         </div>
+
+        <details key={topic.topic} className="uns-inspector-technical" style={{ marginTop: 8 }}>
+          <summary>Technical details</summary>
+          <div className="uns-kv-grid" style={{ marginTop: 8 }}>
+            <div className="uns-kv"><span>Reset epoch</span><strong>{topic.reset_epoch || "none"} ({epochStatusLabel(topic.epoch_status)})</strong></div>
+          </div>
+        </details>
 
         {(topic.che || relatedCheTopics.length > 0) && (
           <section className="uns-card" aria-label="CHE identity" data-testid="che-identity-panel">
@@ -390,10 +396,9 @@ export function PayloadInspector({
                 {messagesState.data.messages.map((msg, idx) => (
                   <div className="uns-msg-item" key={msg.received_at + "-" + idx}>
                     <div className="uns-msg-head">
-                      <strong>{formatIsoUtc(msg.received_at)}</strong>
+                      <strong title={msg.reset_epoch ? "Reset epoch: " + msg.reset_epoch : undefined}>{formatIsoUtc(msg.received_at)}</strong>
                       <span className="uns-badge uns-badge-transient">QoS {msg.qos}</span>
                       {msg.retain && <span className="uns-badge uns-badge-retained">retain=1</span>}
-                      {msg.reset_epoch && <span className="uns-badge uns-badge-info">epoch: {msg.reset_epoch}</span>}
                       {msg.observed_before_restart && <span className="uns-badge uns-badge-warn">before restart</span>}
                       {msg.decode_status === "undecodable" && <span className="uns-badge uns-badge-err">undecodable</span>}
                     </div>

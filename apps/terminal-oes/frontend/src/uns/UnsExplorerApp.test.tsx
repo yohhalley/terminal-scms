@@ -325,12 +325,15 @@ describe("UnsExplorerApp", () => {
     render(<UnsExplorerApp config={CONFIG} fetchImpl={fetchMock} syncUrl={false} initialSearch="" />);
     fireEvent.click(await screen.findByRole("button", { name: "Earlier runs (1)" }));
     fireEvent.click(screen.getByRole("button", { name: /execution/i }));
-    fireEvent.click(screen.getByRole("button", { name: "All" }));
     const lastPane = await screen.findByTestId("last-payload-pane");
     expect(lastPane.textContent).toContain("could not be decoded");
     expect(lastPane.textContent).toContain("AQID");
-    expect(screen.getByTestId("topic-inspector").textContent).toContain("Pre-reset unmarked");
+    const technical = screen.getByTestId("topic-inspector").querySelector("details.uns-inspector-technical") as HTMLDetailsElement;
+    expect(technical.open).toBe(false);
+    expect(technical.textContent).toContain("Pre-reset unmarked");
 
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    expect(screen.queryByTestId("topic-inspector")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /created/i }));
     expect(screen.getByTestId("topic-inspector").textContent).toContain("Epoch unknown");
   });

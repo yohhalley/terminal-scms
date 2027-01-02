@@ -17,6 +17,29 @@ export function formatIsoLocal(iso: string | null | undefined): string {
     + pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
 }
 
+function shortTimeZoneName(d: Date): string {
+  const name = (locale?: string) =>
+    new Intl.DateTimeFormat(locale, { timeZoneName: "short" })
+      .formatToParts(d)
+      .find((part) => part.type === "timeZoneName")?.value ?? "";
+  const local = name();
+  // Some browser locales show an offset (en-US: GMT+1). Prefer a named short label
+  // such as CET or PST when another common locale provides one.
+  if (local && !/^(GMT|UTC)[+-]/.test(local)) return local;
+  for (const locale of ["en-GB", "en-US"]) {
+    const candidate = name(locale);
+    if (candidate && !/^(GMT|UTC)[+-]/.test(candidate)) return candidate;
+  }
+  return local;
+}
+
+export function formatIsoLocalWithZone(iso: string | null | undefined): string {
+  const text = formatIsoLocal(iso);
+  if (!iso || Number.isNaN(new Date(iso).getTime())) return text;
+  const zone = shortTimeZoneName(new Date(iso));
+  return zone ? text + " " + zone : text;
+}
+
 export function formatAge(iso: string | null | undefined, nowMs: number = Date.now()): string {
   if (!iso) return "never";
   const ms = Date.parse(iso);

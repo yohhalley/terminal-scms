@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPoller, type FailureReason, type Poller } from "../poller";
-import { flagMeta, formatAge, formatIsoLocal, formatIsoUtc, policyLabel, policyTone } from "./format";
+import { flagMeta, formatAge, formatIsoLocalWithZone, formatIsoUtc, policyLabel, policyTone } from "./format";
 import { PayloadInspector } from "./PayloadInspector";
 import {
   buildSnapshotUrl,
@@ -204,6 +204,26 @@ export function UnsExplorerApp({
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(() => filters.resetEpoch.trim() !== "");
   const pollerRef = useRef<Poller | null>(null);
+  const [runFilterSync, setRunFilterSync] = useState<{ pending: boolean; seen: boolean; current: string | null }>(
+    () => ({ pending: filters.resetEpoch.trim() !== "", seen: false, current: null }),
+  );
+
+  // Compare with the current run reported by the server, which is available even
+  // when server-side filters return no topics.
+  if (snapshot) {
+    const current = snapshot.current_reset_epoch;
+    const runChanged = runFilterSync.seen && runFilterSync.current !== current;
+    if (!runFilterSync.seen || runChanged || runFilterSync.pending) {
+      setRunFilterSync({ pending: false, seen: true, current });
+      if (runFilterSync.pending || (runChanged && filters.resetEpoch.trim() !== "")) {
+        const entered = filters.resetEpoch.trim();
+        const quick = entered && entered !== current
+          ? "earlier_runs"
+          : filters.quick === "earlier_runs" ? "all" : filters.quick;
+        if (quick !== filters.quick) setFilters((f) => ({ ...f, quick }));
+      }
+    }
+  }
 
   // Sync filters to browser URL query string
   useEffect(() => {
@@ -285,12 +305,28 @@ export function UnsExplorerApp({
   const visibleTopics = useMemo(() => filterTopicsClientSide(allTopics, filters), [allTopics, filters]);
   const treeNodes = useMemo(() => buildTopicTree(visibleTopics), [visibleTopics]);
 
-  const selectedTopic = useMemo(
+  const foundTopic = useMemo(
     () => allTopics.find((t) => t.topic === selectedTopicName) || null,
     [allTopics, selectedTopicName],
   );
 
   const showEarlierRuns = filters.quick === "earlier_runs";
+  // Search and anomaly filters keep the selection; only a change of run view clears it.
+  const selectionOutOfView = foundTopic !== null && isEarlierRunTopic(foundTopic) !== showEarlierRuns;
+  const selectedTopic = selectionOutOfView ? null : foundTopic;
+  // Wait until any automatic run-view switch has been applied.
+  const autoSwitching = snapshot !== null && (runFilterSync.pending || !runFilterSync.seen || runFilterSync.current !== snapshot.current_reset_epoch);
+  if (selectionOutOfView && !autoSwitching) {
+    setSelectedTopicName(null);
+  }
+
+  const selectRelatedTopic = (topicName: string) => {
+    const target = allTopics.find((t) => t.topic === topicName);
+    if (target && isEarlierRunTopic(target) !== showEarlierRuns) {
+      setFilters((f) => ({ ...f, quick: isEarlierRunTopic(target) ? "earlier_runs" : "all" }));
+    }
+    setSelectedTopicName(topicName);
+  };
   const counts = useMemo(() => {
     let total = 0;
     let retained = 0;
@@ -350,7 +386,7 @@ export function UnsExplorerApp({
               title={snapshot.current_reset_epoch ? "Reset epoch: " + snapshot.current_reset_epoch : undefined}
             >
               {snapshot.current_reset_epoch_since
-                ? "Run started " + formatIsoLocal(snapshot.current_reset_epoch_since)
+                ? "Run started " + formatIsoLocalWithZone(snapshot.current_reset_epoch_since)
                 : snapshot.current_reset_epoch ? "Run start time unavailable" : "No run recorded"}
             </span>
           )}
@@ -441,7 +477,10 @@ export function UnsExplorerApp({
             Anomalies only
           </label>
           {hasActiveFilters && (
-            <button type="button" onClick={() => setFilters(DEFAULT_FILTERS)}>
+            <button type="button" onClick={() => {
+              setFilters(DEFAULT_FILTERS);
+              setRunFilterSync((s) => ({ ...s, pending: false }));
+            }}>
               Clear filters
             </button>
           )}
@@ -471,7 +510,16 @@ export function UnsExplorerApp({
               type="text"
               placeholder="exact reset_epoch"
               value={filters.resetEpoch}
-              onChange={(e) => setFilters((f) => ({ ...f, resetEpoch: e.target.value }))}
+              onChange={(e) => {
+                const resetEpoch = e.target.value;
+                setFilters((f) => {
+                  if (!resetEpoch.trim()) {
+                    return { ...f, resetEpoch, quick: f.quick === "earlier_runs" ? "all" : f.quick };
+                  }
+                  return { ...f, resetEpoch };
+                });
+                setRunFilterSync((s) => ({ ...s, pending: resetEpoch.trim() !== "" }));
+              }}
             />
           </div>
         </details>
@@ -550,7 +598,7 @@ export function UnsExplorerApp({
           messagesUrl={config.messages_url}
           subscriberStartedAt={snapshot?.broker.subscriber_started_at || null}
           fetchImpl={fetchImpl}
-          onSelectTopic={setSelectedTopicName}
+          onSelectTopic={selectRelatedTopic}
         />
       </div>
     </div>
