@@ -196,14 +196,27 @@ If `simulation_stop` times out, check `make logs-runner`; as a last resort run
   first, and within a tier the row nearest the quay first, then the next row
   out, until the tier is cleared; then the tier below. `release-discharge` and
   OES dispatch take the lowest priority first, so with `CONTAINERS=3` the box
-  in `0330686` goes first and `QZXU1234568` (`0330682`, bottom) last. The
-  vessel is assumed to berth port side alongside (no berthing side in the
-  model yet), so the highest even (port) row is nearest the quay, then the
-  even rows inwards, row 00, then the odd (starboard) rows outwards
+  in `0330686` goes first and `QZXU1234568` (`0330682`, bottom) last. Planning
+  and the priority recalculation use the visit's berthing side
+  (`CarrierVisit.side_alongside`). With the port side alongside, or when the
+  side is unknown, the highest even (port) row is nearest the quay, then the
+  even rows inwards, row 00, then the odd (starboard) rows outwards; with the
+  starboard side alongside the row order is the mirror (SME PR #232 point 13)
   (`discharge_planning.row_distance_from_quay`). A re-plan (for example after
   a cancel) recomputes the priorities of still-PLANNED orders from that same
   stowage key (BL-66b), so a cancelled top box that is planned again stays
   first rather than being appended after the boxes under it.
+
+For a starboard-alongside visit, set CarrierVisit.side_alongside before the
+site snapshot is published and before planning, then publish the snapshot and
+start a fresh session. The seeded scenarios publish their snapshot during
+reset with port alongside; a visit created before the first publication can
+be set to starboard in the admin. Once a visit has discharge orders, or a
+published snapshot records it, a change of berthing side is refused through
+the API, the serializer, the admin and CarrierVisit.save(). Saving the same
+value again is allowed. After deploying this change, reset any scenario with a
+starboard visit and start a fresh session, so that orders planned before the
+deploy do not keep the old port order.
 
 Demo order: `make scenario-reset` -> `make scenario-step STEP=visit-in-operation`
 -> `make scenario-step STEP=release-discharge` -> `dispatch-next`.

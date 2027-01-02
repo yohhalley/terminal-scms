@@ -98,10 +98,10 @@ def default_rng(visit):
 DECK_FIRST_TIER = 50
 SIDE_PORT = 'port'
 SIDE_STARBOARD = 'starboard'
-# ASSUMPTION (BL-34a): the model has no "side alongside" for a visit, so the
-# vessel is taken to berth port side to the quay (the seeded import_v1 box
-# sits in row 06, port side). Make this a visit or site setting when a real
-# berthing side exists.
+# BL-34a assumed port side alongside because the model had no berthing side.
+# S1b added ``CarrierVisit.side_alongside``; planning and the priority
+# recalculation now use the visit's side (SME PR #232 point 13). Port
+# alongside, and an unknown side (null or empty), keep the port order.
 DEFAULT_SIDE_ALONGSIDE = SIDE_PORT
 
 
@@ -123,6 +123,17 @@ def row_distance_from_quay(row, side_alongside=DEFAULT_SIDE_ALONGSIDE):
     else:
         offset = -((row + 1) // 2)
     return -offset if side_alongside == SIDE_PORT else offset
+
+
+def visit_side_alongside(visit):
+    """Berthing side for discharge ordering of ``visit``.
+
+    ``starboard`` only when the visit is recorded starboard alongside; port,
+    unknown (null or empty) or any other value keeps the port order, which is
+    the behaviour before the side was passed (SME PR #232 point 13)."""
+    if getattr(visit, 'side_alongside', None) == SIDE_STARBOARD:
+        return SIDE_STARBOARD
+    return DEFAULT_SIDE_ALONGSIDE
 
 
 def is_deck_tier(tier):
@@ -229,9 +240,10 @@ def discharge_container_visits(visit):
         ib_carrier=visit, category__in=DISCHARGE_CATEGORIES, status__in=ON_VESSEL_STATUSES,
     ).select_related('container_number__iso_type').order_by('pk'))
     slots = _vessel_slots_by_container(visit, container_visits)
+    side = visit_side_alongside(visit)
     return sorted(
         container_visits,
-        key=lambda cv: (vessel_slot_discharge_key(slots.get(cv.pk)), cv.pk),
+        key=lambda cv: (vessel_slot_discharge_key(slots.get(cv.pk), side), cv.pk),
     )
 
 
@@ -609,8 +621,9 @@ def _recompute_live_priorities(visit):
             status__in=LIVE_ORDER_STATUSES,
         ).select_related('from_position', 'container_number')
     )
+    side = visit_side_alongside(visit)
     orders.sort(key=lambda order: (
-        vessel_slot_discharge_key(order.from_position),
+        vessel_slot_discharge_key(order.from_position, side),
         order.container_number_id or 0,
         order.pk,
     ))

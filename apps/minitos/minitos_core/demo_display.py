@@ -23,7 +23,7 @@ admin changelists (S3). Yael answered the board-7 demo-screens card on
 - stowage_sort_key: discharge list rows in stowage order: per bay, deck before
   hold, top tier first (D-077), and within a tier the row nearest the quay
   first (D-079). "Nearest the quay" is ``row_quay_distance`` with the
-  berthing side ``QUAY_SIDE``.
+  visit's recorded berthing side (QUAY_SIDE when no side is given).
 - check_digit_warning: a wrong ISO 6346 check digit only warns, never
   rejects (D-077).
 - format_weight: weight in tonnes; seeded defaults are in
@@ -140,11 +140,12 @@ def format_local_time(value, location, *, with_zone=False):
 DECK_TIER_FROM = 80
 
 # D-079: within a tier, discharge the row nearest the quay first. Which rows
-# are nearest depends on the vessel side alongside the quay. No model or seed
-# field records it yet, so this is a documented default (TL, 23 Nov 2026):
+# are nearest depends on the vessel side alongside the quay
+# (CarrierVisit.side_alongside). The discharge list passes the visit's side;
+# this default applies when no side is given (TL, 23 Nov 2026):
+
 # 'port' = port side alongside; 'starboard' = starboard side alongside.
 QUAY_SIDE = 'port'
-
 
 def row_quay_distance(row, quay_side=None):
     """Rank of a row by distance from the quay (0 = nearest), D-079.
@@ -166,7 +167,7 @@ def row_quay_distance(row, quay_side=None):
     return across if side == 'port' else -across
 
 
-def stowage_sort_key(stow):
+def stowage_sort_key(stow, quay_side=None):
     """Sort key for a BBBRRTT stow code: stowage / discharge order.
 
     Per bay (ascending), deck before hold, top tier first (D-077), then within
@@ -176,7 +177,7 @@ def stowage_sort_key(stow):
     if not stow or len(stow) != 7 or not stow.isdigit():
         return (1, 0, 0, 0, 0)
     bay, row, tier = int(stow[:3]), int(stow[3:5]), int(stow[5:])
-    return (0, bay, 0 if tier >= DECK_TIER_FROM else 1, -tier, row_quay_distance(row))
+    return (0, bay, 0 if tier >= DECK_TIER_FROM else 1, -tier, row_quay_distance(row, quay_side))
 
 
 def check_digit_warning(number):

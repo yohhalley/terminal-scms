@@ -341,6 +341,8 @@ class CarrierVisitBerthingValidationTests(TestCase):
             self.visit.full_clean()
 
     def test_null_side_and_gap_are_accepted(self):
+        # Before the first snapshot, while the berthing side can still change.
+        SiteConfigurationSnapshot.objects.all().delete()
         self.visit.side_alongside = None
         self.visit.quay_face_to_side_gap_m = None
         self.visit.full_clean()

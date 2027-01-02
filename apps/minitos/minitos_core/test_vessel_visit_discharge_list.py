@@ -640,10 +640,11 @@ class D077DecisionTests(DemoScreenTestCase):
         self.assertEqual(
             field_values(self.s2(), 'vessel-slot'), ['330684', '330584', '330482', '330282', '330082', '330182'],
         )
-        with mock.patch.object(demo_display, 'QUAY_SIDE', 'starboard'):
-            self.assertEqual(
-                field_values(self.s2(), 'vessel-slot'), ['330584', '330684', '330182', '330082', '330282', '330482'],
-            )
+        from minitos_core.models import CarrierVisit
+        CarrierVisit.objects.filter(pk=self.visit.pk).update(side_alongside='starboard')
+        self.assertEqual(
+            field_values(self.s2(), 'vessel-slot'), ['330584', '330684', '330182', '330082', '330282', '330482'],
+        )
 
     def test_stowage_sort_key(self):
         key = demo_display.stowage_sort_key
