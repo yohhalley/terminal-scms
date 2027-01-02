@@ -227,7 +227,8 @@ class BerthingSideLockTests(DischargeSequenceTestBase):
 
         response = self.api('port', voyage_number='SAME')
         self.assertEqual(response.status_code, 200, response.content[:1000])
-        self.assertNotIn('side_alongside', response.json())
+        # side_alongside is exposed read-only (TL carried follow-up on PR #242).
+        self.assertEqual(response.json()['side_alongside'], 'port')
 
         response = self.admin('port')
         self.assertEqual(response.status_code, 302, response.content[:1000])

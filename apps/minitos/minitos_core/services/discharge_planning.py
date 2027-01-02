@@ -136,6 +136,28 @@ def visit_side_alongside(visit):
     return DEFAULT_SIDE_ALONGSIDE
 
 
+def warn_if_side_defaults_to_port(visit):
+    """TL PR #242 n-1: log once per planning call when the visit's berthing
+    side is missing (null or empty) or invalid, so planning falls back to port.
+
+    The fallback itself stays, for compatibility. A visit recorded in a
+    published snapshot can no longer have its side filled in, so the warning
+    is the only hint that the port order was assumed."""
+    side = getattr(visit, 'side_alongside', None)
+    if side in (SIDE_PORT, SIDE_STARBOARD):
+        return
+    name = getattr(visit, 'name', None) or getattr(visit, 'pk', '?')
+    if side in (None, ''):
+        logger.warning(
+            'Visit %s has no berthing side; discharge planning defaults to port alongside.', name,
+        )
+    else:
+        logger.warning(
+            'Visit %s has an invalid berthing side %r; discharge planning defaults to port alongside.',
+            name, side,
+        )
+
+
 def is_deck_tier(tier):
     """ISO 9711: deck tiers are numbered from 72/82 up, hold tiers from 02."""
     return int(tier) >= DECK_FIRST_TIER
@@ -689,6 +711,7 @@ def plan_visit_discharge(visit, rng=None):
     if any container cannot be planned.
     """
     visit = _lock_orders_then_visit(visit)
+    warn_if_side_defaults_to_port(visit)
     containers = list(discharge_container_visits(visit))
     results = []
     pending = []

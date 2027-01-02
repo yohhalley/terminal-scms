@@ -21,12 +21,18 @@ def get_scenario(name):
         raise LookupError(f'Unknown scenario {name!r}. Known scenarios: {known}.') from exc
 
 
-def reset_scenario(name, *, seed=None, containers=None, reset_epoch=None):
+def reset_scenario(name, *, seed=None, containers=None, reset_epoch=None, berthing_sides=None):
     """Wipe the MiniTOS app tables, restore catalogs and seed ``name``.
 
     Runs in one transaction: a failing seed leaves the previous state intact.
     MQTT is not touched here; the outbox rows are published by the normal
     ``publish_uns_outbox`` worker.
+
+    Scenario-defined berthing side: each seeded carrier visit gets the side
+    from the scenario's optional BERTHING_SIDES (visit name -> port or
+    starboard), overridden per visit by berthing_sides. Visits without an
+    entry are seeded port. The sides are validated before anything is wiped,
+    and written before the seed publishes the first snapshot.
 
     TCL-012: ``seed`` is stored (``ScenarioSeed``) so planning that runs later,
     e.g. the yard slot draw at InOperation, uses the same seed (D-016).
@@ -45,21 +51,28 @@ def reset_scenario(name, *, seed=None, containers=None, reset_epoch=None):
     from ..services.reset_epoch import set_epoch, validate_epoch
     from ..services.status_events import SOURCE_SCENARIO, status_event_source
     from .base import wipe_minitos_tables
+    from .berthing_sides import activate, deactivate, resolve_berthing_sides
 
     scenario = get_scenario(name)
+    sides = resolve_berthing_sides(scenario, berthing_sides)
     seed = scenario.DEFAULT_SEED if seed is None else int(seed)
     containers = getattr(scenario, 'DEFAULT_CONTAINERS', 1) if containers is None else containers
     if reset_epoch:
         reset_epoch = validate_epoch(reset_epoch)
-    with status_event_source(SOURCE_SCENARIO), transaction.atomic():
-        tables = wipe_minitos_tables()
-        set_scenario_seed(name, seed)
-        set_epoch(reset_epoch, scenario=name)
-        ensure_signal_catalog(ensure_component_catalog())
-        result = scenario.seed(random.Random(seed), containers=containers)
+    token = activate(sides)
+    try:
+        with status_event_source(SOURCE_SCENARIO), transaction.atomic():
+            tables = wipe_minitos_tables()
+            set_scenario_seed(name, seed)
+            set_epoch(reset_epoch, scenario=name)
+            ensure_signal_catalog(ensure_component_catalog())
+            result = scenario.seed(random.Random(seed), containers=containers)
+    finally:
+        deactivate(token)
     result['tables_wiped'] = tables
     result['seed'] = seed
     result['reset_epoch'] = reset_epoch or ''
+    result['berthing_sides'] = sides
     return result
 
 

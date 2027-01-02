@@ -165,6 +165,10 @@ def seed_vessel_profiles(site, visit):
     quay = domain.QuayProfile(site=site, **SEEDED_QUAY_PROFILE)
     quay.full_clean()
     quay.save()
-    visit.side_alongside = domain.CarrierVisit.SIDE_PORT
+    # Scenario-defined berthing side: the scenario's side for this visit
+    # (port unless the scenario or the reset says otherwise), written before
+    # the seed publishes the first snapshot.
+    from minitos_core.scenarios.berthing_sides import seeded_side
+    visit.side_alongside = seeded_side(visit.name)
     visit.quay_face_to_side_gap_m = 1.5
     visit.save(update_fields=['side_alongside', 'quay_face_to_side_gap_m'])

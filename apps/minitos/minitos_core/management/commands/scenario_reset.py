@@ -28,6 +28,13 @@ class Command(BaseCommand):
         )
         parser.add_argument('--containers', type=int, default=None, help='Import containers to pre-advise (default: scenario default, 1 for import_v1, 100 for import_100_v1).')
         parser.add_argument(
+            '--side-alongside', choices=('port', 'starboard'), default=None,
+            help=(
+                'Berthing side of the seeded vessel visit, overriding the scenario definition '
+                '(its optional BERTHING_SIDES). Default: the scenario definition, or port.'
+            ),
+        )
+        parser.add_argument(
             '--noinput', '--no-input', action='store_false', dest='interactive',
             help='Do not ask for confirmation (used by make scenario-reset).',
         )
@@ -45,10 +52,14 @@ class Command(BaseCommand):
                 validate_epoch(options['reset_epoch'])
             except ValidationError as exc:
                 raise CommandError('; '.join(exc.messages)) from exc
+        berthing_sides = None
+        if options['side_alongside'] is not None:
+            from minitos_core.scenarios import get_scenario
+            berthing_sides = {get_scenario(name).VISIT_NAME: options['side_alongside']}
         try:
             result = reset_scenario(
                 name, seed=options['seed'], containers=options['containers'],
-                reset_epoch=options['reset_epoch'],
+                reset_epoch=options['reset_epoch'], berthing_sides=berthing_sides,
             )
         except (LookupError, ValueError) as exc:
             raise CommandError(str(exc)) from exc
@@ -66,4 +77,7 @@ class Command(BaseCommand):
             + '; discharge orders are created by the visit-in-operation step.'
         ))
         self.stdout.write(f'reset epoch {result["reset_epoch"] or "none (no stale-message fence)"}')
+        self.stdout.write('berthing side ' + ', '.join(
+            f'{visit} {side}' for visit, side in sorted(result['berthing_sides'].items())
+        ))
         self.stdout.write(f'canonical-sha256 {canonical_checksum(canonical_dump())}')
