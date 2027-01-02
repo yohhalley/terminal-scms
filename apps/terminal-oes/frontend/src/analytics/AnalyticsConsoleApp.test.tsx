@@ -285,23 +285,6 @@ const KG_CUSTODY_PAYLOAD: KgContainerCustodyResponse = {
   ],
 };
 
-const KG_GROUNDED_CUSTODY_PAYLOAD: KgContainerCustodyResponse = {
-  reset_epoch: "epoch-2026-12-23",
-  container: {
-    key: "ep:Container:501",
-    label: "Container",
-    container_visit_id: 501,
-    container_number: "TEST0000501",
-    status: "InYard",
-    last_event: "container_dropped",
-    yard_position_id: "B05-01-01-1",
-  },
-  visit: { key: "ep:Visit:42", label: "Visit", visit_code: "V042" },
-  vessel: { key: "ep:Vessel:1", label: "Vessel", vessel_name: "MV HORIZON" },
-  current_che: null,
-  moves: KG_CUSTODY_PAYLOAD.moves,
-};
-
 const KG_DELAYS_PAYLOAD: KgContainerDelaysResponse = {
   reset_epoch: "epoch-2026-12-23",
   container: { key: "ep:Container:501", label: "Container", container_visit_id: 501, container_number: "TEST0000501" },
@@ -662,52 +645,25 @@ describe("AnalyticsConsoleApp — Ops KPIs & D-140 compliance", () => {
 });
 
 describe("AnalyticsConsoleApp — Knowledge Graph & Visit Timeline", () => {
-  it("jumps from Analytics QC Move container button to KG custody & delays with OWNED_BY, humanized delay labels, and include_excluded toggle (SME N1, N2, N4)", async () => {
+  it("opens the search-first Knowledge Graph from the Analytics QC Move container button, without loading a graph or looking the container up by internal id", async () => {
     const fetchMock = makeMockFetch();
     render(<AnalyticsConsoleApp config={DEFAULT_CONFIG} fetchImpl={fetchMock as unknown as typeof fetch} />);
 
     const containerBtn = await screen.findByRole("button", { name: "Container #501" });
     fireEvent.click(containerBtn);
 
-    expect((await screen.findByTestId("kg-node-count")).textContent).toContain("5");
-    expect(screen.getByTestId("kg-edge-count").textContent).toContain("4");
-    const detail = await screen.findByTestId("kg-container-detail");
-    expect(within(detail).getByText("Container #501 Custody Chain")).toBeTruthy();
-    expect(within(detail).getByTestId("kg-custody-location-badge").textContent).toBe("AT_CHE: TT01");
-    expect(within(detail).getByText(/VesselDischarge · QC_TO_TT/)).toBeTruthy();
-    expect(within(detail).getByText("Container #501 Delays")).toBeTruthy();
-    // SME N1 & N2: OWNED_BY (QC01) + CAUSED_BY (TT01) + humanized QC_WAIT_TT
-    expect(within(detail).getByText("QC waiting for TT")).toBeTruthy();
-    const delaysCard = screen.getByLabelText("Container delays");
-    expect(within(delaysCard).getByText("Owned By (CHE)")).toBeTruthy();
-    expect(within(delaysCard).getByText("QC01")).toBeTruthy();
-    expect(within(delaysCard).getByText("TT01")).toBeTruthy();
-    // SME N4: excluded delay omitted by default
-    expect(within(detail).queryByText("Synthetic skip")).toBeNull();
-
-    // Toggle include_excluded on -> requests include_excluded=true and renders Excluded badge
-    const exclCheckbox = screen.getByLabelText("Include excluded delays");
-    fireEvent.click(exclCheckbox);
-    await waitFor(() => {
-      expect(within(screen.getByTestId("kg-container-detail")).getByText("Synthetic skip")).toBeTruthy();
-    });
-    expect(within(screen.getByTestId("kg-container-detail")).getByText("Excluded")).toBeTruthy();
+    await screen.findByLabelText("Container number");
+    expect(screen.getByTestId("kg-search-view")).toBeTruthy();
+    expect(screen.queryByTestId("kg-node-count")).toBeNull();
+    expect(screen.queryByTestId("kg-container-detail")).toBeNull();
+    expect(screen.queryByText(/Custody Chain/)).toBeNull();
+    const graphCalls = fetchMock.mock.calls
+      .map((c) => String(c[0]))
+      .filter((u) => u.includes("/analytics/api/graph/"));
+    expect(graphCalls).toEqual([]);
   });
 
-  it("displays grounded yard location when custody current_che is null (SME B2)", async () => {
-    const fetchMock = makeMockFetch({
-      "/custody.json": () => jsonResponse(KG_GROUNDED_CUSTODY_PAYLOAD, 200, '"c-yard"'),
-    });
-    render(<AnalyticsConsoleApp config={DEFAULT_CONFIG} fetchImpl={fetchMock as unknown as typeof fetch} />);
-
-    fireEvent.click(await screen.findByRole("button", { name: "Container #501" }));
-    const badge = await screen.findByTestId("kg-custody-location-badge");
-    expect(badge.textContent).toBe("In yard: B05-01-01-1");
-    expect(screen.getByTestId("kg-custody-current-location").textContent).toBe("Yard position B05-01-01-1");
-    expect(screen.getByText(/InYard · container_dropped/)).toBeTruthy();
-  });
-
-  it("renders degraded KG banner when Neo4j returns 503", async () => {
+  it("shows the container-number search box on the Knowledge Graph tab and no degraded banner before a search", async () => {
     const fetchMock = makeMockFetch({
       "/analytics/api/graph/summary.json": () =>
         jsonResponse({ error: "Knowledge graph is not available.", reason: "kg_unavailable" }, 503),
@@ -719,9 +675,9 @@ describe("AnalyticsConsoleApp — Knowledge Graph & Visit Timeline", () => {
       />,
     );
 
-    const banner = await screen.findByTestId("kg-unavailable-banner");
-    expect(banner.getAttribute("role")).toBe("alert");
-    expect(banner.textContent).toMatch(/Knowledge Graph \(Neo4j\) unavailable/i);
+    await screen.findByLabelText("Container number");
+    expect(screen.queryByTestId("kg-unavailable-banner")).toBeNull();
+    expect(fetchMock.mock.calls.map((c) => String(c[0])).some((u) => u.includes("/graph/summary.json"))).toBe(false);
   });
 
   it("renders Visit Timeline tab entries", async () => {

@@ -1,47 +1,105 @@
-import { useMemo, useState } from "react";
-import {
-  formatDurationMs,
-  formatSimTimeMs,
-  formatWaitCauseChe,
-  formatWaitCauseKind,
-  kgDelayWaitLabel,
-  nodeDisplayName,
-} from "./format";
-import type {
-  KgContainerCustodyResponse,
-  KgContainerDelaysResponse,
-  KgEdge,
-  KgNode,
-  KgSubgraphResponse,
-  KgSummaryResponse,
-} from "./types";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { buildQueryUrl, EtagJsonClient } from "./api";
+import type { KgEdge, KgNode, VisitItem } from "./types";
 
-interface KnowledgeGraphViewProps {
-  summary: KgSummaryResponse | null;
-  subgraph: KgSubgraphResponse | null;
-  custody: KgContainerCustodyResponse | null;
-  containerDelays: KgContainerDelaysResponse | null;
-  loading: boolean;
-  error: { reason: string; message: string } | null;
-  containerError: { reason: string; message: string } | null;
-  scopeToVisit: boolean;
-  onToggleScopeToVisit: (val: boolean) => void;
-  includeExcluded: boolean;
-  onToggleIncludeExcluded: (val: boolean) => void;
-  selectedContainerId: number | null;
-  onSelectContainerId: (id: number | null) => void;
+// Search-first Knowledge Graph (demo feedback, PR D).
+// Nothing is loaded until the user searches by container number. Results come from
+// the login-protected OES proxy (/analytics/api/graph/search.json, #245) and the
+// bounded neighbourhood (/analytics/api/graph/neighbourhood.json, pending backend PR).
+
+export interface KnowledgeGraphViewProps {
+  fetchImpl?: typeof fetch;
+  /** Selected run, sent as reset_epoch. Never displayed. */
+  resetEpoch?: string;
+  /** Used only to name carrier visits in the match list. */
+  visits?: VisitItem[];
 }
 
-const LABEL_ORDER = [
-  "Vessel",
-  "Visit",
-  "Process",
-  "ProcessStep",
-  "Container",
-  "Move",
-  "CHE",
-  "Delay",
-] as const;
+export interface KgSearchMatch {
+  key: string;
+  container_number: string;
+  container_visit_ids: number[];
+  carrier_visit_ids: number[];
+  status: string;
+}
+
+export interface KgSearchResponse {
+  reset_epoch: string;
+  query: string;
+  truncated: boolean;
+  matches: KgSearchMatch[];
+}
+
+export interface KgNeighbourhoodResponse {
+  reset_epoch: string;
+  root: string;
+  depth: number;
+  nodes: KgNode[];
+  edges: KgEdge[];
+  truncated: boolean;
+  edges_truncated: boolean;
+  next_cursor: string | null;
+  limits: { max_nodes: number; max_depth: number; max_edges: number; hard_max_nodes: number };
+}
+
+const SEARCH_URL = "/analytics/api/graph/search.json";
+const NEIGHBOURHOOD_URL = "/analytics/api/graph/neighbourhood.json";
+const CONTAINER_NUMBER_RE = /^[A-Z]{4}[0-9]{7}$/;
+export const VALIDATION_MESSAGE =
+  "Enter a container number: 4 letters followed by 7 digits, for example ABCU1234567.";
+const UNAVAILABLE_MESSAGE = "The Knowledge Graph is unavailable right now. Try again later.";
+
+/** Uppercase and drop all whitespace, matching the search API. */
+export function normaliseContainerNumber(raw: string): string {
+  return raw.replace(/\s+/g, "").toUpperCase();
+}
+
+function text(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * Visible node label. Never falls back to an internal id or the node key.
+ * Containers show their container number, or "Container (no number)".
+ */
+export function kgNodeLabel(node: KgNode): string {
+  if (node.label === "Container") {
+    return text(node.container_number) || "Container (no number)";
+  }
+  const candidates = [
+    node.che_name,
+    node.vessel_name,
+    node.visit_code,
+    node.entity_code,
+    node.step_kind,
+    node.process_type,
+    node.cause,
+    node.name,
+  ];
+  for (const c of candidates) {
+    if (text(c)) return text(c);
+  }
+  return node.label || "Node";
+}
+
+function searchErrorMessage(status: number, reason: string): string {
+  if (status === 503 || reason === "kg_unavailable") return UNAVAILABLE_MESSAGE;
+  if (reason === "invalid_container_number") return VALIDATION_MESSAGE;
+  return "Could not search the Knowledge Graph. Try again.";
+}
+
+function neighbourhoodErrorMessage(status: number, reason: string, loadingMore: boolean): string {
+  if (status === 503 || reason === "kg_unavailable") return UNAVAILABLE_MESSAGE;
+  if (status === 404 || reason === "node_not_found") {
+    return "This container is no longer in the Knowledge Graph. Search again.";
+  }
+  if (loadingMore || reason === "invalid_cursor") {
+    return "Could not load more of this neighbourhood. Search again.";
+  }
+  return "Could not open this container's neighbourhood. Search again.";
+}
+
+const LABEL_ORDER = ["Vessel", "Visit", "Process", "ProcessStep", "Container", "Move", "CHE", "Delay"] as const;
 
 const LABEL_COLORS: Record<string, string> = {
   Vessel: "#202927",
@@ -60,738 +118,388 @@ interface PositionedNode {
   y: number;
 }
 
-function layoutSubgraph(nodes: KgNode[]): {
-  positioned: Map<string, PositionedNode>;
-  width: number;
-  height: number;
-} {
+function layoutNodes(nodes: KgNode[]): { positioned: Map<string, PositionedNode>; width: number; height: number } {
   const byLabel = new Map<string, KgNode[]>();
   for (const node of nodes) {
     const list = byLabel.get(node.label) ?? [];
     list.push(node);
     byLabel.set(node.label, list);
   }
-
-  const orderedLabels = [
+  const ordered = [
     ...LABEL_ORDER.filter((l) => byLabel.has(l)),
-    ...Array.from(byLabel.keys()).filter((l) => !(LABEL_ORDER as readonly string[]).includes(l)).sort(),
+    ...Array.from(byLabel.keys())
+      .filter((l) => !(LABEL_ORDER as readonly string[]).includes(l))
+      .sort(),
   ];
-
   const colSpacing = 155;
   const rowSpacing = 54;
   const padX = 84;
   const padY = 48;
-
   let maxRows = 1;
-  for (const label of orderedLabels) {
-    const count = byLabel.get(label)?.length ?? 0;
-    if (count > maxRows) maxRows = count;
-  }
-
-  const width = Math.max(760, padX * 2 + Math.max(0, orderedLabels.length - 1) * colSpacing);
+  for (const label of ordered) maxRows = Math.max(maxRows, byLabel.get(label)?.length ?? 0);
+  const width = Math.max(760, padX * 2 + Math.max(0, ordered.length - 1) * colSpacing);
   const height = Math.max(380, padY * 2 + Math.max(0, maxRows - 1) * rowSpacing);
   const positioned = new Map<string, PositionedNode>();
-
-  orderedLabels.forEach((label, colIdx) => {
+  ordered.forEach((label, colIdx) => {
     const group = byLabel.get(label) ?? [];
     const x = padX + colIdx * colSpacing;
-    const totalGroupHeight = Math.max(0, (group.length - 1) * rowSpacing);
-    const startY = (height - totalGroupHeight) / 2;
-    group.forEach((node, rowIdx) => {
-      positioned.set(node.key, {
-        node,
-        x,
-        y: startY + rowIdx * rowSpacing,
-      });
-    });
+    const startY = (height - Math.max(0, (group.length - 1) * rowSpacing)) / 2;
+    group.forEach((node, rowIdx) => positioned.set(node.key, { node, x, y: startY + rowIdx * rowSpacing }));
   });
-
   return { positioned, width, height };
 }
 
-export function KnowledgeGraphView({
-  summary,
-  subgraph,
-  custody,
-  containerDelays,
-  loading,
-  error,
-  containerError,
-  scopeToVisit,
-  onToggleScopeToVisit,
-  includeExcluded,
-  onToggleIncludeExcluded,
-  selectedContainerId,
-  onSelectContainerId,
-}: KnowledgeGraphViewProps) {
-  const [search, setSearch] = useState("");
-  const [activeLabels, setActiveLabels] = useState<Set<string>>(() => new Set());
-  const [selectedNodeKey, setSelectedNodeKey] = useState<string | null>(null);
-  const [containerInput, setContainerInput] = useState<string>(
-    selectedContainerId !== null ? String(selectedContainerId) : "",
-  );
+interface Neighbourhood {
+  root: string;
+  key: string;
+  depth: 1 | 2;
+  nodes: KgNode[];
+  edges: KgEdge[];
+  truncated: boolean;
+  edgesTruncated: boolean;
+  nextCursor: string | null;
+}
 
-  const allNodes = subgraph?.nodes ?? [];
-  const allEdges = subgraph?.edges ?? [];
+export function KnowledgeGraphView({ fetchImpl, resetEpoch, visits }: KnowledgeGraphViewProps) {
+  const clientRef = useRef<EtagJsonClient | null>(null);
+  if (!clientRef.current) clientRef.current = new EtagJsonClient(fetchImpl);
+  const client = clientRef.current;
+  const abortRef = useRef<AbortController | null>(null);
 
-  const visibleNodes = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return allNodes.filter((node) => {
-      if (activeLabels.size > 0 && !activeLabels.has(node.label)) return false;
-      if (!q) return true;
-      const text = `${node.label} ${node.key} ${nodeDisplayName(node)} ${JSON.stringify(node)}`.toLowerCase();
-      return text.includes(q);
-    });
-  }, [allNodes, activeLabels, search]);
+  const [input, setInput] = useState("");
+  const [validation, setValidation] = useState<string | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchedNumber, setSearchedNumber] = useState<string | null>(null);
+  const [matches, setMatches] = useState<KgSearchMatch[] | null>(null);
+  const [searchTruncated, setSearchTruncated] = useState(false);
 
-  const visibleNodeKeys = useMemo(() => new Set(visibleNodes.map((n) => n.key)), [visibleNodes]);
+  const [nb, setNb] = useState<Neighbourhood | null>(null);
+  const [nbLoading, setNbLoading] = useState(false);
+  const [nbError, setNbError] = useState<string | null>(null);
 
-  const visibleEdges = useMemo(
-    () => allEdges.filter((e) => visibleNodeKeys.has(e.source) && visibleNodeKeys.has(e.target)),
-    [allEdges, visibleNodeKeys],
-  );
+  useEffect(() => () => abortRef.current?.abort(), []);
 
-  const layout = useMemo(() => layoutSubgraph(visibleNodes), [visibleNodes]);
-
-  const nodeByKey = useMemo(() => {
-    const map = new Map<string, KgNode>();
-    for (const n of allNodes) map.set(n.key, n);
-    return map;
-  }, [allNodes]);
-
-  const selectedNode: KgNode | null = useMemo(() => {
-    if (selectedNodeKey && nodeByKey.has(selectedNodeKey)) {
-      return nodeByKey.get(selectedNodeKey) ?? null;
-    }
-    return visibleNodes[0] ?? null;
-  }, [selectedNodeKey, nodeByKey, visibleNodes]);
-
-  const incomingEdges: KgEdge[] = useMemo(
-    () => (selectedNode ? allEdges.filter((e) => e.target === selectedNode.key) : []),
-    [allEdges, selectedNode],
-  );
-
-  const outgoingEdges: KgEdge[] = useMemo(
-    () => (selectedNode ? allEdges.filter((e) => e.source === selectedNode.key) : []),
-    [allEdges, selectedNode],
-  );
-
-  function toggleLabel(label: string) {
-    setActiveLabels((prev) => {
-      const next = new Set(prev);
-      if (next.has(label)) next.delete(label);
-      else next.add(label);
-      return next;
-    });
+  function freshSignal(): AbortSignal {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    return controller.signal;
   }
 
-  function handleSelectNode(node: KgNode) {
-    setSelectedNodeKey(node.key);
-    if (node.label === "Container" && typeof node.container_visit_id === "number") {
-      setContainerInput(String(node.container_visit_id));
-      onSelectContainerId(node.container_visit_id);
-    }
-  }
-
-  function handleApplyContainer() {
-    const trimmed = containerInput.trim();
-    if (!trimmed) {
-      onSelectContainerId(null);
+  async function loadNeighbourhood(
+    key: string,
+    depth: 1 | 2,
+    cursor: string | null,
+    previous: Neighbourhood | null,
+  ) {
+    const signal = freshSignal();
+    setNbLoading(true);
+    setNbError(null);
+    if (!cursor) setNb(null);
+    const url = buildQueryUrl(NEIGHBOURHOOD_URL, {
+      node: key,
+      depth,
+      cursor: cursor ?? undefined,
+      reset_epoch: resetEpoch || undefined,
+    });
+    const res = await client.get<KgNeighbourhoodResponse>(url, signal);
+    if (res.kind === "aborted" || signal.aborted) return;
+    setNbLoading(false);
+    if (res.kind === "error") {
+      setNbError(neighbourhoodErrorMessage(res.status, res.reason, cursor !== null));
+      if (cursor && previous) setNb(previous);
       return;
     }
-    const parsed = Number.parseInt(trimmed, 10);
-    if (Number.isInteger(parsed) && parsed > 0) {
-      onSelectContainerId(parsed);
+    if (res.kind !== "ok" && res.data === undefined) return;
+    const data = res.data as KgNeighbourhoodResponse;
+    const base = cursor && previous ? previous : null;
+    const nodes = base ? [...base.nodes] : [];
+    const seen = new Set(nodes.map((n) => n.key));
+    for (const n of data.nodes ?? []) {
+      if (!seen.has(n.key)) {
+        seen.add(n.key);
+        nodes.push(n);
+      }
+    }
+    const edges = base ? [...base.edges] : [];
+    const edgeSeen = new Set(edges.map((e) => `${e.source}|${e.type}|${e.target}`));
+    for (const e of data.edges ?? []) {
+      const id = `${e.source}|${e.type}|${e.target}`;
+      if (!edgeSeen.has(id)) {
+        edgeSeen.add(id);
+        edges.push(e);
+      }
+    }
+    setNb({
+      root: data.root,
+      key,
+      depth,
+      nodes,
+      edges,
+      truncated: Boolean(data.truncated),
+      edgesTruncated: Boolean(data.edges_truncated),
+      nextCursor: data.next_cursor ?? null,
+    });
+  }
+
+  async function runSearch() {
+    const number = normaliseContainerNumber(input);
+    if (!CONTAINER_NUMBER_RE.test(number)) {
+      setValidation(VALIDATION_MESSAGE);
+      return;
+    }
+    setValidation(null);
+    const signal = freshSignal();
+    setSearching(true);
+    setSearchError(null);
+    setMatches(null);
+    setSearchedNumber(number);
+    setNb(null);
+    setNbError(null);
+    const url = buildQueryUrl(SEARCH_URL, {
+      container_number: number,
+      reset_epoch: resetEpoch || undefined,
+    });
+    const res = await client.get<KgSearchResponse>(url, signal);
+    if (res.kind === "aborted" || signal.aborted) return;
+    setSearching(false);
+    if (res.kind === "error") {
+      setSearchError(searchErrorMessage(res.status, res.reason));
+      return;
+    }
+    if (res.kind !== "ok" && res.data === undefined) return;
+    const data = res.data as KgSearchResponse;
+    const found = Array.isArray(data.matches) ? data.matches : [];
+    setMatches(found);
+    setSearchTruncated(Boolean(data.truncated));
+    if (found.length === 1) {
+      void loadNeighbourhood(found[0].key, 1, null, null);
     }
   }
 
-  if (error) {
-    return (
-      <div className="an-banner error" role="alert" data-testid="kg-unavailable-banner">
-        <div>
-          <strong>
-            {error.reason === "kg_unavailable"
-              ? "Knowledge Graph (Neo4j) unavailable"
-              : "Knowledge Graph error"}
-          </strong>
-          <div>{error.message}</div>
-        </div>
-      </div>
-    );
+  function carrierVisitText(match: KgSearchMatch): string {
+    const ids = match.carrier_visit_ids ?? [];
+    if (ids.length === 0) return "Carrier visit unknown";
+    const names = ids
+      .map((id) => visits?.find((v) => v.carrier_visit_id === id)?.label)
+      .filter((l): l is string => typeof l === "string" && l.trim().length > 0);
+    return names.length > 0 ? names.join(", ") : "Carrier visit name unavailable";
   }
 
-  if (loading && !summary && !subgraph) {
-    return <div className="an-empty">Loading Knowledge Graph from Neo4j...</div>;
-  }
-
-  const labelCounts = summary?.counts ?? {};
-  const availableLabels = Array.from(
-    new Set([...Object.keys(labelCounts), ...allNodes.map((n) => n.label)]),
-  ).sort((a, b) => {
-    const ia = (LABEL_ORDER as readonly string[]).indexOf(a);
-    const ib = (LABEL_ORDER as readonly string[]).indexOf(b);
-    if (ia !== -1 && ib !== -1) return ia - ib;
-    if (ia !== -1) return -1;
-    if (ib !== -1) return 1;
-    return a.localeCompare(b);
-  });
+  const layout = useMemo(() => layoutNodes(nb?.nodes ?? []), [nb]);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      {/* Summary & Top Causes */}
-      {summary && (
-        <div className="an-grid-2">
-          <section className="an-card" aria-label="Knowledge graph summary">
-            <div className="an-card-head">
-              <h2>Knowledge Graph Summary</h2>
-              <span className="an-badge blue">{`Epoch: ${summary.reset_epoch}`}</span>
-            </div>
-            <div className="an-kpi-row">
-              <div>
-                <div className="an-kpi-big" data-testid="kg-node-count">
-                  {summary.node_count}
-                </div>
-                <div className="an-kpi-sub">Nodes</div>
-              </div>
-              <div style={{ borderLeft: "1px solid var(--line)", paddingLeft: 14 }}>
-                <div className="an-kpi-big" data-testid="kg-edge-count">
-                  {summary.edge_count}
-                </div>
-                <div className="an-kpi-sub">Edges</div>
-              </div>
-              <div style={{ borderLeft: "1px solid var(--line)", paddingLeft: 14 }}>
-                <div className="an-kpi-big" style={{ fontSize: 22 }}>
-                  {formatDurationMs(summary.total_real_delay_ms)}
-                </div>
-                <div className="an-kpi-sub">
-                  {`${summary.real_delay_count} real / ${summary.excluded_delay_count} excl. delays`}
-                </div>
-              </div>
-            </div>
-            <div className="an-chip-row" aria-label="Filter by node label">
-              {availableLabels.map((label) => {
-                const active = activeLabels.has(label);
-                return (
-                  <button
-                    key={label}
-                    type="button"
-                    className="an-chip"
-                    aria-pressed={active}
-                    onClick={() => toggleLabel(label)}
-                  >
-                    <span
-                      style={{
-                        display: "inline-block",
-                        width: 8,
-                        height: 8,
-                        borderRadius: "50%",
-                        marginRight: 5,
-                        background: LABEL_COLORS[label] ?? "#66706f",
-                      }}
-                    />
-                    {`${label} (${labelCounts[label] ?? 0})`}
-                  </button>
-                );
-              })}
-              {activeLabels.size > 0 && (
-                <button
-                  type="button"
-                  className="an-link-btn"
-                  onClick={() => setActiveLabels(new Set())}
-                >
-                  Clear labels
-                </button>
-              )}
-            </div>
-          </section>
-
-          <section className="an-card" aria-label="Top delay causes in Knowledge Graph">
-            <div className="an-card-head">
-              <h3>Top Delay Causes</h3>
-              <span className="an-badge muted">{`${summary.top_causes.length} causes`}</span>
-            </div>
-            {summary.top_causes.length === 0 ? (
-              <div className="an-empty">No real delays projected in this epoch.</div>
-            ) : (
-              <div className="an-table-wrap">
-                <table className="an-table">
-                  <thead>
-                    <tr>
-                      <th>Cause</th>
-                      <th>Category</th>
-                      <th>Causing CHE</th>
-                      <th>Count</th>
-                      <th>Total Duration</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {summary.top_causes.slice(0, 8).map((c, idx) => (
-                      <tr key={idx}>
-                        <td>
-                          {formatWaitCauseKind(c.cause)}
-                          {kgDelayWaitLabel(c) && (
-                            <span className="an-badge muted" style={{ marginLeft: 6 }}>
-                              {kgDelayWaitLabel(c)}
-                            </span>
-                          )}
-                        </td>
-                        <td>
-                          <span className="an-badge muted">{c.category ? formatWaitCauseKind(c.category) : "—"}</span>
-                        </td>
-                        <td>{formatWaitCauseChe(c.wait_cause_che_name)}</td>
-                        <td>{c.count}</td>
-                        <td>
-                          <strong>{formatDurationMs(c.total_duration_ms)}</strong>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </section>
-        </div>
-      )}
-
-      {/* Subgraph Filter Bar */}
-      <section className="an-card" aria-label="Knowledge graph explorer">
+    <div data-testid="kg-search-view" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      <section className="an-card" aria-label="Knowledge Graph container search">
         <div className="an-card-head">
-          <h2>Subgraph Explorer</h2>
-          <div className="an-controls">
-            <label className="an-field">
-              Search
-              <input
-                type="text"
-                placeholder="Node name, CHE, container..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-              />
-            </label>
-            <label className="an-field">
-              Container ID
-              <input
-                type="number"
-                min={1}
-                placeholder="e.g. 101"
-                value={containerInput}
-                onChange={(e) => setContainerInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") handleApplyContainer();
-                }}
-              />
-            </label>
-            <button type="button" onClick={handleApplyContainer}>
-              Inspect container
-            </button>
-            {selectedContainerId !== null && (
-              <button
-                type="button"
-                onClick={() => {
-                  setContainerInput("");
-                  onSelectContainerId(null);
-                }}
-              >
-                Clear container
-              </button>
-            )}
-            <label className="an-field" style={{ cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={scopeToVisit}
-                onChange={(e) => onToggleScopeToVisit(e.target.checked)}
-              />
-              Scope to selected visit
-            </label>
-            <label className="an-field" style={{ cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={includeExcluded}
-                onChange={(e) => onToggleIncludeExcluded(e.target.checked)}
-              />
-              Include excluded delays
-            </label>
-          </div>
+          <h2>Knowledge Graph</h2>
         </div>
-
-        {subgraph?.truncated && (
-          <div className="an-banner warn" role="status">
-            <div>
-              <strong>Subgraph truncated</strong>
-              <div>
-                Showing up to {subgraph.max_nodes} nodes and {subgraph.max_edges} edges. Filter by
-                carrier visit or container ID to inspect a smaller neighborhood.
-              </div>
-            </div>
+        <form
+          className="an-controls"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void runSearch();
+          }}
+        >
+          <label className="an-field">
+            Container number
+            <input
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="e.g. ABCU1234567"
+              value={input}
+              aria-invalid={validation ? true : undefined}
+              aria-describedby={validation ? "kg-search-validation" : undefined}
+              onChange={(e) => {
+                setInput(e.target.value);
+                if (validation) setValidation(null);
+              }}
+            />
+          </label>
+          <button type="submit">Search</button>
+        </form>
+        {validation && (
+          <div id="kg-search-validation" className="an-banner warn" role="alert" data-testid="kg-search-validation">
+            {validation}
           </div>
         )}
-
-        <div className="an-kg-workspace">
-          {/* Interactive SVG Graph */}
-          <div>
-            {visibleNodes.length === 0 ? (
-              <div className="an-empty">No graph nodes match the current filters.</div>
-            ) : (
-              <div className="an-svg-wrap">
-                <svg
-                  className="an-kg-svg"
-                  role="img"
-                  aria-label="Knowledge Graph subgraph visualization"
-                  viewBox={`0 0 ${layout.width} ${layout.height}`}
+        {!searchedNumber && !validation && (
+          <div className="an-empty">Search for a container number to see it in the Knowledge Graph.</div>
+        )}
+        {searching && <div className="an-empty">Searching…</div>}
+        {searchError && (
+          <div className="an-banner error" role="alert" data-testid="kg-search-error">
+            {searchError}
+          </div>
+        )}
+        {matches && matches.length === 0 && searchedNumber && (
+          <div className="an-empty" data-testid="kg-search-empty">
+            {`No container found for ${searchedNumber}`}
+          </div>
+        )}
+        {matches && matches.length > 1 && (
+          <div data-testid="kg-search-results">
+            <ul style={{ listStyle: "none", padding: 0, margin: 0 }}>
+              {matches.map((m) => (
+                <li
+                  key={m.key}
+                  data-testid="kg-search-match"
+                  style={{ display: "flex", gap: 10, alignItems: "center", padding: "4px 0" }}
                 >
-                  <defs>
-                    <marker
-                      id="kg-arrow"
-                      viewBox="0 0 10 10"
-                      refX="9"
-                      refY="5"
-                      markerWidth="6"
-                      markerHeight="6"
-                      orient="auto-start-reverse"
-                    >
-                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#8b9794" />
-                    </marker>
-                  </defs>
-
-                  {/* Edges */}
-                  {visibleEdges.map((edge, idx) => {
-                    const src = layout.positioned.get(edge.source);
-                    const tgt = layout.positioned.get(edge.target);
-                    if (!src || !tgt) return null;
-                    const highlighted =
-                      selectedNode &&
-                      (edge.source === selectedNode.key || edge.target === selectedNode.key);
-                    const midX = (src.x + tgt.x) / 2;
-                    const midY = (src.y + tgt.y) / 2;
-                    return (
-                      <g key={`${edge.source}:${edge.type}:${edge.target}:${idx}`}>
-                        <line
-                          x1={src.x}
-                          y1={src.y}
-                          x2={tgt.x}
-                          y2={tgt.y}
-                          stroke={highlighted ? "#147d64" : "#b8c3bf"}
-                          strokeWidth={highlighted ? 2.2 : 1.1}
-                          opacity={highlighted ? 0.95 : 0.6}
-                          markerEnd="url(#kg-arrow)"
-                        />
-                        {highlighted && (
-                          <text
-                            x={midX}
-                            y={midY - 4}
-                            textAnchor="middle"
-                            fontSize={9}
-                            fontWeight={600}
-                            fill="#18201f"
-                          >
-                            {edge.type}
-                          </text>
-                        )}
-                      </g>
-                    );
-                  })}
-
-                  {/* Nodes */}
-                  {visibleNodes.map((node) => {
-                    const pos = layout.positioned.get(node.key);
-                    if (!pos) return null;
-                    const isSelected = selectedNode?.key === node.key;
-                    const fill = LABEL_COLORS[node.label] ?? "#495452";
-                    const name = nodeDisplayName(node);
-                    return (
-                      <g
-                        key={node.key}
-                        transform={`translate(${pos.x}, ${pos.y})`}
-                        style={{ cursor: "pointer" }}
-                        onClick={() => handleSelectNode(node)}
-                      >
-                        <circle
-                          r={isSelected ? 16 : 12}
-                          fill={fill}
-                          stroke={isSelected ? "#18201f" : "#ffffff"}
-                          strokeWidth={isSelected ? 3 : 1.5}
-                        />
-                        <text
-                          y={26}
-                          textAnchor="middle"
-                          fontSize={10}
-                          fontWeight={isSelected ? 700 : 500}
-                          fill="#18201f"
-                        >
-                          {name.length > 18 ? `${name.slice(0, 17)}…` : name}
-                        </text>
-                        <text y={3} textAnchor="middle" fontSize={8} fontWeight={700} fill="#fff">
-                          {node.label.slice(0, 2).toUpperCase()}
-                        </text>
-                        <title>{`${node.label}: ${name} (${node.key})`}</title>
-                      </g>
-                    );
-                  })}
-                </svg>
+                  <span>
+                    {`${text(m.container_number) || "Container (no number)"} · ${text(m.status) || "Status unknown"} · ${carrierVisitText(m)}`}
+                  </span>
+                  <button type="button" onClick={() => void loadNeighbourhood(m.key, 1, null, null)}>
+                    Show neighbourhood
+                  </button>
+                </li>
+              ))}
+            </ul>
+            {searchTruncated && (
+              <div className="muted" role="status">
+                More matches exist than are shown here.
               </div>
             )}
           </div>
-
-          {/* Node & Neighborhood Inspector */}
-          <aside className="an-card" style={{ margin: 0 }} aria-label="Selected node inspector">
-            <div className="an-card-head">
-              <h3>Node Inspector</h3>
-              {selectedNode && (
-                <span className="an-badge blue">{selectedNode.label}</span>
-              )}
-            </div>
-            {!selectedNode ? (
-              <div className="an-empty">Click any node in the graph to inspect its properties and hops.</div>
-            ) : (
-              <>
-                <div>
-                  <strong>{nodeDisplayName(selectedNode)}</strong>
-                  <div className="muted" style={{ fontSize: 11, wordBreak: "break-all" }}>
-                    <code>{selectedNode.key}</code>
-                  </div>
-                </div>
-
-                <div className="an-table-wrap">
-                  <table className="an-table">
-                    <tbody>
-                      {Object.entries(selectedNode)
-                        .filter(([k]) => k !== "key" && k !== "label")
-                        .map(([k, v]) => (
-                          <tr key={k}>
-                            <th>{k}</th>
-                            <td>
-                              <code>{typeof v === "object" ? JSON.stringify(v) : String(v ?? "—")}</code>
-                            </td>
-                          </tr>
-                        ))}
-                    </tbody>
-                  </table>
-                </div>
-
-                <div>
-                  <strong style={{ fontSize: 12 }}>
-                    {`Outgoing (${outgoingEdges.length})`}
-                  </strong>
-                  {outgoingEdges.length === 0 ? (
-                    <div className="muted" style={{ fontSize: 12 }}>None</div>
-                  ) : (
-                    <ul className="an-rel-list" style={{ marginTop: 4 }}>
-                      {outgoingEdges.map((edge, idx) => {
-                        const target = nodeByKey.get(edge.target);
-                        return (
-                          <li key={idx} className="an-rel-item">
-                            <span className="an-badge muted">{edge.type}</span>
-                            <span>→</span>
-                            {target ? (
-                              <button
-                                type="button"
-                                className="an-link-btn"
-                                onClick={() => handleSelectNode(target)}
-                              >
-                                {`${target.label}: ${nodeDisplayName(target)}`}
-                              </button>
-                            ) : (
-                              <code>{edge.target}</code>
-                            )}
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </div>
-
-                <div>
-                  <strong style={{ fontSize: 12 }}>
-                    {`Incoming (${incomingEdges.length})`}
-                  </strong>
-                  {incomingEdges.length === 0 ? (
-                    <div className="muted" style={{ fontSize: 12 }}>None</div>
-                  ) : (
-                    <ul className="an-rel-list" style={{ marginTop: 4 }}>
-                      {incomingEdges.map((edge, idx) => {
-                        const source = nodeByKey.get(edge.source);
-                        return (
-                          <li key={idx} className="an-rel-item">
-                            {source ? (
-                              <button
-                                type="button"
-                                className="an-link-btn"
-                                onClick={() => handleSelectNode(source)}
-                              >
-                                {`${source.label}: ${nodeDisplayName(source)}`}
-                              </button>
-                            ) : (
-                              <code>{edge.source}</code>
-                            )}
-                            <span>→</span>
-                            <span className="an-badge muted">{edge.type}</span>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </div>
-              </>
-            )}
-          </aside>
-        </div>
+        )}
       </section>
 
-      {/* Container Custody & Delays Inspector */}
-      {selectedContainerId !== null && (
-        <div className="an-grid-2" data-testid="kg-container-detail">
-          {containerError ? (
-            <div className="an-banner warn" role="alert" style={{ gridColumn: "1 / -1" }}>
-              <div>
-                <strong>{`Container #${selectedContainerId} lookup failed`}</strong>
-                <div>{containerError.message}</div>
-              </div>
-            </div>
-          ) : (
-            <>
-              <section className="an-card" aria-label="Container custody chain">
-                <div className="an-card-head">
-                  <h3>{`Container #${selectedContainerId} Custody Chain`}</h3>
-                  {custody && (
-                    custody.current_che ? (
-                      <span className="an-badge green" data-testid="kg-custody-location-badge">
-                        {`AT_CHE: ${nodeDisplayName(custody.current_che)}`}
-                      </span>
-                    ) : (
-                      <span className="an-badge blue" data-testid="kg-custody-location-badge">
-                        {custody.container.yard_position_id !== null &&
-                        custody.container.yard_position_id !== undefined &&
-                        String(custody.container.yard_position_id).trim() !== ""
-                          ? `In yard: ${String(custody.container.yard_position_id)}`
-                          : typeof custody.container.status === "string" && custody.container.status
-                            ? `Grounded (${custody.container.status})`
-                            : "Grounded"}
-                      </span>
-                    )
-                  )}
-                </div>
-                {!custody ? (
-                  <div className="an-empty">Loading container custody chain...</div>
-                ) : (
-                  <>
-                    <dl className="an-meta-list">
-                      <dt>Container</dt>
-                      <dd>{nodeDisplayName(custody.container)}</dd>
-                      <dt>Visit / Vessel</dt>
-                      <dd>
-                        {`${custody.visit ? nodeDisplayName(custody.visit) : "—"} / ${custody.vessel ? nodeDisplayName(custody.vessel) : "—"}`}
-                      </dd>
-                      <dt>Current location</dt>
-                      <dd data-testid="kg-custody-current-location">
-                        {custody.current_che
-                          ? `On CHE (${nodeDisplayName(custody.current_che)})`
-                          : custody.container.yard_position_id !== null &&
-                              custody.container.yard_position_id !== undefined &&
-                              String(custody.container.yard_position_id).trim() !== ""
-                            ? `Yard position ${String(custody.container.yard_position_id)}`
-                            : "Grounded (yard position not recorded)"}
-                      </dd>
-                      <dt>Status / Last event</dt>
-                      <dd>
-                        {`${typeof custody.container.status === "string" && custody.container.status ? custody.container.status : "—"} · ${typeof custody.container.last_event === "string" && custody.container.last_event ? custody.container.last_event : "—"}`}
-                      </dd>
-                    </dl>
-                    {custody.moves.length === 0 ? (
-                      <div className="an-empty">No custody moves projected for this container.</div>
-                    ) : (
-                      <div className="an-table-wrap">
-                        <table className="an-table">
-                          <thead>
-                            <tr>
-                              <th>Sim Time</th>
-                              <th>Process / Step</th>
-                              <th>From CHE</th>
-                              <th>To CHE</th>
-                              <th>Leg</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {custody.moves.map((m) => (
-                              <tr key={m.key}>
-                                <td>
-                                  <code>{formatSimTimeMs(m.sim_time_ms)}</code>
-                                </td>
-                                <td>
-                                  {`${m.process_type || "—"} · ${m.process_step || m.step_kind || "—"}`}
-                                </td>
-                                <td>{m.from_che_name || "—"}</td>
-                                <td>{m.to_che_name || "—"}</td>
-                                <td>{m.leg_id ?? "—"}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </>
-                )}
-              </section>
-
-              <section className="an-card" aria-label="Container delays">
-                <div className="an-card-head">
-                  <h3>{`Container #${selectedContainerId} Delays`}</h3>
-                  {containerDelays && (
-                    <span className="an-badge amber">
-                      {`${formatDurationMs(containerDelays.total_delay_ms)} (${containerDelays.real_delay_count} real / ${containerDelays.excluded_count} excl.)`}
-                    </span>
-                  )}
-                </div>
-                {!containerDelays ? (
-                  <div className="an-empty">Loading container delays...</div>
-                ) : containerDelays.delays.length === 0 ? (
-                  <div className="an-empty">No delays recorded for this container.</div>
-                ) : (
-                  <div className="an-table-wrap">
-                    <table className="an-table">
-                      <thead>
-                        <tr>
-                          <th>Cause</th>
-                          <th>Owned By (CHE)</th>
-                          <th>Causing CHE</th>
-                          <th>Step</th>
-                          <th>Duration</th>
-                          <th>Status</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {containerDelays.delays.map((d) => (
-                          <tr key={d.key} className={d.excluded ? "is-excluded" : undefined}>
-                            <td>
-                              {formatWaitCauseKind(d.wait_cause_kind ?? d.cause)}
-                              {kgDelayWaitLabel(d) && (
-                                <span className="an-badge muted" style={{ marginLeft: 6 }}>
-                                  {kgDelayWaitLabel(d)}
-                                </span>
-                              )}
-                            </td>
-                            <td>{d.owner_che_name || "—"}</td>
-                            <td>{formatWaitCauseChe(d.wait_cause_che_name)}</td>
-                            <td>{d.process_step || "—"}</td>
-                            <td>
-                              <strong>{formatDurationMs(d.duration_ms)}</strong>
-                            </td>
-                            <td>
-                              {d.excluded ? (
-                                <span className="an-badge muted">Excluded</span>
-                              ) : (
-                                <span className="an-badge red">Real</span>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </section>
-            </>
-          )}
+      {nbError && (
+        <div className="an-banner error" role="alert" data-testid="kg-nb-error">
+          {nbError}
         </div>
+      )}
+      {nbLoading && !nb && <div className="an-empty">Loading neighbourhood…</div>}
+
+      {nb && (
+        <section className="an-card" aria-label="Container neighbourhood">
+          <div className="an-card-head">
+            <h2>Neighbourhood</h2>
+            <div className="an-controls" role="group" aria-label="Neighbourhood depth">
+              {([1, 2] as const).map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  aria-pressed={nb.depth === d}
+                  onClick={() => {
+                    if (nb.depth !== d) void loadNeighbourhood(nb.key, d, null, null);
+                  }}
+                >
+                  {`Depth ${d}`}
+                </button>
+              ))}
+            </div>
+          </div>
+          {nb.truncated && (
+            <div className="an-banner warn" role="status" data-testid="kg-nb-truncated">
+              {`Showing ${nb.nodes.length} nodes, more available`}
+            </div>
+          )}
+          {nb.edgesTruncated && (
+            <div className="an-banner warn" role="status" data-testid="kg-nb-edges-truncated">
+              Some links not shown
+            </div>
+          )}
+          <div className="an-svg-wrap">
+            <svg
+              className="an-kg-svg"
+              role="img"
+              aria-label="Knowledge Graph neighbourhood"
+              viewBox={`0 0 ${layout.width} ${layout.height}`}
+            >
+              <defs>
+                <marker
+                  id="kg-arrow"
+                  viewBox="0 0 10 10"
+                  refX="9"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#8b9794" />
+                </marker>
+              </defs>
+              {nb.edges.map((edge, idx) => {
+                const src = layout.positioned.get(edge.source);
+                const tgt = layout.positioned.get(edge.target);
+                if (!src || !tgt) return null;
+                const touchesRoot = edge.source === nb.root || edge.target === nb.root;
+                return (
+                  <g key={`${edge.source}|${edge.type}|${edge.target}|${idx}`}>
+                    <line
+                      x1={src.x}
+                      y1={src.y}
+                      x2={tgt.x}
+                      y2={tgt.y}
+                      stroke={touchesRoot ? "#147d64" : "#b8c3bf"}
+                      strokeWidth={touchesRoot ? 2.2 : 1.1}
+                      opacity={touchesRoot ? 0.95 : 0.6}
+                      markerEnd="url(#kg-arrow)"
+                    />
+                    {touchesRoot && (
+                      <text
+                        x={(src.x + tgt.x) / 2}
+                        y={(src.y + tgt.y) / 2 - 4}
+                        textAnchor="middle"
+                        fontSize={9}
+                        fontWeight={600}
+                        fill="#18201f"
+                      >
+                        {edge.type}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
+              {nb.nodes.map((node) => {
+                const pos = layout.positioned.get(node.key);
+                if (!pos) return null;
+                const isRoot = node.key === nb.root;
+                const name = kgNodeLabel(node);
+                return (
+                  <g key={node.key} transform={`translate(${pos.x}, ${pos.y})`}>
+                    <circle
+                      r={isRoot ? 16 : 12}
+                      fill={LABEL_COLORS[node.label] ?? "#495452"}
+                      stroke={isRoot ? "#18201f" : "#ffffff"}
+                      strokeWidth={isRoot ? 3 : 1.5}
+                    />
+                    <text
+                      y={26}
+                      textAnchor="middle"
+                      fontSize={10}
+                      fontWeight={isRoot ? 700 : 500}
+                      fill="#18201f"
+                      data-testid="kg-node-label"
+                    >
+                      {name.length > 22 ? `${name.slice(0, 21)}…` : name}
+                    </text>
+                    <text y={3} textAnchor="middle" fontSize={8} fontWeight={700} fill="#fff">
+                      {node.label.slice(0, 2).toUpperCase()}
+                    </text>
+                    <title>{`${node.label}: ${name}`}</title>
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
+          {nb.nextCursor && (
+            <div style={{ marginTop: 10 }}>
+              <button
+                type="button"
+                disabled={nbLoading}
+                onClick={() => void loadNeighbourhood(nb.key, nb.depth, nb.nextCursor, nb)}
+              >
+                Load more
+              </button>
+            </div>
+          )}
+        </section>
       )}
     </div>
   );
 }
+

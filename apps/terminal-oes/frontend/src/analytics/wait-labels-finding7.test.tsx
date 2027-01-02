@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AnalyticsConsoleApp } from "./AnalyticsConsoleApp";
 import type {
@@ -249,21 +249,6 @@ function mockFetch(kpiPayload: KpisResponse) {
   });
 }
 
-async function inspectContainer() {
-  const input = screen.getByLabelText(/container/i);
-  fireEvent.change(input, { target: { value: "20" } });
-  fireEvent.click(screen.getByRole("button", { name: "Inspect container" }));
-  const delays = await screen.findByRole("region", { name: "Container delays" });
-  await within(delays).findByText("37.0 s");
-}
-
-function rowFor(region: HTMLElement, text: string): HTMLElement {
-  const cell = within(region).getByText(text);
-  const row = cell.closest("tr");
-  if (!row) throw new Error("no row for " + text);
-  return row;
-}
-
 describe("Walkthrough finding 7 — wait labels", () => {
   it("labels the KPI wait beside P as exactly 'QC waiting for truck (in T_actual)'", async () => {
     render(<AnalyticsConsoleApp config={CONFIG} fetchImpl={mockFetch(kpis(0)) as unknown as typeof fetch} />);
@@ -297,82 +282,12 @@ describe("Walkthrough finding 7 — wait labels", () => {
     expect(within(card).queryByText(/Total wait/i)).toBeNull();
   });
 
-  it("drops the card-level KG wait labels and the summary suffix", async () => {
+  it("no longer shows the Knowledge Graph summary or container delay tables, which the search-first screen replaced", async () => {
     render(<AnalyticsConsoleApp config={{ ...CONFIG, initialTab: "kg" }} fetchImpl={mockFetch(kpis(0)) as unknown as typeof fetch} />);
-    await screen.findByTestId("kg-node-count");
-    const summaryCard = screen.getByRole("region", { name: "Knowledge graph summary" });
-    expect(within(summaryCard).getByText("6 real / 0 excl. delays")).toBeTruthy();
-    expect(within(summaryCard).queryByText(/waiting for (crane|truck)/i)).toBeNull();
-
-    const topCauses = screen.getByRole("region", { name: "Top delay causes in Knowledge Graph" });
-    const topHead = topCauses.querySelector(".an-card-head") as HTMLElement;
-    expect(within(topHead).queryByText(/waiting for (crane|truck)/i)).toBeNull();
-
-    await inspectContainer();
-    const delays = screen.getByRole("region", { name: "Container delays" });
-    const delaysHead = delays.querySelector(".an-card-head") as HTMLElement;
-    expect(within(delaysHead).queryByText(/waiting for (crane|truck)/i)).toBeNull();
-  });
-
-  it("labels each truck-wait cause (wait_at_qc, wait_at_rtg) 'Truck waiting for crane' on its own row", async () => {
-    render(<AnalyticsConsoleApp config={{ ...CONFIG, initialTab: "kg" }} fetchImpl={mockFetch(kpis(0)) as unknown as typeof fetch} />);
-    await screen.findByTestId("kg-node-count");
-    const topCauses = screen.getByRole("region", { name: "Top delay causes in Knowledge Graph" });
-    expect(within(rowFor(topCauses, "QC01")).getByText("Truck waiting for crane")).toBeTruthy();
-    expect(within(rowFor(topCauses, "RTG01")).getByText("Truck waiting for crane")).toBeTruthy();
-
-    await inspectContainer();
-    const delays = screen.getByRole("region", { name: "Container delays" });
-    expect(within(rowFor(delays, "37.0 s")).getByText("Truck waiting for crane")).toBeTruthy();
-    expect(within(rowFor(delays, "12.0 s")).getByText("Truck waiting for crane")).toBeTruthy();
-  });
-
-  it("labels a crane-wait delay (waiting_for_tt) 'Crane waiting for truck', not 'Truck waiting for crane'", async () => {
-    render(<AnalyticsConsoleApp config={{ ...CONFIG, initialTab: "kg" }} fetchImpl={mockFetch(kpis(0)) as unknown as typeof fetch} />);
-    await screen.findByTestId("kg-node-count");
-    const topCauses = screen.getByRole("region", { name: "Top delay causes in Knowledge Graph" });
-    const craneRow = rowFor(topCauses, "TT02");
-    expect(within(craneRow).getByText("Crane waiting for truck")).toBeTruthy();
-    expect(within(craneRow).queryByText("Truck waiting for crane")).toBeNull();
-
-    await inspectContainer();
-    const delays = screen.getByRole("region", { name: "Container delays" });
-    const craneDelay = rowFor(delays, "8.0 s");
-    expect(within(craneDelay).getByText("Waiting for TT")).toBeTruthy();
-    expect(within(craneDelay).getByText("Crane waiting for truck")).toBeTruthy();
-    expect(within(craneDelay).queryByText("Truck waiting for crane")).toBeNull();
-  });
-
-  it("gives excluded delays (synthetic skip and simulator failure) no truck/crane wait label", async () => {
-    render(<AnalyticsConsoleApp config={{ ...CONFIG, initialTab: "kg" }} fetchImpl={mockFetch(kpis(0)) as unknown as typeof fetch} />);
-    await screen.findByTestId("kg-node-count");
-    fireEvent.click(screen.getByLabelText("Include excluded delays"));
-    await inspectContainer();
-    const delays = screen.getByRole("region", { name: "Container delays" });
-    await within(delays).findByText("Synthetic skip");
-    const skip = rowFor(delays, "Synthetic skip");
-    expect(within(skip).getByText("Excluded")).toBeTruthy();
-    expect(within(skip).queryByText(/^(Truck waiting for crane|Crane waiting for truck)$/)).toBeNull();
-
-    // Simulator failures render their wait_cause_kind ("simulator_failure") in the Cause column.
-    const failures = within(delays).getAllByText("simulator_failure").map((c) => c.closest("tr") as HTMLElement);
-    expect(failures).toHaveLength(2);
-    expect(within(failures[0]).getByText("RTG01")).toBeTruthy();
-    expect(within(failures[1]).getByText("QC02")).toBeTruthy();
-    for (const owner of ["TT06", "TT07"]) {
-      const row = rowFor(delays, owner);
-      expect(within(row).queryByText(/^(Truck waiting for crane|Crane waiting for truck)$/)).toBeNull();
-    }
-    for (const failure of failures) {
-      expect(within(failure).getByText("Excluded")).toBeTruthy();
-      expect(within(failure).queryByText(/^(Truck waiting for crane|Crane waiting for truck)$/)).toBeNull();
-    }
-  });
-
-  it("gives an unknown delay cause no truck/crane wait label", async () => {
-    render(<AnalyticsConsoleApp config={{ ...CONFIG, initialTab: "kg" }} fetchImpl={mockFetch(kpis(0)) as unknown as typeof fetch} />);
-    await screen.findByTestId("kg-node-count");
-    const topCauses = screen.getByRole("region", { name: "Top delay causes in Knowledge Graph" });
-    expect(within(rowFor(topCauses, "RTG02")).queryByText(/^(Truck waiting for crane|Crane waiting for truck)$/)).toBeNull();
+    await screen.findByLabelText("Container number");
+    expect(screen.queryByTestId("kg-node-count")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Top delay causes in Knowledge Graph" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Inspect container" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Container delays" })).toBeNull();
   });
 });
