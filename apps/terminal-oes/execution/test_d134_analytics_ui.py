@@ -39,7 +39,9 @@ class AnalyticsAndKgPageViewTests(TestCase):
 
         self.assertIn('id="analytics-console-root"', html)
         self.assertIn("60 s ideal fallback active", html)
-        self.assertIn("Knowledge Graph Summary", html)
+        # Search-first Knowledge Graph: the bundle carries the container-number search, not the old summary card.
+        self.assertIn("Container number", html)
+        self.assertNotIn("Knowledge Graph Summary", html)
         self.assertIn('href="/analytics/" aria-current="page"', html)
         self.assertIn('href="/kg/"', html)
 
