@@ -57,6 +57,117 @@ def _search_epoch(reset_epoch: str, container_number: str) -> tuple[str, str]:
     return epoch, cypher.validate_container_search_number(container_number)
 
 
+class NodeNotFoundError(LookupError):
+    """Raised when a neighbourhood root does not exist or is a hidden excluded Delay."""
+
+
+def _is_hidden_delay(node: dict[str, Any]) -> bool:
+    return node.get("label") == "Delay" and bool(node.get("excluded"))
+
+
+def _neighbourhood_distances(
+    root: str,
+    depth: int,
+    include_excluded: bool,
+    nodes: dict[str, dict[str, Any]],
+    neighbours_fn,
+) -> dict[str, int]:
+    """Breadth-first shortest distances from root, traversing both directions."""
+    dist = {root: 0}
+    frontier = [root]
+    for hop in range(1, depth + 1):
+        if not frontier:
+            break
+        found = neighbours_fn(frontier)
+        nxt = []
+        for key, node in found.items():
+            if key in dist or key not in nodes:
+                continue
+            if not include_excluded and _is_hidden_delay(node):
+                continue
+            dist[key] = hop
+            nxt.append(key)
+        frontier = nxt
+    return dist
+
+
+def _neighbourhood_page(
+    *,
+    epoch: str,
+    root: str,
+    depth: int,
+    max_nodes: int,
+    include_excluded: bool,
+    after: tuple[int, str] | None,
+    dist: dict[str, int],
+    nodes: dict[str, dict[str, Any]],
+    edges: list[dict[str, str]],
+) -> dict[str, Any]:
+    order = sorted(dist, key=lambda k: (dist[k], k))
+    rank = {key: i for i, key in enumerate(order)}
+    start = 0
+    if after is not None:
+        start = len(order)
+        for i, key in enumerate(order):
+            if (dist[key], key) > (after[0], after[1]):
+                start = i
+                break
+    page = order[start:start + max_nodes]
+    more_nodes = len(order) > start + max_nodes
+    page_set = set(page)
+
+    chosen: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for edge in edges:
+        source, target, typ = edge["source"], edge["target"], edge["type"]
+        if source not in rank or target not in rank:
+            continue
+        ident = (source, typ, target)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        later = source if rank[source] >= rank[target] else target
+        if later in page_set:
+            chosen.append({"source": source, "target": target, "type": typ})
+    chosen.sort(key=lambda x: (x["source"], x["type"], x["target"]))
+    edges_truncated = len(chosen) > cypher.NEIGHBOURHOOD_MAX_EDGES
+    chosen = chosen[:cypher.NEIGHBOURHOOD_MAX_EDGES]
+
+    next_cursor = None
+    if more_nodes and page:
+        last_key = page[-1]
+        next_cursor = cypher.encode_neighbourhood_cursor(
+            reset_epoch=epoch,
+            root=root,
+            depth=depth,
+            include_excluded=include_excluded,
+            max_nodes=max_nodes,
+            last=(dist[last_key], last_key),
+        )
+    return {
+        "reset_epoch": epoch,
+        "root": root,
+        "depth": depth,
+        "nodes": [_subgraph_container_node(dict(nodes[k])) for k in page],
+        "edges": chosen,
+        "truncated": more_nodes or edges_truncated,
+        "edges_truncated": edges_truncated,
+        "next_cursor": next_cursor,
+        "limits": {
+            "max_nodes": max_nodes,
+            "max_depth": cypher.NEIGHBOURHOOD_MAX_DEPTH,
+            "max_edges": cypher.NEIGHBOURHOOD_MAX_EDGES,
+            "hard_max_nodes": cypher.NEIGHBOURHOOD_HARD_MAX_NODES,
+        },
+    }
+
+
+def _check_neighbourhood_root(node: dict[str, Any] | None, include_excluded: bool) -> dict[str, Any]:
+    if node is None or (not include_excluded and _is_hidden_delay(node)):
+        raise NodeNotFoundError("Node not found.")
+    return node
+
+
 class InMemoryGraphStore:
     """Thread-safe in-memory mirror of Neo4jGraphStore for unit tests."""
 
@@ -190,6 +301,46 @@ class InMemoryGraphStore:
                 and n.get("container_number") == number
             ]
         return _container_search_result(epoch, number, rows)
+
+
+    def query_neighbourhood(
+        self,
+        reset_epoch: str,
+        root: str,
+        *,
+        depth: int,
+        max_nodes: int,
+        include_excluded: bool = False,
+        after: tuple[int, str] | None = None,
+    ) -> dict[str, Any]:
+        epoch = cypher.validate_reset_epoch(reset_epoch)
+        with self._lock:
+            nodes = {
+                k: dict(v) for k, v in self._nodes_by_epoch.get(epoch, {}).items()
+                if v.get("reset_epoch") == epoch
+            }
+            edges = [dict(x) for x in self._edges_by_epoch.get(epoch, [])]
+        _check_neighbourhood_root(nodes.get(root), include_excluded)
+
+        adj: dict[str, set[str]] = defaultdict(set)
+        for edge in edges:
+            if edge["source"] in nodes and edge["target"] in nodes:
+                adj[edge["source"]].add(edge["target"])
+                adj[edge["target"]].add(edge["source"])
+
+        def neighbours(frontier):
+            out = {}
+            for key in frontier:
+                for nb in adj.get(key, ()):
+                    out[nb] = nodes[nb]
+            return out
+
+        dist = _neighbourhood_distances(root, depth, include_excluded, nodes, neighbours)
+        return _neighbourhood_page(
+            epoch=epoch, root=root, depth=depth, max_nodes=max_nodes,
+            include_excluded=include_excluded, after=after, dist=dist, nodes=nodes, edges=edges,
+        )
+
 
     def query_container_delays(
         self,
@@ -554,6 +705,52 @@ class Neo4jGraphStore:
             },
         )
         return _container_search_result(epoch, number, rows)
+
+    def query_neighbourhood(
+        self,
+        reset_epoch: str,
+        root: str,
+        *,
+        depth: int,
+        max_nodes: int,
+        include_excluded: bool = False,
+        after: tuple[int, str] | None = None,
+    ) -> dict[str, Any]:
+        epoch = cypher.validate_reset_epoch(reset_epoch)
+        rows = self._run_read(cypher.NEIGHBOURHOOD_ROOT_CYPHER, {"reset_epoch": epoch, "root": root})
+        root_node = None
+        if rows:
+            root_node = {**_strip_internal_props(rows[0]["props"]), "label": rows[0]["label"]}
+        _check_neighbourhood_root(root_node, include_excluded)
+        nodes: dict[str, dict[str, Any]] = {root: root_node}
+
+        def neighbours(frontier):
+            found = self._run_read(
+                cypher.NEIGHBOURHOOD_ADJACENT_CYPHER,
+                {"reset_epoch": epoch, "frontier": list(frontier)},
+            )
+            out = {}
+            for r in found:
+                node = {**_strip_internal_props(r["props"]), "label": r["label"]}
+                if node.get("reset_epoch", epoch) != epoch:
+                    continue
+                out[r["key"]] = node
+                nodes.setdefault(r["key"], node)
+            return out
+
+        dist = _neighbourhood_distances(root, depth, include_excluded, nodes, neighbours)
+        edge_rows = self._run_read(
+            cypher.NEIGHBOURHOOD_EDGES_CYPHER,
+            {"reset_epoch": epoch, "node_keys": sorted(dist)},
+        )
+        edges = [
+            {"source": r["source"], "target": r["target"], "type": r["rel_type"]}
+            for r in edge_rows
+        ]
+        return _neighbourhood_page(
+            epoch=epoch, root=root, depth=depth, max_nodes=max_nodes,
+            include_excluded=include_excluded, after=after, dist=dist, nodes=nodes, edges=edges,
+        )
 
     def query_container_delays(
         self,

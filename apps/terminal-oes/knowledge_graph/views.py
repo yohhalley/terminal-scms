@@ -213,3 +213,21 @@ def graph_search(request):
             return _bad_request("reset_epoch has an invalid format.")
         params["reset_epoch"] = epoch
     return _proxy_get(request, "/api/graph/search.json", params)
+
+
+_NEIGHBOURHOOD_PARAMS = ("node", "depth", "max_nodes", "cursor", "reset_epoch", "include_excluded")
+
+
+@login_required
+@require_safe
+def graph_neighbourhood(request):
+    """GET /analytics/api/graph/neighbourhood.json — forwards the bounded neighbourhood read."""
+    for key in request.GET:
+        if key not in _NEIGHBOURHOOD_PARAMS:
+            return _bad_request(
+                "Only node, depth, max_nodes, cursor, reset_epoch and include_excluded parameters are allowed."
+            )
+        if len(request.GET.getlist(key)) != 1:
+            return _bad_request(f"{key} must be given only once.")
+    params = {key: request.GET[key] for key in _NEIGHBOURHOOD_PARAMS if key in request.GET}
+    return _proxy_get(request, "/api/graph/neighbourhood.json", params)

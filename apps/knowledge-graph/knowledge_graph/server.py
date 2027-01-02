@@ -12,7 +12,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from . import cypher
-from .store import GraphUnavailableError, compute_etag
+from .store import GraphUnavailableError, NodeNotFoundError, compute_etag
 
 _DELAYS_RE = re.compile(r"^/api/graph/containers/([0-9]+)/delays\.json$")
 _CUSTODY_RE = re.compile(r"^/api/graph/containers/([0-9]+)/custody\.json$")
@@ -88,6 +88,46 @@ def create_server(
                 raise GraphUnavailableError("Neo4j is not available.")
             raise ValueError("reset_epoch is required when no active epoch is synced")
 
+        def _neighbourhood(self, qs):
+            cypher.check_neighbourhood_params(qs)
+            one = lambda key: qs[key][0] if key in qs else None
+            depth = cypher.parse_neighbourhood_depth(one("depth"))
+            max_nodes = cypher.parse_neighbourhood_max_nodes(one("max_nodes"))
+            include_excluded = cypher.parse_neighbourhood_include_excluded(one("include_excluded"))
+            cursor = None
+            if "cursor" in qs:
+                cursor = cypher.decode_neighbourhood_cursor(qs["cursor"][0])
+
+            raw_epoch = one("reset_epoch")
+            if raw_epoch is not None:
+                if not cypher.RESET_EPOCH_RE.fullmatch(raw_epoch):
+                    raise ValueError("reset_epoch must match ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+                epoch = raw_epoch
+            elif cursor is not None:
+                epoch = cursor["reset_epoch"]
+            else:
+                epoch = self._resolve_epoch(qs)
+
+            root = cypher.validate_neighbourhood_node(one("node"), epoch)
+            after = None
+            if cursor is not None:
+                after = cypher.check_neighbourhood_cursor_binding(
+                    cursor,
+                    reset_epoch=epoch,
+                    root=root,
+                    depth=depth,
+                    include_excluded=include_excluded,
+                    max_nodes=max_nodes,
+                )
+            return store.query_neighbourhood(
+                epoch,
+                root,
+                depth=depth,
+                max_nodes=max_nodes,
+                include_excluded=include_excluded,
+                after=after,
+            )
+
         def _handle_read(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
@@ -101,6 +141,11 @@ def create_server(
                 return
 
             try:
+                if path == "/api/graph/neighbourhood.json":
+                    payload = self._neighbourhood(qs)
+                    self._send_json_with_etag(payload)
+                    return
+
                 if path == "/api/graph/search.json":
                     number = cypher.validate_container_search_params(qs)
                     epoch = self._resolve_epoch(qs)
@@ -174,6 +219,10 @@ def create_server(
                     return
 
                 self._send_error(404, "Endpoint not found.", "not_found")
+            except cypher.NeighbourhoodError as exc:
+                self._send_error(exc.status, str(exc), exc.reason)
+            except NodeNotFoundError:
+                self._send_error(404, "Node not found.", "node_not_found")
             except cypher.InvalidContainerNumberError as exc:
                 self._send_error(400, str(exc), "invalid_container_number")
             except ValueError as exc:

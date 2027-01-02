@@ -198,8 +198,8 @@ class NeighbourhoodApiTests(unittest.TestCase):
         self.assertEqual(root["label"], "Container")
         self.assertEqual(root["container_number"], "QZXU1234568")
         self.assertEqual(body["edges"], [
-            {"source": ROOT, "target": "E1:delay:1", "type": "HAS_DELAY"},
             {"source": ROOT, "target": "E1:visit:1", "type": "ARRIVES_ON"},
+            {"source": ROOT, "target": "E1:delay:1", "type": "HAS_DELAY"},
             {"source": "E1:move:1", "target": ROOT, "type": "FOR_CONTAINER"},
         ])
         self.assertFalse(body["truncated"])
@@ -390,7 +390,8 @@ class NeighbourhoodApiTests(unittest.TestCase):
         self.assertEqual(cont["reset_epoch"], "E1")
         explicit = self.ok(node=ROOT, depth="2", max_nodes="2", cursor=cursor, reset_epoch="E1")
         self.assertEqual(cont, explicit)
-        self.err(400, "invalid_cursor", {"node": ROOT, "depth": "2", "max_nodes": "2", "cursor": cursor, "reset_epoch": "E2"})
+        # The node belongs to E2, but the cursor was issued for E1.
+        self.err(400, "invalid_cursor", {"node": "E2:container:1", "depth": "2", "max_nodes": "2", "cursor": cursor, "reset_epoch": "E2"})
 
     def test_keyset_paging_survives_inserts(self):
         first = self.ok(node=ROOT, depth="1", max_nodes="2")
@@ -417,7 +418,7 @@ class NeighbourhoodApiTests(unittest.TestCase):
             encode_cursor({**good, "depth": 1}),
             encode_cursor({**good, "max_nodes": 4}),
             encode_cursor({**good, "include_excluded": True}),
-            encode_cursor({**good, "reset_epoch": "E2"}),
+            encode_cursor({**good, "last": [1, "E2:container:1"], "reset_epoch": "E2"}),
             encode_cursor({**good, "v": 99}),
             encode_cursor({**good, "last": ["x", ROOT]}),
             encode_cursor({**good, "extra": 1}),
@@ -465,6 +466,66 @@ class NeighbourhoodApiTests(unittest.TestCase):
         with patch.object(self.store, "query_neighbourhood", side_effect=GraphUnavailableError("down")):
             self.err(503, "kg_unavailable", {"node": ROOT})
 
+    def test_exact_page_boundaries(self):
+        # Depth 1 has exactly four visible nodes.
+        body = self.ok(node=ROOT, max_nodes="4")
+        self.assertEqual(len(body["nodes"]), 4)
+        self.assertIsNone(body["next_cursor"])
+        self.assertFalse(body["truncated"])
+
+        nodes = [n(ROOT)]
+        edges = []
+        leaves = [f"E1:move:{i:03d}" for i in range(24)]
+        for leaf in leaves:
+            nodes.append(n(leaf, "Move"))
+            edges.append(e(leaf, ROOT, "FOR_CONTAINER"))
+        for i, a in enumerate(leaves):
+            for b in leaves[i + 1:]:
+                edges.append(e(a, b, "NEXT_MOVE"))
+        put(self.store, "E1", nodes, edges)
+        body = self.ok(node=ROOT, depth="2", max_nodes="150")
+        self.assertEqual(len(body["edges"]), 300)
+        self.assertFalse(body["edges_truncated"])
+        self.assertFalse(body["truncated"])
+
+    def test_duplicate_relationships_are_returned_once(self):
+        nodes, edges = base_graph()
+        edges.append(e(ROOT, "E1:visit:1", "ARRIVES_ON"))
+        put(self.store, "E1", nodes, edges)
+        body = self.ok(node=ROOT)
+        arrives = [x for x in body["edges"] if x["type"] == "ARRIVES_ON"]
+        self.assertEqual(len(arrives), 1)
+
+    def test_memory_node_epoch_property_is_checked(self):
+        nodes, edges = base_graph()
+        stray = n("E1:che:3", "CHE", epoch="E2")
+        nodes.append(stray)
+        edges.append(e(ROOT, "E1:che:3", "AT_CHE"))
+        put(self.store, "E1", nodes, edges)
+        body = self.ok(node=ROOT)
+        self.assertNotIn("E1:che:3", self.keys(body))
+
+    def test_cursor_epoch_mismatch_with_same_root_text(self):
+        # Epoch "E" and epoch "E:1" can share a root key text.
+        put(self.store, "E", [n("E:1:container:1", epoch="E"), n("E:visit:9", "Visit", epoch="E")],
+            [e("E:1:container:1", "E:visit:9", "ARRIVES_ON")])
+        cursor = encode_cursor({
+            "v": 1, "reset_epoch": "E", "root": "E:1:container:1", "depth": 1,
+            "include_excluded": False, "max_nodes": 50, "last": [0, "E:1:container:1"],
+        })
+        self.err(400, "invalid_cursor", {"node": "E:1:container:1", "reset_epoch": "E:1", "cursor": cursor})
+
+    def test_oversized_but_valid_cursor_is_rejected(self):
+        obj = {
+            "v": 1, "reset_epoch": "E1", "root": ROOT, "depth": 1,
+            "include_excluded": False, "max_nodes": 50, "last": [0, ROOT],
+        }
+        raw = json.dumps(obj, separators=(",", ":"), sort_keys=True)
+        padded = raw[:-1] + " " * 2100 + "}"
+        cursor = base64.urlsafe_b64encode(padded.encode()).decode().rstrip("=")
+        self.assertGreater(len(cursor), 2048)
+        self.err(400, "invalid_cursor", {"node": ROOT, "cursor": cursor})
+
     def test_subgraph_shape_unchanged(self):
         status, body = self.request({"reset_epoch": "E1"}, path="/api/graph/subgraph.json")
         self.assertEqual(status, 200)
@@ -494,8 +555,12 @@ class NeighbourhoodStoreParityTests(unittest.TestCase):
                 epoch = params["reset_epoch"]
                 frontier = set(params["frontier"])
                 out = {}
+                undirected = "]-(" in text
                 for edge in edges:
-                    for a, b in ((edge["source"], edge["target"]), (edge["target"], edge["source"])):
+                    pairs = [(edge["source"], edge["target"])]
+                    if undirected:
+                        pairs.append((edge["target"], edge["source"]))
+                    for a, b in pairs:
                         if a in frontier and b in by_key and by_key[a]["reset_epoch"] == epoch and by_key[b]["reset_epoch"] == epoch:
                             out[b] = {"key": b, "props": props(b), "label": by_key[b]["label"]}
                 return _FakeResult(list(out.values()))
