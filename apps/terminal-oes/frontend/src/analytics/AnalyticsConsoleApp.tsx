@@ -5,10 +5,6 @@ import { KnowledgeGraphView } from "./KnowledgeGraphView";
 import type {
   AnalyticsConfig,
   AnalyticsTab,
-  KgContainerCustodyResponse,
-  KgContainerDelaysResponse,
-  KgSubgraphResponse,
-  KgSummaryResponse,
   KpisResponse,
   TimelineResponse,
   VisitsResponse,
@@ -50,17 +46,6 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
   const [timelineLoading, setTimelineLoading] = useState<boolean>(false);
   const [timelineError, setTimelineError] = useState<ApiError | null>(null);
 
-  const [kgSummary, setKgSummary] = useState<KgSummaryResponse | null>(null);
-  const [kgSubgraph, setKgSubgraph] = useState<KgSubgraphResponse | null>(null);
-  const [kgLoading, setKgLoading] = useState<boolean>(false);
-  const [kgError, setKgError] = useState<ApiError | null>(null);
-
-  const [scopeToVisit, setScopeToVisit] = useState<boolean>(true);
-  const [includeExcluded, setIncludeExcluded] = useState<boolean>(false);
-  const [selectedContainerId, setSelectedContainerId] = useState<number | null>(null);
-  const [custody, setCustody] = useState<KgContainerCustodyResponse | null>(null);
-  const [containerDelays, setContainerDelays] = useState<KgContainerDelaysResponse | null>(null);
-  const [containerError, setContainerError] = useState<ApiError | null>(null);
 
   const activeAbortRef = useRef<AbortController | null>(null);
 
@@ -172,110 +157,6 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
     [client, config.urls.timelineBase, selectedVisitId, effectiveEpoch],
   );
 
-  // Fetch KG Summary + Subgraph
-  const loadKg = useCallback(
-    async (signal: AbortSignal) => {
-      setKgLoading(true);
-      const summaryUrl = buildQueryUrl(config.urls.kgSummary, {
-        reset_epoch: effectiveEpoch || undefined,
-      });
-      const subgraphUrl = buildQueryUrl(config.urls.kgSubgraph, {
-        reset_epoch: effectiveEpoch || undefined,
-        carrier_visit: scopeToVisit && selectedVisitId !== null ? selectedVisitId : undefined,
-        container: selectedContainerId ?? undefined,
-        include_excluded: includeExcluded ? "true" : undefined,
-      });
-
-      const [sumRes, subRes] = await Promise.all([
-        client.get<KgSummaryResponse>(summaryUrl, signal),
-        client.get<KgSubgraphResponse>(subgraphUrl, signal),
-      ]);
-      if (sumRes.kind === "aborted" || subRes.kind === "aborted" || signal.aborted) return;
-      setKgLoading(false);
-
-      if (sumRes.kind === "error") {
-        setKgError({ reason: sumRes.reason, message: sumRes.message });
-        return;
-      }
-      if (subRes.kind === "error") {
-        setKgError({ reason: subRes.reason, message: subRes.message });
-        return;
-      }
-
-      setKgError(null);
-      if (sumRes.kind === "ok") {
-        setKgSummary(sumRes.data);
-      } else if (sumRes.kind === "not_modified" && sumRes.data !== undefined) {
-        setKgSummary(sumRes.data);
-      }
-      if (subRes.kind === "ok") {
-        setKgSubgraph(subRes.data);
-      } else if (subRes.kind === "not_modified" && subRes.data !== undefined) {
-        setKgSubgraph(subRes.data);
-      }
-    },
-    [
-      client,
-      config.urls.kgSummary,
-      config.urls.kgSubgraph,
-      effectiveEpoch,
-      scopeToVisit,
-      selectedVisitId,
-      selectedContainerId,
-      includeExcluded,
-    ],
-  );
-
-  // Fetch KG Container Custody & Delays when a container is selected
-  const loadKgContainer = useCallback(
-    async (signal: AbortSignal) => {
-      if (selectedContainerId === null) {
-        if (!signal.aborted) {
-          setCustody(null);
-          setContainerDelays(null);
-          setContainerError(null);
-        }
-        return;
-      }
-      const custodyUrl = buildQueryUrl(
-        `${config.urls.kgContainersBase}${selectedContainerId}/custody.json`,
-        { reset_epoch: effectiveEpoch || undefined },
-      );
-      const delaysUrl = buildQueryUrl(
-        `${config.urls.kgContainersBase}${selectedContainerId}/delays.json`,
-        {
-          reset_epoch: effectiveEpoch || undefined,
-          include_excluded: includeExcluded ? "true" : undefined,
-        },
-      );
-      const [custRes, delRes] = await Promise.all([
-        client.get<KgContainerCustodyResponse>(custodyUrl, signal),
-        client.get<KgContainerDelaysResponse>(delaysUrl, signal),
-      ]);
-      if (custRes.kind === "aborted" || delRes.kind === "aborted" || signal.aborted) return;
-      if (custRes.kind === "error") {
-        setContainerError({ reason: custRes.reason, message: custRes.message });
-        return;
-      }
-      if (delRes.kind === "error") {
-        setContainerError({ reason: delRes.reason, message: delRes.message });
-        return;
-      }
-      setContainerError(null);
-      if (custRes.kind === "ok") {
-        setCustody(custRes.data);
-      } else if (custRes.kind === "not_modified" && custRes.data !== undefined) {
-        setCustody(custRes.data);
-      }
-      if (delRes.kind === "ok") {
-        setContainerDelays(delRes.data);
-      } else if (delRes.kind === "not_modified" && delRes.data !== undefined) {
-        setContainerDelays(delRes.data);
-      }
-    },
-    [client, config.urls.kgContainersBase, selectedContainerId, effectiveEpoch, includeExcluded],
-  );
-
   const runRefreshCycle = useCallback(
     async (signal: AbortSignal) => {
       await loadVisits(signal);
@@ -284,11 +165,11 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
         await loadKpis(signal);
       } else if (activeTab === "timeline") {
         await loadTimeline(signal);
-      } else {
-        await Promise.all([loadKg(signal), loadKgContainer(signal)]);
       }
+      // Search-first Knowledge Graph: the KG view loads search and neighbourhood
+      // on demand, so opening the tab fetches no summary, subgraph or custody.
     },
-    [activeTab, loadVisits, loadKpis, loadTimeline, loadKg, loadKgContainer],
+    [activeTab, loadVisits, loadKpis, loadTimeline],
   );
 
   // Trigger fetch whenever dependencies or manual refreshTick change
@@ -316,8 +197,9 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
     setRefreshTick((t) => t + 1);
   }
 
-  function handleInspectContainerInKg(containerVisitId: number) {
-    setSelectedContainerId(containerVisitId);
+  function handleInspectContainerInKg(_containerVisitId: number) {
+    // Search-first KG: the jump opens the search screen. It does not look the
+    // container up by its internal id (product question for Yael).
     setActiveTab("kg");
   }
 
@@ -448,21 +330,7 @@ export function AnalyticsConsoleApp({ config, fetchImpl }: AnalyticsConsoleAppPr
       )}
 
       {activeTab === "kg" && (
-        <KnowledgeGraphView
-          summary={kgSummary}
-          subgraph={kgSubgraph}
-          custody={custody}
-          containerDelays={containerDelays}
-          loading={kgLoading}
-          error={kgError}
-          containerError={containerError}
-          scopeToVisit={scopeToVisit}
-          onToggleScopeToVisit={setScopeToVisit}
-          includeExcluded={includeExcluded}
-          onToggleIncludeExcluded={setIncludeExcluded}
-          selectedContainerId={selectedContainerId}
-          onSelectContainerId={setSelectedContainerId}
-        />
+        <KnowledgeGraphView fetchImpl={fetchImpl} resetEpoch={effectiveEpoch} visits={visits?.visits} />
       )}
     </div>
   );
