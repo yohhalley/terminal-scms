@@ -445,3 +445,12 @@ OES analytics (`execution/services/analytics_kpis.py`, `execution/services/oee_i
 - **Real geometry (`source = "vessel_slot"`):** builds `MoveGeometryContext` with explicit `below_deck`, profile-resolved `obstacle_height_m` (no 16.0 m placeholder coaming floor), and stored `lift_empty_m_per_min` / `lift_laden_m_per_min` overrides (realistic only; `> 0` replaces both up and down speeds of that kind; fast profile is not recalculated). Informational flags (such as reach flags) are copied into `assumption_flags`.
 - **Fallback or legacy runs (`source = "fallback"`, missing, or malformed `qc_geometry`):** keeps the existing 60 s fallback with the D-140 warning and copies any stored `flags` into `assumption_flags`.
 - **Aligned QC segments:** two-phase `approach` (`max(trolley, (h_top - h_clear) / v_empty_down)` then `(h_clear - pick) / v_empty_down`, rounded separately), `clear_up` to `h_clear`, `traverse = max(trolley, arc rise + arc descent)`, and `lower` from `h_clear` (matching Godot `SpreaderModel.qc_durations_ms`). Reference Q1 uses the same formula (70.3 s).
+
+## OES Analytics visits API (additive)
+
+`GET /analytics/api/visits.json[?reset_epoch=…]` adds `reset_epoch_first_message_at`
+(string or `null`) and `epoch_runs` (`[{"reset_epoch": string, "first_message_at": string | null}]`)
+to the unchanged `reset_epoch`, `epochs`, `visits` and optional `reason` fields.
+Each time is the earliest Historian `uns_raw.received_at` of a valid `scms/v2/`
+message for that epoch, excluding clear markers, formatted as UTC whole seconds
+with `Z`. See [the OES README](../apps/terminal-oes/README.md#analytics-visits-api-read-only) for the full contract.
